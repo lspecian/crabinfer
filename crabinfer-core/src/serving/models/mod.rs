@@ -176,6 +176,12 @@ pub trait ModelRunner: Send + Sync {
         Vec::new()
     }
 
+    /// The expert-offload store of an offloaded MoE model (Phase 14). Clones
+    /// share the same `Arc`. Default: `None`.
+    fn expert_store(&self) -> Option<std::sync::Arc<crate::serving::expert_offload::ExpertStore>> {
+        None
+    }
+
     /// Forward that also returns the residual stream BEFORE the final norm
     /// (`[T, H]`), which MTP heads consume. Logits are identical to
     /// [`ModelRunner::forward`]. Default: no hidden state.

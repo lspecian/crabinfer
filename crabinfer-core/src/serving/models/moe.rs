@@ -969,6 +969,35 @@ impl MoeBlock {
         Ok(Self { layer_idx, router, e_score_bias, cfg, executor, shared, stats })
     }
 
+    /// A block around an already-built executor (Phase 14 expert offload: no
+    /// `ExpertWeights` are loaded, the executor owns where experts live).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_executor(
+        layer_idx: usize,
+        router: MaybeQuantizedLinear,
+        e_score_bias: Option<Tensor>,
+        cfg: RouterConfig,
+        executor: Arc<dyn ExpertExecutor>,
+        shared: Option<SharedExpert>,
+        stats: Arc<MoeStats>,
+        device: &Device,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let e_score_bias = match e_score_bias {
+            Some(b) if b.elem_count() != cfg.num_experts => {
+                return err(format!(
+                    "MoE layer {layer_idx}: e_score_correction_bias has {} entries, expected {}",
+                    b.elem_count(),
+                    cfg.num_experts
+                ))
+            }
+            Some(b) => Some(b.to_dtype(DType::F32)?.to_device(device)?.flatten_all()?),
+            None => None,
+        };
+        tracing::info!("MoE layer {layer_idx}: executor={:?} (installed by the loader)", executor.kind());
+        Ok(Self { layer_idx, router, e_score_bias, cfg, executor, shared, stats })
+    }
+
     pub fn router_config(&self) -> &RouterConfig {
         &self.cfg
     }

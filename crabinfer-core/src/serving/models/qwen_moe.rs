@@ -27,6 +27,8 @@ use super::moe::{
     SharedExpert,
 };
 use super::{ForwardContext, GraphCapture, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
+use crate::serving::expert_offload::offloaded::OffloadedExperts;
+use crate::serving::expert_offload::ExpertStore;
 use crate::serving::kernels::{KernelBackend, RopeStyle};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 use crate::serving::safetensors_loader::{load_linear, load_proj_auto, load_tensor_fp32, ModelArchitecture};
@@ -291,6 +293,8 @@ pub struct SafetensorsQwenMoeModel {
     config: ModelConfig,
     /// MoE stats sink for THIS instance (fresh per `clone_model()`).
     moe_stats: Arc<MoeStats>,
+    /// Expert offload (Phase 14): shared by every clone.
+    expert_store: Option<Arc<ExpertStore>>,
 }
 
 fn rms(weights: &HashMap<String, Tensor>, name: &str, device: &Device, eps: f64) -> Result<RmsNorm> {
@@ -339,6 +343,34 @@ impl SafetensorsQwenMoeModel {
         quantization: QuantizationMethod,
         dtype: DType,
         choice: ExecutorChoice,
+    ) -> Result<Self> {
+        Self::build(variant, cfg, weights, device, quantization, dtype, choice, None)
+    }
+
+    /// Phase 14 expert offload: every MoE layer runs `OffloadedExperts` over
+    /// `store`; `weights` holds no routed-expert tensors and none are loaded.
+    pub fn from_safetensors_offloaded(
+        variant: QwenMoeVariant,
+        cfg: &QwenMoeConfig,
+        weights: &HashMap<String, Tensor>,
+        device: &Device,
+        quantization: QuantizationMethod,
+        dtype: DType,
+        store: Arc<ExpertStore>,
+    ) -> Result<Self> {
+        Self::build(variant, cfg, weights, device, quantization, dtype, ExecutorChoice::Auto, Some(store))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        variant: QwenMoeVariant,
+        cfg: &QwenMoeConfig,
+        weights: &HashMap<String, Tensor>,
+        device: &Device,
+        quantization: QuantizationMethod,
+        dtype: DType,
+        choice: ExecutorChoice,
+        expert_store: Option<Arc<ExpertStore>>,
     ) -> Result<Self> {
         let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_kv_heads(), cfg.head_size());
         let eps = cfg.rms_norm_eps;
@@ -422,14 +454,18 @@ impl SafetensorsQwenMoeModel {
             let mlp = if cfg.is_moe_layer(i) {
                 // Router in F32 (HF softmaxes in f32); quantized routers allowed.
                 let router = load_proj_auto(weights, &format!("{m}.gate"), device, QuantizationMethod::None, DType::F32)?;
-                let experts = moe::load_experts(&ExpertLoadSpec {
-                    weights,
-                    prefix: format!("{m}.experts"),
-                    num_experts: cfg.num_experts,
-                    device: expert_device.clone(),
-                    dtype,
-                    quantization,
-                })?;
+                // Expert offload: no ExpertWeights are loaded (the store owns them).
+                let experts = match &expert_store {
+                    Some(_) => None,
+                    None => Some(moe::load_experts(&ExpertLoadSpec {
+                        weights,
+                        prefix: format!("{m}.experts"),
+                        num_experts: cfg.num_experts,
+                        device: expert_device.clone(),
+                        dtype,
+                        quantization,
+                    })?),
+                };
                 let shared = if weights.contains_key(&format!("{m}.shared_expert.gate_proj.weight"))
                     || weights.contains_key(&format!("{m}.shared_expert.gate_proj.qweight"))
                 {
@@ -454,17 +490,36 @@ impl SafetensorsQwenMoeModel {
                 } else {
                     None
                 };
-                QwenMlp::Moe(MoeBlock::new(
-                    i,
-                    router,
-                    None,
-                    router_cfg.clone(),
-                    experts,
-                    shared,
-                    Arc::clone(&moe_stats),
-                    choice,
-                    device,
-                )?)
+                match (&expert_store, experts) {
+                    (Some(store), _) => {
+                        let moe_index = store.spec.moe_index(i).ok_or_else(|| {
+                            candle_core::Error::Msg(format!("expert offload: layer {i} is MoE but has no arena layer"))
+                        })?;
+                        let exec = Arc::new(OffloadedExperts::new(Arc::clone(store), moe_index)?);
+                        QwenMlp::Moe(MoeBlock::with_executor(
+                            i,
+                            router,
+                            None,
+                            router_cfg.clone(),
+                            exec,
+                            shared,
+                            Arc::clone(&moe_stats),
+                            device,
+                        )?)
+                    }
+                    (None, Some(experts)) => QwenMlp::Moe(MoeBlock::new(
+                        i,
+                        router,
+                        None,
+                        router_cfg.clone(),
+                        experts,
+                        shared,
+                        Arc::clone(&moe_stats),
+                        choice,
+                        device,
+                    )?),
+                    (None, None) => unreachable!("experts are loaded when there is no store"),
+                }
             } else {
                 QwenMlp::Dense(SwiGluMlp::new(
                     mlp_proj(&format!("{m}.gate_proj"))?,
@@ -496,7 +551,15 @@ impl SafetensorsQwenMoeModel {
             "{variant:?} model loaded: hidden={} heads={nh} kv_heads={nkv} head_size={hd} layers={} ({n_moe} MoE) experts={} top_k={} norm_topk_prob={} quantization={quantization}",
             cfg.hidden_size, cfg.num_hidden_layers, cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob,
         );
-        Ok(Self { variant, embed_table, layers, norm, lm_head, config, moe_stats })
+        if let Some(store) = &expert_store {
+            let n_store = store.spec.moe_layers.len();
+            if n_store != n_moe {
+                return Err(candle_core::Error::Msg(format!(
+                    "expert offload: model has {n_moe} MoE layers, the arena {n_store}"
+                )));
+            }
+        }
+        Ok(Self { variant, embed_table, layers, norm, lm_head, config, moe_stats, expert_store })
     }
 
     pub fn variant(&self) -> QwenMoeVariant {
@@ -524,6 +587,7 @@ impl SafetensorsQwenMoeModel {
             lm_head: self.lm_head.clone(),
             config: self.config.clone(),
             moe_stats,
+            expert_store: self.expert_store.clone(),
         }
     }
 
@@ -587,7 +651,16 @@ impl SafetensorsQwenMoeModel {
 
 impl ModelRunner for SafetensorsQwenMoeModel {
     fn graph_capture(&self) -> GraphCapture {
+        if self.expert_store.is_some() {
+            return GraphCapture::Unsupported(
+                "MoE runs eager in v1.1; expert offload computes CPU misses on the host every layer",
+            );
+        }
         GraphCapture::Unsupported("MoE runs eager in v1.1 (router needs one host sync per layer)")
+    }
+
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        self.expert_store.clone()
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {

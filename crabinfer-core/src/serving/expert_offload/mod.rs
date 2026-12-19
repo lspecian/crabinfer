@@ -1,13 +1,17 @@
 //! Expert offload (Phase 14): routed MoE experts live in host RAM (pinned when
 //! possible) as GGUF Q4_0 blocks; a VRAM slot cache holds hot experts; misses run
 //! on a dedicated CPU pool. W1 owners: cpu_kernel/cpu_pool (14-01),
-//! arena/budget/repack/loader (14-02), cache (14-03).
+//! arena/budget/repack/loader (14-02), cache (14-03). 14-04 wires them together:
+//! [`ExpertStore`] (arena + slot cache + CPU pool + counters) and
+//! [`offloaded::OffloadedExperts`], the `ExpertExecutor` for offloaded MoE layers.
 pub mod arena;
 pub mod budget;
 pub mod cache;
 pub mod cpu_kernel;
 pub mod cpu_pool;
 pub mod loader;
+pub mod offloaded;
+
 pub mod repack;
 
 /// Weights per Q4_0 / Q8_0 block (ggml QK4_0 == QK8_0 == 32).
@@ -120,9 +124,499 @@ impl HostExpertRef {
     }
 }
 
+// ─── 14-04: offload config, placement, store ─────────────────────────────
+
+/// Offload knobs (server flags in 14-05).
+#[derive(Debug, Clone)]
+pub struct OffloadConfig {
+    /// The first `n_cpu_moe` MoE layers get no cache slots (every assignment there
+    /// runs on the CPU). Clamped to the MoE layer count.
+    pub n_cpu_moe: usize,
+    /// Slots per cached layer (capped at the expert count). `None` = 0 slots until
+    /// 14-07 sizes the cache from free VRAM.
+    pub cache_slots_per_layer: Option<usize>,
+    /// Max concurrently decoding sequences under offload (14-05/14-07).
+    pub max_batch: usize,
+    /// CPU pool workers (`None` = physical cores minus the host core).
+    pub cpu_threads: Option<usize>,
+    /// Cap on pinned arena bytes in GiB (`None` = pin as much as the RAM budget allows).
+    pub pin_gib: Option<f64>,
+    /// Arena chunk size (pin granularity).
+    pub max_chunk_bytes: usize,
+    /// Host-RAM accountant for the arena reservation. `None` = `HostRamAccountant::global()`.
+    /// Phase 16 (16-10) injects the AppState accountant here.
+    pub host_ram: Option<std::sync::Arc<crate::serving::host_ram::HostRamAccountant>>,
+}
+
+impl Default for OffloadConfig {
+    fn default() -> Self {
+        Self {
+            n_cpu_moe: 0,
+            cache_slots_per_layer: None,
+            max_batch: 4,
+            cpu_threads: None,
+            pin_gib: None,
+            max_chunk_bytes: arena::DEFAULT_CHUNK_BYTES,
+            host_ram: None,
+        }
+    }
+}
+
+impl OffloadConfig {
+    /// `pin_gib` in bytes.
+    pub fn pin_cap_bytes(&self) -> Option<u64> {
+        self.pin_gib.map(|g| (g.max(0.0) * (1u64 << 30) as f64) as u64)
+    }
+}
+
+/// Where a MoE layer's experts compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerPlacement {
+    /// Resident experts run from the slot cache, the rest on the CPU pool.
+    Cached,
+    /// No slots: every assignment runs on the CPU pool (`n_cpu_moe`).
+    CpuOnly,
+}
+
+/// The first `cfg.n_cpu_moe` MoE layers are `CpuOnly`, the rest `Cached`.
+pub fn placements(cfg: &OffloadConfig, num_moe_layers: usize) -> Vec<LayerPlacement> {
+    let n = if cfg.n_cpu_moe > num_moe_layers {
+        tracing::warn!(
+            "expert offload: n_cpu_moe {} exceeds the {num_moe_layers} MoE layers; every MoE layer is CPU-only",
+            cfg.n_cpu_moe
+        );
+        num_moe_layers
+    } else {
+        cfg.n_cpu_moe
+    };
+    (0..num_moe_layers)
+        .map(|l| if l < n { LayerPlacement::CpuOnly } else { LayerPlacement::Cached })
+        .collect()
+}
+
+/// Static slot plan: cached layers get `min(cache_slots_per_layer, E)`, CPU-only 0.
+pub fn slots_plan(cfg: &OffloadConfig, placement: &[LayerPlacement], num_experts: usize) -> Vec<usize> {
+    let s = cfg.cache_slots_per_layer.unwrap_or(0).min(num_experts);
+    placement
+        .iter()
+        .map(|p| match p {
+            LayerPlacement::Cached => s,
+            LayerPlacement::CpuOnly => 0,
+        })
+        .collect()
+}
+
+/// One layer call's counts for [`OffloadStats::record_layer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerRecord {
+    /// Assignments served from the slot cache.
+    pub hits: u64,
+    /// Assignments computed on the CPU pool.
+    pub misses: u64,
+    /// Distinct (layer, expert) CPU evaluations.
+    pub cpu_experts: u64,
+    /// (expert, token) rows computed on the CPU.
+    pub cpu_token_rows: u64,
+    /// Expert bytes moved host -> device for this layer.
+    pub pcie_bytes: u64,
+}
+
+/// Offload counters (process lifetime; read by /metrics in 14-05).
+#[derive(Debug, Default)]
+pub struct OffloadStats {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    cpu_experts: std::sync::atomic::AtomicU64,
+    cpu_token_rows: std::sync::atomic::AtomicU64,
+    pcie_bytes: std::sync::atomic::AtomicU64,
+    steps: std::sync::atomic::AtomicU64,
+    layers_overlapped: std::sync::atomic::AtomicU64,
+    /// Per MoE layer (hits, misses).
+    layer_hits: Vec<std::sync::atomic::AtomicU64>,
+    layer_misses: Vec<std::sync::atomic::AtomicU64>,
+    /// Per (MoE layer, expert) routed assignments, `[L * E]`.
+    assignments: Vec<std::sync::atomic::AtomicU64>,
+    num_experts: usize,
+}
+
+/// Plain copy of [`OffloadStats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OffloadStatsSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub cpu_experts: u64,
+    pub cpu_token_rows: u64,
+    pub pcie_bytes: u64,
+    pub steps: u64,
+    pub layers_overlapped: u64,
+}
+
+impl OffloadStats {
+    pub fn new(num_moe_layers: usize, num_experts: usize) -> Self {
+        let z = |n: usize| (0..n).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        Self {
+            layer_hits: z(num_moe_layers),
+            layer_misses: z(num_moe_layers),
+            assignments: z(num_moe_layers * num_experts),
+            num_experts,
+            ..Default::default()
+        }
+    }
+
+    /// Accumulate one layer call (`moe_layer` out of range only updates the totals).
+    pub fn record_layer(&self, moe_layer: usize, r: LayerRecord) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.hits.fetch_add(r.hits, Relaxed);
+        self.misses.fetch_add(r.misses, Relaxed);
+        self.cpu_experts.fetch_add(r.cpu_experts, Relaxed);
+        self.cpu_token_rows.fetch_add(r.cpu_token_rows, Relaxed);
+        self.pcie_bytes.fetch_add(r.pcie_bytes, Relaxed);
+        if let Some(h) = self.layer_hits.get(moe_layer) {
+            h.fetch_add(r.hits, Relaxed);
+        }
+        if let Some(m) = self.layer_misses.get(moe_layer) {
+            m.fetch_add(r.misses, Relaxed);
+        }
+    }
+
+    /// Count one routed assignment per id in `topk_ids` for `moe_layer`.
+    pub fn record_assignments(&self, moe_layer: usize, topk_ids: &[u32]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let base = moe_layer * self.num_experts;
+        for &e in topk_ids {
+            if (e as usize) < self.num_experts {
+                if let Some(c) = self.assignments.get(base + e as usize) {
+                    c.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn add_pcie_bytes(&self, b: u64) {
+        self.pcie_bytes.fetch_add(b, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Engine step hook (14-06).
+    pub fn record_step(&self) {
+        self.steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A layer whose GPU hits overlapped its CPU misses (14-06).
+    pub fn record_overlap(&self) {
+        self.layers_overlapped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> OffloadStatsSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        OffloadStatsSnapshot {
+            hits: self.hits.load(Relaxed),
+            misses: self.misses.load(Relaxed),
+            cpu_experts: self.cpu_experts.load(Relaxed),
+            cpu_token_rows: self.cpu_token_rows.load(Relaxed),
+            pcie_bytes: self.pcie_bytes.load(Relaxed),
+            steps: self.steps.load(Relaxed),
+            layers_overlapped: self.layers_overlapped.load(Relaxed),
+        }
+    }
+
+    /// (hits, misses) of one MoE layer.
+    pub fn layer(&self, moe_layer: usize) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.layer_hits.get(moe_layer).map_or(0, |h| h.load(Relaxed)),
+            self.layer_misses.get(moe_layer).map_or(0, |m| m.load(Relaxed)),
+        )
+    }
+
+    /// Routed assignments of every MoE layer (`[L][E]`).
+    pub fn clone_counts(&self) -> Vec<Vec<u64>> {
+        (0..self.layer_hits.len()).map(|l| self.assignments(l)).collect()
+    }
+
+    /// Routed assignments per expert of one MoE layer (`[E]`).
+    pub fn assignments(&self, moe_layer: usize) -> Vec<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let base = moe_layer * self.num_experts;
+        (0..self.num_experts)
+            .map(|e| self.assignments.get(base + e).map_or(0, |c| c.load(Relaxed)))
+            .collect()
+    }
+}
+
+/// Result of [`ExpertStore::configure_cache`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheReport {
+    /// Slots per MoE layer (after capping at E).
+    pub slots: Vec<usize>,
+    /// Slot bytes (device on CUDA, host on the host backend).
+    pub bytes: usize,
+    /// Bytes copied host -> device by the fill (0 on the host backend).
+    pub pcie_bytes: u64,
+}
+
+/// Snapshot of the store for logs and /metrics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffloadReport {
+    pub arena_bytes: u64,
+    pub pinned_bytes: u64,
+    pub cache_bytes: u64,
+    pub cache_slots: Vec<usize>,
+    pub placement: Vec<LayerPlacement>,
+}
+
+/// Everything an offloaded MoE model shares across its layers and clones:
+/// the host arena, the slot cache, the CPU pool and the counters.
+///
+/// Field order matters: the cache (whose in-flight H2D copies read the arena)
+/// drops before the arena.
+pub struct ExpertStore {
+    pub spec: loader::OffloadExpertSpec,
+    cache: std::sync::RwLock<cache::VramExpertCache>,
+    pool: cpu_pool::ExpertCpuPool,
+    placement: Vec<LayerPlacement>,
+    stats: OffloadStats,
+    pin: arena::PinReport,
+    device: candle_core::Device,
+    arena: arena::HostExpertArena,
+}
+
+impl std::fmt::Debug for ExpertStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpertStore")
+            .field("spec", &self.spec)
+            .field("placement", &self.placement)
+            .field("pin", &self.pin)
+            .field("device", &self.device)
+            .finish()
+    }
+}
+
+/// Default fill order: expert ids ascending.
+pub fn ascending_fill_order(num_experts: usize) -> impl Fn(usize) -> Vec<u32> {
+    move |_layer| (0..num_experts as u32).collect()
+}
+
+impl ExpertStore {
+    /// A store with an empty (0-slot) cache; call [`Self::configure_cache`] next.
+    /// The arena must be fully streamed (and pinned, if at all) already.
+    pub fn new(
+        spec: loader::OffloadExpertSpec,
+        arena: arena::HostExpertArena,
+        pin: arena::PinReport,
+        device: &candle_core::Device,
+        cfg: &OffloadConfig,
+    ) -> candle_core::Result<Self> {
+        let n = spec.moe_layers.len();
+        let al = arena.layout();
+        if al.num_layers != n || al.num_experts != spec.num_experts || al.shape != spec.shape {
+            return Err(candle_core::Error::Msg(format!(
+                "ExpertStore: arena layout {al:?} does not match spec {spec:?}"
+            )));
+        }
+        let placement = placements(cfg, n);
+        let cache = cache::VramExpertCache::new(device, spec.shape, spec.num_experts, &vec![0; n])?;
+        let pool = cpu_pool::ExpertCpuPool::new(cfg.cpu_threads).map_err(candle_core::Error::Msg)?;
+        Ok(Self {
+            stats: OffloadStats::new(n, spec.num_experts),
+            spec,
+            cache: std::sync::RwLock::new(cache),
+            pool,
+            placement,
+            pin,
+            device: device.clone(),
+            arena,
+        })
+    }
+
+    /// (Re)allocate the slot cache with `slots_per_layer` and fill layer `l`'s slots
+    /// with the first `S_l` experts of `fill_order(l)`, then publish the writes.
+    /// CPU-only layers always get 0 slots, whatever is asked.
+    pub fn configure_cache(
+        &self,
+        slots_per_layer: &[usize],
+        fill_order: &dyn Fn(usize) -> Vec<u32>,
+    ) -> candle_core::Result<CacheReport> {
+        let n = self.spec.moe_layers.len();
+        if slots_per_layer.len() != n {
+            return Err(candle_core::Error::Msg(format!(
+                "configure_cache: {} slot counts for {n} MoE layers",
+                slots_per_layer.len()
+            )));
+        }
+        let slots: Vec<usize> = slots_per_layer
+            .iter()
+            .zip(&self.placement)
+            .map(|(&s, p)| if *p == LayerPlacement::CpuOnly { 0 } else { s.min(self.spec.num_experts) })
+            .collect();
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        // Drop the old cache first (it syncs its copy stream) so both never coexist.
+        *guard = cache::VramExpertCache::new(&self.device, self.spec.shape, self.spec.num_experts, &vec![0; n])?;
+        let mut c = cache::VramExpertCache::new(&self.device, self.spec.shape, self.spec.num_experts, &slots)?;
+        let mut copied = 0u64;
+        for (l, &s) in slots.iter().enumerate() {
+            if s == 0 {
+                continue;
+            }
+            let order = fill_order(l);
+            let mut seen = vec![false; self.spec.num_experts];
+            let mut slot = 0u32;
+            for e in order {
+                if slot as usize >= s {
+                    break;
+                }
+                if (e as usize) >= self.spec.num_experts || seen[e as usize] {
+                    continue;
+                }
+                seen[e as usize] = true;
+                copied += c.install(l, slot, e, self.arena.expert(l, e as usize))?;
+                slot += 1;
+            }
+        }
+        c.publish_writes()?;
+        let pcie = if c.is_gpu() { copied } else { 0 };
+        self.stats.add_pcie_bytes(pcie);
+        let report = CacheReport { slots: slots.clone(), bytes: c.total_bytes(), pcie_bytes: pcie };
+        *guard = c;
+        tracing::info!(
+            "expert offload: cache {} slots over {n} MoE layers ({:.1} MiB, {} backend), {:.1} MiB filled",
+            slots.iter().sum::<usize>(),
+            report.bytes as f64 / (1u64 << 20) as f64,
+            if guard.is_gpu() { "GPU" } else { "host" },
+            copied as f64 / (1u64 << 20) as f64,
+        );
+        Ok(report)
+    }
+
+    pub fn stats(&self) -> OffloadStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// The live counters (per-layer and per-expert views).
+    pub fn counters(&self) -> &OffloadStats {
+        &self.stats
+    }
+
+    pub fn report(&self) -> OffloadReport {
+        let c = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        OffloadReport {
+            // Layout bytes (experts + chunk alignment): what the RAM reservation holds.
+            arena_bytes: self.arena.layout().total_bytes() as u64,
+            pinned_bytes: self.arena.pinned_bytes(),
+            cache_bytes: c.total_bytes() as u64,
+            cache_slots: (0..c.num_layers()).map(|l| c.capacity(l)).collect(),
+            placement: self.placement.clone(),
+        }
+    }
+
+    pub fn placement(&self, moe_layer: usize) -> LayerPlacement {
+        self.placement.get(moe_layer).copied().unwrap_or(LayerPlacement::CpuOnly)
+    }
+
+    pub fn pin_report(&self) -> &arena::PinReport {
+        &self.pin
+    }
+
+    pub fn device(&self) -> &candle_core::Device {
+        &self.device
+    }
+
+    pub fn arena(&self) -> &arena::HostExpertArena {
+        &self.arena
+    }
+
+    pub fn pool(&self) -> &cpu_pool::ExpertCpuPool {
+        &self.pool
+    }
+
+    /// The slot cache (read for routing; write for installs / last-use events).
+    pub fn cache(&self) -> &std::sync::RwLock<cache::VramExpertCache> {
+        &self.cache
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement() {
+        let cfg = OffloadConfig { n_cpu_moe: 2, ..Default::default() };
+        assert_eq!(
+            placements(&cfg, 3),
+            vec![LayerPlacement::CpuOnly, LayerPlacement::CpuOnly, LayerPlacement::Cached]
+        );
+        let cfg = OffloadConfig { n_cpu_moe: 9, ..Default::default() };
+        assert_eq!(placements(&cfg, 3), vec![LayerPlacement::CpuOnly; 3]);
+        assert_eq!(placements(&OffloadConfig::default(), 2), vec![LayerPlacement::Cached; 2]);
+        assert!(OffloadConfig::default().host_ram.is_none());
+        assert_eq!(OffloadConfig::default().max_batch, 4);
+        assert_eq!(OffloadConfig { pin_gib: Some(1.5), ..Default::default() }.pin_cap_bytes(), Some(3 << 29));
+    }
+
+    #[test]
+    fn slots_plan_caps() {
+        let cfg = OffloadConfig { n_cpu_moe: 1, cache_slots_per_layer: Some(6), ..Default::default() };
+        let p = placements(&cfg, 3);
+        assert_eq!(slots_plan(&cfg, &p, 16), vec![0, 6, 6]);
+        let cfg = OffloadConfig { cache_slots_per_layer: Some(40), ..Default::default() };
+        assert_eq!(slots_plan(&cfg, &placements(&cfg, 2), 16), vec![16, 16]);
+        let cfg = OffloadConfig::default();
+        assert_eq!(slots_plan(&cfg, &placements(&cfg, 2), 16), vec![0, 0]);
+    }
+
+    #[test]
+    fn store_stats() {
+        let s = OffloadStats::new(2, 4);
+        assert_eq!(s.snapshot(), OffloadStatsSnapshot::default());
+        let r = LayerRecord { hits: 3, misses: 5, cpu_experts: 2, cpu_token_rows: 5, pcie_bytes: 10 };
+        s.record_layer(1, r);
+        s.record_layer(1, r);
+        let snap = s.snapshot();
+        assert_eq!((snap.hits, snap.misses, snap.cpu_experts, snap.cpu_token_rows, snap.pcie_bytes), (6, 10, 4, 10, 20));
+        assert_eq!(s.layer(1), (6, 10));
+        assert_eq!(s.layer(0), (0, 0));
+        s.record_assignments(0, &[3, 3, 1, 9]);
+        assert_eq!(s.assignments(0), vec![0, 1, 0, 2]);
+        s.record_step();
+        assert_eq!(s.snapshot().steps, 1);
+    }
+
+    #[test]
+    fn store_configure_cache_host() {
+        use arena::{ArenaLayout, HostExpertArena};
+        let shape = ExpertShape { hidden: 64, inter: 32 };
+        let spec = loader::OffloadExpertSpec {
+            num_layers: 3,
+            moe_layers: vec![0, 1, 2],
+            num_experts: 8,
+            top_k: 2,
+            shape,
+            group_size: 32,
+            zeros: repack::ZeroConvention::True,
+        };
+        let mut arena = HostExpertArena::allocate(ArenaLayout::new(3, 8, shape, 1 << 20)).unwrap();
+        for l in 0..3 {
+            for e in 0..8 {
+                arena.expert_mut(l, e).fill((l * 8 + e) as u8);
+            }
+        }
+        let cfg = OffloadConfig { n_cpu_moe: 1, cpu_threads: Some(1), ..Default::default() };
+        let store = ExpertStore::new(spec, arena, arena::PinReport::default(), &candle_core::Device::Cpu, &cfg).unwrap();
+        assert_eq!(store.report().cache_bytes, 0);
+        let rep = store.configure_cache(&[4, 4, 20], &|_l| vec![7, 7, 2, 5, 1, 0, 3, 4, 6]).unwrap();
+        assert_eq!(rep.slots, vec![0, 4, 8]);
+        assert_eq!(rep.bytes, 12 * shape.expert_bytes());
+        assert_eq!(rep.pcie_bytes, 0);
+        let c = store.cache().read().unwrap();
+        assert_eq!(c.slot_of(1, 7), Some(0));
+        assert_eq!(c.slot_of(1, 2), Some(1));
+        assert_eq!(c.slot_of(1, 0), None);
+        let blob = c.host_slot(1, 1).unwrap();
+        assert!(unsafe { blob.as_slice() }.iter().all(|&b| b == 8 + 2));
+        drop(c);
+        assert_eq!(store.report().cache_slots, vec![0, 4, 8]);
+        assert!(store.configure_cache(&[1, 1], &ascending_fill_order(8)).is_err());
+    }
 
     #[test]
     fn expert_bytes_qwen3_30b() {
