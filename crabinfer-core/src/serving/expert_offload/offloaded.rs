@@ -86,13 +86,15 @@ fn per_token(mask: &[bool], k: usize) -> Vec<u16> {
     mask.chunks(k).map(|c| c.iter().filter(|&&b| b).count() as u16).collect()
 }
 
-/// Write the layer's routing to `--dump-routing`: decode rows (1-token
+/// Feed the expert profile and write the layer's routing to `--dump-routing`: decode rows (1-token
 /// segments, or every row of an all-decode step) and prefill rows as separate
 /// records of the same (step, layer).
 fn dump_routing(store: &ExpertStore, step: u64, layer: usize, off: usize, ids: &[u32], k: usize, ctx: &ForwardContext) {
-    let Some(d) = store.routing_dump() else { return };
     if ctx.is_all_decode {
-        d.write(step, layer, false, ids, k);
+        store.observe_profile(layer, ids, &[]);
+        if let Some(d) = store.routing_dump() {
+            d.write(step, layer, false, ids, k);
+        }
         return;
     }
     let qsl = ctx.query_start_loc;
@@ -102,6 +104,9 @@ fn dump_routing(store: &ExpertStore, step: u64, layer: usize, off: usize, ids: &
         let is_decode = qsl.windows(2).find(|w| w[0] <= r && r < w[1]).is_some_and(|w| w[1] - w[0] == 1);
         if is_decode { dec.extend_from_slice(row) } else { pre.extend_from_slice(row) }
     }
+    // Expert profile (OFFL-05): decode 1.0, prefill 0.1.
+    store.observe_profile(layer, &dec, &pre);
+    let Some(d) = store.routing_dump() else { return };
     d.write(step, layer, false, &dec, k);
     d.write(step, layer, true, &pre, k);
 }
@@ -722,6 +727,30 @@ mod tests {
         assert!(reference.expert_store().is_none());
     }
 
+    /// 14-07 VRAM diet: the host embedding gather is exact, so host and device
+    /// embed variants give bit-identical logits; lm_head is half under offload.
+    #[test]
+    fn host_embed_cpu() {
+        let (d, info) = fixture(OffloadFixture::Default);
+        let ids = random_ids(0x0E3B_ED01, 32, VOCAB);
+        let host = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: true, ..cfg(4) });
+        let dev = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: false, ..cfg(4) });
+        let a = teacher_forced(host.as_ref(), &Device::Cpu, &ids);
+        let b = teacher_forced(dev.as_ref(), &Device::Cpu, &ids);
+        assert_eq!(a, b, "host gather must equal the device gather exactly");
+        let (dh, dd) = (host.expert_store().unwrap(), dev.expert_store().unwrap());
+        let (dh, dd) = (dh.diet().unwrap().clone(), dd.diet().unwrap().clone());
+        let p = &info.params;
+        assert!(dh.embed_host_bytes >= (VOCAB * p.hidden * 2) as u64, "{dh:?}");
+        assert_eq!(dd.embed_host_bytes, 0);
+        assert_eq!(dh.lm_head_dtype, "F16");
+        assert_eq!(dh.lm_head_bytes * 2, dh.lm_head_f32_bytes, "half lm_head");
+        assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::BF16), DType::BF16);
+        assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::F32), DType::F16);
+        // The embeddings endpoint still works off the host table.
+        assert!(host.embedding_table().is_some_and(|t| t.device().is_cpu()));
+    }
+
     #[test]
     fn offload_parity_cpu() {
         let (d, _) = fixture(OffloadFixture::Default);
@@ -822,6 +851,43 @@ mod tests {
         let share = hot as f64 / total as f64;
         eprintln!("fixture_skewed_high: hot share {share:.3} ({hot}/{total}), per layer {c:?}");
         assert!(share >= 0.85, "hot share {share}");
+    }
+
+    /// OFFL-05: the store's profile learns the Skewed hot set from routing, and
+    /// a seeded load fills the static cache with it (hottest first).
+    #[test]
+    fn profile_observed_and_seeded_cpu() {
+        let (d, info) = fixture(OffloadFixture::Skewed);
+        let m = load_offloaded(d.path(), &Device::Cpu, cfg(0));
+        let prompt = random_ids(0x0FF1_0AD7, 24, VOCAB);
+        let _ = greedy(m.as_ref(), &Device::Cpu, &prompt, 6);
+        let store = m.expert_store().unwrap();
+        assert!(!store.profile_seeded());
+        let p = store.profile_snapshot();
+        assert_eq!(p.decode_tokens_seen, 5, "5 decode steps of 1 token");
+        for l in 0..p.num_layers {
+            let row = &p.counts[l];
+            let hot: f32 = info.hot_experts.iter().map(|&e| row[e as usize]).sum();
+            let all: f32 = row.iter().sum();
+            assert!(hot >= 0.6 * all, "layer {l}: hot share {} of {row:?}", hot / all);
+            assert_eq!(row[0], 0.0, "cold expert 0 never routed");
+        }
+        // Prefill counts at 0.1: 24 prompt tokens x k contribute 0.1 each.
+        let total: f32 = p.counts.iter().flatten().sum();
+        assert!(total > 0.0 && total < (24.0 * 0.1 + 5.0) * 2.0 * p.num_layers as f32 + 1e-3, "{total}");
+        let seeded = load_offloaded(
+            d.path(),
+            &Device::Cpu,
+            OffloadConfig { profile_seed: Some(p.clone()), ..cfg(3) },
+        );
+        let s2 = seeded.expert_store().unwrap();
+        assert!(s2.profile_seeded());
+        for l in 0..p.num_layers {
+            let res: Vec<u32> = s2.cache().read().unwrap().residents(l).into_iter().flatten().collect();
+            assert_eq!(res, p.layer_order(l)[..3].to_vec(), "layer {l}: seeded fill is the profile's top 3, hottest first");
+        }
+        // The seeded counts keep accumulating.
+        assert_eq!(s2.profile_snapshot().counts, p.counts);
     }
 
     #[test]

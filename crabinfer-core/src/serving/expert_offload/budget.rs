@@ -186,6 +186,228 @@ pub fn log_budget(b: &ArenaBudget, info: &HostRamInfo) {
 /// re-exported here so all Phase 14 call sites and tests compile unchanged.
 pub use crate::serving::host_ram::{HostRamAccountant, HostRamReservation};
 
+// ─── VRAM expert cache: sized last (OFFL-03, 14-07) ──────────────────────
+
+pub const MIB: u64 = 1 << 20;
+/// Free VRAM kept after the expert cache is filled (Pitfall 10); `--vram-reserve-mib` adds to it.
+pub const DEFAULT_VRAM_FLOOR: u64 = 256 * MIB;
+/// Slack for allocator granularity and small late allocations.
+pub const MARGIN: u64 = 64 * MIB;
+
+/// Result of [`plan_vram_cache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VramCachePlanned {
+    /// Slots the budget allows (before the per-layer cap of E).
+    pub slots: usize,
+    /// Bytes available to the cache before the per-layer cap
+    /// (`crabinfer_expert_cache_budget_bytes`).
+    pub budget_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// The final cache plan: slots per MoE layer in fill order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VramCachePlan {
+    pub cache_bytes: u64,
+    pub slots_total: usize,
+    /// Experts per MoE layer, hottest first (`len()` = that layer's slots).
+    pub per_layer: Vec<Vec<u32>>,
+    /// Free-VRAM floor (`DEFAULT_VRAM_FLOOR` + `--vram-reserve-mib`).
+    pub floor: u64,
+    pub budget_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+impl VramCachePlan {
+    pub fn slots_per_layer(&self) -> Vec<usize> {
+        self.per_layer.iter().map(Vec::len).collect()
+    }
+}
+
+/// Size the VRAM expert cache from the free VRAM measured AFTER weights, KV
+/// and the ring are allocated:
+/// `budget = free - floor - reserve - activation_reserve - margin` (saturating),
+/// `slots = budget / per_slot`.
+///
+/// - `free = None` (CPU / unknown device): `auto` gives 0 slots; an explicit
+///   `explicit_mib` is taken as is (the host backend has no VRAM to protect).
+/// - `explicit_mib = Some(n)` caps the budget at `n` MiB and never exceeds the
+///   `auto` budget (clamped, with a warning).
+pub fn plan_vram_cache(
+    free: Option<u64>,
+    floor: u64,
+    reserve: u64,
+    activation_reserve: u64,
+    margin: u64,
+    per_slot: u64,
+    explicit_mib: Option<u64>,
+) -> VramCachePlanned {
+    let per_slot = per_slot.max(1);
+    let mut warnings = Vec::new();
+    let auto = free.map(|f| {
+        f.saturating_sub(floor)
+            .saturating_sub(reserve)
+            .saturating_sub(activation_reserve)
+            .saturating_sub(margin)
+    });
+    let budget_bytes = match (explicit_mib, auto) {
+        (Some(n), Some(a)) => {
+            let want = n.saturating_mul(MIB);
+            if want > a {
+                warnings.push(format!(
+                    "--expert-cache-mib {n} exceeds the {:.1} MiB left after the VRAM floor; clamped",
+                    a as f64 / MIB as f64
+                ));
+                a
+            } else {
+                want
+            }
+        }
+        (Some(n), None) => n.saturating_mul(MIB),
+        (None, Some(a)) => a,
+        (None, None) => {
+            warnings.push("expert cache auto sizing needs device memory info (CUDA); 0 slots".to_string());
+            0
+        }
+    };
+    if let (Some(f), None) = (free, explicit_mib) {
+        if budget_bytes == 0 {
+            warnings.push(format!(
+                "free VRAM {:.1} MiB is below floor + reserve + activations + margin ({:.1} MiB); expert cache gets 0 slots",
+                f as f64 / MIB as f64,
+                (floor + reserve + activation_reserve + margin) as f64 / MIB as f64
+            ));
+        }
+    }
+    VramCachePlanned { slots: (budget_bytes / per_slot) as usize, budget_bytes, warnings }
+}
+
+/// Prefill activation estimate under offload for `t` batched tokens:
+/// `t*k*(2*inter + h)*4` (per-token gate/up/down expert intermediates, f32)
+/// plus `t*h*16` (residual / norm / attention-out scratch).
+pub fn prefill_activation_estimate(t: usize, k: usize, inter: usize, h: usize) -> u64 {
+    let (t, k, inter, h) = (t as u64, k as u64, inter as u64, h as u64);
+    t * k * (2 * inter + h) * 4 + t * h * 16
+}
+
+/// Activation reserve used for cache sizing: the larger of the KV budget's
+/// reserve and the prefill estimate (a warning when the estimate wins).
+pub fn offload_activation_reserve(budget_reserve: u64, estimate: u64) -> (u64, Option<String>) {
+    if estimate > budget_reserve {
+        (
+            estimate,
+            Some(format!(
+                "offload prefill activation estimate {:.1} MiB exceeds the KV budget's reserve {:.1} MiB; reserving the estimate",
+                estimate as f64 / MIB as f64,
+                budget_reserve as f64 / MIB as f64
+            )),
+        )
+    } else {
+        (budget_reserve, None)
+    }
+}
+
+/// Default ranking without a profile: expert ids ascending, round-robin over
+/// layers (`(0,0), (1,0), .., (0,1), (1,1), ..`), so slots spread evenly.
+pub fn default_ranking(num_layers: usize, num_experts: usize) -> Vec<(usize, u32)> {
+    (0..num_experts as u32).flat_map(|e| (0..num_layers).map(move |l| (l, e))).collect()
+}
+
+/// Assign `slots` cache slots by the global `(moe_layer, expert)` ranking,
+/// at most `caps[l]` per layer (0 for CPU-only layers). Returns the per-layer
+/// expert lists in fill order (hottest first). Duplicates and out-of-range
+/// layers are skipped.
+pub fn assign_slots_by_rank(ranking: &[(usize, u32)], slots: usize, caps: &[usize]) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); caps.len()];
+    let mut seen = std::collections::HashSet::new();
+    let mut n = 0usize;
+    for &(l, e) in ranking {
+        if n >= slots {
+            break;
+        }
+        if l >= caps.len() || out[l].len() >= caps[l] || !seen.insert((l, e)) {
+            continue;
+        }
+        out[l].push(e);
+        n += 1;
+    }
+    out
+}
+
+/// Slots left after giving back at least `deficit_bytes` (lowest-ranked first:
+/// [`assign_slots_by_rank`] with fewer slots drops the tail of the ranking).
+pub fn shrink_plan(slots: usize, per_slot: u64, deficit_bytes: u64) -> usize {
+    let drop = deficit_bytes.div_ceil(per_slot.max(1)) as usize;
+    slots.saturating_sub(drop)
+}
+
+/// Upper bound of the page-locked staging an offloaded CUDA layer call grows
+/// to (14-06): D2H `8*m + 4*t*h` plus H2D `12*m*(1 + ring batches) + 4*t*h`
+/// with `m = t*k`, doubled because the buffers grow by doubling.
+pub fn staging_max_bytes(t: usize, k: usize, hidden: usize, num_experts: usize, ring_slots: usize) -> u64 {
+    let (t, m, h) = (t.max(1) as u64, (t.max(1) * k.max(1)) as u64, hidden as u64);
+    let batch = (ring_slots / 2).max(1) as u64;
+    let batches = if ring_slots == 0 { 0 } else { (num_experts as u64).div_ceil(batch) };
+    let d2h = 8 * m + 4 * t * h;
+    let h2d = 12 * m * (1 + batches) + 4 * t * h;
+    2 * (d2h + h2d)
+}
+
+/// Inputs of the startup budget table.
+#[derive(Debug, Clone, Default)]
+pub struct BudgetTable {
+    pub total_vram: u64,
+    pub max_model_len: usize,
+    pub max_batch: usize,
+    /// Non-expert weights (measured VRAM delta of the load, ring excluded).
+    pub non_expert_weights: u64,
+    /// Attention projections (GPTQ, Marlin layout) on the device.
+    pub attention: u64,
+    /// Embedding table bytes kept on the host (0 = on the device).
+    pub embed_host: u64,
+    pub lm_head: u64,
+    pub kv_blocks: usize,
+    pub bytes_per_block: usize,
+    pub activations: u64,
+    pub ring: u64,
+    pub floor: u64,
+    pub reserve: u64,
+    pub margin: u64,
+    pub budget_bytes: u64,
+    pub cache_slots: usize,
+    pub cache_bytes: u64,
+    pub free_after: Option<u64>,
+}
+
+/// The startup budget table (one row per item; MiB).
+pub fn format_budget_table(b: &BudgetTable) -> String {
+    let mib = |x: u64| format!("{:>10.1} MiB", x as f64 / MIB as f64);
+    let kv = b.kv_blocks as u64 * b.bytes_per_block as u64;
+    let mut out = String::from("expert offload VRAM budget:\n");
+    let mut row = |name: &str, val: String, note: String| {
+        out.push_str(&format!("  {name:<28} {val}  {note}\n"));
+    };
+    row("total VRAM", mib(b.total_vram), String::new());
+    row("context", format!("{:>14}", b.max_model_len), format!("tokens x max_batch {}", b.max_batch));
+    row("non-expert weights", mib(b.non_expert_weights), String::new());
+    row("attention (GPTQ, Marlin)", mib(b.attention), "(included above)".into());
+    row("lm_head", mib(b.lm_head), "(included above)".into());
+    row("embed_tokens (host)", mib(b.embed_host), "host RAM, not VRAM".into());
+    row("KV", mib(kv), format!("{} blocks x {} bytes_per_block", b.kv_blocks, b.bytes_per_block));
+    row("activations", mib(b.activations), "reserved".into());
+    row("ring", mib(b.ring), "prefill transient ring".into());
+    row("floor", mib(b.floor), format!("256 MiB + reserve {:.0} MiB", b.reserve as f64 / MIB as f64));
+    row("margin", mib(b.margin), String::new());
+    row("expert cache budget", mib(b.budget_bytes), String::new());
+    row("expert cache", mib(b.cache_bytes), format!("{} slots", b.cache_slots));
+    row(
+        "free after fill",
+        b.free_after.map_or_else(|| format!("{:>14}", "n/a"), mib),
+        String::new(),
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +526,149 @@ mod tests {
         let r = A.try_reserve("x", 16 * GIB, &info(26)).unwrap();
         assert_eq!(r.bytes(), 16 * GIB);
         assert_eq!(r.label(), "x");
+    }
+
+    // ─── 14-07: VRAM cache planning ───
+
+    const PER_SLOT_30B: u64 = 2_654_208;
+
+    #[test]
+    fn plan_cache_pure() {
+        let free = 3 * GIB + GIB / 2;
+        let p = plan_vram_cache(Some(free), DEFAULT_VRAM_FLOOR, 0, 0, MARGIN, PER_SLOT_30B, None);
+        assert_eq!(p.slots as u64, (free - 320 * MIB) / PER_SLOT_30B);
+        assert_eq!(p.budget_bytes, free - 320 * MIB);
+        assert!(p.warnings.is_empty());
+        // Below floor + margin: 0 slots (and a warning).
+        let p = plan_vram_cache(Some(300 * MIB), DEFAULT_VRAM_FLOOR, 0, 0, MARGIN, PER_SLOT_30B, None);
+        assert_eq!((p.slots, p.budget_bytes), (0, 0));
+        assert!(!p.warnings.is_empty());
+        // The reserve flag moves the budget by exactly its bytes.
+        let r = plan_vram_cache(Some(free), DEFAULT_VRAM_FLOOR, 100 * MIB, 0, MARGIN, PER_SLOT_30B, None);
+        assert_eq!(r.budget_bytes, free - 420 * MIB);
+        // CPU / unknown device: auto gives 0.
+        let c = plan_vram_cache(None, DEFAULT_VRAM_FLOOR, 0, 0, MARGIN, PER_SLOT_30B, None);
+        assert_eq!(c.slots, 0);
+    }
+
+    #[test]
+    fn plan_cache_activation_reserve() {
+        let free = 3 * GIB + GIB / 2;
+        let p = plan_vram_cache(Some(free), DEFAULT_VRAM_FLOOR, 0, 300 * MIB, MARGIN, PER_SLOT_30B, None);
+        assert_eq!(p.slots as u64, (free - 320 * MIB - 300 * MIB) / PER_SLOT_30B);
+    }
+
+    #[test]
+    fn prefill_activation_estimate_pure() {
+        let e = prefill_activation_estimate(512, 8, 768, 2048);
+        assert_eq!(e, 512 * 8 * (2 * 768 + 2048) * 4 + 512 * 2048 * 16);
+        let (r, w) = offload_activation_reserve(10 * MIB, e);
+        assert_eq!(r, e);
+        assert!(w.is_some());
+        let (r, w) = offload_activation_reserve(e + 1, e);
+        assert_eq!(r, e + 1);
+        assert!(w.is_none());
+    }
+
+    #[test]
+    fn explicit_mib() {
+        let p = plan_vram_cache(Some(4 * GIB), DEFAULT_VRAM_FLOOR, 0, 0, MARGIN, 27_648, Some(100));
+        assert_eq!(p.slots as u64, 100 * MIB / 27_648);
+        assert!(p.warnings.is_empty());
+        // Never above auto's available bytes: clamped with a warning.
+        let p = plan_vram_cache(Some(400 * MIB), DEFAULT_VRAM_FLOOR, 0, 0, MARGIN, 27_648, Some(100));
+        assert_eq!(p.budget_bytes, 80 * MIB);
+        assert_eq!(p.slots as u64, 80 * MIB / 27_648);
+        assert!(p.warnings.iter().any(|w| w.contains("clamped")));
+        // CPU: explicit is taken as is.
+        let p = plan_vram_cache(None, DEFAULT_VRAM_FLOOR, 0, 0, MARGIN, 27_648, Some(1));
+        assert_eq!(p.slots as u64, MIB / 27_648);
+    }
+
+    #[test]
+    fn assign_by_rank() {
+        let e = 16;
+        let ranking = [(1, 3), (0, 5), (1, 7), (0, 9), (1, 1)];
+        let a = assign_slots_by_rank(&ranking, 3, &[e, e]);
+        assert_eq!(a, vec![vec![5], vec![3, 7]]);
+        // CPU-only layer (cap 0) is skipped; the next ranked entries fill in.
+        let a = assign_slots_by_rank(&ranking, 3, &[0, e]);
+        assert_eq!(a, vec![vec![], vec![3, 7, 1]]);
+        // Per-layer cap holds.
+        let a = assign_slots_by_rank(&ranking, 5, &[1, 1]);
+        assert_eq!(a, vec![vec![5], vec![3]]);
+        // Duplicates and out-of-range layers are ignored.
+        let a = assign_slots_by_rank(&[(0, 1), (0, 1), (7, 2), (0, 2)], 2, &[e]);
+        assert_eq!(a, vec![vec![1, 2]]);
+        // Default ranking spreads round-robin.
+        let d = default_ranking(2, 3);
+        assert_eq!(d, vec![(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)]);
+        assert_eq!(assign_slots_by_rank(&d, 3, &[3, 3]), vec![vec![0, 1], vec![0]]);
+    }
+
+    #[test]
+    fn shrink_loop() {
+        let ranking = [(1, 3), (0, 5), (1, 7), (0, 9), (1, 1)];
+        let caps = [16, 16];
+        let per_slot = 1000;
+        let full = assign_slots_by_rank(&ranking, 5, &caps);
+        // A deficit of 1.5 slots drops the two lowest-ranked.
+        let s = shrink_plan(5, per_slot, 1500);
+        assert_eq!(s, 3);
+        let shrunk = assign_slots_by_rank(&ranking, s, &caps);
+        assert_eq!(shrunk, vec![vec![5], vec![3, 7]]);
+        for (a, b) in shrunk.iter().zip(&full) {
+            assert!(b.starts_with(a), "shrinking keeps the hottest slots");
+        }
+        assert_eq!(shrink_plan(2, per_slot, 1 << 40), 0);
+        assert_eq!(shrink_plan(4, per_slot, 0), 4);
+    }
+
+    #[test]
+    fn staging_bound() {
+        // Qwen3-30B: 2048 tokens, k 8, H 2048, E 128, ring 32.
+        let b = staging_max_bytes(2048, 8, 2048, 128, 32);
+        assert!(b > 32 * MIB && b < 160 * MIB, "{b}");
+        assert!(staging_max_bytes(2048, 8, 2048, 128, 0) < b);
+    }
+
+    #[test]
+    fn budget_table_log() {
+        let t = BudgetTable {
+            total_vram: 6 * GIB,
+            max_model_len: 8192,
+            max_batch: 4,
+            non_expert_weights: 900 * MIB,
+            attention: 400 * MIB,
+            embed_host: 594 * MIB,
+            lm_head: 594 * MIB,
+            kv_blocks: 2048,
+            bytes_per_block: 98_304,
+            activations: 300 * MIB,
+            ring: 81 * MIB,
+            floor: 256 * MIB,
+            reserve: 0,
+            margin: MARGIN,
+            budget_bytes: 3 * GIB,
+            cache_slots: 1200,
+            cache_bytes: 1200 * PER_SLOT_30B,
+            free_after: Some(400 * MIB),
+        };
+        let s = format_budget_table(&t);
+        for row in [
+            "context",
+            "non-expert weights",
+            "attention (GPTQ, Marlin)",
+            "KV",
+            "2048 blocks x 98304 bytes_per_block",
+            "activations",
+            "ring",
+            "floor",
+            "expert cache",
+            "1200 slots",
+            "free after fill",
+        ] {
+            assert!(s.contains(row), "missing {row:?} in\n{s}");
+        }
     }
 }

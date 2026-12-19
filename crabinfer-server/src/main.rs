@@ -194,6 +194,26 @@ struct Cli {
     /// Expert offload: write the router's top-k ids per (step, MoE layer) as JSONL to PATH (policy replay)
     #[arg(long, value_name = "PATH")]
     dump_routing: Option<std::path::PathBuf>,
+
+    /// Expert offload: VRAM expert cache budget, `auto` (default: sized last
+    /// from free VRAM after weights, KV, activations and the ring, keeping a
+    /// 256 MiB floor) or a MiB cap. --expert-cache-slots overrides it
+    #[arg(long, value_name = "auto|N", value_parser = config::parse_expert_cache_mib)]
+    expert_cache_mib: Option<config::ExpertCacheMib>,
+
+    /// Expert offload: extra free VRAM (MiB) kept on top of the 256 MiB floor (default 0)
+    #[arg(long, value_name = "N")]
+    vram_reserve_mib: Option<u64>,
+
+    /// Expert offload: expert usage profile file (default
+    /// ~/.cache/crabinfer/expert-profiles/<model fingerprint>.json). Loaded at
+    /// startup when its fingerprint matches; orders the cache fill
+    #[arg(long, value_name = "PATH")]
+    expert_profile: Option<std::path::PathBuf>,
+
+    /// Expert offload: save the expert profile every N seconds (default 300; 0 = only on shutdown)
+    #[arg(long, value_name = "N")]
+    expert_profile_save_secs: Option<u64>,
 }
 
 #[tokio::main]
@@ -270,6 +290,10 @@ async fn main() {
         expert_pin_gib: cli.expert_pin_gib,
         expert_cpu_threads: cli.expert_cpu_threads,
         dump_routing: cli.dump_routing.clone(),
+        expert_cache_mib: cli.expert_cache_mib,
+        vram_reserve_mib: cli.vram_reserve_mib,
+        expert_profile: cli.expert_profile.clone(),
+        expert_profile_save_secs: cli.expert_profile_save_secs,
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

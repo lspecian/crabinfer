@@ -2143,7 +2143,9 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
         "expert offload: {} routed-expert bytes on disk stay off the device",
         loader::routed_expert_bytes_on_disk(&st)
     );
-    let mut weights = loader::load_non_expert_tensors(&st, a.device)?;
+    // 14-07 VRAM diet: the embedding table never touches the device.
+    let host_names: &[&str] = if a.cfg.host_embed { &["model.embed_tokens.weight"] } else { &[] };
+    let mut weights = loader::load_non_expert_tensors_with(&st, a.device, host_names)?;
     #[cfg(test)]
     record_loaded_devices(&weights);
     // GPTQ v1 zeros: normalize the non-expert map only (the repack handles experts).
@@ -2164,8 +2166,17 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
         Some(acct) => (acct.info(), acct.free_floor()),
         None => (budget::read_host_ram_info(), HostRamAccountant::global().free_floor()),
     };
-    let b = budget::plan_arena(layout.total_bytes() as u64, &info, a.cfg.pin_cap_bytes(), floor)
+    // Pinned staging (14-06) grows lazily up to this bound; it comes out of the
+    // same pin cap and host-RAM budget as the arena (CUDA only).
+    let staging = if a.device.is_cuda() {
+        budget::staging_max_bytes(a.cfg.staging_tokens, spec.top_k, spec.shape.hidden, n_exp, a.cfg.ring_slots)
+    } else {
+        0
+    };
+    let pin_cap = a.cfg.pin_cap_bytes().map(|c| c.saturating_sub(staging));
+    let mut b = budget::plan_arena(layout.total_bytes() as u64, &info, pin_cap, floor)
         .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?;
+    b.pin_bytes = b.pin_bytes.min(b.ram_budget.saturating_sub(staging));
     budget::log_budget(&b, &info);
     let reservation = match &a.cfg.host_ram {
         Some(acct) => acct
@@ -2182,7 +2193,15 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
     if let Some(r) = arena.reservation_mut() {
         r.commit();
     }
-    let pin = arena.pin(a.device, b.pin_bytes, None, &PinOptions::default());
+    // Pin order: explicit, else the expert profile's hottest chunks first (OFFL-05).
+    let pin_order: Option<Vec<usize>> = a.cfg.pin_chunk_order.clone().or_else(|| {
+        a.cfg
+            .profile_seed
+            .as_ref()
+            .filter(|p| p.matches_shape(n_moe, n_exp))
+            .map(|p| p.chunk_order(arena.layout()))
+    });
+    let pin = arena.pin(a.device, b.pin_bytes, pin_order.as_deref(), &PinOptions::default());
     tracing::info!(
         "expert offload: {} experts ({:.2} GiB Q4_0) streamed in {} ms; pinned {:.2} GiB",
         streamed.experts,
@@ -2191,8 +2210,28 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
         pin.pinned_bytes as f64 / (1u64 << 30) as f64,
     );
     let store = Arc::new(ExpertStore::new(spec, arena, pin, a.device, a.cfg)?);
+    if staging > 0 {
+        let r = match &a.cfg.host_ram {
+            Some(acct) => acct
+                .try_reserve_shared(HostRamConsumer::Other, staging)
+                .map_err(|e| format!("{e:?}")),
+            None => HostRamAccountant::global().try_reserve("expert-staging", staging, &budget::read_host_ram_info()),
+        };
+        match r {
+            Ok(r) => store.hold_staging_reservation(r),
+            Err(e) => tracing::warn!("expert offload: pinned staging reservation of {staging} bytes refused: {e}"),
+        }
+    }
     let placement: Vec<_> = (0..n_moe).map(|l| store.placement(l)).collect();
-    store.configure_cache(&slots_plan(a.cfg, &placement, n_exp), &ascending_fill_order(n_exp))?;
+    // Static per-layer plan (--expert-cache-slots), filled hottest first when a
+    // profile is loaded; the server re-sizes it last otherwise (OFFL-03).
+    let slots = slots_plan(a.cfg, &placement, n_exp);
+    if store.profile_seeded() {
+        let prof = store.profile_snapshot();
+        store.configure_cache(&slots, &|l| prof.layer_order(l))?;
+    } else {
+        store.configure_cache(&slots, &ascending_fill_order(n_exp))?;
+    }
 
     let qcfg: QwenMoeConfig = serde_json::from_str(a.config_text)
         .map_err(|e| candle_core::Error::Msg(format!("Failed to parse {:?} config: {e}", a.architecture)))?;
@@ -2207,21 +2246,48 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
         Arc::clone(&store),
     )?;
     drop(weights);
+    let mut released = 0usize;
+    let mut marlin_vram_delta = None;
     if a.device.is_cuda() {
         if let Some(ref backend) = a.kernel_backend {
+            let before = super::gpu_memory::device_free_bytes(a.device);
             let marlin_count = model.activate_marlin(backend)?;
             if marlin_count > 0 {
                 tracing::info!("Activated Marlin fused kernel for {marlin_count} quantized layers");
             }
+            // VRAM diet: the forward only uses the Marlin copy from here on.
+            released = model.release_raw_gptq()?;
+            if let (Some(b0), Some(b1)) = (before, super::gpu_memory::device_free_bytes(a.device)) {
+                marlin_vram_delta = Some(b1 as i64 - b0 as i64);
+            }
         }
     }
+    let embed_bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+    let (lm_dtype, lm_bytes) = model.lm_head_info().map_or((String::from("quantized"), 0), |(d, b)| (format!("{d:?}"), b as u64));
+    let diet = super::expert_offload::VramDiet {
+        embed_host_bytes: if model.host_embed() { embed_bytes(model.embed_table()) } else { 0 },
+        lm_head_f32_bytes: (qcfg.vocab_size * qcfg.hidden_size * 4) as u64,
+        lm_head_bytes: lm_bytes,
+        lm_head_dtype: lm_dtype,
+        attention_bytes: model.attention_device_bytes() as u64,
+        raw_qweight_released: released as u64,
+        marlin_vram_delta,
+        staging_reserved: staging,
+    };
     tracing::info!(
-        "expert offload: model ready in {:.1} s (embed_tokens {:?}, lm_head F32 per DTYPE-04; {} MoE layers, placement {:?})",
+        "expert offload: model ready in {:.1} s (embed_tokens {:?} on {}, lm_head {} {:.1} MiB; attention {:.1} MiB, raw GPTQ qweight released {:.1} MiB, Marlin VRAM delta {:?}; {} MoE layers, placement {:?})",
         t0.elapsed().as_secs_f64(),
         model.embedding_table().map(|t| t.dtype()),
+        if model.host_embed() { "host" } else { "device" },
+        diet.lm_head_dtype,
+        diet.lm_head_bytes as f64 / (1u64 << 20) as f64,
+        diet.attention_bytes as f64 / (1u64 << 20) as f64,
+        released as f64 / (1u64 << 20) as f64,
+        marlin_vram_delta,
         n_moe,
         placement,
     );
+    store.set_diet(diet);
     Ok(Box::new(model))
 }
 

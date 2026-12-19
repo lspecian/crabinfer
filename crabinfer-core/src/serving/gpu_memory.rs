@@ -205,6 +205,52 @@ impl MemoryBudget {
     }
 }
 
+/// Free memory on `device` after a stream sync (CUDA only; `None` elsewhere).
+/// Queries the device's own context, so no extra context or handle is created.
+pub fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    if let candle_core::Device::Cuda(d) = device {
+        use candle_core::cuda_backend::cudarc::driver::result;
+        device.synchronize().ok()?;
+        d.cuda_stream().context().bind_to_thread().ok()?;
+        return result::mem_get_info().ok().map(|(free, _total)| free);
+    }
+    let _ = device;
+    None
+}
+
+/// KV block cap under expert offload: `max_batch` sequences of `max_model_len`
+/// tokens each, `ceil(max_model_len / block_size)` blocks per sequence (the
+/// ceil is the per-sequence slack). Under offload the KV cache is sized for
+/// the batch cap, not all remaining VRAM, so the expert cache gets the rest.
+pub fn offload_kv_blocks(max_batch: usize, max_model_len: usize, block_size: usize) -> usize {
+    max_batch.max(1) * max_model_len.max(1).div_ceil(block_size.max(1))
+}
+
+impl MemoryBudget {
+    /// [`split`](Self::split) capped at `cap_blocks` blocks per worker (expert
+    /// offload). `None` is the plain split. The cap never goes below the
+    /// per-worker floor, and a capped split reports the capped `kv_bytes`.
+    pub fn split_capped(
+        &self,
+        bytes_per_block: usize,
+        workers: usize,
+        draft_frac: Option<f64>,
+        cap_blocks: Option<usize>,
+    ) -> KvSplit {
+        let mut s = self.split(bytes_per_block, workers, draft_frac);
+        if let Some(cap) = cap_blocks {
+            let cap = cap.max(MIN_BLOCKS_PER_WORKER);
+            if s.blocks_per_worker > cap {
+                s.blocks_per_worker = cap;
+                let draft = s.draft_blocks.unwrap_or(0) * bytes_per_block.max(1);
+                s.kv_bytes = s.kv_bytes.min(cap * bytes_per_block.max(1) * workers.max(1) + draft);
+            }
+        }
+        s
+    }
+}
+
 /// Estimate model weight memory from the model configuration.
 ///
 /// This is a rough estimate based on parameter counts. The actual memory
@@ -660,5 +706,29 @@ mod tests {
     fn kv_block_bytes_uses_block_size() {
         let config = test_model_config();
         assert_eq!(kv_block_bytes(&config, 2, 32), 2 * kv_block_bytes(&config, 2, 16));
+    }
+
+    #[test]
+    fn kv_cap_pure() {
+        assert_eq!(offload_kv_blocks(4, 8192, 16), 4 * 512);
+        assert_eq!(offload_kv_blocks(1, 17, 16), 2, "partial block rounds up");
+        let b = MemoryBudget {
+            total: 6 << 30,
+            used_now: 1 << 30,
+            fraction: 0.9,
+            activation_reserve: 256 << 20,
+            kv_bytes_override: None,
+        };
+        let bpb = 98_304;
+        let plain = b.split(bpb, 1, None);
+        let cap = offload_kv_blocks(4, 1024, 16);
+        let capped = b.split_capped(bpb, 1, None, Some(cap));
+        assert_eq!(capped.blocks_per_worker, plain.blocks_per_worker.min(cap));
+        assert_eq!(capped.blocks_per_worker, 256);
+        assert!(capped.blocks_per_worker * bpb <= capped.kv_bytes);
+        // A cap above the plain split leaves it unchanged; None is the plain split.
+        let big = b.split_capped(bpb, 1, None, Some(1 << 30));
+        assert_eq!(big.blocks_per_worker, plain.blocks_per_worker);
+        assert_eq!(b.split_capped(bpb, 1, None, None).blocks_per_worker, plain.blocks_per_worker);
     }
 }

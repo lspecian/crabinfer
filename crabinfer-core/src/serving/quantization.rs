@@ -924,6 +924,10 @@ impl GptqLinear {
         if backend.name() != "cuda" {
             return Ok(false);
         }
+        // The raw copy was released after an earlier reformat (offload VRAM diet).
+        if self.raw_qweight_released() {
+            return Ok(false);
+        }
 
         let (pack_rows, out_features) = self.qweight.dims2()?;
         let in_features = pack_rows * 8;
@@ -956,10 +960,46 @@ impl GptqLinear {
         Ok(true)
     }
 
+    /// True once [`release_raw_qweight`](Self::release_raw_qweight) dropped the
+    /// raw packed weights (only the Marlin copy is left).
+    pub fn raw_qweight_released(&self) -> bool {
+        self.in_features > 0 && self.qweight.dims().first() == Some(&0)
+    }
+
+    /// Expert offload VRAM diet (14-07): drop the raw packed `qweight` once the
+    /// Marlin copy and its backend exist, because the forward then only uses
+    /// the Marlin path. CPU layers (no Marlin) keep it. Returns the device bytes
+    /// released (0 if nothing was dropped). [`dequantize`](Self::dequantize)
+    /// errors afterwards.
+    pub fn release_raw_qweight(&mut self) -> Result<usize> {
+        if self.qweight_marlin.is_none() || self.backend.is_none() || self.raw_qweight_released() {
+            return Ok(0);
+        }
+        if !self.qweight.device().is_cuda() {
+            return Ok(0);
+        }
+        let bytes = self.qweight.elem_count() * 4;
+        self.qweight = Tensor::zeros((0, self.out_features), DType::U32, &Device::Cpu)?;
+        Ok(bytes)
+    }
+
+    /// Device bytes held by this layer: raw qweight (unless released), Marlin
+    /// copy, scales, zeros and bias.
+    pub fn device_bytes(&self) -> usize {
+        let b = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
+        let raw = if self.raw_qweight_released() { 0 } else { b(&self.qweight) };
+        raw + self.qweight_marlin.as_ref().map_or(0, b) + b(&self.scales) + b(&self.qzeros) + self.bias.as_ref().map_or(0, b)
+    }
+
     /// Dequantize weights to the given dtype.
     ///
     /// Returns `[out_features, in_features]` (standard linear layer layout).
     pub fn dequantize(&self, dtype: DType) -> Result<Tensor> {
+        if self.raw_qweight_released() {
+            return Err(candle_core::Error::Msg(
+                "GptqLinear::dequantize: raw qweight was released after the Marlin reformat (expert offload)".into(),
+            ));
+        }
         let dev = self.qweight.device();
 
         // Unpack qweight: [in_features / 8, out_features] → [in_features, out_features]
