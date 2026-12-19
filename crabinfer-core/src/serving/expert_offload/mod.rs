@@ -4,6 +4,7 @@
 //! arena/budget/repack/loader (14-02), cache (14-03). 14-04 wires them together:
 //! [`ExpertStore`] (arena + slot cache + CPU pool + counters) and
 //! [`offloaded::OffloadedExperts`], the `ExpertExecutor` for offloaded MoE layers.
+pub mod adapt;
 pub mod arena;
 pub mod budget;
 pub mod cache;
@@ -11,6 +12,7 @@ pub mod cpu_kernel;
 pub mod cpu_pool;
 pub mod loader;
 pub mod offloaded;
+pub mod prefetch;
 pub mod profile;
 pub mod repack;
 pub mod ring;
@@ -168,6 +170,17 @@ pub struct OffloadConfig {
     pub profile_seed: Option<profile::ExpertProfile>,
     /// (fingerprint, model id) for a fresh profile when there is no seed.
     pub profile_identity: Option<(String, String)>,
+    /// `--expert-adapt on` (14-08, OFFL-06): re-rank the slot cache between
+    /// steps from short-horizon routing counts. Default off.
+    pub adapt: bool,
+    /// Swap policy for `adapt`.
+    pub adapt_policy: adapt::AdaptPolicy,
+    /// `--expert-prefetch on` (14-08, OFFL-07): predict layer l+1's experts at
+    /// layer l and stage them into the ring. Default off.
+    pub prefetch: bool,
+    /// Experts prefetched per layer on the host backend (CUDA derives P from
+    /// the probe, capped at [`prefetch::MAX_PREFETCH_CUDA`]).
+    pub prefetch_per_layer: usize,
 }
 
 impl Default for OffloadConfig {
@@ -188,6 +201,10 @@ impl Default for OffloadConfig {
             pin_chunk_order: None,
             profile_seed: None,
             profile_identity: None,
+            adapt: false,
+            adapt_policy: adapt::AdaptPolicy::default(),
+            prefetch: false,
+            prefetch_per_layer: prefetch::DEFAULT_PREFETCH_PER_LAYER,
         }
     }
 }
@@ -262,6 +279,9 @@ pub struct OffloadStats {
     steps: std::sync::atomic::AtomicU64,
     layers_overlapped: std::sync::atomic::AtomicU64,
     tokens: std::sync::atomic::AtomicU64,
+    swaps: std::sync::atomic::AtomicU64,
+    prefetch_issued: std::sync::atomic::AtomicU64,
+    prefetch_used: std::sync::atomic::AtomicU64,
     /// Per MoE layer (hits, misses).
     layer_hits: Vec<std::sync::atomic::AtomicU64>,
     layer_misses: Vec<std::sync::atomic::AtomicU64>,
@@ -282,6 +302,12 @@ pub struct OffloadStatsSnapshot {
     pub layers_overlapped: u64,
     /// Token rows forwarded through the first MoE layer (computed tokens).
     pub tokens: u64,
+    /// Adaptive swaps applied between steps (OFFL-06).
+    pub swaps: u64,
+    /// Experts staged by next-layer prefetch (OFFL-07).
+    pub prefetch_issued: u64,
+    /// Prefetched experts that served at least one assignment.
+    pub prefetch_used: u64,
 }
 
 impl OffloadStats {
@@ -339,6 +365,18 @@ impl OffloadStats {
         self.tokens.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Adaptive swaps applied (14-08).
+    pub fn record_swaps(&self, n: u64) {
+        self.swaps.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Next-layer prefetch: `issued` experts staged, `used` of them hit.
+    pub fn record_prefetch(&self, issued: u64, used: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.prefetch_issued.fetch_add(issued, Relaxed);
+        self.prefetch_used.fetch_add(used, Relaxed);
+    }
+
     /// A layer whose GPU hits overlapped its CPU misses (14-06).
     pub fn record_overlap(&self) {
         self.layers_overlapped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -355,6 +393,9 @@ impl OffloadStats {
             steps: self.steps.load(Relaxed),
             layers_overlapped: self.layers_overlapped.load(Relaxed),
             tokens: self.tokens.load(Relaxed),
+            swaps: self.swaps.load(Relaxed),
+            prefetch_issued: self.prefetch_issued.load(Relaxed),
+            prefetch_used: self.prefetch_used.load(Relaxed),
         }
     }
 
@@ -439,6 +480,21 @@ pub struct ExpertStore {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     ring_slots: usize,
     tau_override: Option<usize>,
+    /// Adaptive swaps (OFFL-06): policy + short-horizon state when on.
+    adapt: Option<(adapt::AdaptPolicy, std::sync::Mutex<adapt::AdaptState>)>,
+    /// Wall clock of the last `end_step` and the EMA step time (ms).
+    step_clock: std::sync::Mutex<(Option<std::time::Instant>, f64)>,
+    adapt_warned: std::sync::atomic::AtomicBool,
+    /// Next-layer prefetch (OFFL-07).
+    prefetch: bool,
+    prefetch_per_layer: usize,
+    /// Dense router weight `[E, H]` per MoE layer (shared at load; only used
+    /// by prefetch; unset = quantized router, no prefetch into that layer).
+    routers: Vec<std::sync::OnceLock<candle_core::Tensor>>,
+    /// Host-backend prefetch ring (CPU device; CUDA keeps its ring in `gpu`).
+    host_ring: std::sync::Mutex<Option<ring::TransientRing>>,
+    /// EMA of the decode CPU-miss phase per layer call (ns; CUDA prefetch budget).
+    cpu_phase_ema_ns: std::sync::atomic::AtomicU64,
     /// Host waits on the GPU inside the offloaded layers (test counter).
     debug_syncs: std::sync::atomic::AtomicU64,
     /// Host-side nanoseconds per phase: [sync wait, GPU enqueue, CPU misses].
@@ -522,7 +578,24 @@ impl ExpertStore {
         }
         let profile_seeded = seed.is_some();
         let prof = seed.unwrap_or_else(|| profile::ExpertProfile::new(fp, model_id, n, spec.num_experts, spec.top_k));
+        let adapt = cfg
+            .adapt
+            .then(|| (cfg.adapt_policy, std::sync::Mutex::new(adapt::AdaptState::new(n, spec.num_experts, &cfg.adapt_policy))));
+        // Host backend + prefetch: a prefetch-only ring, always (memcpy slots).
+        let host_ring = if cfg.prefetch && !device.is_cuda() {
+            ring::TransientRing::with_prefetch(device, spec.shape, spec.num_experts, 0, cfg.prefetch_per_layer.max(1))?
+        } else {
+            None
+        };
         Ok(Self {
+            adapt,
+            step_clock: std::sync::Mutex::new((None, 0.0)),
+            adapt_warned: std::sync::atomic::AtomicBool::new(false),
+            prefetch: cfg.prefetch,
+            prefetch_per_layer: cfg.prefetch_per_layer.max(1),
+            routers: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+            host_ring: std::sync::Mutex::new(host_ring),
+            cpu_phase_ema_ns: std::sync::atomic::AtomicU64::new(0),
             profile: std::sync::Mutex::new(prof),
             profile_seeded,
             host_embed: cfg.host_embed,
@@ -575,6 +648,139 @@ impl ExpertStore {
         }
         p.observe(moe_layer, decode_ids, 1.0);
         p.observe(moe_layer, prefill_ids, profile::PREFILL_WEIGHT);
+    }
+
+    /// Feed the adaptive-swap counts (decode rows only; no-op when adapt is off).
+    pub(crate) fn observe_adapt(&self, moe_layer: usize, decode_ids: &[u32], prefill_ids: &[u32]) {
+        if let Some((_, st)) = &self.adapt {
+            st.lock().unwrap_or_else(|e| e.into_inner()).observe_layer_call(moe_layer, decode_ids, prefill_ids);
+        }
+    }
+
+    /// `--expert-adapt on`.
+    pub fn adapt_enabled(&self) -> bool {
+        self.adapt.is_some()
+    }
+
+    /// A copy of the adaptive-swap state (None when adapt is off).
+    pub fn adapt_snapshot(&self) -> Option<adapt::AdaptState> {
+        self.adapt.as_ref().map(|(_, s)| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Engine hook, once at the end of every step (after sampling). With adapt
+    /// on: plan swaps from the short-horizon counts and install them under the
+    /// cache write lock (each install waits on the layer's last-use event on
+    /// the copy stream), then `publish_writes` so the next forward waits for
+    /// the copies. Off: one branch.
+    pub fn end_step(&self) {
+        let Some((policy, state)) = &self.adapt else { return };
+        let step_ms = {
+            let mut c = self.step_clock.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            if let Some(t) = c.0 {
+                let ms = now.duration_since(t).as_secs_f64() * 1e3;
+                // Idle gaps between requests are not step time.
+                if ms < 1000.0 {
+                    c.1 = if c.1 == 0.0 { ms } else { 0.8 * c.1 + 0.2 * ms };
+                }
+            }
+            c.0 = Some(now);
+            if c.1 > 0.0 { c.1 } else { 60.0 }
+        };
+        if let Err(e) = self.apply_swaps(policy, state, step_ms) {
+            tracing::warn!("expert adapt: swap failed: {e}");
+        }
+    }
+
+    fn apply_swaps(
+        &self,
+        policy: &adapt::AdaptPolicy,
+        state: &std::sync::Mutex<adapt::AdaptState>,
+        step_ms: f64,
+    ) -> candle_core::Result<()> {
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let gpu = cache.is_gpu();
+        let backend = if gpu { adapt::SlotBackendKind::Cuda } else { adapt::SlotBackendKind::Host };
+        let bw = self.probe().h2d_gbps;
+        let eb = self.spec.shape.expert_bytes();
+        let budget = adapt::swap_budget(
+            backend,
+            (bw > 0.0).then_some(bw),
+            eb as f64,
+            step_ms,
+            policy.pcie_frac,
+            policy.max_swaps_per_step,
+        );
+        if budget == 0 {
+            if gpu && !self.adapt_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("expert adapt: no swaps (the startup PCIe probe did not run: no ring / pageable arena)");
+            }
+            return Ok(());
+        }
+        let residents: Vec<Vec<Option<u32>>> = (0..cache.num_layers())
+            .map(|l| if self.placement(l) == LayerPlacement::Cached { cache.residents(l) } else { Vec::new() })
+            .collect();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let swaps = adapt::plan_swaps(&st, &residents, |l, e| !gpu || self.arena.expert(l, e as usize).pinned, policy, budget);
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let mut copied = 0u64;
+        for sw in &swaps {
+            copied += cache.install(sw.layer, sw.slot, sw.admit, self.arena.expert(sw.layer, sw.admit as usize))?;
+        }
+        cache.publish_writes()?;
+        st.record_swaps(&swaps);
+        self.stats.record_swaps(swaps.len() as u64);
+        if gpu {
+            self.stats.add_pcie_bytes(copied);
+        }
+        Ok(())
+    }
+
+    /// `--expert-prefetch on` (the flag; see [`Self::prefetch_enabled`]).
+    pub fn prefetch_on(&self) -> bool {
+        self.prefetch
+    }
+
+    /// Prefetch can run: the flag is on and some MoE layer past the first has
+    /// a dense router (the predictor targets layers 1..L).
+    pub fn prefetch_enabled(&self) -> bool {
+        self.prefetch && self.routers.iter().skip(1).any(|r| r.get().is_some())
+    }
+
+    pub(crate) fn prefetch_per_layer(&self) -> usize {
+        self.prefetch_per_layer
+    }
+
+    /// Share MoE layer `moe_layer`'s dense router weight `[E, H]` (at load).
+    pub fn set_router(&self, moe_layer: usize, w: candle_core::Tensor) {
+        if let Some(r) = self.routers.get(moe_layer) {
+            let _ = r.set(w);
+        }
+    }
+
+    /// The shared dense router of `moe_layer`, if any.
+    pub fn router(&self, moe_layer: usize) -> Option<candle_core::Tensor> {
+        self.routers.get(moe_layer)?.get().cloned()
+    }
+
+    pub(crate) fn host_ring(&self) -> &std::sync::Mutex<Option<ring::TransientRing>> {
+        &self.host_ring
+    }
+
+    /// EMA of the decode CPU-miss phase per layer call, in ms (0 = not measured).
+    pub fn cpu_phase_ms_est(&self) -> f64 {
+        self.cpu_phase_ema_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn observe_cpu_phase(&self, d: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = d.as_nanos() as u64;
+        let old = self.cpu_phase_ema_ns.load(Relaxed);
+        let new = if old == 0 { ns } else { (old * 4 + ns) / 5 };
+        self.cpu_phase_ema_ns.store(new, Relaxed);
     }
 
     /// `OffloadConfig::host_embed` (the model keeps `embed_tokens` on the host).
@@ -646,7 +852,8 @@ impl ExpertStore {
                 .iter()
                 .zip(&self.placement)
                 .any(|(&s, p)| *p == LayerPlacement::Cached && s < self.spec.num_experts);
-            let needed = partial && self.ring_slots > 0 && self.arena.pinned_bytes() > 0;
+            let pf_slots = if self.prefetch { prefetch::MAX_PREFETCH_CUDA } else { 0 };
+            let needed = partial && (self.ring_slots > 0 || pf_slots > 0) && self.arena.pinned_bytes() > 0;
             let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
             let Some(g) = g.as_mut() else { return Ok(()) };
             if !needed {
@@ -654,7 +861,13 @@ impl ExpertStore {
                 return Ok(());
             }
             if g.ring.is_none() {
-                g.ring = ring::TransientRing::new(&self.device, self.spec.shape, self.spec.num_experts, self.ring_slots)?;
+                g.ring = ring::TransientRing::with_prefetch(
+                    &self.device,
+                    self.spec.shape,
+                    self.spec.num_experts,
+                    self.ring_slots,
+                    pf_slots,
+                )?;
             }
             let mut probe = self.probe.write().unwrap_or_else(|e| e.into_inner());
             if probe.h2d_gbps == 0.0 && g.ring.is_some() {
@@ -710,8 +923,12 @@ impl ExpertStore {
         &self.gpu
     }
 
-    /// Transient ring slots and bytes (0 on CPU or when disabled).
+    /// Transient ring slots, bytes and staged experts (0 when there is no ring;
+    /// on CPU only the prefetch ring exists).
     pub fn ring_report(&self) -> (usize, usize, u64) {
+        if let Some(r) = self.host_ring.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return (r.total_slots(), r.bytes(), r.staged());
+        }
         #[cfg(feature = "cuda")]
         {
             let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
@@ -913,6 +1130,46 @@ mod tests {
         drop(c);
         assert_eq!(store.report().cache_slots, vec![0, 4, 8]);
         assert!(store.configure_cache(&[1, 1], &ascending_fill_order(8)).is_err());
+    }
+
+    /// 14-08: both features default off; a prefetch store whose layers have no
+    /// dense router (quantized routers share nothing) reports prefetch disabled.
+    #[test]
+    fn adapt_prefetch_defaults_and_router_not_dense() {
+        use arena::{ArenaLayout, HostExpertArena};
+        let d = OffloadConfig::default();
+        assert!(!d.adapt && !d.prefetch);
+        assert_eq!(d.prefetch_per_layer, 2);
+        assert_eq!(d.adapt_policy, adapt::AdaptPolicy::default());
+        let shape = ExpertShape { hidden: 64, inter: 32 };
+        let spec = loader::OffloadExpertSpec {
+            num_layers: 3,
+            moe_layers: vec![0, 1, 2],
+            num_experts: 8,
+            top_k: 2,
+            shape,
+            group_size: 32,
+            zeros: repack::ZeroConvention::True,
+        };
+        let mk = |cfg: &OffloadConfig| {
+            let arena = HostExpertArena::allocate(ArenaLayout::new(3, 8, shape, 1 << 20)).unwrap();
+            ExpertStore::new(spec.clone(), arena, arena::PinReport::default(), &candle_core::Device::Cpu, cfg).unwrap()
+        };
+        let off = mk(&OffloadConfig { cpu_threads: Some(1), ..Default::default() });
+        assert!(!off.adapt_enabled() && !off.prefetch_on() && !off.prefetch_enabled());
+        assert_eq!(off.ring_report(), (0, 0, 0));
+        off.end_step(); // one branch, nothing to do
+        assert_eq!(off.stats().swaps, 0);
+        let on = mk(&OffloadConfig { cpu_threads: Some(1), prefetch: true, adapt: true, ..Default::default() });
+        assert!(on.prefetch_on() && on.adapt_enabled());
+        assert!(!on.prefetch_enabled(), "no dense router shared: prefetch disabled");
+        assert_eq!(on.ring_report().0, 4, "host prefetch ring is allocated anyway");
+        // Layer 0's router alone cannot be used (the predictor targets l + 1).
+        on.set_router(0, candle_core::Tensor::zeros((8, 64), candle_core::DType::F32, &candle_core::Device::Cpu).unwrap());
+        assert!(!on.prefetch_enabled());
+        on.set_router(2, candle_core::Tensor::zeros((8, 64), candle_core::DType::F32, &candle_core::Device::Cpu).unwrap());
+        assert!(on.prefetch_enabled());
+        assert!(on.router(1).is_none() && on.router(2).is_some());
     }
 
     #[test]

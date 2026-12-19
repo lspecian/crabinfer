@@ -534,6 +534,13 @@ impl SafetensorsQwenMoeModel {
                             candle_core::Error::Msg(format!("expert offload: layer {i} is MoE but has no arena layer"))
                         })?;
                         let exec = Arc::new(OffloadedExperts::new(Arc::clone(store), moe_index)?);
+                        // 14-08 prefetch: share the dense router with the store's predictor.
+                        if store.prefetch_on() {
+                            match crate::serving::expert_offload::prefetch::dense_router_weight(&router) {
+                                Some(w) => store.set_router(moe_index, w),
+                                None => tracing::info!("expert prefetch disabled: router for layer {i} is quantized"),
+                            }
+                        }
                         QwenMlp::Moe(MoeBlock::with_executor(
                             i,
                             router,

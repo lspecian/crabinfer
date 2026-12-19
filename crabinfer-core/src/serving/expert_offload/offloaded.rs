@@ -92,6 +92,7 @@ fn per_token(mask: &[bool], k: usize) -> Vec<u16> {
 fn dump_routing(store: &ExpertStore, step: u64, layer: usize, off: usize, ids: &[u32], k: usize, ctx: &ForwardContext) {
     if ctx.is_all_decode {
         store.observe_profile(layer, ids, &[]);
+        store.observe_adapt(layer, ids, &[]);
         if let Some(d) = store.routing_dump() {
             d.write(step, layer, false, ids, k);
         }
@@ -106,6 +107,7 @@ fn dump_routing(store: &ExpertStore, step: u64, layer: usize, off: usize, ids: &
     }
     // Expert profile (OFFL-05): decode 1.0, prefill 0.1.
     store.observe_profile(layer, &dec, &pre);
+    store.observe_adapt(layer, &dec, &pre);
     let Some(d) = store.routing_dump() else { return };
     d.write(step, layer, false, &dec, k);
     d.write(step, layer, true, &pre, k);
@@ -201,14 +203,31 @@ impl OffloadedExperts {
         dump_routing(store, step, l, off, &h.topk_ids, k, ctx);
 
         let cache = store.cache().read().unwrap_or_else(|e| e.into_inner());
-        let (slot_ids, hit) = match store.placement(l) {
+        let (slot_ids, mut hit) = match store.placement(l) {
             LayerPlacement::Cached => cache.build_slot_ids(l, &h.topk_ids),
             LayerPlacement::CpuOnly => (vec![-1; t * k], vec![false; t * k]),
         };
-        let hits = hit.iter().filter(|&&b| b).count();
+        // 14-08 prefetch: assignments that miss the cache but hit the host
+        // ring's prefetch partition for this layer (staged at layer l - 1).
+        let mut ring_guard = store.host_ring().lock().unwrap_or_else(|e| e.into_inner());
+        let pf_layer = ring_guard.as_ref().and_then(|r| r.prefetched(l));
+        let mut pf_hit = vec![false; t * k];
+        let mut pf_used = 0u64;
+        if let (Some(r), Some(pl)) = (ring_guard.as_ref(), pf_layer) {
+            let mut used = vec![false; store.spec.num_experts];
+            for (a, &e) in h.topk_ids.iter().enumerate() {
+                if !hit[a] && r.cache().slot_of(pl, e).is_some() {
+                    pf_hit[a] = true;
+                    used[e as usize] = true;
+                }
+            }
+            pf_used = used.iter().filter(|&&u| u).count() as u64;
+        }
+        let hits = hit.iter().filter(|&&b| b).count() + pf_hit.iter().filter(|&&b| b).count();
         let misses = t * k - hits;
-        let miss_groups = group(&h.topk_ids, &h.topk_w, k, |a| !hit[a]);
+        let miss_groups = group(&h.topk_ids, &h.topk_w, k, |a| !hit[a] && !pf_hit[a]);
         let cpu_experts = miss_groups.len();
+        let cpu_rows = miss_groups.values().map(|v| v.len()).sum::<usize>();
         let mut jobs: Vec<MissJob> = miss_groups
             .into_iter()
             .map(|(e, tokens)| MissJob { expert_id: e, blob: store.arena().expert(l, e as usize), tokens })
@@ -220,10 +239,46 @@ impl OffloadedExperts {
                 .ok_or_else(|| err(format!("OffloadedExperts: layer {l} slot {slot} has no host blob")))?;
             jobs.push(MissJob { expert_id: e, blob, tokens });
         }
+        if let (Some(r), Some(pl)) = (ring_guard.as_ref(), pf_layer) {
+            for (e, tokens) in group(&h.topk_ids, &h.topk_w, k, |a| pf_hit[a]) {
+                let slot = r.cache().slot_of(pl, e).expect("prefetched expert has a ring slot");
+                let blob = r
+                    .cache()
+                    .host_slot(pl, slot)
+                    .ok_or_else(|| err(format!("OffloadedExperts: ring layer {pl} slot {slot} has no host blob")))?;
+                jobs.push(MissJob { expert_id: e, blob, tokens });
+            }
+        }
         jobs.sort_by_key(|j| j.expert_id);
         let mut y = vec![0f32; t * hd];
         if !jobs.is_empty() {
             store.pool().run_misses(&shape, &jobs, &xh, &mut y);
+        }
+        drop(jobs);
+        // Predict layer l + 1 and stage its experts (memcpy) for the next call.
+        let mut issued = 0u64;
+        if let Some(r) = ring_guard.as_mut() {
+            r.release_prefetch(l)?;
+            let backend = super::adapt::SlotBackendKind::Host;
+            if let Some(pred) = super::prefetch::NextLayerPredictor::for_layer(store, l, ctx.is_all_decode, backend) {
+                let logits: Vec<f32> = pred.logits(x)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
+                let e_total = store.spec.num_experts;
+                let resident: Vec<bool> = (0..e_total as u32).map(|e| cache.slot_of(pred.target, e).is_some()).collect();
+                let mut chosen = pred.predict(&logits, e_total, k, &resident, &[]);
+                chosen.truncate(r.prefetch_slots());
+                if !chosen.is_empty() {
+                    let srcs: Vec<_> = chosen.iter().map(|&e| (e, store.arena().expert(pred.target, e as usize))).collect();
+                    r.stage_prefetch(pred.target, &srcs)?;
+                    issued = chosen.len() as u64;
+                }
+            }
+        }
+        drop(ring_guard);
+        if issued > 0 || pf_used > 0 {
+            store.counters().record_prefetch(issued, pf_used);
+        }
+        for (a, p) in pf_hit.iter().enumerate() {
+            hit[a] |= *p;
         }
         drop(cache);
         Ok(LayerOutcome {
@@ -232,7 +287,7 @@ impl OffloadedExperts {
                 hits: hits as u64,
                 misses: misses as u64,
                 cpu_experts: cpu_experts as u64,
-                cpu_token_rows: misses as u64,
+                cpu_token_rows: cpu_rows as u64,
                 pcie_bytes: 0,
             },
             per_token_hits: per_token(&hit, k),
@@ -482,13 +537,33 @@ mod cuda_impl {
             let GpuState { s0, d2h, h2d, ev_sync, ev_hits, ring } = g;
             s0.context().bind_to_thread().map_err(|e| err(format!("bind: {e}")))?;
 
-            // (a) One pinned D2H of ids, weights and x.
+            // (a) One pinned D2H of ids, weights and x (+ the next layer's router
+            // logits when prefetching, 14-08: same transfer, same sync).
             let ids_d = fresh(&plan.topk_ids.flatten_all()?.to_dtype(DType::U32)?)?;
             let w_d = fresh(&plan.topk_w.flatten_all()?.to_dtype(DType::F32)?)?;
             let x32 = fresh(&x.to_dtype(DType::F32)?)?;
+            let pred = if ring.as_ref().is_some_and(|r| r.prefetch_slots() > 0) {
+                super::super::prefetch::NextLayerPredictor::for_layer(
+                    store,
+                    l,
+                    ctx.is_all_decode,
+                    super::super::adapt::SlotBackendKind::Cuda,
+                )
+            } else {
+                None
+            };
+            let logits_next = match &pred {
+                Some(p) => Some(fresh(&p.logits(&x32)?)?),
+                None => None,
+            };
             let (o_w, o_x) = (4 * m, 8 * m);
-            d2h.ensure(o_x + 4 * t * hd)?;
-            for (src, o, n) in [(&ids_d, 0, m), (&w_d, o_w, m), (&x32, o_x, t * hd)] {
+            let o_l = o_x + 4 * t * hd;
+            d2h.ensure(o_l + logits_next.as_ref().map_or(0, |_| 4 * t * e_total))?;
+            let mut d2h_srcs = vec![(&ids_d, 0, m), (&w_d, o_w, m), (&x32, o_x, t * hd)];
+            if let Some(ln) = &logits_next {
+                d2h_srcs.push((ln, o_l, t * e_total));
+            }
+            for (src, o, n) in d2h_srcs {
                 let p = dptr(src, s0)?;
                 // SAFETY: pinned destination in bounds; the source tensors outlive the sync below.
                 ck(unsafe { sys::cuMemcpyDtoHAsync_v2(d2h.at(o), p, n * 4, s0.cu_stream()) }, "staging D2H")?;
@@ -510,22 +585,46 @@ mod cuda_impl {
             store.counters().record_assignments(l, ids);
             dump_routing(store, step, l, off, ids, k, ctx);
             let placement = store.placement(l);
-            let (slot_ids, hit) = match placement {
+            let (slot_ids, mut hit) = match placement {
                 LayerPlacement::Cached => cache.build_slot_ids(l, ids),
                 LayerPlacement::CpuOnly => (vec![-1; m], vec![false; m]),
             };
-            let hits = hit.iter().filter(|&&b| b).count();
+            // 14-08 prefetch: cache misses served by the ring partition staged
+            // for this layer at layer l - 1.
+            let pf_layer = ring.as_ref().and_then(|r| r.prefetched(l));
+            let mut pf_hit = vec![false; m];
+            let mut pf_slot_ids = vec![-1i32; m];
+            let mut pf_used = 0u64;
+            if let (Some(r), Some(pl)) = (ring.as_ref(), pf_layer) {
+                let (rs, _) = r.cache().build_slot_ids(pl, ids);
+                let mut used = vec![false; e_total];
+                for a in 0..m {
+                    if !hit[a] && rs[a] >= 0 {
+                        pf_hit[a] = true;
+                        pf_slot_ids[a] = rs[a];
+                        used[ids[a] as usize] = true;
+                    }
+                }
+                pf_used = used.iter().filter(|&&u| u).count() as u64;
+            }
+            let pf_hits = pf_hit.iter().filter(|&&b| b).count();
+            let hits = hit.iter().filter(|&&b| b).count() + pf_hits;
             let misses = m - hits;
             // Prefill ring split (Cached layers only: n_cpu_moe keeps its meaning).
             let mut in_ring = vec![false; e_total];
             let mut ring_experts: Vec<u32> = Vec::new();
             let tau = store.prefill_tau();
-            if prefill && misses > 0 && placement == LayerPlacement::Cached && tau != usize::MAX && ring.is_some() {
+            if prefill
+                && misses > 0
+                && placement == LayerPlacement::Cached
+                && tau != usize::MAX
+                && ring.as_ref().is_some_and(|r| r.has_halves())
+            {
                 let mut counts = vec![0u32; e_total];
                 let mut resident = vec![false; e_total];
                 for (a, &e) in ids.iter().enumerate() {
                     counts[e as usize] += 1;
-                    resident[e as usize] |= hit[a];
+                    resident[e as usize] |= hit[a] || pf_hit[a];
                 }
                 let pinned: Vec<bool> = (0..e_total).map(|e| counts[e] > 0 && store.arena().expert(l, e).pinned).collect();
                 ring_experts = stats::split_prefill(&counts, &resident, &pinned, tau).ring;
@@ -533,7 +632,7 @@ mod cuda_impl {
                     in_ring[e as usize] = true;
                 }
             }
-            let cpu_mask: Vec<bool> = (0..m).map(|a| !hit[a] && !in_ring[ids[a] as usize]).collect();
+            let cpu_mask: Vec<bool> = (0..m).map(|a| !hit[a] && !pf_hit[a] && !in_ring[ids[a] as usize]).collect();
             let miss_groups = group(ids, w, k, |a| cpu_mask[a]);
             let cpu_experts = miss_groups.len();
             let cpu_rows = cpu_mask.iter().filter(|&&b| b).count();
@@ -544,8 +643,9 @@ mod cuda_impl {
 
             let batch = ring.as_ref().map_or(1, |r| r.batch_slots().max(1));
             let n_batches = ring_experts.len().div_ceil(batch);
+            // Routing blocks: 0 = cache hits, 1 = prefetch hits, 2.. = ring batches.
             let block = 12 * m;
-            let o_y = block * (1 + n_batches);
+            let o_y = block * (2 + n_batches);
             h2d.ensure(o_y + 4 * t * hd)?;
 
             // (d) GPU work: cache hits, then ring batches.
@@ -566,17 +666,46 @@ mod cuda_impl {
                 acc = add(acc, r)?;
             }
             let mut pcie = 0u64;
+            let mut issued = 0u64;
             if let Some(ring) = ring.as_mut() {
+                if let Some(pl) = pf_layer {
+                    if pf_hits > 0 {
+                        let (sorted, eids, wt) = upload_routing(h2d, block, &pf_slot_ids, w, |a| pf_hit[a], dev, s0)?;
+                        let r = run_slot_experts_routed(ring.cache(), pl, &x32, &sorted, &eids, &wt, k, is_prefill_kernel, dt)?;
+                        acc = add(acc, r)?;
+                    }
+                    // Last-use event after the launch; the partition is free again.
+                    ring.release_prefetch(l)?;
+                }
                 for (b, chunk) in ring_experts.chunks(batch).enumerate() {
                     let srcs: Vec<_> = chunk.iter().map(|&e| (e, store.arena().expert(l, e as usize))).collect();
                     let (half, bytes) = ring.stage(&srcs)?;
                     pcie += bytes;
                     let (rs, _) = ring.cache().build_slot_ids(half, ids);
-                    let (sorted, eids, wt) = upload_routing(h2d, block * (1 + b), &rs, w, |a| rs[a] >= 0, dev, s0)?;
+                    let (sorted, eids, wt) = upload_routing(h2d, block * (2 + b), &rs, w, |a| rs[a] >= 0, dev, s0)?;
                     let r = run_slot_experts_routed(ring.cache(), half, &x32, &sorted, &eids, &wt, k, is_prefill_kernel, dt)?;
                     ring.mark_used(half)?;
                     acc = add(acc, r)?;
                 }
+                // Next-layer prefetch: rank from the logits copied with this
+                // layer's D2H, stage on S1 (overlaps the CPU misses below).
+                if let (Some(p), Some(_)) = (&pred, &logits_next) {
+                    // SAFETY: the D2H completed at the sync point.
+                    let lg: &[f32] = unsafe { d2h.view::<f32>(o_l, t * e_total) };
+                    let resident: Vec<bool> = (0..e_total as u32).map(|e| cache.slot_of(p.target, e).is_some()).collect();
+                    let pinned: Vec<bool> = (0..e_total).map(|e| store.arena().expert(p.target, e).pinned).collect();
+                    let mut chosen = p.predict(lg, e_total, k, &resident, &pinned);
+                    chosen.truncate(ring.prefetch_slots());
+                    if !chosen.is_empty() {
+                        let srcs: Vec<_> = chosen.iter().map(|&e| (e, store.arena().expert(p.target, e as usize))).collect();
+                        let (_, bytes) = ring.stage_prefetch(p.target, &srcs)?;
+                        pcie += bytes;
+                        issued = chosen.len() as u64;
+                    }
+                }
+            }
+            if issued > 0 || pf_used > 0 {
+                store.counters().record_prefetch(issued, pf_used);
             }
             // (e) Overlap probe: is the GPU still busy when the CPU starts?
             let gpu_work = acc.is_some();
@@ -598,6 +727,9 @@ mod cuda_impl {
                 let t_cpu = std::time::Instant::now();
                 store.pool().run_misses(&shape, &jobs, xh, y_cpu);
                 store.add_timing(2, t_cpu.elapsed());
+                if ctx.is_all_decode {
+                    store.observe_cpu_phase(t_cpu.elapsed());
+                }
                 // (g) Staged H2D + add.
                 let yc = upload(h2d, o_y, t * hd, DType::F32, &[t, hd], dev, s0)?;
                 match y_gpu {
@@ -610,8 +742,11 @@ mod cuda_impl {
                     None => Tensor::zeros((t, hd), DType::F32, dev)?,
                 }
             };
-            // ids_d / w_d / x32 drop here; their D2H completed at the sync.
-            drop((ids_d, w_d));
+            // ids_d / w_d / x32 / logits drop here; their D2H completed at the sync.
+            drop((ids_d, w_d, logits_next));
+            for (a, p) in pf_hit.iter().enumerate() {
+                hit[a] |= *p;
+            }
             Ok(LayerOutcome {
                 y,
                 record: LayerRecord {
@@ -639,7 +774,7 @@ mod tests {
     use crate::serving::safetensors_loader::{
         load_model_from_safetensors_with_moe_choice, load_model_from_safetensors_with_options, LoadOptions,
     };
-    use crate::serving::testing::offload_fixtures::run::{greedy, parity, random_ids, teacher_forced};
+    use crate::serving::testing::offload_fixtures::run::{decode_forced_with, greedy, greedy_with, parity, random_ids, teacher_forced};
     use crate::serving::testing::offload_fixtures::{write_offload_fixture, OffloadFixture, OffloadFixtureInfo};
     use crate::serving::testing::tiny_moe::VOCAB;
     use std::path::Path;
@@ -1018,6 +1153,109 @@ mod tests {
         assert_eq!(steps.len(), 3, "prefill + 2 decode forwards");
     }
 
+    // ─── 14-08: adaptive swaps and next-layer prefetch ───
+
+    /// OFFL-06 (core): with adapt on, swaps move hot experts into the 2 slots
+    /// (filled cold, ascending ids) between steps; off never swaps.
+    fn check_adapt_swaps(dev: &Device) {
+        let (d, info) = fixture(OffloadFixture::Skewed);
+        let prompt = random_ids(0x0FF1_0B01, 6, VOCAB);
+        let off = load_offloaded(d.path(), dev, cfg(2));
+        let on = load_offloaded(d.path(), dev, OffloadConfig { adapt: true, ..cfg(2) });
+        let (so, sn) = (off.expert_store().unwrap(), on.expert_store().unwrap());
+        assert!(!so.adapt_enabled() && sn.adapt_enabled());
+        // Warm-up: the engine calls end_step after each step; the test drives it.
+        for m in [&off, &on] {
+            let s = m.expert_store().unwrap();
+            assert_eq!(greedy_with(m.as_ref(), dev, &prompt, 16, || s.end_step()).len(), 16);
+        }
+        assert_eq!(so.stats().swaps, 0, "adapt off never swaps");
+        let swaps = sn.stats().swaps;
+        assert!(swaps > 0, "adapt on swapped: {:?}", sn.stats());
+        if dev.is_cuda() {
+            assert!(sn.stats().pcie_bytes > so.stats().pcie_bytes, "swap copies count as PCIe bytes");
+        }
+        let hot: std::collections::BTreeSet<u32> = info.hot_experts.iter().copied().collect();
+        let hot_slots: usize = (0..info.params.num_layers)
+            .map(|l| sn.cache().read().unwrap().residents(l).into_iter().flatten().filter(|e| hot.contains(e)).count())
+            .sum();
+        let r_off = rate_with_end_step(off.as_ref(), dev, &prompt, 12);
+        let r_on = rate_with_end_step(on.as_ref(), dev, &prompt, 12);
+        eprintln!("adapt_swaps({dev:?}): swaps {swaps}, hot residents {hot_slots}/6, decode hit rate off {r_off:.3} on {r_on:.3}");
+        assert!(hot_slots >= 4, "most slots hold hot experts after adapting");
+        assert!(r_on > r_off, "adapt raises the hit rate on the skewed fixture: {r_on} vs {r_off}");
+        let st = sn.adapt_snapshot().unwrap();
+        assert!(st.step > 0 && st.counts.iter().flatten().any(|&c| c > 0.0));
+    }
+
+    /// Decode-dominated hit rate of `n` greedy tokens with end_step between steps.
+    fn rate_with_end_step(m: &dyn ModelRunner, dev: &Device, prompt: &[u32], n: usize) -> f64 {
+        let s = m.expert_store().unwrap();
+        let a = s.stats();
+        let _ = greedy_with(m, dev, prompt, n, || s.end_step());
+        let b = s.stats();
+        (b.hits - a.hits) as f64 / ((b.hits + b.misses) - (a.hits + a.misses)).max(1) as f64
+    }
+
+    #[test]
+    fn adapt_swaps_cpu() {
+        check_adapt_swaps(&Device::Cpu);
+    }
+
+    /// OFFL-07 (core): Skewed fixture, layer 2 with 0 slots so only prefetch
+    /// can hit there. Prefetch on: issued > 0, 0 < used <= issued, layer-2 hits
+    /// > 0; logits within the 14-04 parity contract of prefetch off
+    /// (bit-identical on the host backend).
+    fn check_prefetch_hit_accounting(dev: &Device) {
+        let (d, info) = fixture(OffloadFixture::Skewed);
+        let prompt = random_ids(0x0FF1_0B02, 12, VOCAB);
+        let forced = random_ids(0x0FF1_0B03, 12, VOCAB);
+        let run = |prefetch: bool| {
+            let m = load_offloaded(d.path(), dev, OffloadConfig { prefetch, ..cfg(0) });
+            let s = m.expert_store().unwrap();
+            s.configure_cache(&[2, 2, 0], &crate::serving::expert_offload::ascending_fill_order(info.params.num_experts))
+                .unwrap();
+            let base = s.stats();
+            // end_step is a no-op here (adapt off); kept to mirror the engine.
+            let logits = decode_forced_with(m.as_ref(), dev, &prompt, &forced, || s.end_step());
+            let st = s.stats();
+            (logits, s, base, st)
+        };
+        let (want, s_off, _, off) = run(false);
+        let (got, s_on, base, on) = run(true);
+        assert!(!s_off.prefetch_enabled() && s_on.prefetch_enabled(), "fixture routers are dense");
+        assert_eq!((off.prefetch_issued, off.prefetch_used), (0, 0));
+        assert_eq!(s_off.counters().layer(2).0, 0, "layer 2 has no slots: no hits without prefetch");
+        let issued = on.prefetch_issued - base.prefetch_issued;
+        let used = on.prefetch_used - base.prefetch_used;
+        let l2 = s_on.counters().layer(2);
+        eprintln!(
+            "prefetch_hit_accounting({dev:?}): issued {issued} used {used} ({:.2}); layer-2 hits {} misses {}; ring {:?}; hits on {} off {}",
+            used as f64 / issued.max(1) as f64,
+            l2.0,
+            l2.1,
+            s_on.ring_report(),
+            on.hits,
+            off.hits
+        );
+        assert!(issued > 0, "prefetch issued");
+        assert!(used > 0 && used <= issued, "used {used} issued {issued}");
+        assert!(l2.0 > 0, "prefetched experts count as hits at layer 2");
+        assert!(on.hits > off.hits);
+        assert_eq!(on.hits + on.misses, off.hits + off.misses, "same assignments");
+        check_parity("prefetch on vs off (decode)", &want, &got);
+        if !dev.is_cuda() {
+            assert_eq!(want, got, "host backend: prefetched blobs are byte copies, bit-identical");
+            assert_eq!(s_on.ring_report().0, 4, "host prefetch ring: 2 partitions x 2 slots");
+        }
+        assert_eq!(s_off.ring_report().0 == 0, !dev.is_cuda(), "no host ring when prefetch is off");
+    }
+
+    #[test]
+    fn prefetch_hit_accounting_cpu() {
+        check_prefetch_hit_accounting(&Device::Cpu);
+    }
+
     // ─── CUDA (child process: moe_gemm_gguf initializes cudart, 12-03 dev. 2) ───
 
     #[cfg(feature = "cuda")]
@@ -1139,6 +1377,67 @@ mod tests {
                 assert!(s.layers_overlapped > b.layers_overlapped, "GPU hits still running when the CPU started");
             }
         }
+    }
+
+    // 14-08 on the GPU: swaps through the event protocol, prefetch into the ring.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_adapt_prefetch_suite() {
+        crate::serving::expert_offload::cache::gpu_test_util::run_child_suite(
+            "expert_offload::offloaded::tests::cuda1408_",
+            3,
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_adapt_prefetch_suite"]
+    fn cuda1408_adapt_swaps() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        check_adapt_swaps(&dev);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_adapt_prefetch_suite"]
+    fn cuda1408_prefetch_hit_accounting() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        check_prefetch_hit_accounting(&dev);
+    }
+
+    /// Swapped-in and prefetched experts compute exactly like resident ones:
+    /// adapt + prefetch on vs every expert resident (Large fixture, decode).
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_adapt_prefetch_suite"]
+    fn cuda1408_swap_prefetch_exact() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        let (d, info) = fixture(OffloadFixture::Large);
+        let e = info.params.num_experts;
+        let prompt = random_ids(0x0FF1_0B04, 8, VOCAB);
+        let forced = random_ids(0x0FF1_0B05, 16, VOCAB);
+        let all = load_offloaded(d.path(), &dev, OffloadConfig { prefill_tau_override: Some(usize::MAX), ..cfg(e) });
+        let want = decode_forced_with(all.as_ref(), &dev, &prompt, &forced, || {});
+        drop(all);
+        let m = load_offloaded(
+            d.path(),
+            &dev,
+            OffloadConfig { adapt: true, prefetch: true, prefill_tau_override: Some(usize::MAX), ..cfg(2) },
+        );
+        let s = m.expert_store().unwrap();
+        // Forced decode with end_step between steps (swaps land between forwards).
+        let got = decode_forced_with(m.as_ref(), &dev, &prompt, &forced, || s.end_step());
+        let st = s.stats();
+        let (t1, kl, mx) = parity(&want, &got);
+        eprintln!(
+            "cuda1408_swap_prefetch_exact: swaps {} issued {} used {} pcie {}; vs all-resident top-1 {t1:.4} KL {kl:.3e} max {mx:.3e}",
+            st.swaps, st.prefetch_issued, st.prefetch_used, st.pcie_bytes
+        );
+        assert!(st.prefetch_issued > 0);
+        // GPU hits (cache, swapped or prefetched) use the same kernel on the same
+        // bytes as all-resident; CPU misses differ by Q8_0 vs Q8_1 numerics, so
+        // only the parity contract holds overall (Pitfall 11).
+        assert!(t1 >= 0.9, "top-1 {t1}");
     }
 
     /// Ring streaming in prefill (tau 1): logits, and checks on pcie bytes and

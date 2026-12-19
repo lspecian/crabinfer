@@ -184,18 +184,57 @@ pub(crate) mod run {
 
     /// Prefill `prompt`, then `n_new` greedy decode steps through the paged cache.
     pub(crate) fn greedy(model: &dyn ModelRunner, dev: &Device, prompt: &[u32], n_new: usize) -> Vec<u32> {
+        greedy_with(model, dev, prompt, n_new, || {})
+    }
+
+    /// [`greedy`] calling `after_step` after every forward (the engine's
+    /// end-of-step hook, e.g. `ExpertStore::end_step`).
+    pub(crate) fn greedy_with(
+        model: &dyn ModelRunner,
+        dev: &Device,
+        prompt: &[u32],
+        n_new: usize,
+        mut after_step: impl FnMut(),
+    ) -> Vec<u32> {
         let backend = detect_backend(Some(dev));
         let kv = kv(model, dev);
         let t = Tensor::new(prompt, dev).unwrap();
         let r = rows(with_ctx(dev, backend.as_ref(), &kv, 0, prompt.len(), |ctx| model.forward(&t, ctx)).unwrap());
+        after_step();
         let mut next = super::super::golden::top1(r.last().unwrap()) as u32;
         let mut out = vec![next];
         for j in 0..n_new.saturating_sub(1) {
             let t = Tensor::new(&[next], dev).unwrap();
             let start = prompt.len() + j;
             let r = rows(with_ctx(dev, backend.as_ref(), &kv, start, 1, |ctx| model.forward(&t, ctx)).unwrap());
+            after_step();
             next = super::super::golden::top1(&r[0]) as u32;
             out.push(next);
+        }
+        out
+    }
+
+    /// Prefill `prompt`, then feed `forced` one token per decode step (same
+    /// inputs for every arm), calling `after_step` after every forward (the
+    /// engine's end-of-step hook); returns the decode steps' logits rows.
+    pub(crate) fn decode_forced_with(
+        model: &dyn ModelRunner,
+        dev: &Device,
+        prompt: &[u32],
+        forced: &[u32],
+        mut after_step: impl FnMut(),
+    ) -> Vec<Vec<f32>> {
+        let backend = detect_backend(Some(dev));
+        let kv = kv(model, dev);
+        let t = Tensor::new(prompt, dev).unwrap();
+        with_ctx(dev, backend.as_ref(), &kv, 0, prompt.len(), |ctx| model.forward(&t, ctx)).unwrap();
+        after_step();
+        let mut out = Vec::with_capacity(forced.len());
+        for (j, &tok) in forced.iter().enumerate() {
+            let t = Tensor::new(&[tok], dev).unwrap();
+            let r = rows(with_ctx(dev, backend.as_ref(), &kv, prompt.len() + j, 1, |ctx| model.forward(&t, ctx)).unwrap());
+            after_step();
+            out.push(r.into_iter().next().unwrap());
         }
         out
     }
