@@ -82,9 +82,17 @@ struct Cli {
     #[arg(long)]
     quantization: Option<String>,
 
-    /// KV cache data type: auto, fp16, bf16
+    /// KV cache data type: auto, fp16, bf16, int8, k8v4 (same values as --kv)
     #[arg(long)]
     kv_cache_dtype: Option<String>,
+
+    /// KV cache mode: auto, fp16, bf16, int8, k8v4. int8 ~1.9x and k8v4 ~2.4x the KV blocks of fp16. fp8 is not supported on this target.
+    #[arg(long, value_name = "MODE")]
+    kv: Option<String>,
+
+    /// Pin the KV cache byte budget (overrides the VRAM/RAM-derived budget)
+    #[arg(long, value_name = "N")]
+    kv_cache_memory_bytes: Option<u64>,
 
     /// Model weight dtype: auto, f32, f16, bf16 (default: auto)
     #[arg(long, help = "Model weight dtype: auto, f32, f16, bf16 (default: auto)")]
@@ -163,6 +171,13 @@ async fn main() {
     // 4. Apply CLI overrides (CLI > env > TOML)
     // Boolean flags: only override if the user actually passed them (true).
     // clap sets them to false by default, so we treat false as "not passed".
+    let kv_cache_dtype = match config::resolve_kv_flags(cli.kv.as_deref(), cli.kv_cache_dtype.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
     let overrides = CliOverrides {
         model: cli.model,
         host: cli.host,
@@ -181,7 +196,8 @@ async fn main() {
         max_num_batched_tokens: cli.max_num_batched_tokens,
         disable_prefix_cache: if cli.disable_prefix_cache { Some(true) } else { None },
         quantization: cli.quantization,
-        kv_cache_dtype: cli.kv_cache_dtype,
+        kv_cache_dtype,
+        kv_cache_memory_bytes: cli.kv_cache_memory_bytes,
         dtype: cli.dtype,
         max_model_len: cli.max_model_len,
         chat_template: cli.chat_template,

@@ -38,6 +38,8 @@ pub struct KvBudgetReport {
     pub bytes_per_block: u64,
     pub blocks_per_worker: u64,
     pub workers: u64,
+    /// Resolved KV mode label (fp16, bf16, f32, int8, k8v4).
+    pub kv_mode: String,
 }
 
 // ─── Histogram ────────────────────────────────────────────────────────────
