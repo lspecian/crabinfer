@@ -65,13 +65,13 @@ impl LlamaLayer {
         let mut k = self.attn_k.forward(&x)?;
         let mut v = self.attn_v.forward(&x)?;
         if let Some(ref bias) = self.attn_q_bias {
-            q = q.broadcast_add(bias)?;
+            q = ctx.backend.bias_add(&q, &bias.to_dtype(q.dtype())?)?;
         }
         if let Some(ref bias) = self.attn_k_bias {
-            k = k.broadcast_add(bias)?;
+            k = ctx.backend.bias_add(&k, &bias.to_dtype(k.dtype())?)?;
         }
         if let Some(ref bias) = self.attn_v_bias {
-            v = v.broadcast_add(bias)?;
+            v = ctx.backend.bias_add(&v, &bias.to_dtype(v.dtype())?)?;
         }
 
         // Optional QK normalization (Qwen3): apply RMSNorm per-head to Q and K
