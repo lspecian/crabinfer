@@ -26,9 +26,13 @@ use crate::serving::kernels::{KernelBackend, RopeStyle};
 use super::attention::{
     causal_mask_with_offset, gather_cached_kv, precompute_rope, PagedAttentionLayer,
 };
+use super::moe::{
+    self, ExecutorChoice, ExecutorKind, ExpertLoadSpec, MoeBlock, MoeStats, MoeStepStats,
+    RouterConfig, Scoring, SharedExpert, TopkMethod,
+};
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
-use crate::serving::safetensors_loader::{load_linear, load_tensor, load_tensor_fp32};
+use crate::serving::safetensors_loader::{load_linear, load_proj_auto, load_tensor_fp32};
 
 // ─── DeepSeek config ─────────────────────────────────────────────────────
 
@@ -82,9 +86,51 @@ pub struct DeepSeekConfig {
     /// First layer index that uses MoE (layers before this use dense FFN).
     #[serde(default)]
     pub first_k_dense_replace: Option<usize>,
+    /// Router scoring (`softmax` V2, `sigmoid` V3). Informational: the scoring
+    /// follows `model_type` (HF native), a mismatch is logged.
+    #[serde(default = "default_scoring_func")]
+    pub scoring_func: String,
+    /// `greedy` | `group_limited_greedy` | `noaux_tc`.
+    #[serde(default = "default_topk_method")]
+    pub topk_method: String,
+    #[serde(default)]
+    pub n_group: Option<usize>,
+    #[serde(default)]
+    pub topk_group: Option<usize>,
+    /// Renormalize the top-k weights (V3 only; HF native V2 never renormalizes).
+    #[serde(default)]
+    pub norm_topk_prob: bool,
+    #[serde(default = "default_routed_scaling_factor")]
+    pub routed_scaling_factor: f64,
+    /// Inner size of each routed expert (shared experts use
+    /// `moe_intermediate_size * n_shared_experts`; shapes come from the tensors).
+    #[serde(default)]
+    pub moe_intermediate_size: Option<usize>,
+    /// Every `moe_layer_freq`-th layer (after `first_k_dense_replace`) is MoE.
+    #[serde(default = "default_moe_layer_freq")]
+    pub moe_layer_freq: usize,
+    /// Carried for 12-05 (YaRN); not interpreted yet.
+    #[serde(default)]
+    pub rope_scaling: Option<serde_json::Value>,
 
     #[serde(default)]
     pub model_type: Option<String>,
+}
+
+fn default_scoring_func() -> String {
+    "softmax".to_string()
+}
+
+fn default_topk_method() -> String {
+    "greedy".to_string()
+}
+
+fn default_routed_scaling_factor() -> f64 {
+    1.0
+}
+
+fn default_moe_layer_freq() -> usize {
+    1
 }
 
 fn default_rms_norm_eps() -> f64 {
@@ -129,7 +175,82 @@ impl DeepSeekConfig {
     pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
         let first_dense = self.first_k_dense_replace.unwrap_or(0);
         let has_moe = self.n_routed_experts.unwrap_or(0) > 0;
-        has_moe && layer_idx >= first_dense
+        has_moe && layer_idx >= first_dense && layer_idx % self.moe_layer_freq.max(1) == 0
+    }
+
+    /// True for `model_type == "deepseek_v3"`.
+    pub fn is_v3(&self) -> bool {
+        self.model_type.as_deref() == Some("deepseek_v3")
+    }
+
+    /// Router semantics following HF native transformers (the goldens come
+    /// from it):
+    /// - `deepseek_v2`: softmax; `topk_method` greedy | group_limited_greedy;
+    ///   NEVER renormalizes (a `norm_topk_prob: true` in config.json is
+    ///   ignored with a warning); weights *= `routed_scaling_factor`.
+    /// - `deepseek_v3`: sigmoid + `e_score_correction_bias`, noaux_tc group
+    ///   selection; renormalizes iff `norm_topk_prob`; then scales.
+    pub fn router_config(&self) -> Result<RouterConfig> {
+        let num_experts = self.n_routed_experts.unwrap_or(0);
+        let top_k = self.num_experts_per_tok.unwrap_or(2);
+        let n_group = self.n_group.unwrap_or(1).max(1);
+        let topk_group = self.topk_group.unwrap_or(n_group).max(1);
+        let method = match self.topk_method.as_str() {
+            "greedy" => TopkMethod::Greedy,
+            "group_limited_greedy" => TopkMethod::GroupLimitedGreedy,
+            "noaux_tc" => TopkMethod::NoauxTc,
+            other => {
+                return Err(candle_core::Error::Msg(format!(
+                    "DeepSeek: unsupported topk_method {other:?} (expected greedy, group_limited_greedy or noaux_tc)"
+                )))
+            }
+        };
+        let cfg = if self.is_v3() {
+            if self.scoring_func != "sigmoid" {
+                tracing::warn!(
+                    "DeepSeek V3 config has scoring_func={:?}; HF V3 always uses sigmoid",
+                    self.scoring_func
+                );
+            }
+            RouterConfig {
+                num_experts,
+                top_k,
+                scoring: Scoring::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                n_group,
+                topk_group,
+                norm_topk_prob: self.norm_topk_prob,
+                routed_scaling_factor: self.routed_scaling_factor,
+            }
+        } else {
+            if self.norm_topk_prob {
+                tracing::warn!(
+                    "DeepSeek V2 config sets norm_topk_prob=true; HF native V2 never renormalizes, ignoring it"
+                );
+            }
+            if self.scoring_func != "softmax" {
+                tracing::warn!(
+                    "DeepSeek V2 config has scoring_func={:?}; HF V2 always uses softmax",
+                    self.scoring_func
+                );
+            }
+            if method == TopkMethod::NoauxTc {
+                return Err(candle_core::Error::Msg(
+                    "DeepSeek V2: topk_method noaux_tc is a V3 method".to_string(),
+                ));
+            }
+            RouterConfig {
+                num_experts,
+                top_k,
+                scoring: Scoring::Softmax,
+                topk_method: method,
+                n_group,
+                topk_group,
+                norm_topk_prob: false,
+                routed_scaling_factor: self.routed_scaling_factor,
+            }
+        };
+        Ok(cfg)
     }
 
     /// Value head dimension for MLA (for the KV cache).
@@ -405,84 +526,16 @@ impl MlaLayer {
 enum DeepSeekMlp {
     /// Standard dense SwiGLU MLP.
     Dense(SwiGluMlp),
-    /// Mixture of Experts with shared + routed experts.
-    Moe(MoeLayer),
+    /// Mixture of Experts with shared + routed experts (shared MoE layer).
+    Moe(MoeBlock),
 }
 
 impl DeepSeekMlp {
     fn forward(&self, x: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         match self {
             Self::Dense(mlp) => mlp.forward_fused(x, ctx.backend),
-            Self::Moe(moe) => moe.forward(x),
+            Self::Moe(moe) => moe.forward(x, ctx),
         }
-    }
-}
-
-/// Mixture of Experts layer.
-///
-/// Uses a gating network to route each token to the top-k experts,
-/// plus shared experts that always process all tokens.
-#[derive(Clone)]
-struct MoeLayer {
-    /// Gating network: [hidden_size] -> [n_routed_experts] logits.
-    gate: MaybeQuantizedLinear,
-    /// Routed expert MLP layers.
-    experts: Vec<SwiGluMlp>,
-    /// Shared expert MLP (always active).
-    shared_expert: Option<SwiGluMlp>,
-    /// Number of experts activated per token.
-    num_experts_per_tok: usize,
-}
-
-impl MoeLayer {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let total_tokens = x.dims()[0];
-        let hidden_size = x.dims()[1];
-
-        // Compute gate logits and select top-k experts per token
-        let gate_logits = self.gate.forward(x)?; // [total_tokens, n_experts]
-        let gate_probs = candle_nn::ops::softmax_last_dim(&gate_logits)?;
-
-        // Get top-k expert indices and weights per token
-        // For simplicity, iterate per token (batch-optimized routing is a future optimization)
-        let mut output = Tensor::zeros((total_tokens, hidden_size), x.dtype(), x.device())?;
-
-        for token_idx in 0..total_tokens {
-            let token_probs = gate_probs.get(token_idx)?; // [n_experts]
-            let probs_vec: Vec<f32> = token_probs.to_vec1()?;
-
-            // Find top-k expert indices
-            let mut indexed: Vec<(usize, f32)> = probs_vec.iter().copied().enumerate().collect();
-            indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let topk: Vec<(usize, f32)> = indexed
-                .into_iter()
-                .take(self.num_experts_per_tok)
-                .collect();
-
-            // Normalize top-k weights
-            let weight_sum: f32 = topk.iter().map(|(_, w)| w).sum();
-            let token_input = x.get(token_idx)?.unsqueeze(0)?; // [1, hidden_size]
-
-            let mut token_output = Tensor::zeros((1, hidden_size), x.dtype(), x.device())?;
-            for (expert_idx, weight) in &topk {
-                if *expert_idx < self.experts.len() {
-                    let expert_out = self.experts[*expert_idx].forward(&token_input)?;
-                    let normalized_weight = weight / weight_sum;
-                    token_output = (token_output + (expert_out * normalized_weight as f64)?)?;
-                }
-            }
-
-            // Add to output
-            output = output.slice_assign(&[token_idx..token_idx + 1, 0..hidden_size], &token_output)?;
-        }
-
-        // Add shared expert output
-        if let Some(ref shared) = self.shared_expert {
-            let shared_out = shared.forward(x)?;
-            output = (output + shared_out)?;
-        }
-
-        Ok(output)
     }
 }
 
@@ -495,6 +548,8 @@ pub struct SafetensorsDeepSeekModel {
     norm: RmsNorm,
     lm_head: MaybeQuantizedLinear,
     config: ModelConfig,
+    /// MoE stats sink for THIS instance (fresh per `clone_model()`).
+    moe_stats: Arc<MoeStats>,
 }
 
 impl SafetensorsDeepSeekModel {
@@ -553,6 +608,13 @@ impl SafetensorsDeepSeekModel {
 
         // Precompute RoPE tables (only for rope portion)
         let (rope_cos, rope_sin) = precompute_rope(rope_dim, rope_theta, max_seq_len, device)?;
+
+        // MoE: one stats sink per model instance; routing + executor choice
+        // resolved once at load (explicit unavailable choices fail here).
+        let moe_stats = MoeStats::new();
+        let has_moe = (0..ds_config.num_hidden_layers).any(|i| ds_config.is_moe_layer(i));
+        let router_cfg = if has_moe { Some(ds_config.router_config()?) } else { None };
+        let executor_choice = if has_moe { ExecutorChoice::from_env()? } else { ExecutorChoice::Auto };
 
         // Load transformer layers
         let mut layers = Vec::with_capacity(ds_config.num_hidden_layers);
@@ -662,82 +724,55 @@ impl SafetensorsDeepSeekModel {
 
             // ── MLP: Dense or MoE ──
             let mlp = if ds_config.is_moe_layer(i) {
-                let n_routed = ds_config.n_routed_experts.unwrap_or(0);
-                let n_shared = ds_config.n_shared_experts.unwrap_or(0);
-                let num_experts_per_tok = ds_config.num_experts_per_tok.unwrap_or(2);
-
-                // Gate (small routing projection — always dense, cast to serving_dtype)
-                let gate = load_linear(
+                let router_cfg = router_cfg.as_ref().ok_or_else(|| {
+                    candle_core::Error::Msg("DeepSeek: MoE layer without router config".to_string())
+                })?;
+                // Router in F32 (HF computes it in f32); quantized routers allowed.
+                let router = load_proj_auto(
                     weights,
-                    &format!("{prefix}.mlp.gate.weight"),
+                    &format!("{prefix}.mlp.gate"),
                     device,
                     QuantizationMethod::None,
-                    serving_dtype,
+                    candle_core::DType::F32,
                 )?;
-
-                // Routed experts
-                let mut experts = Vec::with_capacity(n_routed);
-                for e in 0..n_routed {
-                    let ep = format!("{prefix}.mlp.experts.{e}");
-                    let expert_gate = load_linear(
-                        weights,
-                        &format!("{ep}.gate_proj.weight"),
-                        device,
-                        quantization,
-                        serving_dtype,
-                    )?;
-                    let expert_down = load_linear(
-                        weights,
-                        &format!("{ep}.down_proj.weight"),
-                        device,
-                        quantization,
-                        serving_dtype,
-                    )?;
-                    let expert_up = load_linear(
-                        weights,
-                        &format!("{ep}.up_proj.weight"),
-                        device,
-                        quantization,
-                        serving_dtype,
-                    )?;
-                    experts.push(SwiGluMlp::new(expert_gate, expert_down, expert_up));
-                }
-
-                // Shared expert
-                let shared_expert = if n_shared > 0 {
-                    let sp = format!("{prefix}.mlp.shared_experts");
-                    let shared_gate = load_linear(
-                        weights,
-                        &format!("{sp}.gate_proj.weight"),
-                        device,
-                        quantization,
-                        serving_dtype,
-                    )?;
-                    let shared_down = load_linear(
-                        weights,
-                        &format!("{sp}.down_proj.weight"),
-                        device,
-                        quantization,
-                        serving_dtype,
-                    )?;
-                    let shared_up = load_linear(
-                        weights,
-                        &format!("{sp}.up_proj.weight"),
-                        device,
-                        quantization,
-                        serving_dtype,
-                    )?;
-                    Some(SwiGluMlp::new(shared_gate, shared_down, shared_up))
+                let bias_name = format!("{prefix}.mlp.gate.e_score_correction_bias");
+                let e_score_bias = if weights.contains_key(&bias_name) {
+                    Some(load_tensor_fp32(weights, &bias_name, device)?)
                 } else {
                     None
                 };
-
-                DeepSeekMlp::Moe(MoeLayer {
-                    gate,
+                let experts = moe::load_experts(&ExpertLoadSpec {
+                    weights,
+                    prefix: format!("{prefix}.mlp.experts"),
+                    num_experts: router_cfg.num_experts,
+                    device: device.clone(),
+                    dtype: serving_dtype,
+                    quantization,
+                })?;
+                // Ungated shared experts; inner size comes from the tensor shapes.
+                let shared = if ds_config.n_shared_experts.unwrap_or(0) > 0 {
+                    let sp = format!("{prefix}.mlp.shared_experts");
+                    let load = |proj: &str| {
+                        load_proj_auto(weights, &format!("{sp}.{proj}"), device, quantization, serving_dtype)
+                    };
+                    Some(SharedExpert {
+                        mlp: SwiGluMlp::new(load("gate_proj")?, load("down_proj")?, load("up_proj")?),
+                        gate: None,
+                    })
+                } else {
+                    None
+                };
+                DeepSeekMlp::Moe(MoeBlock::new(
+                    i,
+                    router,
+                    e_score_bias,
+                    router_cfg.clone(),
                     experts,
-                    shared_expert,
-                    num_experts_per_tok,
-                })
+                    shared,
+                    Arc::clone(&moe_stats),
+                    executor_choice,
+                    device,
+                )?)
             } else {
                 // Dense FFN
                 let gate = load_linear(
@@ -807,14 +842,41 @@ impl SafetensorsDeepSeekModel {
             norm,
             lm_head,
             config: model_config,
+            moe_stats,
         })
+    }
+
+    /// Clone sharing all weights and executor Arcs, with a fresh `MoeStats`
+    /// (the server builds extra workers with `clone_model`; shared stats would
+    /// let one worker consume another's non-finite token indices).
+    fn clone_with_fresh_stats(&self) -> SafetensorsDeepSeekModel {
+        let moe_stats = MoeStats::new();
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let mut l = l.clone();
+                if let DeepSeekMlp::Moe(b) = &l.mlp {
+                    l.mlp = DeepSeekMlp::Moe(b.with_stats(Arc::clone(&moe_stats)));
+                }
+                l
+            })
+            .collect();
+        SafetensorsDeepSeekModel {
+            embed_table: self.embed_table.clone(),
+            layers,
+            norm: self.norm.clone(),
+            lm_head: self.lm_head.clone(),
+            config: self.config.clone(),
+            moe_stats,
+        }
     }
 }
 
 impl ModelRunner for SafetensorsDeepSeekModel {
     fn graph_capture(&self) -> super::GraphCapture {
         super::GraphCapture::Unsupported(
-            "MoE routing (per-token to_vec1) and MLA SDPA (host-built mask) require host sync",
+            "MoE routing (one host sync per layer in the Grouped executor) and MLA SDPA (host-built mask) require host sync",
         )
     }
 
@@ -841,13 +903,27 @@ impl ModelRunner for SafetensorsDeepSeekModel {
     }
 
     fn clone_model(&self) -> Box<dyn ModelRunner> {
-        Box::new(SafetensorsDeepSeekModel {
-            embed_table: self.embed_table.clone(),
-            layers: self.layers.clone(),
-            norm: self.norm.clone(),
-            lm_head: self.lm_head.clone(),
-            config: self.config.clone(),
-        })
+        Box::new(self.clone_with_fresh_stats())
+    }
+
+    fn take_moe_step_stats(&self) -> Option<MoeStepStats> {
+        match self.moe_stats.take_step() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("DeepSeek: reading MoE step stats failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn moe_executor_kinds(&self) -> Vec<ExecutorKind> {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.mlp {
+                DeepSeekMlp::Moe(b) => Some(b.executor_kind()),
+                DeepSeekMlp::Dense(_) => None,
+            })
+            .collect()
     }
 
     fn num_layers(&self) -> usize {
@@ -916,16 +992,30 @@ impl SafetensorsDeepSeekModel {
                     process_linear(&mut mlp.up)?;
                 }
                 DeepSeekMlp::Moe(moe) => {
-                    process_linear(&mut moe.gate)?;
-                    for expert in &mut moe.experts {
-                        process_linear(&mut expert.gate)?;
-                        process_linear(&mut expert.down)?;
-                        process_linear(&mut expert.up)?;
+                    process_linear(moe.router_mut())?;
+                    // Per-expert MLPs (Grouped/PerToken executors). Runs at load,
+                    // before any clone, so the block is the executor's sole owner.
+                    // Stacked executors (12-03/12-07) return None and manage
+                    // their own layout.
+                    let kind = moe.executor_kind();
+                    if let Some(experts) = moe.experts_mut() {
+                        for expert in experts {
+                            process_linear(&mut expert.gate)?;
+                            process_linear(&mut expert.down)?;
+                            process_linear(&mut expert.up)?;
+                        }
+                    } else if matches!(kind, ExecutorKind::Grouped | ExecutorKind::PerToken) {
+                        tracing::warn!(
+                            "activate_marlin: MoE executor is shared (model already cloned?); routed experts keep the naive GPTQ path"
+                        );
                     }
-                    if let Some(ref mut shared) = moe.shared_expert {
-                        process_linear(&mut shared.gate)?;
-                        process_linear(&mut shared.down)?;
-                        process_linear(&mut shared.up)?;
+                    if let Some(shared) = moe.shared_mut() {
+                        process_linear(&mut shared.mlp.gate)?;
+                        process_linear(&mut shared.mlp.down)?;
+                        process_linear(&mut shared.mlp.up)?;
+                        if let Some(g) = shared.gate.as_mut() {
+                            process_linear(g)?;
+                        }
                     }
                 }
             }
@@ -1314,6 +1404,7 @@ mod tests {
                 rope_dim: 32,
                 max_seq_len: 64,
             },
+            moe_stats: MoeStats::new(),
         }
     }
 
@@ -1366,30 +1457,53 @@ mod tests {
                 rope_dim: 32,
                 max_seq_len: 64,
             },
+            moe_stats: MoeStats::new(),
         }
     }
 
-    /// Build a model with MoE MLP (4 routed experts + 1 shared).
-    fn make_test_deepseek_model_moe() -> SafetensorsDeepSeekModel {
-        let dev = &candle_core::Device::Cpu;
-        let n_experts = 4;
+    const MOE_TEST_EXPERTS: usize = 64;
 
-        let experts = (0..n_experts).map(|_| SwiGluMlp::new(
-            make_gptq(128, 256),
-            make_gptq(256, 128),
-            make_gptq(128, 256),
-        )).collect();
-
-        let moe = MoeLayer {
-            gate: make_gptq(64, 256), // router: n_experts=64 would be too big; use smaller for test
-            experts,
-            shared_expert: Some(SwiGluMlp::new(
-                make_gptq(128, 256),
-                make_gptq(256, 128),
-                make_gptq(128, 256),
-            )),
-            num_experts_per_tok: 2,
+    /// Router (GPTQ, Marlin-aligned 64x256), 64 GPTQ experts and a shared expert.
+    fn make_moe_parts() -> (MaybeQuantizedLinear, Vec<SwiGluMlp>, SharedExpert) {
+        let experts = (0..MOE_TEST_EXPERTS)
+            .map(|_| SwiGluMlp::new(make_gptq(128, 256), make_gptq(256, 128), make_gptq(128, 256)))
+            .collect();
+        let shared = SharedExpert {
+            mlp: SwiGluMlp::new(make_gptq(128, 256), make_gptq(256, 128), make_gptq(128, 256)),
+            gate: None,
         };
+        (make_gptq(MOE_TEST_EXPERTS, 256), experts, shared)
+    }
+
+    fn make_moe_block(
+        parts: &(MaybeQuantizedLinear, Vec<SwiGluMlp>, SharedExpert),
+        choice: ExecutorChoice,
+    ) -> MoeBlock {
+        let (router, experts, shared) = parts;
+        MoeBlock::new(
+            1,
+            router.clone(),
+            None,
+            RouterConfig::softmax_greedy(MOE_TEST_EXPERTS, 2, false),
+            moe::ExpertWeights::Quantized(experts.clone()),
+            Some(shared.clone()),
+            MoeStats::new(),
+            choice,
+            &candle_core::Device::Cpu,
+        )
+        .unwrap()
+    }
+
+    /// Build a model with MoE MLP (64 routed GPTQ experts + 1 shared).
+    fn make_test_deepseek_model_moe() -> SafetensorsDeepSeekModel {
+        make_test_deepseek_model_moe_from(&make_moe_parts())
+    }
+
+    fn make_test_deepseek_model_moe_from(
+        parts: &(MaybeQuantizedLinear, Vec<SwiGluMlp>, SharedExpert),
+    ) -> SafetensorsDeepSeekModel {
+        let dev = &candle_core::Device::Cpu;
+        let moe = make_moe_block(parts, ExecutorChoice::Auto);
 
         let layer = MlaLayer {
             attn_norm: make_rms_norm(256),
@@ -1432,6 +1546,7 @@ mod tests {
                 rope_dim: 32,
                 max_seq_len: 64,
             },
+            moe_stats: MoeStats::new(),
         }
     }
 
@@ -1484,6 +1599,7 @@ mod tests {
                 rope_dim: 32,
                 max_seq_len: 64,
             },
+            moe_stats: MoeStats::new(),
         }
     }
 
@@ -1520,16 +1636,16 @@ mod tests {
 
     #[test]
     fn test_deepseek_activate_marlin_cuda_moe() {
-        // No q_a_proj, MoE MLP: 4 attn + 1 moe.gate + 4*3 experts + 3 shared = 20 GPTQ linears
+        // No q_a_proj, MoE MLP: 4 attn + 1 router + 64*3 experts + 3 shared = 200 GPTQ linears
         let mut model = make_test_deepseek_model_moe();
         let backend: std::sync::Arc<dyn crate::serving::kernels::backend::KernelBackend> =
             std::sync::Arc::new(MockCudaBackend);
         let count = model.activate_marlin(&backend).unwrap();
-        // q_b_proj(1) + kv_a_proj(1) + kv_b_proj(1) + attn_output(1) = 4 attn
-        // moe.gate(1) + 4 experts * 3 = 12 + shared 3 = 16 mlp
-        // total = 20
-        // Note: moe.gate has out=64, K=256 — 64 is a multiple of 64, 256 multiple of 128, so it reformats
-        assert_eq!(count, 20, "expected 20 GPTQ layers reformatted (MoE with 4 experts + shared), got {count}");
+        // q_b_proj + kv_a_proj + kv_b_proj + attn_output = 4 attn
+        // router(1) + 64 experts * 3 = 192 + shared 3 = 196 mlp
+        // Note: router has out=64, K=256 (Marlin-aligned), so it reformats.
+        let expected = 4 + 1 + MOE_TEST_EXPERTS * 3 + 3;
+        assert_eq!(count, expected, "expected {expected} GPTQ layers reformatted, got {count}");
     }
 
     #[test]
@@ -1553,5 +1669,152 @@ mod tests {
             std::sync::Arc::new(MockCudaBackend);
         let count = model.activate_marlin(&backend).unwrap();
         assert_eq!(count, 0, "Dense (non-GPTQ) layers should not be counted");
+    }
+
+    // ─── Routing config (MOE-02) ──────────────────────────────────────────
+
+    fn routing_json(extra: &str) -> DeepSeekConfig {
+        let json = format!(
+            r#"{{
+            "hidden_size": 2048, "intermediate_size": 10944, "num_attention_heads": 16,
+            "num_hidden_layers": 27, "vocab_size": 102400,
+            "n_routed_experts": 64, "n_shared_experts": 2, "num_experts_per_tok": 6,
+            "first_k_dense_replace": 1, "moe_intermediate_size": 1408{extra}
+        }}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn test_deepseek_v2_lite_routing_cfg() {
+        let c = routing_json(
+            r#", "model_type": "deepseek_v2", "norm_topk_prob": false,
+               "routed_scaling_factor": 1.0, "topk_method": "greedy""#,
+        );
+        let r = c.router_config().unwrap();
+        assert_eq!(r.scoring, Scoring::Softmax);
+        assert_eq!(r.topk_method, TopkMethod::Greedy);
+        assert!(!r.norm_topk_prob);
+        assert_eq!(r.routed_scaling_factor, 1.0);
+        assert_eq!((r.num_experts, r.top_k), (64, 6));
+        assert_eq!(c.moe_intermediate_size, Some(1408));
+        assert_eq!(c.moe_layer_freq, 1);
+    }
+
+    #[test]
+    fn test_deepseek_v2_ignores_norm_topk_prob() {
+        let c = routing_json(
+            r#", "model_type": "deepseek_v2", "norm_topk_prob": true,
+               "routed_scaling_factor": 16.0, "topk_method": "group_limited_greedy",
+               "n_group": 8, "topk_group": 3"#,
+        );
+        let r = c.router_config().unwrap();
+        assert!(!r.norm_topk_prob, "HF native V2 never renormalizes");
+        assert_eq!(r.routed_scaling_factor, 16.0);
+        assert_eq!(r.topk_method, TopkMethod::GroupLimitedGreedy);
+        assert_eq!((r.n_group, r.topk_group), (8, 3));
+    }
+
+    #[test]
+    fn test_deepseek_v3_routing_cfg() {
+        let c = routing_json(
+            r#", "model_type": "deepseek_v3", "scoring_func": "sigmoid",
+               "topk_method": "noaux_tc", "n_group": 8, "topk_group": 4,
+               "norm_topk_prob": true, "routed_scaling_factor": 2.5"#,
+        );
+        let r = c.router_config().unwrap();
+        assert_eq!(
+            r,
+            RouterConfig {
+                num_experts: 64,
+                top_k: 6,
+                scoring: Scoring::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                n_group: 8,
+                topk_group: 4,
+                norm_topk_prob: true,
+                routed_scaling_factor: 2.5,
+            }
+        );
+    }
+
+    #[test]
+    fn test_deepseek_unknown_topk_method_errors() {
+        let c = routing_json(r#", "model_type": "deepseek_v2", "topk_method": "magic""#);
+        assert!(c.router_config().is_err());
+    }
+
+    #[test]
+    fn test_deepseek_moe_layer_freq() {
+        let c = routing_json(r#", "moe_layer_freq": 2"#);
+        assert!(!c.is_moe_layer(0));
+        assert!(!c.is_moe_layer(1));
+        assert!(c.is_moe_layer(2));
+        assert!(!c.is_moe_layer(3));
+    }
+
+    #[test]
+    fn test_deepseek_moe_matches_reference() {
+        let parts = make_moe_parts();
+        let model = make_test_deepseek_model_moe_from(&parts);
+        let DeepSeekMlp::Moe(grouped) = &model.layers[0].mlp else { panic!("expected MoE") };
+        assert_eq!(grouped.executor_kind(), ExecutorKind::Grouped);
+        let per_token = make_moe_block(&parts, ExecutorChoice::Force(ExecutorKind::PerToken));
+        let x = candle_core::Tensor::randn(0f32, 1.0, (5, 256), &candle_core::Device::Cpu).unwrap();
+        let (a, b) = moe::with_cpu_ctx(|ctx| {
+            (grouped.forward(&x, ctx).unwrap(), per_token.forward(&x, ctx).unwrap())
+        });
+        let d: f32 = (&a - &b).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar().unwrap();
+        assert!(d <= 1e-4, "Grouped vs PerToken max_abs={d}");
+        assert_eq!(per_token.stats().calls(ExecutorKind::PerToken), 1);
+    }
+
+    fn load_tiny_moe_concrete() -> (tempfile::TempDir, SafetensorsDeepSeekModel) {
+        let d = tempfile::tempdir().unwrap();
+        crate::serving::testing::tiny_moe::write_tiny_moe(d.path()).unwrap();
+        let cfg: DeepSeekConfig =
+            serde_json::from_str(&std::fs::read_to_string(d.path().join("config.json")).unwrap()).unwrap();
+        let weights: HashMap<String, Tensor> =
+            candle_core::safetensors::load(d.path().join("model.safetensors"), &Device::Cpu).unwrap();
+        let m = SafetensorsDeepSeekModel::from_safetensors(
+            &cfg,
+            &weights,
+            &Device::Cpu,
+            QuantizationMethod::None,
+            candle_core::DType::F32,
+        )
+        .unwrap();
+        (d, m)
+    }
+
+    #[test]
+    fn test_tiny_moe_executor_kinds_cpu() {
+        let (_d, m) = load_tiny_moe_concrete();
+        let n_moe = (0..crate::serving::testing::tiny_moe::NUM_LAYERS)
+            .filter(|&i| i >= 1)
+            .count();
+        assert_eq!(m.moe_executor_kinds(), vec![ExecutorKind::Grouped; n_moe]);
+    }
+
+    #[test]
+    fn clone_model_has_independent_stats() {
+        let (_d, m) = load_tiny_moe_concrete();
+        let clone = m.clone_with_fresh_stats();
+        let (DeepSeekMlp::Moe(a), DeepSeekMlp::Moe(b)) = (&m.layers[1].mlp, &clone.layers[1].mlp) else {
+            panic!("layer 1 must be MoE");
+        };
+        assert!(std::ptr::eq(
+            Arc::as_ptr(a.executor()) as *const (),
+            Arc::as_ptr(b.executor()) as *const ()
+        ));
+        assert!(!Arc::ptr_eq(a.stats(), b.stats()));
+        let x = Tensor::randn(0f32, 1.0, (3, crate::serving::testing::tiny_moe::HIDDEN), &Device::Cpu).unwrap();
+        moe::with_cpu_ctx(|ctx| a.forward(&x, ctx).unwrap());
+        assert!(clone.take_moe_step_stats().is_none());
+        let boxed = m.clone_model();
+        assert!(boxed.take_moe_step_stats().is_none());
+        let s = m.take_moe_step_stats().expect("original saw a MoE layer");
+        assert_eq!(s.moe_layers, 1);
+        assert_eq!(s.executor_calls, vec![(ExecutorKind::Grouped, 1)]);
     }
 }

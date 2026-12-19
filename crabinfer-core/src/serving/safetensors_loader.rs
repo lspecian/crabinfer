@@ -934,6 +934,42 @@ fn load_awq_linear(
     Ok(MaybeQuantizedLinear::Awq(layer))
 }
 
+/// Load `{prefix}` as packed GPTQ/AWQ when `{prefix}.qweight` exists, else as
+/// the dense `{prefix}.weight` (with `quantization` applied at load, as
+/// `load_linear` does).
+///
+/// Handles per-module quantization in MoE checkpoints (quantized routers in some
+/// GPTQ exports, dense routers in others). The group size is inferred from the
+/// tensor shapes (`in_features / num_groups`), so callers need no config.
+/// `quantization == Awq` selects AWQ for packed tensors; anything else GPTQ.
+pub(crate) fn load_proj_auto(
+    weights: &HashMap<String, Tensor>,
+    prefix: &str,
+    device: &Device,
+    quantization: QuantizationMethod,
+    dtype: DType,
+) -> Result<MaybeQuantizedLinear> {
+    let qweight_name = format!("{prefix}.qweight");
+    if let Some(qweight) = weights.get(&qweight_name) {
+        let scales = weights.get(&format!("{prefix}.scales")).ok_or_else(|| {
+            candle_core::Error::Msg(format!("missing weight: {prefix}.scales"))
+        })?;
+        let in_features = qweight.dims().first().copied().unwrap_or(0) * 8;
+        let num_groups = scales.dims().first().copied().unwrap_or(0);
+        if num_groups == 0 || in_features % num_groups != 0 {
+            return Err(candle_core::Error::Msg(format!(
+                "{prefix}: cannot infer group size (in_features {in_features}, {num_groups} groups)"
+            )));
+        }
+        let group_size = in_features / num_groups;
+        return match quantization {
+            QuantizationMethod::Awq => load_awq_linear(weights, prefix, group_size, device),
+            _ => load_gptq_linear(weights, prefix, group_size, device),
+        };
+    }
+    load_linear(weights, &format!("{prefix}.weight"), device, quantization, dtype)
+}
+
 /// Load a model from a directory containing safetensors files and config.json.
 ///
 /// The directory should contain:
