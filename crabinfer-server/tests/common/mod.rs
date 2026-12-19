@@ -75,17 +75,24 @@ pub fn metric_sum(text: &str, name: &str) -> f64 {
 /// Base serving config for spec tests: CPU, eager, 1 worker, block_size 16,
 /// max_num_seqs 4, max_num_batched_tokens 256. `f` customizes it.
 pub fn spec_config(dir: &Path, f: impl FnOnce(&mut ServerConfig)) -> ServerConfig {
+    // CRABINFER_TEST_DEVICE=cuda (15-06): same suites on the GPU, CUDA
+    // graphs on, CRABINFER_TEST_DTYPE (default f32) as the serving dtype.
+    let gpu = std::env::var("CRABINFER_TEST_DEVICE").is_ok_and(|v| v == "cuda");
     let mut cfg = ServerConfig {
         model_path: dir.to_string_lossy().to_string(),
         serving: true,
-        cpu: true,
+        cpu: !gpu,
         workers: 1,
-        enforce_eager: true,
+        enforce_eager: !gpu,
         block_size: 16,
         max_num_seqs: 4,
         max_num_batched_tokens: 256,
         ..ServerConfig::default()
     };
+    if gpu {
+        // KV cache dtype "auto" follows the serving dtype.
+        cfg.dtype = std::env::var("CRABINFER_TEST_DTYPE").unwrap_or_else(|_| "f32".into());
+    }
     f(&mut cfg);
     cfg
 }

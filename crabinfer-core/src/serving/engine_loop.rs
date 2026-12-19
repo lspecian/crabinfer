@@ -743,6 +743,29 @@ impl EngineHandle {
             }
         }
 
+        // 15-06: one scratch KV block for the padding rows of graph-replayed
+        // verify forwards (`reshape_and_cache` has no slot < 0 skip). Held by
+        // the engine in a private SequenceBlocks, never handed to a sequence
+        // and never freed, so the usable pool is `num_blocks - 1` (the block
+        // shows up as used in kv_blocks_used).
+        let spec_on = spec_runtime.as_ref().is_some_and(|rt| rt.config().mode != SpecMode::Off);
+        let graph_scratch = if graphs_enabled && spec_on && device.is_cuda() {
+            let mut blocks = super::kv_cache::SequenceBlocks::new();
+            match scheduler.kv_cache_mut().allocate_slots(&mut blocks, config.block_size, None) {
+                Some(ids) if ids.len() == 1 => {
+                    let id = ids[0] as u32;
+                    tracing::info!("Speculative verify: scratch KV block {id} reserved for graph padding rows");
+                    Some((blocks, id))
+                }
+                _ => {
+                    tracing::warn!("Speculative verify: no scratch KV block; verify runs eager");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Initialize arena and buffer pool for zero-allocation batch building.
         // Arena capacity: 5 arrays of u32 (input_ids, positions, slot_mapping,
         // context_lens, block_table_flat) at max batch size, plus alignment padding.
@@ -789,6 +812,14 @@ impl EngineHandle {
             capture_hidden: false,
             last_hidden: None,
             hidden_graph_logged: false,
+            graph_scratch,
+            verify_graph_logged: false,
+            verify_rows_logged: false,
+            verify_graph_replays: 0,
+            capture_forwards: 0,
+            last_verify_graph_size: 0,
+            verify_padded_replays: 0,
+            spec_timing: spec_on,
             backend,
             kv_blocks_used: kv_blocks_used.clone(),
             num_waiting: num_waiting.clone(),
@@ -1398,6 +1429,33 @@ pub(crate) struct ServingEngineInner {
     last_hidden: Option<Tensor>,
     /// One-time log for "graph replay skipped: hidden state needed".
     hidden_graph_logged: bool,
+    /// Reserved scratch KV block (blocks, block id) for the padding rows of
+    /// graph-replayed verify forwards. `Some` only with graphs + spec on.
+    #[allow(dead_code)]
+    graph_scratch: Option<(super::kv_cache::SequenceBlocks, u32)>,
+    /// One-time logs for verify graph fallbacks (MTP eager, rows too large).
+    #[allow(dead_code)]
+    verify_graph_logged: bool,
+    #[allow(dead_code)]
+    verify_rows_logged: bool,
+    /// Verify forwards served by graph replay (also in cuda_graph_replays).
+    #[allow(dead_code)]
+    verify_graph_replays: u64,
+    /// Model forwards recorded (not run) by graph captures (tests: the
+    /// one-forward-per-step accounting with graphs on).
+    #[allow(dead_code)]
+    capture_forwards: u64,
+    /// Graph size the last graph-replayed verify used (R, or padded).
+    #[allow(dead_code)]
+    last_verify_graph_size: usize,
+    /// Verify replays that ran a larger graph with scratch padding rows.
+    #[allow(dead_code)]
+    verify_padded_replays: u64,
+    /// Speculation is on: time target forwards with a device sync so the
+    /// selector's decode/verify costs are wall times, not launch times.
+    /// (The runtime is taken out of `spec_runtime` while a step runs, so
+    /// `spec_runtime.is_some()` cannot be used for this.)
+    spec_timing: bool,
     /// Kernel backend for paged attention dispatch (Metal/CUDA/CPU).
     backend: Box<dyn KernelBackend>,
     /// Shared counter for KV cache blocks in use (read by EngineHandle).
@@ -1662,7 +1720,7 @@ impl ServingEngineInner {
     /// Wall time of a target forward including the host sync (only when a
     /// spec runtime consumes it, so plain serving pays nothing).
     fn note_forward(&mut self, t0: std::time::Instant, rows: usize) -> CandleResult<()> {
-        if self.spec_runtime.is_some() {
+        if self.spec_timing {
             self.device.synchronize()?;
         }
         self.last_forward = (t0.elapsed().as_nanos() as u64, rows);
@@ -1787,6 +1845,63 @@ impl ServingEngineInner {
     #[cfg(test)]
     pub(crate) fn kv_caches_for_test(&self) -> &[(Tensor, Tensor)] {
         &self.kv_caches
+    }
+
+    /// Verify forwards served by graph replay (tests, 15-06).
+    #[cfg(test)]
+    pub(crate) fn verify_graph_replays_for_test(&self) -> u64 {
+        self.verify_graph_replays
+    }
+
+    /// Target forwards per the one-forward-per-step rule, from a count of
+    /// model `forward` calls: graph replays run the target without calling
+    /// `forward`, and captures call it without running it (tests, 15-06).
+    #[cfg(test)]
+    pub(crate) fn target_forwards_for_test(&self, model_forward_calls: usize) -> usize {
+        model_forward_calls + self.cuda_graph_replays.load(Ordering::Relaxed) as usize
+            - self.capture_forwards as usize
+    }
+
+    /// Graph size of the last graph-replayed verify (tests).
+    #[cfg(test)]
+    pub(crate) fn last_verify_graph_size_for_test(&self) -> usize {
+        self.last_verify_graph_size
+    }
+
+    /// Verify replays that used scratch padding rows (tests).
+    #[cfg(test)]
+    pub(crate) fn verify_padded_replays_for_test(&self) -> u64 {
+        self.verify_padded_replays
+    }
+
+    /// Make graph sizes in `sizes` uncapturable (capture attempts used up),
+    /// so verify must pad up to a captured size (tests).
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn block_graph_sizes_for_test(&mut self, sizes: &[usize]) {
+        for &n in sizes {
+            if !self.cuda_graph_cache.has_graph(n) {
+                let b = self.cuda_graph_cache.allocate_buffers(n).unwrap();
+                self.cuda_graph_cache.insert_graph(n, b);
+            }
+            if let Some(g) = self.cuda_graph_cache.get_mut(n) {
+                g.graph_exec = None;
+                g.capture_failures = super::cuda_graphs::MAX_CAPTURE_ATTEMPTS;
+            }
+        }
+    }
+
+    /// The reserved scratch block id for verify padding rows (tests).
+    #[cfg(test)]
+    pub(crate) fn graph_scratch_block_for_test(&self) -> Option<u32> {
+        self.graph_scratch.as_ref().map(|(_, id)| *id)
+    }
+
+    /// Run the CUDA graph warmup the run loop does at start (tests drive
+    /// the engine with `step_once`, which skips it).
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn warmup_graphs_for_test(&mut self) {
+        self.warmup_cuda_graphs();
+        self.publish_graph_count();
     }
 
     /// One run-loop iteration for tests (never blocks). True if it did work.
@@ -2024,6 +2139,87 @@ impl ServingEngineInner {
         self.sample_and_distribute(output, &logits)
     }
 
+    /// Verify forward through a captured decode graph (15-06).
+    ///
+    /// The R expanded verify rows are independent decode rows, so a decode
+    /// graph runs them: the exact-size graph when captured, else the
+    /// smallest captured size >= R with the extra rows pointed at the
+    /// reserved scratch KV block (`verify::pad_rows`). Logits rows `[0..R)`
+    /// are the verify logits.
+    ///
+    /// `Ok(None)` = run eager: no scratch block, R above the largest capture
+    /// size (explicit fallback, logged once at debug), a block table wider
+    /// than the graph buffer, or the exact size not captured yet (then it is
+    /// lazily captured here first, as `run_step` does, and the caller's
+    /// eager forward runs this step).
+    #[cfg(feature = "cuda")]
+    fn verify_with_graph(&mut self, meta: &RowsMeta) -> CandleResult<Option<Tensor>> {
+        let Some(scratch) = self.graph_scratch.as_ref().map(|(_, id)| *id) else { return Ok(None) };
+        let rows = meta.num_rows();
+        let max = self.cuda_graph_cache.config().max_capture_batch_size;
+        if rows == 0 || rows > max {
+            if !self.verify_rows_logged {
+                self.verify_rows_logged = true;
+                tracing::debug!("verify: {rows} rows exceed the largest graph capture size ({max}); eager");
+            }
+            return Ok(None);
+        }
+        let captured = |c: &super::cuda_graphs::CudaGraphCache, n: usize| c.get(n).is_some_and(|g| g.graph_exec.is_some());
+        let can_retry = |c: &super::cuda_graphs::CudaGraphCache, n: usize| {
+            c.get(n).map_or(true, |g| g.graph_exec.is_none() && g.capture_failures < super::cuda_graphs::MAX_CAPTURE_ATTEMPTS)
+        };
+        // Prefer the exact-size graph: padding pays for the extra rows (on
+        // the 3060 a GGUF Q8 verify of R = 5 padded to 8 costs more than
+        // eager R = 5). Like run_step, capture the exact size lazily (this
+        // step then runs eager); pad to the smallest captured size >= R only
+        // while the exact size cannot be captured.
+        if !captured(&self.cuda_graph_cache, rows) && can_retry(&self.cuda_graph_cache, rows) {
+            tracing::debug!("CUDA graph: lazy capture for batch_size={rows} (verify)");
+            if let Err(e) = self.capture_graph_for_batch_size(rows) {
+                tracing::debug!("Lazy graph capture failed for batch_size={rows}: {e}");
+                self.note_capture_failure(rows);
+            }
+            self.publish_graph_count();
+            return Ok(None);
+        }
+        let sizes: Vec<usize> = (rows..=max).filter(|&n| captured(&self.cuda_graph_cache, n)).collect();
+        let Some(size) = spec_draft::verify::graph_size_for_rows(rows, &sizes) else { return Ok(None) };
+        self.last_verify_graph_size = size;
+        let padded = spec_draft::verify::pad_rows(meta, size, scratch, self.scheduler.block_size());
+        let batch = padded.upload(&self.device)?;
+        let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+        if let Err(e) = self.cuda_graph_cache.copy_inputs(
+            size,
+            &batch.input_ids,
+            &ctx.positions,
+            &ctx.slot_mapping,
+            &ctx.context_lens,
+            &ctx.block_table,
+        ) {
+            tracing::debug!("verify graph inputs rejected for batch_size={size}, eager: {e}");
+            return Ok(None);
+        }
+        let logits = match self.cuda_graph_cache.replay(size) {
+            Ok(l) => l.clone(),
+            Err(e) => {
+                tracing::debug!("verify graph replay failed for batch_size={size}, eager: {e}");
+                return Ok(None);
+            }
+        };
+        // Same bookkeeping as forward_target (dense models: no MoE stats).
+        self.poisoned.clear();
+        self.absorb_moe_stats(
+            &batch.query_start_loc,
+            RowOwners::Slots { positions: &meta.positions, slots: &meta.slots },
+        );
+        self.cuda_graph_replays.fetch_add(1, Ordering::Relaxed);
+        self.verify_graph_replays += 1;
+        if size > rows {
+            self.verify_padded_replays += 1;
+        }
+        Ok(Some(logits.narrow(0, 0, rows)?))
+    }
+
     /// Record a failed capture: the bucket becomes non-capturable and its
     /// batches run eager from now on.
     #[cfg(feature = "cuda")]
@@ -2206,6 +2402,7 @@ impl ServingEngineInner {
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
+        self.capture_forwards += 1;
         // Captured (not executed) forward: discard any MoE stats it recorded.
         let _ = self.model.take_moe_step_stats();
 
@@ -2586,6 +2783,19 @@ impl spec_draft::SpecEngineCx for ServingEngineInner {
     // 12-06 forward wrapper: MoE stats + poisoned rows (owners by KV slot).
     // With `want_hidden` the same single forward is `forward_with_hidden`.
     fn spec_target_forward(&mut self, meta: &RowsMeta, want_hidden: bool) -> CandleResult<(Tensor, Option<Tensor>)> {
+        // 15-06: replay a padded decode graph when the forward needs logits
+        // only. MTP (want_hidden) stays eager: graph output has no hidden.
+        #[cfg(feature = "cuda")]
+        if self.cuda_graph_cache.is_enabled() {
+            if want_hidden {
+                if !self.verify_graph_logged {
+                    self.verify_graph_logged = true;
+                    tracing::info!("MTP verify runs eager (graph output has no hidden state)");
+                }
+            } else if let Some(logits) = self.verify_with_graph(meta)? {
+                return Ok((logits, None));
+            }
+        }
         let batch = meta.upload(&self.device)?;
         self.capture_hidden = want_hidden;
         self.last_hidden = None;

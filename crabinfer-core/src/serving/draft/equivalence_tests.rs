@@ -122,7 +122,7 @@ impl Fx {
     }
 
     fn build(&self, target: Box<dyn ModelRunner>, spec: Option<SpecSetup>, cfg: ServingEngineConfig) -> (ServingEngineInner, EngineHandle) {
-        EngineHandle::build_engine(target, self.tokenizer(), self.eos, Device::Cpu, cfg, spec).unwrap()
+        EngineHandle::build_engine(target, self.tokenizer(), self.eos, crate::serving::testing::suite_device().0, cfg, spec).unwrap()
     }
 
     fn off(&self, cfg: ServingEngineConfig) -> (ServingEngineInner, EngineHandle) {
@@ -166,7 +166,8 @@ impl Fx {
 }
 
 fn load(dir: &Path) -> Box<dyn ModelRunner> {
-    load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    let (d, dt, _) = crate::serving::testing::suite_device();
+    load_model_from_safetensors(dir, &d, QuantizationMethod::None, dt).unwrap()
 }
 
 fn spec_cfg(mode: SpecMode, k: usize, cfg: &ServingEngineConfig) -> SpecConfig {
@@ -178,9 +179,11 @@ fn engine_cfg(blocks: usize, budget: usize) -> ServingEngineConfig {
         max_num_seqs: 8,
         max_num_batched_tokens: budget,
         block_size: 16,
-        num_kv_cache_blocks: Some(blocks),
+        // GPU graphs mode: +1 for the verify scratch block (15-06).
+        num_kv_cache_blocks: Some(blocks + crate::serving::testing::suite_device().2 as usize),
         enable_prefix_cache: false,
-        enforce_eager: true,
+        enforce_eager: !crate::serving::testing::suite_device().2,
+        serving_dtype: crate::serving::testing::suite_serving_dtype(),
         watermark_low: 2.0,
         watermark_high: 2.0,
         ..ServingEngineConfig::default()
@@ -222,6 +225,9 @@ struct Out {
 
 struct Run {
     out: Out,
+    /// Per request, per token: the top logprobs (token, logprob) when the
+    /// request asked for them (references do, see `reference`).
+    top: Vec<Vec<Vec<(u32, f32)>>>,
     /// Engine steps that did work.
     steps: usize,
     /// Steps in which at least one sequence was mid-prefill while another
@@ -253,6 +259,7 @@ fn run(eng: &mut ServingEngineInner, h: &EngineHandle, reqs: &[Req]) -> Run {
     let n = reqs.len();
     let mut rxs: Vec<Option<tokio::sync::mpsc::Receiver<_>>> = (0..n).map(|_| None).collect();
     let mut out = Out { tokens: vec![Vec::new(); n], finish: vec![None; n] };
+    let mut top: Vec<Vec<Vec<(u32, f32)>>> = vec![Vec::new(); n];
     let (mut steps, mut mixed_steps) = (0, 0);
     for _ in 0..20_000 {
         for i in 0..n {
@@ -290,6 +297,7 @@ fn run(eng: &mut ServingEngineInner, h: &EngineHandle, reqs: &[Req]) -> Run {
                 assert!(out.finish[i].is_none(), "token after finish");
                 out.tokens[i].push(t.token_id);
                 out.finish[i] = t.finish_reason;
+                top[i].push(t.top_logprobs.as_ref().map(|v| v.iter().map(|x| (x.token_id, x.logprob)).collect()).unwrap_or_default());
             }
         }
         if out.finish.iter().all(|f| f.is_some()) {
@@ -297,7 +305,7 @@ fn run(eng: &mut ServingEngineInner, h: &EngineHandle, reqs: &[Req]) -> Run {
                 eng.step_once();
                 eng.spec_invariants().unwrap();
             }
-            return Run { out, steps, mixed_steps };
+            return Run { out, steps, mixed_steps, top };
         }
     }
     panic!("schedule did not finish: {:?}", out);
@@ -307,9 +315,68 @@ fn oracles(reqs: &[Req], out: &Out) -> Vec<Vec<u32>> {
     reqs.iter().zip(&out.tokens).map(|(r, o)| [r.prompt.clone(), o.clone()].concat()).collect()
 }
 
+/// Spec-off reference. Requests top-2 logprobs (logprob requests are
+/// sampled exactly like plain greedy ones: argmax first), kept per thread
+/// for `assert_equiv`'s near-tie check.
 fn reference(fx: &Fx, reqs: &[Req], cfg: ServingEngineConfig) -> Out {
     let (mut eng, h) = fx.off(cfg);
-    run(&mut eng, &h, reqs).out
+    let lp: Vec<Req> = reqs
+        .iter()
+        .map(|r| Req { params: SamplingParams { logprobs: true, top_logprobs: 2, ..r.params.clone() }, ..r.clone() })
+        .collect();
+    let r = run(&mut eng, &h, &lp);
+    REF_TOP.with(|m| m.borrow_mut().push((r.out.tokens.clone(), r.top)));
+    r.out
+}
+
+thread_local! {
+    /// (reference tokens, reference top logprobs) of this thread's references.
+    static REF_TOP: std::cell::RefCell<Vec<(Vec<Vec<u32>>, Vec<Vec<Vec<(u32, f32)>>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Near-tie bound for GPU BF16 runs (see `testing::BF16_NEAR_TIE_NATS`).
+const BF16_NEAR_TIE: f32 = crate::serving::testing::BF16_NEAR_TIE_NATS;
+
+/// DRAFT-04 equality with the GPU tolerance policy (15-06):
+/// - CPU, or any F32 run: exact token equality (no tolerance).
+/// - GPU BF16: every request that differs must diverge first at a token
+///   where the spec-off reference's top-2 logprob gap < BF16_NEAR_TIE and the
+///   speculative run picked exactly the reference's runner-up. Later tokens
+///   (and other requests, whose batch shapes change once one request's
+///   stream differs) are not compared past their own first divergence.
+fn assert_equiv(got: &Out, want: &Out, label: &str) {
+    if got == want {
+        return;
+    }
+    let (dev, dt, _) = crate::serving::testing::suite_device();
+    let exact = matches!(dev, Device::Cpu) || dt == DType::F32;
+    if exact {
+        assert_eq!(got, want, "{label}");
+    }
+    let top = REF_TOP
+        .with(|m| m.borrow().iter().rev().find(|(t, _)| t == &want.tokens).map(|(_, top)| top.clone()))
+        .expect("no reference logprobs for this `want`");
+    for (i, (g, w)) in got.tokens.iter().zip(&want.tokens).enumerate() {
+        if g == w {
+            continue;
+        }
+        let j = g.iter().zip(w).take_while(|(a, b)| a == b).count();
+        assert!(j < g.len() && j < w.len(), "{label}: request {i} differs only in length at {j}: {g:?} vs {w:?}");
+        let t = &top[i][j];
+        assert!(t.len() >= 2, "{label}: request {i} token {j}: no top-2 logprobs");
+        let gap = t[0].1 - t[1].1;
+        eprintln!(
+            "NEAR-TIE check {label}: request {i} token {j}: ref {} (lp {:.5}) vs spec {} ; ref runner-up {} (lp {:.5}) gap {gap:.5}",
+            w[j], t[0].1, g[j], t[1].0, t[1].1
+        );
+        assert!(
+            g[j] == t[1].0 && gap < BF16_NEAR_TIE,
+            "{label}: request {i} diverges at token {j} beyond the BF16 near-tie policy (gap {gap}, spec {}, runner-up {})",
+            g[j],
+            t[1].0
+        );
+    }
 }
 
 /// One scripted spec run; asserts one target forward per engine step.
@@ -317,7 +384,7 @@ fn scripted_run(fx: &Fx, reqs: &[Req], want: &Out, cfg: ServingEngineConfig, see
     let (src, st) = fx.scripted(oracles(reqs, want), seed, mode, k);
     let (mut eng, h, fwd) = fx.spec(cfg, vec![Box::new(src)], DraftKind::Model, k);
     let r = run(&mut eng, &h, reqs);
-    assert_eq!(fwd.load(Ordering::SeqCst), r.steps, "one target forward per engine step (seed {seed}, k {k})");
+    assert_eq!(eng.target_forwards_for_test(fwd.load(Ordering::SeqCst)), r.steps, "one target forward per engine step (seed {seed}, k {k})");
     (r, h.spec_metrics(), st)
 }
 
@@ -339,7 +406,7 @@ fn guided_walk_all_accepted() {
     assert!(want.tokens[0].len() >= 8, "{want:?}");
     for k in [1, 3, 5] {
         let (r, m, st) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), 1, ScriptMode::Exact, k);
-        assert_eq!(r.out, want, "k {k}");
+        assert_equiv(&r.out, &want, &format!("k {k}"));
         assert!(m.offered(DraftKind::Model) > 0);
         // Every oracle draft is accepted; only padding past the oracle's end is not.
         let padded = ScriptStats::get(&st.padded) as u64;
@@ -359,7 +426,7 @@ fn guided_walk_disallowed_draft() {
     let bad = tok('!');
     let k = 3;
     let (r, m, _) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), 2, ScriptMode::ReplaceAt { i: 1, with: bad }, k);
-    assert_eq!(r.out, want);
+    assert_equiv(&r.out, &want, "");
     let steps = m.verify_steps;
     assert!(steps > 0);
     // Every verify step accepts exactly d0 (or finishes on it).
@@ -383,7 +450,7 @@ fn guided_walk_unmasked_argmax_differs() {
     });
     assert!(differs.count() > 0, "fixture: raw argmax never disallowed along {g:?}");
     let (r, m, st) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), 3, ScriptMode::Exact, 4);
-    assert_eq!(r.out, want);
+    assert_equiv(&r.out, &want, "");
     assert_eq!(m.accepted(DraftKind::Model), m.offered(DraftKind::Model) - ScriptStats::get(&st.padded) as u64, "{m:?}");
 }
 
@@ -401,7 +468,7 @@ fn guided_stop_suppression_matches_plain_path() {
     assert!(want.tokens[0].contains(&x) && *want.tokens[0].last().unwrap() != x, "stop must be suppressed: {want:?}");
     for (mode, k) in [(ScriptMode::Exact, 5), (ScriptMode::Randomized, 4)] {
         let (r, m, _) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), 4, mode, k);
-        assert_eq!(r.out, want, "{mode:?}");
+        assert_equiv(&r.out, &want, &format!("{mode:?}"));
         assert!(m.verify_steps > 0);
     }
     // The unguided twin: the plain path and spec stop on the same token.
@@ -429,7 +496,7 @@ fn guided_fsm_truncated_at_stop() {
     assert!(want.tokens[0].len() <= 6, "{want:?}");
     for k in 1..=5 {
         let (r, m, st) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), 6 + k as u64, ScriptMode::Exact, k);
-        assert_eq!(r.out, want, "k {k}");
+        assert_equiv(&r.out, &want, &format!("k {k}"));
         assert!(ScriptStats::get(&st.proposals) > 0 && m.verify_steps > 0);
     }
 }
@@ -497,7 +564,7 @@ fn equivalence_randomized() {
         for k in 1..=5usize {
             let (r, m, st) =
                 scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), seed * 31 + k as u64, ScriptMode::Randomized, k);
-            assert_eq!(r.out, want, "seed {seed} k {k}");
+            assert_equiv(&r.out, &want, &format!("seed {seed} k {k}"));
             assert_eq!(ScriptStats::get(&st.unmatched), 0, "seed {seed} k {k}: spec left the oracle");
             assert!(m.verify_steps > 0, "seed {seed} k {k}");
             exact += ScriptStats::get(&st.exact);
@@ -530,15 +597,15 @@ fn equivalence_staggered_arrivals() {
         let want = reference(&fx, &reqs, engine_cfg(64, budget));
         for k in [1usize, 3, 5] {
             let (r, m, _) = scripted_run(&fx, &reqs, &want, engine_cfg(64, budget), seed * 7 + k as u64, ScriptMode::Randomized, k);
-            assert_eq!(r.out, want, "seed {seed} k {k}");
+            assert_equiv(&r.out, &want, &format!("seed {seed} k {k}"));
             assert!(r.mixed_steps > 0, "seed {seed} k {k}: no chunked prefill co-scheduled with decode");
             assert!(m.verify_steps > 0 && m.accepted(DraftKind::Model) > 0, "seed {seed} k {k}: {m:?}");
         }
         // Real n-gram source on the same schedule.
         let (mut eng, h, fwd) = fx.spec_real(engine_cfg(64, budget), SpecMode::Fixed(DraftKind::Ngram), 4, 1);
         let r = run(&mut eng, &h, &reqs);
-        assert_eq!(r.out, want, "seed {seed} ngram");
-        assert_eq!(fwd.load(Ordering::SeqCst), r.steps);
+        assert_equiv(&r.out, &want, &format!("seed {seed} ngram"));
+        assert_eq!(eng.target_forwards_for_test(fwd.load(Ordering::SeqCst)), r.steps);
     }
 }
 
@@ -562,8 +629,8 @@ fn equivalence_randomized_mtp_noisy() {
         let depth = 1 + (seed % 3) as usize;
         let (mut eng, h, fwd) = fx.spec_real(engine_cfg(64, 256), SpecMode::Fixed(DraftKind::Mtp), depth, depth);
         let r = run(&mut eng, &h, &reqs);
-        assert_eq!(r.out, want, "seed {seed} mtp depth {depth}");
-        assert_eq!(fwd.load(Ordering::SeqCst), r.steps, "seed {seed} mtp");
+        assert_equiv(&r.out, &want, &format!("seed {seed} mtp depth {depth}"));
+        assert_eq!(eng.target_forwards_for_test(fwd.load(Ordering::SeqCst)), r.steps, "seed {seed} mtp");
         let m = h.spec_metrics();
         assert!(m.mtp_enabled && m.verify_steps > 0, "seed {seed}: {m:?}");
         mtp_steps += m.verify_steps;
@@ -571,8 +638,8 @@ fn equivalence_randomized_mtp_noisy() {
         let k = 1 + (seed % 5) as usize;
         let (mut eng, h, fwd) = fx.spec_real(engine_cfg(64, 256), SpecMode::Fixed(DraftKind::Ngram), k, 1);
         let r = run(&mut eng, &h, &reqs);
-        assert_eq!(r.out, want, "seed {seed} ngram k {k}");
-        assert_eq!(fwd.load(Ordering::SeqCst), r.steps, "seed {seed} ngram");
+        assert_equiv(&r.out, &want, &format!("seed {seed} ngram k {k}"));
+        assert_eq!(eng.target_forwards_for_test(fwd.load(Ordering::SeqCst)), r.steps, "seed {seed} ngram");
         ngram_acc += h.spec_metrics().accepted(DraftKind::Ngram);
     }
     assert!(mtp_steps > 0 && ngram_acc > 0, "{mtp_steps} {ngram_acc}");
@@ -608,7 +675,7 @@ fn equivalence_stop_mid_accept() {
         for k in 1..=5usize {
             for mode in [ScriptMode::Exact, ScriptMode::Randomized] {
                 let (r, m, _) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), k as u64, mode, k);
-                assert_eq!(r.out, want, "{name} k {k} {mode:?}");
+                assert_equiv(&r.out, &want, &format!("{name} k {k} {mode:?}"));
                 if mode == ScriptMode::Exact && k == 5 {
                     // The stop/max lands inside one fully-accepted run.
                     assert!(m.verify_steps > 0 && m.accepted(DraftKind::Model) > 0, "{name}: {m:?}");
@@ -642,15 +709,15 @@ fn equivalence_prefix_preempt() {
         let (src, st) = fx.scripted(oracles(&reqs, &want), 9 + k as u64, ScriptMode::Randomized, k);
         let (mut eng, h, fwd) = fx.spec(cfg.clone(), vec![Box::new(src)], DraftKind::Model, k);
         let r = run(&mut eng, &h, &reqs);
-        assert_eq!(r.out, want, "scripted k {k}");
-        assert_eq!(fwd.load(Ordering::SeqCst), r.steps);
+        assert_equiv(&r.out, &want, &format!("scripted k {k}"));
+        assert_eq!(eng.target_forwards_for_test(fwd.load(Ordering::SeqCst)), r.steps);
         assert!(h.prefix_cache_hit_tokens() >= 48, "k {k}: spec path must keep prefix hits");
         assert!(ScriptStats::get(&st.removes) > reqs.len(), "k {k}: no preemption ({} removes)", ScriptStats::get(&st.removes));
         assert!(h.spec_metrics().verify_steps > 0);
     }
     let (mut eng, h, _) = fx.spec_real(cfg.clone(), SpecMode::Fixed(DraftKind::Ngram), 4, 1);
     let r = run(&mut eng, &h, &reqs);
-    assert_eq!(r.out, want, "ngram");
+    assert_equiv(&r.out, &want, &format!("ngram"));
     assert!(h.prefix_cache_hit_tokens() >= 48);
 
     // MTP on tiny MiMo AttnNoisy, same shape.
@@ -659,7 +726,7 @@ fn equivalence_prefix_preempt() {
     let want = run(&mut eng, &h, &reqs).out;
     let (mut eng, h, _) = mx.spec_real(cfg.clone(), SpecMode::Fixed(DraftKind::Mtp), 1, 1);
     let r = run(&mut eng, &h, &reqs);
-    assert_eq!(r.out, want, "mtp");
+    assert_equiv(&r.out, &want, &format!("mtp"));
     assert!(h.prefix_cache_hit_tokens() >= 48);
     assert!(h.spec_metrics().verify_steps > 0);
 }

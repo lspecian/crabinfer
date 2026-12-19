@@ -144,9 +144,8 @@ mod cuda_tests {
 
     /// Serializes these tests: a capture in one test can be invalidated by
     /// context-wide work (module loads, implicit syncs) from another.
-    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
-        GPU.lock().unwrap_or_else(|e| e.into_inner())
+        crate::serving::testing::gpu_test_lock()
     }
 
     const PROMPT: [u32; 6] = [10, 11, 12, 13, 14, 15];

@@ -227,6 +227,32 @@ pub(crate) fn apply_verify(
     Ok(out)
 }
 
+// ─── Verify through decode CUDA graphs (15-06) ───────────────────────────
+
+/// The decode graph a verify of `rows` expanded rows replays: the smallest
+/// size in `sizes` (the configured capture sizes) that holds every row.
+/// `None` when `rows` exceeds the largest size: that verify runs eager.
+pub fn graph_size_for_rows(rows: usize, sizes: &[usize]) -> Option<usize> {
+    sizes.iter().copied().filter(|&s| s >= rows && rows > 0).min()
+}
+
+/// Pad verify rows up to a captured decode graph size `to`.
+///
+/// Each padding row is its own 1-token decode "sequence": token 0 at
+/// position 0, writing and reading only the reserved scratch KV block
+/// (slot `scratch_block * block_size`, context_len 1, block table
+/// `[scratch_block]`). `reshape_and_cache` has no slot < 0 skip, so the
+/// padding rows need a real slot that no sequence owns. Real rows are
+/// unchanged and stay rows `[0..meta.num_rows())` of the logits.
+pub fn pad_rows(meta: &RowsMeta, to: usize, scratch_block: u32, block_size: usize) -> RowsMeta {
+    let mut out = meta.clone();
+    let scratch_slot = scratch_block * block_size as u32;
+    while out.num_rows() < to {
+        out.push_decode_row(0, 0, scratch_slot, vec![scratch_block]);
+    }
+    out
+}
+
 #[cfg(any(test, feature = "test-fixtures"))]
 #[path = "scripted.rs"]
 pub mod scripted;
@@ -248,6 +274,53 @@ mod tests {
         assert_eq!(accept_greedy(&[2, 3], &[1]), (0, 2));
         assert_eq!(accept_greedy(&[5, 6, 7, 9], &[5, 8, 7]), (1, 6));
         assert_eq!(accept_greedy(&[4], &[]), (0, 4));
+    }
+
+    #[test]
+    fn pad_rows_to_graph_size() {
+        let sizes = [1, 2, 4, 8];
+        assert_eq!(graph_size_for_rows(5, &sizes), Some(8));
+        assert_eq!(graph_size_for_rows(4, &sizes), Some(4));
+        assert_eq!(graph_size_for_rows(1, &sizes), Some(1));
+        assert_eq!(graph_size_for_rows(9, &sizes), None);
+        assert_eq!(graph_size_for_rows(0, &sizes), None);
+        assert_eq!(graph_size_for_rows(3, &[8, 2]), Some(8));
+
+        // Two sequences: k=2 (3 rows) and k=1 (2 rows) -> R = 5.
+        let mut m = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+        for j in 0..3 {
+            m.push_decode_row(100 + j, 20 + j as usize, 3 * 16 + 4 + j, vec![2, 3]);
+        }
+        for j in 0..2 {
+            m.push_decode_row(200 + j, 7 + j as usize, 5 * 16 + 7 + j, vec![5]);
+        }
+        let scratch = 9u32;
+        let to = graph_size_for_rows(m.num_rows(), &sizes).unwrap();
+        let p = pad_rows(&m, to, scratch, 16);
+        assert_eq!(p.num_rows(), 8);
+        assert!(p.is_all_decode);
+        // Real rows unchanged.
+        assert_eq!(&p.input_ids[..5], &m.input_ids[..]);
+        assert_eq!(&p.positions[..5], &m.positions[..]);
+        assert_eq!(&p.slots[..5], &m.slots[..]);
+        assert_eq!(&p.context_lens[..5], &m.context_lens[..]);
+        assert_eq!(&p.block_tables[..5], &m.block_tables[..]);
+        assert_eq!(&p.query_start_loc[..6], &m.query_start_loc[..]);
+        // Padding rows: token 0, position 0, scratch slot, context 1, [scratch].
+        for r in 5..8 {
+            assert_eq!(p.input_ids[r], 0);
+            assert_eq!(p.positions[r], 0);
+            assert_eq!(p.slots[r], scratch * 16);
+            assert_eq!(p.context_lens[r], 1);
+            assert_eq!(p.seq_lens[r], 1);
+            assert_eq!(p.block_tables[r], vec![scratch]);
+        }
+        assert_eq!(p.query_start_loc, (0..=8).collect::<Vec<_>>());
+        // Uploads as one consistent decode batch of 8 one-row sequences.
+        let b = p.upload(&candle_core::Device::Cpu).unwrap();
+        assert_eq!(b.input_ids.dims(), &[8]);
+        // Exact size: no padding.
+        assert_eq!(pad_rows(&m, 5, scratch, 16), m);
     }
 
     pub(crate) fn scheduler(num_blocks: usize, layers: usize, kv_heads: usize, head: usize) -> Scheduler {
