@@ -161,7 +161,7 @@ impl PagedAttentionLayer {
                     view.scales.len()
                 ))
             })?;
-            let kq = KvQuantLayer { mode: view.mode, k_scale, v_scale };
+            let kq = KvQuantLayer { mode: view.mode, k_scale, v_scale, k_smooth: view.k_smooth_for(layer_idx) };
             return self.forward_quant(&q, &k, &v, key_cache, value_cache, &kq, ctx, allow_fa2);
         }
         if key_cache.dtype() == DType::U8 {

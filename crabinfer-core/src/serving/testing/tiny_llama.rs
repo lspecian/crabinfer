@@ -43,10 +43,11 @@ impl Xorshift {
     }
 }
 
-fn config_json() -> String {
+fn config_json(qwen2: bool) -> String {
+    let (arch, model_type) = if qwen2 { ("Qwen2ForCausalLM", "qwen2") } else { ("LlamaForCausalLM", "llama") };
     serde_json::json!({
-        "architectures": ["LlamaForCausalLM"],
-        "model_type": "llama",
+        "architectures": [arch],
+        "model_type": model_type,
         "hidden_size": HIDDEN,
         "intermediate_size": INTER,
         "num_attention_heads": NUM_HEADS,
@@ -65,6 +66,19 @@ fn config_json() -> String {
 
 /// Write `config.json`, `model.safetensors` and `tokenizer.json` into `dir`.
 pub fn write_tiny_llama(dir: &Path) -> Result<()> {
+    write_tiny_llama_opts(dir, false)
+}
+
+/// [`write_tiny_llama`] as a `Qwen2ForCausalLM` (the safetensors Llama
+/// runner has no QKV biases) plus a Qwen2.5-like `k_proj.bias` per layer: O(1)
+/// ordinary channels and two outlier channels per KV head (about 40x the
+/// median) in the slowest-rotating RoPE dims. All other weights are
+/// byte-identical to [`write_tiny_llama`] (13-06b K smoothing tests).
+pub fn write_tiny_llama_k_bias(dir: &Path) -> Result<()> {
+    write_tiny_llama_opts(dir, true)
+}
+
+fn write_tiny_llama_opts(dir: &Path, k_bias: bool) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let dev = Device::Cpu;
     let mut rng = Xorshift(0x2545F4914F6CDD1D);
@@ -99,9 +113,23 @@ pub fn write_tiny_llama(dir: &Path) -> Result<()> {
         rand(&format!("{p}.mlp.up_proj.weight"), &[INTER, HIDDEN], 0.2, &mut w)?;
         rand(&format!("{p}.mlp.down_proj.weight"), &[HIDDEN, INTER], 0.2, &mut w)?;
     }
+    if k_bias {
+        // Separate stream so the shared weights above are unchanged.
+        let mut brng = Xorshift(0x51A5_0D3B_77E1_C2F9);
+        let half = HEAD_SIZE / 2;
+        for i in 0..NUM_LAYERS {
+            let mut b = brng.vec(kv, 1.0);
+            for h in 0..NUM_KV_HEADS {
+                b[h * HEAD_SIZE + HEAD_SIZE - 1] = 40.0 - 8.0 * h as f32;
+                b[h * HEAD_SIZE + half - 1] = -30.0;
+            }
+            let t = Tensor::from_vec(b, kv, &dev)?;
+            w.insert(format!("model.layers.{i}.self_attn.k_proj.bias"), t);
+        }
+    }
 
     candle_core::safetensors::save(&w, dir.join("model.safetensors"))?;
-    std::fs::write(dir.join("config.json"), config_json())?;
+    std::fs::write(dir.join("config.json"), config_json(k_bias))?;
     std::fs::write(dir.join("tokenizer.json"), super::tiny_moe::tokenizer_json())?;
     Ok(())
 }
@@ -986,7 +1014,7 @@ mod cuda_tests {
                     max_context_len: *lens.iter().max().unwrap(),
                     is_all_decode: false,
                     backend: backend.as_ref(),
-                    kv_quant: Some(KvQuantView { mode: KvQuantMode::Int8, scales: &scales }),
+                    kv_quant: Some(KvQuantView::new(KvQuantMode::Int8, &scales)),
                 };
                 layer
                     .forward_impl(
@@ -1373,12 +1401,25 @@ pub(crate) mod int8 {
     pub(crate) struct Kv {
         pub planes: KvPlanes,
         pub mode: KvQuantMode,
+        /// Static K smoothing planes (13-06b), built like the engine does.
+        pub k_smooth: Vec<Option<Tensor>>,
     }
 
     impl Kv {
         pub(crate) fn view(&self) -> Option<KvQuantView<'_>> {
-            self.planes.scales.as_deref().map(|scales| KvQuantView { mode: self.mode, scales })
+            self.planes
+                .scales
+                .as_deref()
+                .map(|scales| KvQuantView { mode: self.mode, scales, k_smooth: &self.k_smooth })
         }
+    }
+
+    /// tiny_llama with the outlier `k_proj.bias` (13-06b).
+    pub(crate) fn load_k_bias(dev: &Device, dtype: DType) -> (tempfile::TempDir, Box<dyn ModelRunner>) {
+        let d = tempfile::tempdir().unwrap();
+        super::write_tiny_llama_k_bias(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, dtype).unwrap();
+        (d, m)
     }
 
     pub(crate) fn load(dev: &Device, dtype: DType) -> (tempfile::TempDir, Box<dyn ModelRunner>) {
@@ -1391,7 +1432,15 @@ pub(crate) mod int8 {
     /// Allocate caches the way the engine does (KvCacheSpec).
     pub(crate) fn alloc(model: &dyn ModelRunner, kv: KVCacheDType, dtype: DType, dev: &Device) -> Kv {
         let spec = KvCacheSpec::new(kv, dtype, model.config(), model.num_kv_layers(), BLOCK_SIZE).unwrap();
-        Kv { planes: spec.allocate(NUM_BLOCKS, dev).unwrap(), mode: spec.mode }
+        let (k_smooth, _) = crate::serving::kv_smooth::build_k_smooth(
+            model,
+            spec.mode,
+            model.num_kv_layers(),
+            dev,
+            crate::serving::kv_smooth::DEFAULT_ALPHA,
+        )
+        .unwrap();
+        Kv { planes: spec.allocate(NUM_BLOCKS, dev).unwrap(), mode: spec.mode, k_smooth }
     }
 
     pub(crate) struct Bufs {
@@ -1511,7 +1560,7 @@ pub(crate) mod int8 {
         let vc = Tensor::zeros((nb, h, d, BLOCK_SIZE), DType::U8, dev).unwrap();
         let ks = Tensor::zeros((nb, h, BLOCK_SIZE), DType::F32, dev).unwrap();
         let vs = Tensor::zeros((nb, h, BLOCK_SIZE), DType::F32, dev).unwrap();
-        let q = KvQuantLayer { mode: KvQuantMode::Int8, k_scale: &ks, v_scale: &vs };
+        let q = KvQuantLayer::new(KvQuantMode::Int8, &ks, &vs);
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut gen = |len: usize| -> Tensor {
             let v: Vec<f32> = (0..len)
@@ -1675,6 +1724,43 @@ mod int8_cpu_tests {
     }
 
     const TEXT: &str = "abcabcabc the quick brown fox abcabcabc";
+
+    /// 13-06b: a K bias with outlier channels gets smoothing planes, and
+    /// int8 decode with them tracks f32 KV much more closely than without.
+    /// The bias-free fixture gets no planes (bit-identical to 13-06).
+    #[test]
+    fn tiny_llama_int8_k_smoothing_cpu() {
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let (_d0, plain_model) = load(&dev, DType::F32);
+        assert!(plain_model.k_proj_bias(0).is_none());
+        assert!(alloc(plain_model.as_ref(), KVCacheDType::Int8, DType::F32, &dev).k_smooth.is_empty());
+
+        let (_d, model) = load_k_bias(&dev, DType::F32);
+        assert!(model.k_proj_bias(0).is_some());
+        let kv_f = alloc(model.as_ref(), KVCacheDType::Auto, DType::F32, &dev);
+        assert!(kv_f.k_smooth.is_empty(), "float KV never gets planes");
+        let kv_s = alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        assert_eq!(kv_s.k_smooth.len(), NUM_LAYERS);
+        let s0: Vec<f32> = kv_s.k_smooth[0].as_ref().unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(s0.len(), NUM_KV_HEADS * HEAD_SIZE);
+        assert!(s0[HEAD_SIZE - 1] > 3.0 && s0.iter().all(|&s| s >= 1.0));
+        let mut kv_p = alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        kv_p.k_smooth.clear();
+
+        let smooth = lockstep_decode(model.as_ref(), backend.as_ref(), &kv_f, &kv_s, 8, &dev);
+        let plain = lockstep_decode(model.as_ref(), backend.as_ref(), &kv_f, &kv_p, 8, &dev);
+        let worst = |rows: &[(Vec<f32>, Vec<f32>)]| rows.iter().map(|(f, q)| max_abs_diff(f, q)).fold(0f32, f32::max);
+        let min_cos = |rows: &[(Vec<f32>, Vec<f32>)]| rows.iter().map(|(f, q)| cosine(f, q)).fold(1f32, f32::min);
+        let (ws, wp) = (worst(&smooth), worst(&plain));
+        eprintln!(
+            "int8 k smoothing cpu: max|dlogit| smoothed {ws:.4e} vs plain {wp:.4e}; min cos {:.6} vs {:.6}",
+            min_cos(&smooth),
+            min_cos(&plain)
+        );
+        assert!(ws * 2.0 < wp, "smoothing must at least halve the logit error ({ws} vs {wp})");
+        assert!(min_cos(&smooth) >= 0.999);
+    }
 
     #[test]
     fn int8_copy_blocks_quant_cpu() {

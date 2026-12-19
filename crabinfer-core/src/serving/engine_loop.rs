@@ -620,6 +620,24 @@ impl EngineHandle {
         // Allocate KV cache tensors (data planes + scale planes for quantized modes)
         let super::quantization::KvPlanes { caches: kv_caches, scales: kv_scales } =
             kv_spec.allocate(num_blocks, &device)?;
+        // Static per-channel K smoothing planes (13-06b), uploaded once next
+        // to the scale planes; fixed pointers for CUDA graphs.
+        let (kv_k_smooth, smooth_stats) = super::kv_smooth::build_k_smooth(
+            model.as_ref(),
+            kv_spec.mode,
+            num_kv_layers,
+            &device,
+            super::kv_smooth::alpha_from_env(),
+        )?;
+        if kv_spec.mode != super::quantization::KvQuantMode::None {
+            tracing::info!(
+                "KV K smoothing: {}/{} layers (alpha {}, max factor {:.1})",
+                smooth_stats.layers,
+                smooth_stats.num_kv_layers,
+                smooth_stats.alpha,
+                smooth_stats.max_factor,
+            );
+        }
 
         tracing::info!(
             "Allocated {} KV cache blocks ({} tokens capacity, {} layers)",
@@ -803,6 +821,7 @@ impl EngineHandle {
             model,
             kv_caches,
             kv_scales,
+            kv_k_smooth,
             kv_quant_mode: kv_spec.mode,
             device,
             eos_token_id,
@@ -1412,6 +1431,9 @@ pub(crate) struct ServingEngineInner {
     /// Per-layer `(k_scale, v_scale)` for quantized KV (None for float KV).
     /// Passed into every target-model ForwardContext (`target_kv_quant`).
     kv_scales: Option<Vec<(Tensor, Tensor)>>,
+    /// Per-layer static K smoothing planes (13-06b; empty = none). Built once
+    /// at startup by `kv_smooth::build_k_smooth`.
+    kv_k_smooth: Vec<Option<Tensor>>,
     /// KV quantization mode of `kv_caches` (None for float KV).
     kv_quant_mode: super::quantization::KvQuantMode,
     device: Device,
@@ -2322,7 +2344,7 @@ impl ServingEngineInner {
             max_context_len: 1,
             is_all_decode: true,
             backend: self.backend.as_ref(),
-            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
@@ -2404,7 +2426,7 @@ impl ServingEngineInner {
             max_context_len: 1,
             is_all_decode: true,
             backend: self.backend.as_ref(),
-            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
@@ -2597,7 +2619,7 @@ impl ServingEngineInner {
         let result = {
             let ctx = batch
                 .forward_context(&self.kv_caches, self.backend.as_ref())
-                .with_kv_quant(target_kv_quant(self.kv_quant_mode, &self.kv_scales));
+                .with_kv_quant(target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth));
             if self.capture_hidden {
                 // MTP: pre-final-norm hidden for the draft catch-up.
                 self.model.forward_with_hidden(&batch.input_ids, &ctx).map(|(logits, hidden)| {
@@ -2779,7 +2801,7 @@ impl spec_draft::SpecEngineCx for ServingEngineInner {
             backend: self.backend.as_ref(),
             target: self.model.as_ref(),
             kv_caches: &self.kv_caches,
-            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
             scheduler: &self.scheduler,
             max_num_batched_tokens,
         }
@@ -3086,8 +3108,9 @@ pub(crate) fn check_kv_quant_backend(
 fn target_kv_quant<'a>(
     mode: super::quantization::KvQuantMode,
     scales: &'a Option<Vec<(Tensor, Tensor)>>,
+    k_smooth: &'a [Option<Tensor>],
 ) -> Option<super::quantization::KvQuantView<'a>> {
-    scales.as_deref().map(|s| super::quantization::KvQuantView { mode, scales: s })
+    scales.as_deref().map(|s| super::quantization::KvQuantView { mode, scales: s, k_smooth })
 }
 
 /// Allocate per-layer KV cache tensor pairs.
@@ -4003,9 +4026,11 @@ mod kv_quant_engine_tests {
         assert_eq!(scales.len(), eng.kv_caches.len());
         assert_eq!(scales[0].0.dtype(), DType::F32);
         assert_ne!(handle.kv_hash_tag(), 0);
-        let q = target_kv_quant(eng.kv_quant_mode, &eng.kv_scales).unwrap();
+        let q = target_kv_quant(eng.kv_quant_mode, &eng.kv_scales, &eng.kv_k_smooth).unwrap();
         assert_eq!(q.mode, KvQuantMode::Int8);
-        assert!(target_kv_quant(KvQuantMode::None, &None).is_none());
+        // tiny_llama has no k_proj bias: no smoothing planes at all.
+        assert!(eng.kv_k_smooth.is_empty());
+        assert!(target_kv_quant(KvQuantMode::None, &None, &[]).is_none());
     }
 
     #[test]

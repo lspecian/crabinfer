@@ -353,7 +353,8 @@ impl KernelBackend for CpuBackend {
                 cpu_slice_mut::<f32>(q.v_scale)?,
             )
         };
-        kv_quant_ref::reshape_and_cache_int8(&k, &v, kc, vc, ks, vs, &slots, g.h, g.d, g.b);
+        let ksm = smooth_host(q, "reshape_and_cache_quant", g.h, g.d)?;
+        kv_quant_ref::reshape_and_cache_int8(&k, &v, kc, vc, ks, vs, &slots, g.h, g.d, g.b, ksm.as_deref());
         Ok(())
     }
 
@@ -390,7 +391,8 @@ impl KernelBackend for CpuBackend {
             let vc = cpu_slice::<u8>(value_cache)?;
             let ks = cpu_slice::<f32>(q.k_scale)?;
             let vs = cpu_slice::<f32>(q.v_scale)?;
-            kv_quant_ref::paged_attention_int8(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom);
+            let ksm = smooth_host(q, "paged_attention_quant", g.h, g.d)?;
+            kv_quant_ref::paged_attention_int8(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom, ksm.as_deref());
         }
         // SAFETY: output is freshly allocated by the caller (as in paged_attention).
         unsafe {
@@ -438,7 +440,8 @@ impl KernelBackend for CpuBackend {
             let vc = cpu_slice::<u8>(value_cache)?;
             let ks = cpu_slice::<f32>(q.k_scale)?;
             let vs = cpu_slice::<f32>(q.v_scale)?;
-            kv_quant_ref::gather_int8(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b)
+            let ksm = smooth_host(q, "gather_kv_quant", g.h, g.d)?;
+            kv_quant_ref::gather_int8(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
         };
         let dev = key_cache.device();
         // Casts below act on dequantized f32 values, never on the int8 cache.
@@ -583,6 +586,11 @@ impl Int8Planes {
         }
         Ok(Self { h, d, b })
     }
+}
+
+/// Host copy of the layer's K smoothing plane (`[H * D]`), if any.
+fn smooth_host(q: &KvQuantLayer, op: &str, h: usize, d: usize) -> Result<Option<Vec<f32>>> {
+    q.check_k_smooth(op, h, d)?.map(cpu_slice::<f32>).transpose()
 }
 
 /// Host copy of a CPU tensor's elements (no dtype conversion; the CPU path

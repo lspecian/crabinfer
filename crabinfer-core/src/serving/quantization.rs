@@ -253,6 +253,22 @@ pub struct KvQuantView<'a> {
     pub mode: KvQuantMode,
     /// Per-layer `(k_scale, v_scale)`.
     pub scales: &'a [(Tensor, Tensor)],
+    /// Per-layer static K smoothing planes, F32 `[num_kv_heads, head_size]`
+    /// (13-06b, see `serving::kv_smooth`). Empty, shorter than the layer
+    /// count, or `None` for a layer means no smoothing for that layer.
+    pub k_smooth: &'a [Option<Tensor>],
+}
+
+impl<'a> KvQuantView<'a> {
+    /// A view without K smoothing.
+    pub fn new(mode: KvQuantMode, scales: &'a [(Tensor, Tensor)]) -> Self {
+        Self { mode, scales, k_smooth: &[] }
+    }
+
+    /// The K smoothing plane of `layer`, if any.
+    pub fn k_smooth_for(&self, layer: usize) -> Option<&'a Tensor> {
+        self.k_smooth.get(layer).and_then(|s| s.as_ref())
+    }
 }
 
 /// Single source of truth for the paged KV cache layout, byte budget and

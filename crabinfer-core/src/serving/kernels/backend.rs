@@ -416,11 +416,43 @@ pub trait KernelBackend: Send + Sync {
 /// Scale planes and mode of one layer's quantized KV cache.
 ///
 /// Int8: `k_scale` / `v_scale` are F32 `[num_blocks, num_kv_heads, block_size]`.
+///
+/// `k_smooth` (13-06b) is the optional static per-channel K smoothing plane,
+/// F32 `[num_kv_heads, head_size]`, every entry >= 1: K channel `d` of head
+/// `h` is quantized as `k[d] / k_smooth[h, d]` and every read multiplies it
+/// back (see `kv_quant_ref`). `None` keeps the plain per-(token, head)
+/// scheme bit for bit. It applies to every mode whose K is int8 per token
+/// (Int8 and K8V4); V is never smoothed.
 #[derive(Clone, Copy)]
 pub struct KvQuantLayer<'a> {
     pub mode: KvQuantMode,
     pub k_scale: &'a Tensor,
     pub v_scale: &'a Tensor,
+    pub k_smooth: Option<&'a Tensor>,
+}
+
+impl<'a> KvQuantLayer<'a> {
+    /// A layer without K smoothing.
+    pub fn new(mode: KvQuantMode, k_scale: &'a Tensor, v_scale: &'a Tensor) -> Self {
+        Self { mode, k_scale, v_scale, k_smooth: None }
+    }
+
+    /// Validate `k_smooth` against the cache geometry `(H, D)` and return it
+    /// as a host-independent reference (`None` when smoothing is off).
+    pub fn check_k_smooth(&self, op: &str, h: usize, d: usize) -> Result<Option<&'a Tensor>> {
+        let Some(s) = self.k_smooth else { return Ok(None) };
+        if s.dtype() != candle_core::DType::F32 || s.dims() != [h, d] || !s.is_contiguous() {
+            candle_core::bail!(
+                "{op}: k_smooth must be a contiguous F32 [{h}, {d}] plane, got {:?} {:?}",
+                s.dtype(),
+                s.dims()
+            );
+        }
+        if !s.device().same_device(self.k_scale.device()) {
+            candle_core::bail!("{op}: k_smooth is on a different device than the scale planes");
+        }
+        Ok(Some(s))
+    }
 }
 
 /// Feature pairing used by rotary position embeddings.

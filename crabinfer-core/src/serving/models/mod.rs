@@ -226,6 +226,16 @@ pub trait ModelRunner: Send + Sync {
         true
     }
 
+    /// The additive `k_proj` bias of KV layer `kv_layer`, `[num_kv_heads *
+    /// head_size]` in output-channel order, when K is exactly `x W_k^T + b`
+    /// before RoPE (no QK norm or other per-channel rescale in between).
+    ///
+    /// Used only to derive the static K smoothing factors of a quantized KV
+    /// cache (`serving::kv_smooth`, 13-06b). Default: `None` (no smoothing).
+    fn k_proj_bias(&self, _kv_layer: usize) -> Option<Tensor> {
+        None
+    }
+
     /// One MTP layer step.
     ///
     /// - `hidden`: `[R, H]` previous-stage hidden (the target's pre-norm hidden

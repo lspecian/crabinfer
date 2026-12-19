@@ -1320,6 +1320,12 @@ impl KernelBackend for CudaBackend {
         let (ks_st, ks_lay) = q.k_scale.storage_and_layout();
         let (vs_st, vs_lay) = q.v_scale.storage_and_layout();
         let (sm_st, sm_lay) = slot_mapping.storage_and_layout();
+        let ksm_guard = q.check_k_smooth("reshape_and_cache_quant", g.h, g.d)?.map(|t| t.storage_and_layout());
+        let ksm_view = match &ksm_guard {
+            Some((st, lay)) => Some(as_cuda(st)?.as_cuda_slice::<f32>()?.slice(lay.start_offset()..)),
+            None => None,
+        };
+        let null_ptr: u64 = 0;
         let kc = as_cuda(&kc_st)?.as_cuda_slice::<u8>()?;
         let vc = as_cuda(&vc_st)?.as_cuda_slice::<u8>()?;
         let ks = as_cuda(&ks_st)?.as_cuda_slice::<f32>()?;
@@ -1349,6 +1355,10 @@ impl KernelBackend for CudaBackend {
                 builder.arg(&arg_h);
                 builder.arg(&arg_d);
                 builder.arg(&arg_b);
+                match &ksm_view {
+                    Some(v) => builder.arg(v),
+                    None => builder.arg(&null_ptr),
+                };
                 unsafe { builder.launch(cfg) }
                     .map_err(|e| candle_core::Error::Msg(format!("{func_name} launch: {e}")))?;
             }};
@@ -1422,6 +1432,12 @@ impl KernelBackend for CudaBackend {
         let (vs_st, vs_lay) = q.v_scale.storage_and_layout();
         let (bt_st, bt_lay) = block_tables.storage_and_layout();
         let (cl_st, cl_lay) = context_lens.storage_and_layout();
+        let ksm_guard = q.check_k_smooth("paged_attention_quant", g.h, g.d)?.map(|t| t.storage_and_layout());
+        let ksm_view = match &ksm_guard {
+            Some((st, lay)) => Some(as_cuda(st)?.as_cuda_slice::<f32>()?.slice(lay.start_offset()..)),
+            None => None,
+        };
+        let null_ptr: u64 = 0;
         let kc = as_cuda(&kc_st)?.as_cuda_slice::<u8>()?;
         let vc = as_cuda(&vc_st)?.as_cuda_slice::<u8>()?;
         let ks = as_cuda(&ks_st)?.as_cuda_slice::<f32>()?;
@@ -1457,6 +1473,10 @@ impl KernelBackend for CudaBackend {
                 builder.arg(&arg_kv_head_stride);
                 builder.arg(&arg_hs);
                 builder.arg(&arg_bs);
+                match &ksm_view {
+                    Some(v) => builder.arg(v),
+                    None => builder.arg(&null_ptr),
+                };
                 unsafe { builder.launch(cfg) }
                     .map_err(|e| candle_core::Error::Msg(format!("{func_name} launch: {e}")))?;
             }};
@@ -1537,6 +1557,12 @@ impl KernelBackend for CudaBackend {
             let (bt_st, bt_lay) = block_table.storage_and_layout();
             let (ts_st, ts_lay) = tok_seq.storage_and_layout();
             let (tp_st, tp_lay) = tok_pos.storage_and_layout();
+            let ksm_guard = q.check_k_smooth("gather_kv_quant", g.h, g.d)?.map(|t| t.storage_and_layout());
+            let ksm_view = match &ksm_guard {
+                Some((st, lay)) => Some(as_cuda(st)?.as_cuda_slice::<f32>()?.slice(lay.start_offset()..)),
+                None => None,
+            };
+            let null_ptr: u64 = 0;
             let kc = as_cuda(&kc_st)?.as_cuda_slice::<u8>()?;
             let vc = as_cuda(&vc_st)?.as_cuda_slice::<u8>()?;
             let ks = as_cuda(&ks_st)?.as_cuda_slice::<f32>()?;
@@ -1567,6 +1593,10 @@ impl KernelBackend for CudaBackend {
                     builder.arg(&arg_h);
                     builder.arg(&arg_d);
                     builder.arg(&arg_b);
+                    match &ksm_view {
+                        Some(v) => builder.arg(v),
+                        None => builder.arg(&null_ptr),
+                    };
                     unsafe { builder.launch(cfg) }.map_err(|e| {
                         candle_core::Error::Msg(format!("{func_name} launch: {e}"))
                     })?;
@@ -3257,6 +3287,7 @@ mod tests {
             v: p.v.to_device(&Device::Cpu).unwrap(),
             ks: p.ks.to_device(&Device::Cpu).unwrap(),
             vs: p.vs.to_device(&Device::Cpu).unwrap(),
+            sm: p.sm.as_ref().map(|s| s.to_device(&Device::Cpu).unwrap()),
         }
     }
 
@@ -3273,6 +3304,22 @@ mod tests {
         hs: usize,
         seed: u64,
     ) -> (Int8Planes, Int8Planes, Vec<i32>, usize) {
+        int8_fill_sm(cuda, dev, dtype, ctx, hkv, hs, seed, None)
+    }
+
+    /// [`int8_fill`] with an optional K smoothing plane (`[hkv * hs]`, 13-06b)
+    /// on both the CUDA and the CPU planes.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn int8_fill_sm(
+        cuda: &CudaBackend,
+        dev: &Device,
+        dtype: DType,
+        ctx: &[usize],
+        hkv: usize,
+        hs: usize,
+        seed: u64,
+        smooth: Option<&[f32]>,
+    ) -> (Int8Planes, Int8Planes, Vec<i32>, usize) {
         let cpu = crate::serving::kernels::CpuBackend::new();
         let max_blocks = ctx.iter().map(|c| c.div_ceil(BLOCK_SIZE)).max().unwrap().max(1);
         let num_blocks = max_blocks * ctx.len() + 1;
@@ -3283,8 +3330,8 @@ mod tests {
                 bt[s * max_blocks + b] = (num_blocks - 1 - (b * ctx.len() + s)) as i32;
             }
         }
-        let pg = Int8Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, dev);
-        let pc = Int8Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, &Device::Cpu);
+        let pg = Int8Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, dev).with_smooth(smooth, hkv, hs, dev);
+        let pc = Int8Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, &Device::Cpu).with_smooth(smooth, hkv, hs, &Device::Cpu);
         for (s, &n) in ctx.iter().enumerate() {
             // Per-token magnitudes spanning 1e-2..1e2 plus an outlier channel.
             let mut k = pseudo_random(n * hkv * hs, seed + s as u64);
@@ -3473,7 +3520,7 @@ mod tests {
         assert!(cuda.supports_kv_quant(KvQuantMode::Int8));
         assert!(!cuda.supports_kv_quant(KvQuantMode::K8V4));
         let p = Int8Planes::new(1, 1, 32, BLOCK_SIZE, &dev);
-        let k8 = KvQuantLayer { mode: KvQuantMode::K8V4, k_scale: &p.ks, v_scale: &p.vs };
+        let k8 = KvQuantLayer::new(KvQuantMode::K8V4, &p.ks, &p.vs);
         let x = Tensor::zeros((1, 1, 32), DType::F32, &dev).unwrap();
         let sm = Tensor::new(&[0i32], &dev).unwrap();
         let e = cuda.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &k8, &sm).unwrap_err().to_string();
@@ -3501,11 +3548,114 @@ mod tests {
         }
     }
 
+    // ─── K smoothing (13-06b) ────────────────────────────────────────────
+
+    /// Smoothing factors with Qwen2.5-like outliers for `[hkv, hs]`.
+    fn smooth_factors(hkv: usize, hs: usize, seed: u64) -> Vec<f32> {
+        crate::serving::kernels::kv_quant_ref::tests::outlier_k(1, hkv, hs, seed).1
+    }
+
+    /// CUDA write / decode / gather with a K smoothing plane against the CPU
+    /// reference: codes and scales bit-identical (f32), decode within the
+    /// 13-04 tolerances, gather over the same bytes exactly equal.
+    #[test]
+    fn cuda_int8_smooth_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let (nh, hkv) = (4usize, 2usize);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let tol = if dtype == DType::F32 { 2e-3 } else { 2e-2 };
+            for hs in [16usize, 64, 128] {
+                let s = smooth_factors(hkv, hs, 70 + hs as u64);
+                let ctx = [17usize, 300, 16];
+                let (pg, pc, bt, mb) = int8_fill_sm(&cuda, &dev, dtype, &ctx, hkv, hs, 60 + hs as u64, Some(&s));
+                // Write: codes and scales.
+                let (gk, gv, gks, gvs) = planes_to_cpu(&pg).host();
+                let (ck, cv, cks, cvs) = pc.host();
+                let mut max_code = 0i32;
+                for (a, b) in gk.iter().zip(&ck).chain(gv.iter().zip(&cv)) {
+                    max_code = max_code.max(((*a as i8) as i32 - (*b as i8) as i32).abs());
+                }
+                let code_tol = if dtype == DType::F32 { 0 } else { 1 };
+                assert!(max_code <= code_tol, "{dtype:?} D={hs}: code diff {max_code}");
+                if dtype == DType::F32 {
+                    assert!(gks == cks && gvs == cvs, "{dtype:?} D={hs}: scales differ");
+                }
+                // Decode.
+                let q = Tensor::from_vec(pseudo_random(ctx.len() * nh * hs, 19 + hs as u64), (ctx.len(), nh, hs), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 1.0 / (hs as f32).sqrt(), max_context_len: 300 };
+                let btg = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &dev).unwrap();
+                let clg = Tensor::new(&ctx.map(|c| c as i32)[..], &dev).unwrap();
+                let out = Tensor::zeros((ctx.len(), nh, hs), dtype, &dev).unwrap();
+                cuda.paged_attention_quant(&out, &q, &pg.k, &pg.v, &pg.layer(), &btg, &clg, &cfg).unwrap();
+                let qc = Tensor::from_vec(host_f32(&q), (ctx.len(), nh, hs), &Device::Cpu).unwrap();
+                let btc = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &Device::Cpu).unwrap();
+                let clc = Tensor::new(&ctx.map(|c| c as i32)[..], &Device::Cpu).unwrap();
+                let outc = Tensor::zeros((ctx.len(), nh, hs), DType::F32, &Device::Cpu).unwrap();
+                cpu.paged_attention_quant(&outc, &qc, &pc.k, &pc.v, &pc.layer(), &btc, &clc, &cfg).unwrap();
+                let (a, b) = (host_f32(&out), host_f32(&outc));
+                let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                eprintln!("cuda_int8 smooth {dtype:?} D={hs}: code diff {max_code}, decode max diff {diff:e}");
+                assert!(diff <= tol, "{dtype:?} D={hs}: decode diff {diff} > {tol}");
+                // Gather over the CUDA bytes: exactly the CPU reference.
+                let pgc = planes_to_cpu(&pg);
+                for out_dtype in [DType::F32, DType::BF16] {
+                    let (k, v) = cuda.gather_kv_quant(&pg.k, &pg.v, &pg.layer(), &btg, &ctx, hkv, hs, BLOCK_SIZE, out_dtype).unwrap();
+                    let (k2, v2) = cpu.gather_kv_quant(&pgc.k, &pgc.v, &pgc.layer(), &btc, &ctx, hkv, hs, BLOCK_SIZE, out_dtype).unwrap();
+                    assert_eq!(host_f32(&k), host_f32(&k2), "{dtype:?} D={hs} {out_dtype:?} K");
+                    assert_eq!(host_f32(&v), host_f32(&v2), "{dtype:?} D={hs} {out_dtype:?} V");
+                }
+            }
+        }
+    }
+
+    /// An all-ones smoothing plane is bit-identical to no plane on CUDA
+    /// (write, decode and gather).
+    #[test]
+    fn cuda_int8_smooth_ones_is_identity() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (nh, hkv, hs) = (4usize, 2usize, 64usize);
+        let ctx = [17usize, 40];
+        let ones = vec![1.0f32; hkv * hs];
+        let (p0, _, bt, mb) = int8_fill_sm(&cuda, &dev, DType::BF16, &ctx, hkv, hs, 5, None);
+        let (p1, _, _, _) = int8_fill_sm(&cuda, &dev, DType::BF16, &ctx, hkv, hs, 5, Some(&ones));
+        assert!(planes_to_cpu(&p0).host() == planes_to_cpu(&p1).host());
+        let q = Tensor::from_vec(pseudo_random(ctx.len() * nh * hs, 6), (ctx.len(), nh, hs), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: 40 };
+        let btg = Tensor::from_vec(bt, (ctx.len(), mb), &dev).unwrap();
+        let clg = Tensor::new(&ctx.map(|c| c as i32)[..], &dev).unwrap();
+        let run = |p: &Int8Planes| {
+            let out = Tensor::zeros((ctx.len(), nh, hs), DType::BF16, &dev).unwrap();
+            cuda.paged_attention_quant(&out, &q, &p.k, &p.v, &p.layer(), &btg, &clg, &cfg).unwrap();
+            let (k, _) = cuda.gather_kv_quant(&p.k, &p.v, &p.layer(), &btg, &ctx, hkv, hs, BLOCK_SIZE, DType::F32).unwrap();
+            (host_f32(&out), host_f32(&k))
+        };
+        assert_eq!(run(&p0), run(&p1));
+    }
+
     /// reshape_and_cache_quant + paged_attention_quant record into a CUDA
     /// graph (no host copies, syncs or allocations) and replay correctly
     /// with new inputs copied into the fixed buffers.
     #[test]
     fn cuda_int8_graph_capture() {
+        int8_graph_capture_case(false);
+    }
+
+    /// Same with a K smoothing plane (13-06b): still exactly two kernel
+    /// nodes (the plane is a fixed pointer) and replay equals eager.
+    #[test]
+    fn cuda_int8_smooth_graph_capture() {
+        int8_graph_capture_case(true);
+    }
+
+    fn int8_graph_capture_case(smooth: bool) {
         use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
         let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else {
             eprintln!("SKIP: no CUDA device");
@@ -3533,8 +3683,9 @@ mod tests {
         // Prefill 40 tokens, then two decode steps (slots for t=40, 41).
         let slot_of = |t: usize| -> i32 { [3, 1, 0, 2][t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32 };
         let prefill_slots: Vec<i32> = (0..40).map(slot_of).collect();
-        let pe = Int8Planes::new(4, hkv, hs, BLOCK_SIZE, &dev);
-        let pg = Int8Planes::new(4, hkv, hs, BLOCK_SIZE, &dev);
+        let sf = smooth.then(|| smooth_factors(hkv, hs, 77));
+        let pe = Int8Planes::new(4, hkv, hs, BLOCK_SIZE, &dev).with_smooth(sf.as_deref(), hkv, hs, &dev);
+        let pg = Int8Planes::new(4, hkv, hs, BLOCK_SIZE, &dev).with_smooth(sf.as_deref(), hkv, hs, &dev);
         let (k0, v0) = (mk(40, 1), mk(40, 2));
         let sm0 = Tensor::new(prefill_slots.as_slice(), &dev).unwrap();
         for p in [&pe, &pg] {
