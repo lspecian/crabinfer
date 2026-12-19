@@ -629,6 +629,10 @@ fn run(args: Args) -> Res<Value> {
         "scored": ref_stats.scored,
         "ref": {"mode": args.reference, "ppl": ref_ppl},
         "modes": Value::Object(modes),
+        // Context/fresh prefill calls that went through FA2 varlen (0 without flash-attn
+        // or when the dtypes keep prefill on SDPA, e.g. F32 activations over an F32 cache).
+        "fa2_varlen_calls": crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed),
         "git_commit": git_commit(),
         "elapsed_s": t0.elapsed().as_secs_f64(),
     }))

@@ -260,11 +260,13 @@ EOF
 }
 post_chat() { curl -s -o "$2" -w '%{http_code}' "http://127.0.0.1:$PORT/v1/chat/completions" -H 'content-type: application/json' -d @"$1"; }
 chunked_run() {  # model kv out
-  local m="$1" kv="$2" out="$3" w="$OUT_DIR/logs/chunked-$1-$2" maxlen; maxlen=$(model_maxlen "$m")
+  local m="$1" kv="$2" out="$3" w="$OUT_DIR/logs/chunked-$1-$2"
   local tokens; tokens=$(python3 -c 'import json; print(json.load(open("'"$THRESHOLDS"'"))["chunked_tokens"])')
   local small; small=$(python3 -c 'import json; print(json.load(open("'"$THRESHOLDS"'"))["chunked_small_batch"])')
   mkdir -p "$w"
-  start_server "$w/b.log" "$m" "$kv" --disable-prefix-cache --max-num-batched-tokens "$maxlen" || {
+  # Single-shot arm: 8192 >= the ~7.6-7.9K prompt. Not max-model-len: a 16K token
+  # budget inflates the activation reserve and can starve the KV budget on 6 GB.
+  start_server "$w/b.log" "$m" "$kv" --disable-prefix-cache --max-num-batched-tokens 8192 || {
     echo "{\"error\": \"server failed to start\"}" > "$out"; return 0; }
   # Size the prompt to ~7.6-7.9K tokens with the last 512-chunk >= 17 tokens.
   local chars=20000 n=0 code
@@ -272,7 +274,8 @@ chunked_run() {  # model kv out
     chunked_request "$m" "$chars" 1 "$w/probe.json"
     code=$(post_chat "$w/probe.json" "$w/probe.out")
     [[ "$code" == 200 ]] || { echo "{\"error\": \"probe HTTP $code\"}" > "$out"; stop_server; return 0; }
-    n=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["prompt_tokens"])' "$w/probe.out")
+    n=$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["usage"]["prompt_tokens"] if r["usage"].get("completion_tokens") else -1)' "$w/probe.out")
+    (( n > 0 )) || { echo "{\"error\": \"probe generated no tokens (server timeout?)\"}" > "$out"; stop_server; return 0; }
     if (( n >= 7600 && n <= 7900 && n % small >= 17 )); then break; fi
     chars=$(python3 -c "import sys; c,n=int(sys.argv[1]),int(sys.argv[2]); t=7750+(0 if n%512>=17 else 40); print(max(1000,int(c*t/n)))" "$chars" "$n")
   done
@@ -297,6 +300,10 @@ for name, path, code in (("chunked", a_path, a_code), ("single", b_path, b_code)
     lp = (ch.get("logprobs") or {}).get("content") or []
     arms[name] = {"tokens": [x["token"] for x in lp], "text": ch["message"].get("content") or "",
                   "finish_reason": ch.get("finish_reason")}
+    if not lp:
+        # A timed-out request comes back as 200 with no tokens: not a comparison.
+        res["error"] = f"{name}: no tokens generated (finish_reason {ch.get('finish_reason')})"
+        json.dump(res, open(out, "w"), indent=2); print(f"   {res['error']}"); sys.exit(0)
 ta, tb = arms["chunked"]["tokens"], arms["single"]["tokens"]
 prefix = 0
 while prefix < min(len(ta), len(tb)) and ta[prefix] == tb[prefix]:

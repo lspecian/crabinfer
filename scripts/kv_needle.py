@@ -79,6 +79,8 @@ def prompt_tokens(url, content):
     code, r = post(url, "/v1/chat/completions", chat_body(content, 1))
     if code != 200:
         raise RuntimeError(f"probe HTTP {code}: {r}")
+    if not r.get("usage", {}).get("completion_tokens"):
+        raise RuntimeError("probe generated no tokens (server timeout?)")
     return int(r["usage"]["prompt_tokens"])
 
 
@@ -100,7 +102,8 @@ def size_filler(url, corpus, length, seed, tol=0.015):
         filler = filler[: filler.rfind("\n") + 1] or filler
         # The needle line adds ~10 tokens; size the haystack for that.
         tokens = prompt_tokens(url, make_prompt(filler, "The secret passphrase is 000000.", 50))
-        if abs(tokens - length) <= tol * length and tokens <= length * (1 + tol):
+        slack = max(tol * length, 16)
+        if abs(tokens - length) <= slack:
             return filler, tokens
         chars = max(256, int(chars * length / max(tokens, 1)))
         if start + chars > len(corpus):
@@ -150,6 +153,9 @@ def main():
                     if code != 200:
                         raise RuntimeError(f"length {length} seed {seed} depth {depth}: HTTP {code}: {r}")
                     reply = r["choices"][0]["message"].get("content") or ""
+                    if not r.get("usage", {}).get("completion_tokens"):
+                        # The server answers a timed-out request with 200 and no tokens.
+                        raise RuntimeError(f"length {length} seed {seed} depth {depth}: no tokens generated")
                     case = {"length": length, "depth": depth, "seed": seed, "expected": str(num),
                             "reply": reply, "pass": str(num) in reply,
                             "prompt_tokens": r.get("usage", {}).get("prompt_tokens")}
