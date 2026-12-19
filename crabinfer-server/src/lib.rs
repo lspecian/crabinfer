@@ -171,6 +171,20 @@ pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::err
 /// Used by [`run_server`] and by in-process HTTP tests (via `create_router`).
 /// When `config.serving` is true and the model is a HuggingFace repo ID this
 /// uses `block_in_place`, so it must run on a multi-thread tokio runtime.
+/// Free memory on `device` after a stream sync (CUDA only; `None` elsewhere).
+/// Queries the device's own context, so no extra context or handle is created.
+fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    if let candle_core::Device::Cuda(d) = device {
+        use candle_core::cuda_backend::cudarc::driver::result;
+        device.synchronize().ok()?;
+        d.cuda_stream().context().bind_to_thread().ok()?;
+        return result::mem_get_info().ok().map(|(free, _total)| free);
+    }
+    let _ = device;
+    None
+}
+
 pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::error::Error>> {
     tracing::info!("Loading model: {}", config.model_path);
 
@@ -417,6 +431,9 @@ fn load_serving_engine(
         serving_dtype, &device,
     ).map_err(|e| format!("Dtype resolution failed: {e}"))?;
 
+    // Weight VRAM: free device memory just before the model load (12-08).
+    let vram_free_before_load = device_free_bytes(&device);
+
     // ── Load model + tokenizer + model info (branching on format) ──
     let (model, model_info, model_id, tokenizer, eos_token_id) = if is_safetensors {
         tracing::info!("Detected HuggingFace safetensors directory");
@@ -557,6 +574,15 @@ fn load_serving_engine(
         }
     }
 
+    // Weights only: measured before the draft model and the KV pool exist.
+    let weights_vram_bytes = match (vram_free_before_load, device_free_bytes(&device)) {
+        (Some(before), Some(after)) => before.saturating_sub(after) as u64,
+        _ => 0,
+    };
+    if weights_vram_bytes > 0 {
+        tracing::info!("Model weights VRAM: {:.3} GiB", weights_vram_bytes as f64 / (1u64 << 30) as f64);
+    }
+
     let model_config = model.config().clone();
     tracing::info!("EOS token ID: {eos_token_id}");
 
@@ -673,6 +699,7 @@ fn load_serving_engine(
         blocks_per_worker: target_blocks as u64,
         workers: num_workers as u64,
         kv_mode: kv_plan.kv_mode.clone(),
+        weights_vram_bytes,
     };
 
     // ── Parse LoRA modules ──

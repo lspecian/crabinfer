@@ -159,6 +159,12 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                 b.budget_bytes
             ));
             out.push_str(&kv_mode_gauge_text(&b.kv_mode, b.bytes_per_block));
+            out.push_str(&format!(
+                "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 off CUDA).\n\
+                 # TYPE crabinfer_model_weights_vram_bytes gauge\n\
+                 crabinfer_model_weights_vram_bytes {}\n",
+                b.weights_vram_bytes
+            ));
         }
         out.push_str(&format!(
             "# HELP crabinfer_cuda_graphs_enabled 1 if CUDA graph capture is enabled for the served model.\n\
