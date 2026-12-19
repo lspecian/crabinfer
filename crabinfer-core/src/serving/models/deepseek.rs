@@ -217,7 +217,7 @@ impl MlaLayer {
         // ── KV path ──
         // Down-project: [hidden_size] -> [kv_lora_rank + qk_rope_head_dim]
         let kv_a = self.kv_a_proj.forward(&x)?;
-        let kv_latent = kv_a.narrow(1, 0, self.kv_lora_rank)?;
+        let kv_latent = kv_a.narrow(1, 0, self.kv_lora_rank)?.contiguous()?;
         let k_rope_raw = kv_a.narrow(1, self.kv_lora_rank, self.qk_rope_head_dim)?;
 
         // Normalize the latent

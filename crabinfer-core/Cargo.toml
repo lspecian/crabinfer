@@ -96,5 +96,6 @@ metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal", "d
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]  # CUDA GPU acceleration (NVIDIA)
 nccl = ["cuda"]  # Link libnccl for multi-GPU tensor parallelism (not needed for single-GPU)
 flash-attn = ["cuda", "dep:candle-flash-attn"]  # FlashAttention-2 for fast prefill (requires CUDA sm_80+)
+test-fixtures = []  # Synthetic model fixtures (tiny MoE) for downstream integration tests
 cpu-only = []  # CPU-only mode — build without Metal or CUDA (CI)
 providers = ["dep:reqwest", "dep:hf-hub", "dep:dirs"]  # Cloud LLM providers + model downloads

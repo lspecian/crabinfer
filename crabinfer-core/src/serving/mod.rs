@@ -32,6 +32,8 @@ pub mod expert_parallel;
 pub mod nccl;
 pub mod pipeline_parallel;
 pub mod tensor_parallel;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod testing;
 pub mod tokenizer_cache;
 pub mod worker_pool;
 pub use worker_pool::RoutingPolicy;

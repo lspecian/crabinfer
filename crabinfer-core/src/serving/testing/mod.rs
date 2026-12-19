@@ -1,0 +1,4 @@
+//! Test fixtures for the serving stack (available under `cfg(test)` or the
+//! `test-fixtures` feature). Nothing here is used at runtime.
+
+pub mod tiny_moe;
