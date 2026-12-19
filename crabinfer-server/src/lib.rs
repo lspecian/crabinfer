@@ -357,8 +357,16 @@ fn load_serving_engine(
         tracing::info!("Detected HuggingFace safetensors directory");
         tracing::info!("Loading paged-attention model from safetensors...");
 
-        let model = crabinfer_core::serving::safetensors_loader::load_model_from_safetensors(
-            model_path, &device, quantization, resolved_serving_dtype,
+        // On CUDA, hand the loader a kernel backend so GPTQ/AWQ layers are
+        // reformatted for the fused Marlin kernel (no-op for dense models).
+        let marlin_backend: Option<std::sync::Arc<dyn crabinfer_core::serving::kernels::KernelBackend>> =
+            if device.is_cuda() {
+                Some(std::sync::Arc::from(crabinfer_core::serving::kernels::detect_backend(Some(&device))))
+            } else {
+                None
+            };
+        let model = crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_backend(
+            model_path, &device, quantization, marlin_backend, resolved_serving_dtype,
         )
         .map_err(|e| format!("Failed to load safetensors model: {e}"))?;
 

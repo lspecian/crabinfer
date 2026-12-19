@@ -315,6 +315,10 @@ impl SafetensorsMistralModel {
 }
 
 impl ModelRunner for SafetensorsMistralModel {
+    fn graph_capture(&self) -> super::GraphCapture {
+        super::graph_capture_for_linear(self.layers.first().map(|l| &l.attn_q))
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());

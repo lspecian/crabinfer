@@ -131,6 +131,19 @@ print(r["usage"]["completion_tokens"], f"{dt:.3f}", len(text))
 PY
 }
 
+# probe port max_tokens -> prints the greedy completion of a factual prompt (quality check)
+probe() {
+  python3 -I - "$1" "$2" <<'PY'
+import json, sys, urllib.request
+port, n = sys.argv[1], int(sys.argv[2])
+body = json.dumps({"model": "m", "prompt": "The capital of France is",
+                   "max_tokens": n, "temperature": 0}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", body,
+                             {"Content-Type": "application/json"})
+print(json.load(urllib.request.urlopen(req, timeout=300))["choices"][0].get("text", ""))
+PY
+}
+
 # chat port max_tokens -> prints "completion_tokens seconds" (chat template applied)
 chat() {
   python3 -I - "$1" "$2" <<'PY'
@@ -241,7 +254,10 @@ check_marlin() {
     line="$(grep -m1 "Activated Marlin" "$RESULTS/marlin.server.log" | sed 's/\x1b\[[0-9;]*m//g' || true)"
     count="$(sed -n 's/.*Marlin fused kernel for \([0-9][0-9]*\).*/\1/p' <<<"$line")"
     complete "$port" m 8 >/dev/null 2>&1 || true   # warm up
-    out="$(complete "$port" m 128 2>"$RESULTS/marlin.complete.err" || true)"
+    local sample
+    sample="$(probe "$port" 12 2>>"$RESULTS/marlin.complete.err" || true)"
+    printf '%s\n' "$sample" >"$RESULTS/marlin.probe.txt"
+    out="$(complete "$port" m 128 2>>"$RESULTS/marlin.complete.err" || true)"
     local ntok secs nchars tps="n/a"
     read -r ntok secs nchars <<<"${out:-0 0 0}"
     if [[ "${ntok:-0}" -gt 0 ]]; then tps="$(python3 -I -c "print(f'{$ntok/$secs:.2f}')")"; fi
@@ -251,9 +267,12 @@ check_marlin() {
       detail+="- v1.0 H100 naive baseline: ${MARLIN_BASELINE_TOKS} tok/s\n"
       if [[ "$tps" != "n/a" ]] && python3 -I -c "import sys; sys.exit(0 if $tps > 10*$MARLIN_BASELINE_TOKS else 1)"; then :; else status="FAIL"; fi
     fi
+    detail+="- quality probe \"The capital of France is\" -> \"$(tr '\n' ' ' <<<"$sample")\" (must contain Paris)\n"
+    if ! grep -q "Paris" <<<"$sample"; then status="FAIL"; fi
     if [[ "${count:-0}" -le 0 ]]; then status="FAIL"; fi
     if [[ "${ntok:-0}" -le 0 || "${nchars:-0}" -le 0 ]]; then status="FAIL"; fi
-    summary="marlin layers=${count:-0}; ${tps} tok/s"
+    local verdict="incoherent"; grep -q "Paris" <<<"$sample" && verdict="Paris"
+    summary="marlin layers=${count:-0}; ${tps} tok/s; probe=${verdict}"
   else
     status="FAIL"; summary="server failed to start"; detail+="- server failed (marlin.server.log)\n"
   fi
