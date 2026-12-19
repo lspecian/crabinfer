@@ -55,6 +55,16 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
 }
 
 /// GET /metrics — Prometheus text exposition format
+/// Prometheus text for the process-wide pinned host memory gauge.
+pub fn pinned_gauge_text() -> String {
+    format!(
+        "# HELP crabinfer_pinned_host_bytes Pinned (page-locked) host memory currently allocated by this process.\n\
+         # TYPE crabinfer_pinned_host_bytes gauge\n\
+         crabinfer_pinned_host_bytes {}\n",
+        crabinfer_core::serving::swap::PinnedAccountant::global().bytes()
+    )
+}
+
 pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let m = &state.metrics;
     let requests_total = m.requests_total.load(Ordering::Relaxed);
@@ -84,6 +94,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
          # TYPE crabinfer_requests_running gauge\n\
          crabinfer_requests_running {requests_running}\n"
     );
+
+    out.push_str(&pinned_gauge_text());
 
     // Latency histograms
     out.push_str(&m.request_latency.to_prometheus(
@@ -165,4 +177,17 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::*;
+
+    #[test]
+    fn metrics_exposes_pinned_gauge() {
+        let t = pinned_gauge_text();
+        assert!(t.contains("# TYPE crabinfer_pinned_host_bytes gauge"));
+        let v = t.lines().last().unwrap().split_whitespace().last().unwrap();
+        assert!(v.parse::<u64>().is_ok());
+    }
 }

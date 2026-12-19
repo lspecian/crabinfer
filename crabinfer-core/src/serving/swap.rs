@@ -12,6 +12,7 @@
 //! - CPU swap space is pre-allocated at engine startup based on `--swap-space` flag
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use super::block::BlockId;
 use super::kv_cache::KVCacheConfig;
 
@@ -101,6 +102,7 @@ impl SwapBuffer {
         if result != sys::CUresult::CUDA_SUCCESS || ptr.is_null() {
             return None;
         }
+        PinnedAccountant::global().add(size);
         Some(SwapBuffer::Pinned {
             ptr: ptr as *mut u8,
             size,
@@ -141,11 +143,57 @@ impl SwapBuffer {
     }
 }
 
+/// Process-wide accountant for pinned (page-locked) host memory.
+///
+/// Pinned allocations are invisible in VmLck/VmPin/Unevictable, so every
+/// `cuMemAllocHost` site must register here. Phase 14 (expert arena) and
+/// Phase 16 (host KV tier) must also register with `PinnedAccountant::global()`.
+pub struct PinnedAccountant {
+    bytes: AtomicU64,
+    peak: AtomicU64,
+}
+
+static GLOBAL_PINNED: PinnedAccountant = PinnedAccountant::new();
+
+impl PinnedAccountant {
+    pub const fn new() -> Self {
+        Self { bytes: AtomicU64::new(0), peak: AtomicU64::new(0) }
+    }
+
+    /// The process-wide instance.
+    pub fn global() -> &'static PinnedAccountant {
+        &GLOBAL_PINNED
+    }
+
+    pub fn add(&self, n: usize) {
+        let now = self.bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        self.peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Saturating subtract (never underflows).
+    pub fn sub(&self, n: usize) {
+        let r = self.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(n as u64))
+        });
+        debug_assert!(matches!(r, Ok(v) if v >= n as u64), "pinned accountant underflow");
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
+
 impl Drop for SwapBuffer {
     fn drop(&mut self) {
         #[cfg(feature = "cuda")]
-        if let SwapBuffer::Pinned { ptr, .. } = self {
+        if let SwapBuffer::Pinned { ptr, size } = self {
             use candle_core::cuda_backend::cudarc::driver::sys;
+            PinnedAccountant::global().sub(*size);
             unsafe {
                 sys::cuMemFreeHost(*ptr as *mut std::ffi::c_void);
             }
@@ -544,6 +592,33 @@ impl SwapManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_accountant_add_sub() {
+        let a = PinnedAccountant::new();
+        a.add(4096);
+        a.add(100);
+        a.sub(4096);
+        assert_eq!(a.bytes(), 100);
+        assert_eq!(a.peak(), 4196);
+    }
+
+    #[test]
+    fn pinned_accountant_global_is_singleton() {
+        assert!(std::ptr::eq(PinnedAccountant::global(), PinnedAccountant::global()));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn pinned_swap_buffer_accounted() {
+        // cuMemAllocHost needs a current CUDA context on this thread.
+        let _dev = candle_core::Device::new_cuda(0).expect("cuda device");
+        let start = PinnedAccountant::global().bytes();
+        let buf = SwapBuffer::try_allocate_pinned(1 << 20).expect("pinned alloc");
+        assert!(PinnedAccountant::global().bytes() >= start + (1 << 20));
+        drop(buf);
+        assert!(PinnedAccountant::global().bytes() <= start + (1 << 20));
+    }
 
     fn test_kv_config() -> KVCacheConfig {
         KVCacheConfig {
