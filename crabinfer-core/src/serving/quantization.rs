@@ -1426,10 +1426,15 @@ impl MaybeQuantizedLinear {
     /// load `{prefix}.bias` alongside the packed weights). Callers that add a
     /// separately loaded bias must skip it in that case.
     pub fn owns_bias(&self) -> bool {
+        self.owned_bias().is_some()
+    }
+
+    /// The bias a GPTQ/AWQ layer applies itself (see [`Self::owns_bias`]).
+    pub fn owned_bias(&self) -> Option<&Tensor> {
         match self {
-            Self::Gptq(g) => g.bias.is_some(),
-            Self::Awq(a) => a.inner.bias.is_some(),
-            _ => false,
+            Self::Gptq(g) => g.bias.as_ref(),
+            Self::Awq(a) => a.inner.bias.as_ref(),
+            _ => None,
         }
     }
 

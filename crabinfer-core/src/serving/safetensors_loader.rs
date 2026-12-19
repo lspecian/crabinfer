@@ -801,7 +801,8 @@ impl ModelRunner for SafetensorsQwenModel {
             if l.attn_k_norm.is_some() {
                 return None;
             }
-            return l.attn_k_bias.clone();
+            // GPTQ/AWQ projections apply their own bias.
+            return l.attn_k_bias.clone().or_else(|| l.attn_k.owned_bias().cloned());
         }
         self.mtp_layers.get(kv_layer.checked_sub(self.layers.len())?)?.k_bias.clone()
     }

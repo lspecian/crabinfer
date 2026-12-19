@@ -691,7 +691,7 @@ impl ModelRunner for SafetensorsQwenMoeModel {
         if !matches!(l.qk_norm, QkNorm::None) {
             return None;
         }
-        l.k_bias.clone()
+        l.k_bias.clone().or_else(|| l.k.owned_bias().cloned())
     }
 
     fn num_layers(&self) -> usize {
