@@ -125,23 +125,25 @@ mod tests {
     }
 }
 
-/// CUDA regression tests: half-precision forward (DTYPE). Skipped when no
-/// CUDA device is present.
+/// CUDA regression tests: half-precision forward (DTYPE) and CUDA graph
+/// capture/replay. Skipped when no CUDA device is present.
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_tests {
     use super::*;
-    use crate::serving::engine_loop::allocate_kv_caches;
+    use crate::serving::engine_loop::{allocate_kv_caches, EngineHandle, ServingEngineConfig};
     use crate::serving::kernels::{detect_backend, KernelBackend, BLOCK_SIZE};
     use crate::serving::models::{ForwardContext, ModelRunner};
     use crate::serving::quantization::{QuantizationMethod, ServingDType};
     use crate::serving::safetensors_loader::load_model_from_safetensors;
     use candle_core::DType;
+    use tokenizers::Tokenizer;
 
     fn cuda() -> Option<Device> {
-        Device::new_cuda(0).ok()
+        crate::serving::cuda_graphs::new_capturable_cuda_device(0).ok()
     }
 
-    /// Serializes these GPU tests.
+    /// Serializes these tests: a capture in one test can be invalidated by
+    /// context-wide work (module loads, implicit syncs) from another.
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
         GPU.lock().unwrap_or_else(|e| e.into_inner())
@@ -262,5 +264,155 @@ mod cuda_tests {
         let Some(dev) = cuda() else { return };
         let dt = crate::serving::quantization::resolve_serving_dtype(ServingDType::Auto, &dev).unwrap();
         assert!(matches!(dt, DType::BF16 | DType::F16 | DType::F32));
+    }
+
+    /// Regression: CUDA graph capture failed for every batch size
+    /// (legacy stream / event tracking) and replay read stale inputs.
+    /// A captured decode graph must reproduce the eager decode logits.
+    #[test]
+    fn tiny_llama_graph_replay_matches_eager_decode() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        for (dtype, kv_dtype) in [(DType::F32, DType::F32), (DType::BF16, DType::BF16)] {
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_llama(d.path()).unwrap();
+            let model = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, dtype).unwrap();
+            let backend = detect_backend(Some(&dev));
+            let kv = allocate_kv_caches(NUM_LAYERS, NUM_BLOCKS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE, kv_dtype, &dev)
+                .unwrap();
+            let n = PROMPT.len();
+            forward(model.as_ref(), backend.as_ref(), &kv, &inputs(&dev, &PROMPT, 0), 0);
+
+            // Eager decode of two steps (writes KV slots n and n+1).
+            let step1 = inputs(&dev, &[16], n);
+            let step2 = inputs(&dev, &[17], n + 1);
+            let eager1: Vec<f32> = forward(model.as_ref(), backend.as_ref(), &kv, &step1, n).get(0).unwrap().to_vec1().unwrap();
+            let eager2: Vec<f32> = forward(model.as_ref(), backend.as_ref(), &kv, &step2, n + 1).get(0).unwrap().to_vec1().unwrap();
+
+            // Capture decode against fixed buffers (contents are irrelevant
+            // during capture), then replay with step1 / step2 copied in.
+            let bufs = inputs(&dev, &[0], 1);
+            let Device::Cuda(cd) = &dev else { unreachable!() };
+            let stream = cd.cuda_stream();
+            dev.synchronize().unwrap();
+            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+            let out = {
+                let ctx = ForwardContext {
+                    positions: &bufs.positions,
+                    block_table: &bufs.block_table,
+                    slot_mapping: &bufs.slots,
+                    context_lens: &bufs.context_lens,
+                    query_start_loc: &[0, 1],
+                    seq_lens: &[1],
+                    kv_caches: &kv,
+                    max_context_len: 1,
+                    is_all_decode: true,
+                    backend: backend.as_ref(),
+                };
+                model.forward(&bufs.ids, &ctx)
+            };
+            let graph = crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream)
+                .expect("decode graph must capture without host copies");
+            let out = out.unwrap();
+
+            for (step, eager) in [(&step1, &eager1), (&step2, &eager2)] {
+                // Overwrite the buffers in place (same device addresses).
+                for (dst, src) in [
+                    (&bufs.ids, &step.ids),
+                    (&bufs.positions, &step.positions),
+                    (&bufs.slots, &step.slots),
+                    (&bufs.context_lens, &step.context_lens),
+                    (&bufs.block_table, &step.block_table),
+                ] {
+                    crate::serving::cuda_graphs::copy_tensor_data(dst, src).unwrap();
+                }
+                graph.launch().unwrap();
+                let got: Vec<f32> = out.get(0).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+                let diff = max_abs_diff(&got, eager);
+                assert!(diff < 1e-3, "{dtype:?}: graph vs eager max|diff|={diff}");
+            }
+        }
+    }
+
+    fn engine_greedy(dev: &Device, dtype: ServingDType, enforce_eager: bool) -> (Vec<Vec<u32>>, u64, u64) {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let resolved = crate::serving::quantization::resolve_serving_dtype(dtype, dev).unwrap();
+        let model = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, resolved).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let prompts: Vec<Vec<u32>> = ["hello world", "abc", "the quick brown fox", "1+1=", "zz"]
+            .iter()
+            .map(|p| tok.encode(*p, false).unwrap().get_ids().to_vec())
+            .collect();
+        let handle = EngineHandle::start(
+            model,
+            tok,
+            EOS_TOKEN_ID,
+            dev.clone(),
+            ServingEngineConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: 256,
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: false,
+                enforce_eager,
+                serving_dtype: dtype,
+                max_cuda_graph_batch_size: 8,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        let params = crate::serving::sequence::SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let outs = rt.block_on(async {
+            let mut rxs = Vec::new();
+            for p in &prompts {
+                rxs.push(handle.submit(p.clone(), params.clone()).unwrap());
+            }
+            let mut outs = Vec::new();
+            for mut rx in rxs {
+                let mut v = Vec::new();
+                while let Some(t) = rx.recv().await {
+                    assert_ne!(
+                        t.finish_reason,
+                        Some(crate::serving::sequence::FinishReason::Error),
+                        "engine forward failed"
+                    );
+                    v.push(t.token_id);
+                    if t.finish_reason.is_some() {
+                        break;
+                    }
+                }
+                outs.push(v);
+            }
+            outs
+        });
+        let captured = handle.cuda_graphs_captured();
+        let replays = handle.cuda_graph_replays();
+        handle.shutdown();
+        (outs, captured, replays)
+    }
+
+    /// End-to-end: the serving engine captures decode graphs and greedy
+    /// output is identical to `--enforce-eager`, with a batch of concurrent
+    /// sequences (several decode batch sizes, including lazily captured ones).
+    #[test]
+    fn tiny_llama_engine_graphs_match_eager() {
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        for dtype in [ServingDType::F32, ServingDType::Auto] {
+            let (eager, c0, r0) = engine_greedy(&dev, dtype, true);
+            let (graphs, captured, replays) = engine_greedy(&dev, dtype, false);
+            assert_eq!((c0, r0), (0, 0));
+            assert!(captured > 0, "{dtype:?}: no CUDA graphs captured");
+            assert!(replays > 0, "{dtype:?}: captured graphs were never replayed");
+            assert_eq!(eager, graphs, "{dtype:?}: greedy output differs with CUDA graphs");
+            assert!(eager.iter().any(|v| v.len() > 4), "sequences too short to exercise decode");
+        }
     }
 }

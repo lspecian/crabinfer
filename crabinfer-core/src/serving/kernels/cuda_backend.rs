@@ -524,6 +524,69 @@ impl KernelBackend for CudaBackend {
         self.marlin_gemm_impl(input, qweight_marlin, scales, qzeros, group_size)
     }
 
+    fn embedding(&self, table: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let (vocab, hidden) = table.dims2()?;
+        let fallback = ids.dtype() != DType::I64
+            || ids.rank() != 1
+            || !ids.is_contiguous()
+            || !table.is_contiguous()
+            || !matches!(table.dtype(), DType::F32 | DType::F16 | DType::BF16);
+        if fallback {
+            return table.index_select(ids, 0);
+        }
+        let n = ids.dims1()?;
+        let output = Tensor::zeros((n, hidden), table.dtype(), table.device())?;
+        if n == 0 {
+            return Ok(output);
+        }
+        let func_name = match table.dtype() {
+            DType::F32 => "embedding_gather_f32",
+            DType::F16 => "embedding_gather_f16",
+            DType::BF16 => "embedding_gather_bf16",
+            _ => unreachable!(),
+        };
+        let func = self.get_func(func_name)?;
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, 1, 1),
+            block_dim: ((hidden as u32).min(256), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        {
+            let (o_st, _) = output.storage_and_layout();
+            let (t_st, t_lay) = table.storage_and_layout();
+            let (i_st, i_lay) = ids.storage_and_layout();
+            let o_cuda = as_cuda(&o_st)?;
+            let t_cuda = as_cuda(&t_st)?;
+            let i_cuda = as_cuda(&i_st)?;
+            let ids_slice = i_cuda.as_cuda_slice::<i64>()?;
+            let ids_view = ids_slice.slice(i_lay.start_offset()..);
+            let arg_hidden = hidden as i32;
+            let arg_vocab = vocab as i64;
+            macro_rules! launch {
+                ($t:ty) => {{
+                    let t_slice = t_cuda.as_cuda_slice::<$t>()?;
+                    let t_view = t_slice.slice(t_lay.start_offset()..);
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<$t>()?);
+                    builder.arg(&t_view);
+                    builder.arg(&ids_view);
+                    builder.arg(&arg_hidden);
+                    builder.arg(&arg_vocab);
+                    unsafe { builder.launch(cfg) }.map_err(|e| {
+                        candle_core::Error::Msg(format!("{func_name} launch: {e}"))
+                    })?;
+                }};
+            }
+            match table.dtype() {
+                DType::F32 => launch!(f32),
+                DType::F16 => launch!(f16),
+                DType::BF16 => launch!(bf16),
+                _ => unreachable!(),
+            }
+        }
+        Ok(output)
+    }
+
     fn fused_silu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         let total_elements = gate.elem_count();
         let output = Tensor::zeros(gate.shape(), gate.dtype(), gate.device())?;

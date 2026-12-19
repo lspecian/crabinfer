@@ -234,6 +234,11 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.cuda_graphs_captured()).sum()
     }
 
+    /// Total decode steps served by CUDA graph replay across workers.
+    pub fn cuda_graph_replays(&self) -> u64 {
+        self.workers.iter().map(|w| w.cuda_graph_replays()).sum()
+    }
+
     /// Aggregate KV cache usage ratio (0.0 = empty, 1.0 = full).
     pub fn kv_cache_usage(&self) -> f64 {
         let total = self.kv_blocks_total();

@@ -196,6 +196,8 @@ pub struct EngineHandle {
     cuda_graphs_enabled: bool,
     /// Number of captured CUDA graphs (published by the engine thread).
     cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of decode steps served by CUDA graph replay.
+    cuda_graph_replays: Arc<std::sync::atomic::AtomicU64>,
     /// Number of sequences waiting in the scheduler queue.
     num_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Snapshot of active block content hashes, updated by the engine loop
@@ -252,6 +254,7 @@ impl Clone for EngineHandle {
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
             cuda_graphs_enabled: self.cuda_graphs_enabled,
             cuda_graphs_captured: self.cuda_graphs_captured.clone(),
+            cuda_graph_replays: self.cuda_graph_replays.clone(),
             num_waiting: self.num_waiting.clone(),
             block_hash_snapshot: self.block_hash_snapshot.clone(),
             embed_table: self.embed_table.clone(),
@@ -427,6 +430,7 @@ impl EngineHandle {
         let kv_blocks_total = Arc::new(std::sync::atomic::AtomicUsize::new(num_blocks));
         let prefix_cache_hit_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let cuda_graphs_captured = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cuda_graph_replays = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let num_waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let block_hash_snapshot: Arc<Mutex<Vec<BlockHash>>> = Arc::new(Mutex::new(Vec::new()));
         let guided_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -442,15 +446,25 @@ impl EngineHandle {
         let backend = super::kernels::detect_backend(Some(&device));
 
         // Initialize CUDA graph cache
-        let (graphs_enabled, graph_reason) =
+        #[allow(unused_mut)]
+        let (mut graphs_enabled, mut graph_reason) =
             resolve_graph_enabled(config.enforce_eager, model.graph_capture());
+        // Refuse up front (and run eager) on devices that cannot be captured,
+        // instead of failing every capture attempt.
+        #[cfg(feature = "cuda")]
+        if graphs_enabled {
+            if let Some(reason) = super::cuda_graphs::capture_blocker(&device) {
+                graphs_enabled = false;
+                graph_reason = Some(reason.to_string());
+            }
+        }
         if !graphs_enabled {
             if let Some(reason) = &graph_reason {
                 if config.enforce_eager {
                     tracing::info!("CUDA graphs: disabled ({reason})");
                 } else {
                     tracing::info!(
-                        "CUDA graphs: disabled for this model (runs eager): {reason}"
+                        "CUDA graphs: disabled (runs eager): {reason}"
                     );
                 }
             }
@@ -523,6 +537,7 @@ impl EngineHandle {
             num_waiting: num_waiting.clone(),
             prefix_cache_hit_rate_bps: prefix_cache_hit_rate_bps.clone(),
             cuda_graphs_captured: cuda_graphs_captured.clone(),
+            cuda_graph_replays: cuda_graph_replays.clone(),
             cuda_graph_cache,
             arena,
             buffer_pool,
@@ -554,6 +569,7 @@ impl EngineHandle {
             prefix_cache_hit_rate_bps,
             cuda_graphs_enabled: graphs_enabled,
             cuda_graphs_captured,
+            cuda_graph_replays,
             num_waiting,
             block_hash_snapshot,
             embed_table,
@@ -599,6 +615,7 @@ impl EngineHandle {
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cuda_graphs_enabled: false,
             cuda_graphs_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cuda_graph_replays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             num_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             block_hash_snapshot: Arc::new(Mutex::new(Vec::new())),
             embed_table: None,
@@ -709,6 +726,11 @@ impl EngineHandle {
     /// Number of CUDA graphs captured so far.
     pub fn cuda_graphs_captured(&self) -> u64 {
         self.cuda_graphs_captured.load(Ordering::Relaxed)
+    }
+
+    /// Number of decode steps served by CUDA graph replay so far.
+    pub fn cuda_graph_replays(&self) -> u64 {
+        self.cuda_graph_replays.load(Ordering::Relaxed)
     }
 
     pub fn prefix_cache_hit_rate(&self) -> f64 {
@@ -985,6 +1007,9 @@ struct ServingEngineInner {
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
     /// Captured CUDA graph count (read by EngineHandle).
     cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
+    /// Decode steps served by graph replay (read by EngineHandle).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    cuda_graph_replays: Arc<std::sync::atomic::AtomicU64>,
     /// CUDA graph cache for decode step acceleration.
     cuda_graph_cache: super::cuda_graphs::CudaGraphCache,
     /// Bump-pointer arena for CPU-side scratch memory during batch building.
@@ -1235,10 +1260,18 @@ impl ServingEngineInner {
         // Try CUDA graph replay for pure decode steps
         #[cfg(feature = "cuda")]
         if is_pure_decode && self.cuda_graph_cache.is_enabled() {
-            if let Some(_graph) = self.cuda_graph_cache.find_graph(batch_size) {
+            // Exact batch size only (see CudaGraphCache::copy_inputs).
+            let captured = self
+                .cuda_graph_cache
+                .get(batch_size)
+                .map_or(false, |g| g.graph_exec.is_some());
+            if captured {
                 // Graph exists — try replay path
                 match self.run_step_with_graph(output) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        self.cuda_graph_replays.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     Err(e) => {
                         tracing::debug!(
                             "CUDA graph replay failed for batch_size={}, falling back to eager: {e}",
@@ -1258,12 +1291,16 @@ impl ServingEngineInner {
         #[cfg(feature = "cuda")]
         if is_pure_decode
             && self.cuda_graph_cache.is_enabled()
-            && !self.cuda_graph_cache.has_graph(batch_size)
             && batch_size <= self.cuda_graph_cache.config().max_capture_batch_size
+            && self.cuda_graph_cache.get(batch_size).map_or(true, |g| {
+                g.graph_exec.is_none()
+                    && g.capture_failures < super::cuda_graphs::MAX_CAPTURE_ATTEMPTS
+            })
         {
             tracing::debug!("CUDA graph: lazy capture for batch_size={batch_size}");
             if let Err(e) = self.capture_graph_for_batch_size(batch_size) {
                 tracing::debug!("Lazy graph capture failed for batch_size={batch_size}: {e}");
+                self.note_capture_failure(batch_size);
             }
             self.publish_graph_count();
         }
@@ -1288,6 +1325,7 @@ impl ServingEngineInner {
             &ctx.positions,
             &ctx.slot_mapping,
             &ctx.context_lens,
+            &ctx.block_table,
         )?;
 
         // Replay the graph
@@ -1301,6 +1339,14 @@ impl ServingEngineInner {
         };
 
         self.sample_and_distribute(output, &logits)
+    }
+
+    /// Record a failed capture attempt (bounds lazy retries).
+    #[cfg(feature = "cuda")]
+    fn note_capture_failure(&mut self, batch_size: usize) {
+        if let Some(g) = self.cuda_graph_cache.get_mut(batch_size) {
+            g.capture_failures += 1;
+        }
     }
 
     /// Publish the captured-graph count for /metrics.
@@ -1355,6 +1401,7 @@ impl ServingEngineInner {
                 }
                 Err(e) => {
                     tracing::warn!("CUDA graph capture failed for batch_size={bs}: {e}");
+                    self.note_capture_failure(bs);
                 }
             }
         }
@@ -1425,17 +1472,21 @@ impl ServingEngineInner {
             self.cuda_graph_cache.insert_graph(batch_size, buffers);
         }
 
-        // Build dummy decode inputs (I64 for index_select, I32 for metadata).
-        // Direct GPU creation — candle fork now has const_set_i32 kernel (Plan 01).
-        let metadata_dtype = self.cuda_graph_cache.config().metadata_dtype;
-        let input_ids = Tensor::zeros((batch_size,), DType::I64, &self.device)?;
-        let positions = Tensor::zeros((batch_size,), DType::I64, &self.device)?;
-        let slot_mapping = Tensor::zeros((batch_size,), metadata_dtype, &self.device)?;
-        let max_blocks = self.kv_caches.first()
-            .map(|(k, _)| k.dims()[0])  // num_blocks dimension
-            .unwrap_or(1);
-        let block_table = Tensor::zeros((batch_size, max_blocks.min(256)), metadata_dtype, &self.device)?;
-        let context_lens = Tensor::ones((batch_size,), metadata_dtype, &self.device)?;
+        // The graph must read its inputs from the cache's fixed buffers: the
+        // captured kernels bake in these device addresses, and replay refreshes
+        // them via `copy_inputs`. (Capturing against temporaries would replay
+        // against freed memory.) Tensor clones share storage.
+        let (input_ids, positions, slot_mapping, block_table, context_lens) = {
+            let b = &self.cuda_graph_cache.get(batch_size).unwrap().buffers;
+            (
+                b.input_ids.clone(),
+                b.positions.clone(),
+                b.slot_mapping.clone(),
+                b.block_tables.clone(),
+                b.context_lens.clone(),
+            )
+        };
+        // Buffer contents don't matter here: kernels are recorded, not run.
 
         let query_start_loc: Vec<usize> = (0..=batch_size).collect();
         let seq_lens: Vec<usize> = vec![1; batch_size];
@@ -1470,27 +1521,26 @@ impl ServingEngineInner {
 
         let forward_result = self.model.forward(&input_ids, &ctx);
 
-        // End capture — end_capture takes &Arc<CudaStream>
-        let cuda_graph = stream
-            .end_capture(
-                candle_core::cuda_backend::cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            )
-            .map_err(|e| candle_core::Error::Msg(format!("end_capture: {e}")))?;
+        // End capture (always, even if the forward failed, so the stream
+        // leaves capture mode) and validate/instantiate the graph.
+        let graph = super::cuda_graphs::CudaGraphExecHandle::end_capture(&stream);
 
-        match (forward_result, cuda_graph) {
-            (Ok(output_logits), Some(graph)) => {
+        match (forward_result, graph) {
+            (Ok(output_logits), Ok(graph)) => {
+                tracing::debug!(
+                    "CUDA graph for batch_size={batch_size}: {} nodes",
+                    graph.num_nodes()
+                );
                 let entry = self.cuda_graph_cache.get_mut(batch_size).unwrap();
                 entry.buffers.output_logits = output_logits;
-                entry.graph_exec = Some(super::cuda_graphs::CudaGraphExecHandle::new(graph));
+                entry.graph_exec = Some(graph);
                 Ok(())
             }
             (Err(e), _) => {
                 tracing::warn!("Forward pass failed during graph capture: {e}");
                 Err(e)
             }
-            (Ok(_), None) => {
-                candle_core::bail!("CUDA graph capture returned null graph for batch_size={}", batch_size);
-            }
+            (Ok(_), Err(e)) => Err(e),
         }
     }
 

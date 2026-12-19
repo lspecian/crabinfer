@@ -149,9 +149,13 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
              crabinfer_cuda_graphs_enabled {}\n\
              # HELP crabinfer_cuda_graphs_captured Number of CUDA graphs captured.\n\
              # TYPE crabinfer_cuda_graphs_captured gauge\n\
-             crabinfer_cuda_graphs_captured {}\n",
+             crabinfer_cuda_graphs_captured {}\n\
+             # HELP crabinfer_cuda_graph_replays_total Decode steps served by CUDA graph replay.\n\
+             # TYPE crabinfer_cuda_graph_replays_total counter\n\
+             crabinfer_cuda_graph_replays_total {}\n",
             engine.cuda_graphs_enabled() as u8,
-            engine.cuda_graphs_captured()
+            engine.cuda_graphs_captured(),
+            engine.cuda_graph_replays()
         ));
         let prefix_hit_rate = engine.prefix_cache_hit_rate();
         let num_waiting = engine.num_waiting();

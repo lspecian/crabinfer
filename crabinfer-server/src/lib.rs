@@ -304,7 +304,9 @@ fn load_serving_engine(
         // Try CUDA first, then Metal, then CPU
         #[cfg(feature = "cuda")]
         {
-            candle_core::Device::new_cuda(0).unwrap_or_else(|_| {
+            // Dedicated stream + no cudarc event tracking: both are required
+            // for CUDA graph capture (see new_capturable_cuda_device).
+            crabinfer_core::serving::cuda_graphs::new_capturable_cuda_device(0).unwrap_or_else(|_| {
                 tracing::warn!("CUDA device not available, falling back to CPU");
                 candle_core::Device::Cpu
             })
@@ -577,13 +579,23 @@ fn load_serving_engine(
     }
 
     // ── Create engine ──
+    // Workers share one CUDA stream (and the model weights living on it).
+    // Stream capture records every launch on that stream, so one worker
+    // capturing while another decodes would splice foreign kernels into the
+    // graph. Multi-worker serving therefore runs eager.
+    let enforce_eager = if num_workers > 1 && !config.enforce_eager && device.is_cuda() {
+        tracing::info!("CUDA graphs: disabled for --workers {num_workers} (workers share one CUDA stream)");
+        true
+    } else {
+        config.enforce_eager
+    };
     let engine_config = ServingEngineConfig {
         max_num_seqs: config.max_num_seqs,
         max_num_batched_tokens: config.max_num_batched_tokens,
         block_size: config.block_size,
         num_kv_cache_blocks: Some(target_blocks),
         enable_prefix_cache: !config.disable_prefix_cache,
-        enforce_eager: config.enforce_eager,
+        enforce_eager,
         gpu_memory_utilization: config.gpu_memory_utilization,
         quantization,
         kv_cache_dtype,

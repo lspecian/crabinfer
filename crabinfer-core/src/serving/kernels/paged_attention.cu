@@ -1209,3 +1209,46 @@ extern "C" __global__ void gptq_dequant_f32(
 
     output[out_idx * in_features + in_idx] = w_float;
 }
+
+// ─── embedding_gather ─────────────────────────────────────────────────────
+//
+// out[t, :] = table[ids[t], :]. One block per token. Unlike candle's
+// index_select this takes no host-uploaded layout metadata, so it can be
+// recorded in a CUDA graph. Out-of-range ids are clamped to 0 (never read
+// out of bounds).
+
+template <typename scalar_t>
+__global__ void embedding_gather_kernel(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ table,
+    const long long* __restrict__ ids,
+    int hidden_size,
+    long long vocab_size
+) {
+    const int t = blockIdx.x;
+    long long id = ids[t];
+    if (id < 0 || id >= vocab_size) id = 0;
+    const scalar_t* row = table + id * (long long)hidden_size;
+    scalar_t* dst = out + (long long)t * hidden_size;
+    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+        dst[i] = row[i];
+    }
+}
+
+extern "C" __global__ void embedding_gather_f32(
+    float* out, const float* table, const long long* ids, int hidden_size, long long vocab_size
+) {
+    embedding_gather_kernel<float>(out, table, ids, hidden_size, vocab_size);
+}
+
+extern "C" __global__ void embedding_gather_f16(
+    __half* out, const __half* table, const long long* ids, int hidden_size, long long vocab_size
+) {
+    embedding_gather_kernel<__half>(out, table, ids, hidden_size, vocab_size);
+}
+
+extern "C" __global__ void embedding_gather_bf16(
+    __nv_bfloat16* out, const __nv_bfloat16* table, const long long* ids, int hidden_size, long long vocab_size
+) {
+    embedding_gather_kernel<__nv_bfloat16>(out, table, ids, hidden_size, vocab_size);
+}

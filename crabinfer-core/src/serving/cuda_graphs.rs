@@ -94,6 +94,49 @@ impl CudaGraphConfig {
     }
 }
 
+/// Create a CUDA device suitable for serving with CUDA graph capture.
+///
+/// Two properties are required for `cuStreamBeginCapture` to work:
+///
+/// 1. **A dedicated stream.** `Device::new_cuda` runs on the legacy NULL
+///    stream, which cannot be captured (`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`).
+/// 2. **No cudarc event tracking.** Once a context has a non-default stream,
+///    cudarc records a read/write `CUevent` per buffer and makes every launch
+///    wait on them. During capture, waiting on an event that was recorded
+///    before capture began is a cross-stream dependency on uncaptured work
+///    (`CUDA_ERROR_STREAM_CAPTURE_ISOLATION`), which invalidates the graph.
+///    All serving work (model, kernels, KV cache, sampling copies) runs on
+///    this one stream, so stream order already provides the synchronization
+///    those events would. Tracking only applies to buffers allocated after
+///    the flag changes, so it has to be turned off before anything is
+///    allocated, i.e. right here.
+#[cfg(feature = "cuda")]
+pub fn new_capturable_cuda_device(ordinal: usize) -> Result<Device> {
+    let device = Device::new_cuda_with_stream(ordinal)?;
+    if let Device::Cuda(d) = &device {
+        // SAFETY: see above; nothing has been allocated on this context yet
+        // and every user of this device shares its single stream.
+        unsafe { d.disable_event_tracking() };
+    }
+    Ok(device)
+}
+
+/// Why graph capture cannot work on `device`, if it cannot.
+#[cfg(feature = "cuda")]
+pub fn capture_blocker(device: &Device) -> Option<&'static str> {
+    match device {
+        Device::Cuda(d) if d.cuda_stream().cu_stream().is_null() => Some(
+            "device uses the legacy default CUDA stream, which cannot be captured \
+             (create it with cuda_graphs::new_capturable_cuda_device)",
+        ),
+        Device::Cuda(d) if d.is_event_tracking() => Some(
+            "cudarc event tracking is enabled on the device; waits on pre-capture events \
+             invalidate capture (create it with cuda_graphs::new_capturable_cuda_device)",
+        ),
+        _ => None,
+    }
+}
+
 /// Pre-allocated input/output buffers for a captured CUDA graph.
 ///
 /// CUDA graphs bind to specific GPU memory addresses, so we must use the same
@@ -136,27 +179,195 @@ pub struct CapturedGraph {
     /// On non-CUDA builds, this is a placeholder.
     #[cfg(not(feature = "cuda"))]
     pub graph_exec: Option<()>,
+
+    /// Failed capture attempts for this batch size (bounded lazy retries).
+    pub capture_failures: u32,
 }
 
-/// Opaque handle wrapping cudarc's CUDA graph execution object.
+/// Capture attempts per batch size before giving up (transient failures,
+/// e.g. another thread's implicit synchronization invalidating a capture,
+/// get retried; models that can never capture stop paying for it).
+pub const MAX_CAPTURE_ATTEMPTS: u32 = 3;
+
+/// An instantiated CUDA graph captured from the serving stream.
 ///
-/// This is separated out so the rest of the module can compile without
-/// the `cuda` feature.
+/// Built from the raw driver API (rather than cudarc's `CudaGraph`) so the
+/// captured graph can be inspected before it is instantiated: see
+/// [`CudaGraphExecHandle::end_capture`].
 #[cfg(feature = "cuda")]
 pub struct CudaGraphExecHandle {
-    graph: candle_core::cuda_backend::cudarc::driver::CudaGraph,
+    graph: candle_core::cuda_backend::cudarc::driver::sys::CUgraph,
+    exec: candle_core::cuda_backend::cudarc::driver::sys::CUgraphExec,
+    stream: std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
+    num_nodes: usize,
+}
+
+#[cfg(feature = "cuda")]
+fn cu_check(r: candle_core::cuda_backend::cudarc::driver::sys::CUresult, what: &str) -> Result<()> {
+    use candle_core::cuda_backend::cudarc::driver::sys::CUresult;
+    if r == CUresult::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        candle_core::bail!("{what}: {r:?}")
+    }
 }
 
 #[cfg(feature = "cuda")]
 impl CudaGraphExecHandle {
-    /// Create a new handle from a captured CUDA graph.
-    pub fn new(graph: candle_core::cuda_backend::cudarc::driver::CudaGraph) -> Self {
-        Self { graph }
+    /// End stream capture on `stream` and instantiate the graph.
+    ///
+    /// Always ends the capture (so the stream leaves capture mode), even when
+    /// the result is an error. Returns an error if the captured graph contains
+    /// a host-to-device memcpy node. candle uploads per-op layout metadata
+    /// (dims/strides for `index_select`, reductions and strided element-wise
+    /// ops) from a temporary host `Vec` with `cuMemcpyHtoDAsync`. Under
+    /// capture that becomes a memcpy node that re-reads the *host address* on
+    /// every replay, long after the `Vec` was freed, so replay would compute
+    /// on garbage (or fault). Such graphs are rejected; the caller runs eager.
+    pub fn end_capture(
+        stream: &std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
+    ) -> Result<Self> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+
+        stream
+            .context()
+            .bind_to_thread()
+            .map_err(|e| candle_core::Error::Msg(format!("bind context: {e}")))?;
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let end = cu_check(
+            unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph) },
+            "end_capture",
+        );
+        // Make sure the stream really left capture mode; a stream stuck in
+        // capture would fail every later launch/sync on it.
+        if !matches!(
+            stream.capture_status(),
+            Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        ) {
+            let mut g2: sys::CUgraph = std::ptr::null_mut();
+            unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut g2) };
+            if !g2.is_null() {
+                unsafe { sys::cuGraphDestroy(g2) };
+            }
+        }
+        // cudarc records errors from `Drop` (e.g. a `cuMemFreeAsync` that hit
+        // an invalidated capture) in the context and returns them from the
+        // *next* fallible call. Drain them here so a failed capture cannot
+        // fail the following eager forward pass.
+        if let Err(e) = stream.context().check_err() {
+            tracing::debug!("CUDA errors recorded during graph capture: {e}");
+        }
+        if let Err(e) = end {
+            if !graph.is_null() {
+                unsafe { sys::cuGraphDestroy(graph) };
+            }
+            return Err(e);
+        }
+        if graph.is_null() {
+            candle_core::bail!("end_capture returned a null graph");
+        }
+        // From here on `graph` is owned; destroy it on every error path.
+        let destroy = |g: sys::CUgraph| unsafe {
+            sys::cuGraphDestroy(g);
+        };
+
+        let mut n: usize = 0;
+        if let Err(e) = cu_check(
+            unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut n) },
+            "cuGraphGetNodes",
+        ) {
+            destroy(graph);
+            return Err(e);
+        }
+        let mut nodes: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); n];
+        if let Err(e) = cu_check(
+            unsafe { sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut n) },
+            "cuGraphGetNodes",
+        ) {
+            destroy(graph);
+            return Err(e);
+        }
+        let mut host_copies = 0usize;
+        for &node in &nodes[..n] {
+            let mut ty = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+            if unsafe { sys::cuGraphNodeGetType(node, &mut ty) } != sys::CUresult::CUDA_SUCCESS {
+                continue;
+            }
+            if ty == sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMCPY {
+                // CUDA_MEMCPY3D holds enums, so it can't be zero-initialized
+                // as a Rust value; read the source memory type as a raw u32.
+                let mut p = std::mem::MaybeUninit::<sys::CUDA_MEMCPY3D>::zeroed();
+                let ok = unsafe { sys::cuGraphMemcpyNodeGetParams(node, p.as_mut_ptr()) }
+                    == sys::CUresult::CUDA_SUCCESS;
+                let src_type = unsafe {
+                    std::ptr::addr_of!((*p.as_ptr()).srcMemoryType).cast::<u32>().read()
+                };
+                if ok && src_type == sys::CUmemorytype::CU_MEMORYTYPE_HOST as u32 {
+                    host_copies += 1;
+                }
+            }
+        }
+        if host_copies > 0 {
+            destroy(graph);
+            candle_core::bail!(
+                "captured graph contains {host_copies} host-to-device copies (layout metadata \
+                 uploaded by a candle op); replay would read freed host memory"
+            );
+        }
+
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        let flags = sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+            as u64;
+        if let Err(e) = cu_check(
+            unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, flags) },
+            "cuGraphInstantiate",
+        ) {
+            destroy(graph);
+            return Err(e);
+        }
+        Ok(Self { graph, exec, stream: stream.clone(), num_nodes: n })
+    }
+
+    /// Launch the graph on the stream it was captured from.
+    pub fn launch(&self) -> Result<()> {
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(|e| candle_core::Error::Msg(format!("bind context: {e}")))?;
+        cu_check(
+            unsafe {
+                candle_core::cuda_backend::cudarc::driver::sys::cuGraphLaunch(
+                    self.exec,
+                    self.stream.cu_stream(),
+                )
+            },
+            "graph launch",
+        )
+    }
+
+    /// Number of nodes in the captured graph.
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
     }
 }
 
-// CudaGraph is not Send+Sync by default (internal raw pointers), but we only
-// access it from the engine loop's single thread, so this is safe.
+#[cfg(feature = "cuda")]
+impl Drop for CudaGraphExecHandle {
+    fn drop(&mut self) {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let _ = self.stream.context().bind_to_thread();
+        unsafe {
+            if !self.exec.is_null() {
+                sys::cuGraphExecDestroy(self.exec);
+            }
+            if !self.graph.is_null() {
+                sys::cuGraphDestroy(self.graph);
+            }
+        }
+    }
+}
+
+// The raw graph handles are only used from the engine loop's single thread.
 #[cfg(feature = "cuda")]
 unsafe impl Send for CudaGraphExecHandle {}
 #[cfg(feature = "cuda")]
@@ -214,6 +425,7 @@ impl CudaGraphCache {
             batch_size,
             buffers,
             graph_exec: None,
+            capture_failures: 0,
         });
     }
 
@@ -292,6 +504,7 @@ impl CudaGraphCache {
                 batch_size: bs,
                 buffers,
                 graph_exec: None,
+                capture_failures: 0,
             });
         }
 
@@ -338,9 +551,7 @@ impl CudaGraphCache {
     where
         F: FnOnce(&GraphBuffers) -> Result<Tensor>,
     {
-        use candle_core::cuda_backend::cudarc::driver::sys::{
-            CUstreamCaptureMode, CUgraphInstantiate_flags,
-        };
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
 
         let graph_entry = match self.graphs.get(&batch_size) {
             Some(_) => {}
@@ -351,6 +562,7 @@ impl CudaGraphCache {
                     batch_size,
                     buffers,
                     graph_exec: None,
+                    capture_failures: 0,
                 });
             }
         };
@@ -375,36 +587,20 @@ impl CudaGraphCache {
         let entry = self.graphs.get(&batch_size).unwrap();
         let output = run_forward(&entry.buffers);
 
-        // End capture and instantiate the graph
-        let cuda_graph = cuda_device
-            .end_capture(
-                CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            )
-            .map_err(|e| candle_core::Error::Msg(format!("end_capture: {e}")))?;
+        // End capture (always) and instantiate the graph
+        let graph = CudaGraphExecHandle::end_capture(&cuda_device);
 
-        // Check if capture succeeded
-        match (output, cuda_graph) {
-            (Ok(output_logits), Some(graph)) => {
+        match (output, graph) {
+            (Ok(output_logits), Ok(graph)) => {
                 let entry = self.graphs.get_mut(&batch_size).unwrap();
-                // Copy output logits to the graph's output buffer for address binding
                 entry.buffers.output_logits = output_logits;
-                entry.graph_exec = Some(CudaGraphExecHandle { graph });
-
-                tracing::info!(
-                    "CUDA graph captured for batch_size={}",
-                    batch_size,
-                );
+                entry.graph_exec = Some(graph);
+                tracing::info!("CUDA graph captured for batch_size={}", batch_size);
                 Ok(())
             }
-            (Err(e), _) => {
-                tracing::warn!(
-                    "CUDA graph capture failed for batch_size={}: {e}",
-                    batch_size,
-                );
+            (Err(e), _) | (Ok(_), Err(e)) => {
+                tracing::warn!("CUDA graph capture failed for batch_size={}: {e}", batch_size);
                 Err(e)
-            }
-            (Ok(_), None) => {
-                candle_core::bail!("CUDA graph capture returned null graph for batch_size={}", batch_size);
             }
         }
     }
@@ -426,8 +622,7 @@ impl CudaGraphCache {
                 format!("graph for batch_size={} not yet captured", batch_size),
             ))?;
 
-        exec.graph.launch()
-            .map_err(|e| candle_core::Error::Msg(format!("graph launch: {e}")))?;
+        exec.launch()?;
 
         Ok(&entry.buffers.output_logits)
     }
@@ -443,6 +638,7 @@ impl CudaGraphCache {
         positions: &Tensor,
         slot_mapping: &Tensor,
         context_lens: &Tensor,
+        block_tables: &Tensor,
     ) -> Result<()> {
         let entry = self.graphs.get(&batch_size)
             .ok_or_else(|| candle_core::Error::Msg(
@@ -479,7 +675,46 @@ impl CudaGraphCache {
             positions.dtype()
         );
 
+        // Exact batch size only: the graph's kernels were launched for
+        // `batch_size` rows, and padding rows would need dummy slot/context
+        // values that never touch live KV blocks.
+        if input_ids.elem_count() != batch_size || context_lens.elem_count() != batch_size {
+            candle_core::bail!(
+                "graph for batch_size={batch_size} got {} tokens / {} seqs",
+                input_ids.elem_count(),
+                context_lens.elem_count()
+            );
+        }
+
+        // Block tables: the paged-attention kernel indexes rows with the
+        // captured width, so pad the batch's table to the buffer width.
+        let (bt_rows, bt_cols) = block_tables.dims2()?;
+        let buf_cols = entry.buffers.block_tables.dims()[1];
+        if bt_rows != batch_size || bt_cols > buf_cols {
+            candle_core::bail!(
+                "block table {bt_rows}x{bt_cols} does not fit graph buffer {batch_size}x{buf_cols}"
+            );
+        }
+        if entry.buffers.block_tables.dtype() != block_tables.dtype() {
+            candle_core::bail!(
+                "block_tables dtype mismatch: buffer={:?}, input={:?}",
+                entry.buffers.block_tables.dtype(),
+                block_tables.dtype()
+            );
+        }
+        let padded_bt = if bt_cols < buf_cols {
+            let pad = Tensor::zeros(
+                (batch_size, buf_cols - bt_cols),
+                block_tables.dtype(),
+                block_tables.device(),
+            )?;
+            Tensor::cat(&[block_tables, &pad], 1)?
+        } else {
+            block_tables.contiguous()?
+        };
+
         // Copy each input into the graph's fixed buffer
+        copy_tensor_data(&entry.buffers.block_tables, &padded_bt)?;
         copy_tensor_data(&entry.buffers.input_ids, input_ids)?;
         copy_tensor_data(&entry.buffers.positions, positions)?;
         copy_tensor_data(&entry.buffers.slot_mapping, slot_mapping)?;
@@ -494,8 +729,17 @@ impl CudaGraphCache {
 /// The destination tensor's memory address is preserved (required for CUDA
 /// graph replay). Only the raw bytes are overwritten.
 #[cfg(feature = "cuda")]
-fn copy_tensor_data(dst: &Tensor, src: &Tensor) -> Result<()> {
-    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+pub(crate) fn copy_tensor_data(dst: &Tensor, src: &Tensor) -> Result<()> {
+    if dst.dtype() != src.dtype() {
+        candle_core::bail!(
+            "copy_tensor_data: dtype mismatch dst={:?} src={:?}",
+            dst.dtype(),
+            src.dtype()
+        );
+    }
+    if !src.is_contiguous() || !dst.is_contiguous() {
+        candle_core::bail!("copy_tensor_data: tensors must be contiguous");
+    }
 
     let dst_guard = dst.storage_and_layout();
     let src_guard = src.storage_and_layout();
@@ -517,35 +761,56 @@ fn copy_tensor_data(dst: &Tensor, src: &Tensor) -> Result<()> {
         return Ok(());
     }
 
-    let dst_slice = dst_cuda.as_cuda_slice::<u8>()?;
-    let src_slice = src_cuda.as_cuda_slice::<u8>()?;
-
-    let dst_offset = dst_guard.1.start_offset() * dtype_size;
-    let src_offset = src_guard.1.start_offset() * dtype_size;
-
-    // Get the CUDA stream for proper synchronization
     let stream = dst_cuda.device.cuda_stream();
+    // Byte addresses of the first element of each view. The slice is typed by
+    // the tensor's real dtype (candle rejects reinterpreting e.g. I32 as u8).
+    let dst_ptr = raw_device_ptr(dst_cuda, &stream)?
+        + (dst_guard.1.start_offset() * dtype_size) as u64;
+    let src_ptr = raw_device_ptr(src_cuda, &stream)?
+        + (src_guard.1.start_offset() * dtype_size) as u64;
 
-    // Bind slices to let bindings to satisfy borrow checker
-    let dst_view = dst_slice.slice(dst_offset..);
-    let src_view = src_slice.slice(src_offset..);
-
-    // Get device pointers through the stream-aware API
-    let (dst_ptr, _dst_guard) = dst_view.device_ptr(&stream);
-    let (src_ptr, _src_guard) = src_view.device_ptr(&stream);
-
-    // Synchronous device-to-device memcpy
+    // Stream-ordered device-to-device memcpy. The serving stream is a
+    // non-blocking stream (required for graph capture), so a legacy-stream
+    // `cuMemcpyDtoD` would not be ordered against the graph launch or the
+    // kernels that produced `src`.
     let result = unsafe {
-        candle_core::cuda_backend::cudarc::driver::sys::cuMemcpyDtoD_v2(
-            dst_ptr, src_ptr, num_bytes,
+        candle_core::cuda_backend::cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+            dst_ptr, src_ptr, num_bytes, stream.cu_stream(),
         )
     };
 
     if result != candle_core::cuda_backend::cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-        candle_core::bail!("cuMemcpyDtoD failed: {:?}", result);
+        candle_core::bail!("cuMemcpyDtoDAsync failed: {:?}", result);
     }
 
     Ok(())
+}
+
+/// Base device address of a CUDA storage buffer, whatever its dtype.
+#[cfg(feature = "cuda")]
+fn raw_device_ptr(
+    s: &candle_core::cuda_backend::CudaStorage,
+    stream: &std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
+) -> Result<u64> {
+    use candle_core::backend::BackendStorage;
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    macro_rules! ptr {
+        ($t:ty) => {{
+            let (p, _guard) = s.as_cuda_slice::<$t>()?.device_ptr(stream);
+            p
+        }};
+    }
+    Ok(match s.dtype() {
+        DType::U8 => ptr!(u8),
+        DType::U32 => ptr!(u32),
+        DType::I32 => ptr!(i32),
+        DType::I64 => ptr!(i64),
+        DType::F16 => ptr!(half::f16),
+        DType::BF16 => ptr!(half::bf16),
+        DType::F32 => ptr!(f32),
+        DType::F64 => ptr!(f64),
+        d => candle_core::bail!("copy_tensor_data: unsupported dtype {d:?}"),
+    })
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────
