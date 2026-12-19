@@ -137,6 +137,29 @@ impl KVCacheManager {
         self.pool.find_prefix_cache_hit(block_hashes)
     }
 
+    /// Look up prefix cache hits without updating the hit/miss counters.
+    ///
+    /// Used by the scheduler at admission; it records the outcome with
+    /// [`Self::record_prefix_lookup`] only when the sequence is admitted.
+    pub fn lookup_computed_blocks(&self, block_hashes: &[BlockHash]) -> (Vec<BlockId>, usize) {
+        self.pool.lookup_prefix_cache_hit(block_hashes)
+    }
+
+    /// Record one admission-time prefix lookup (hit if `hit_tokens > 0`).
+    pub fn record_prefix_lookup(&mut self, hit_tokens: usize) {
+        self.pool.record_prefix_lookup(hit_tokens);
+    }
+
+    /// Whether prefix caching is enabled.
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.pool.prefix_cache_enabled()
+    }
+
+    /// Total prompt tokens served from the prefix cache.
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.pool.prefix_cache_hit_tokens()
+    }
+
     /// Prefix cache hit rate (0.0–1.0). Returns 0.0 if no lookups yet.
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         self.pool.prefix_cache_hit_rate()

@@ -33,6 +33,8 @@ pub struct BlockPool {
     prefix_cache_hits: u64,
     /// Number of prefix cache lookups that found zero cached blocks.
     prefix_cache_misses: u64,
+    /// Total prompt tokens served from the prefix cache (sum over hits).
+    prefix_cache_hit_tokens: u64,
 }
 
 impl BlockPool {
@@ -45,6 +47,7 @@ impl BlockPool {
             hash_map: BlockHashMap::new(),
             prefix_cache_hits: 0,
             prefix_cache_misses: 0,
+            prefix_cache_hit_tokens: 0,
         }
     }
 
@@ -153,9 +156,26 @@ impl BlockPool {
     ///
     /// The returned blocks are NOT yet touched (ref_count not incremented).
     /// The caller must call `touch()` before using them.
+    ///
+    /// Updates the hit/miss counters (one lookup). The scheduler uses
+    /// [`Self::lookup_prefix_cache_hit`] + [`Self::record_prefix_lookup`]
+    /// instead so a waiting sequence that is retried is counted only once,
+    /// on successful admission.
     pub fn find_prefix_cache_hit(&mut self, block_hashes: &[BlockHash]) -> (Vec<BlockId>, usize) {
-        if !self.config.enable_prefix_cache {
+        let (hit_blocks, num_tokens) = self.lookup_prefix_cache_hit(block_hashes);
+        if hit_blocks.is_empty() {
             self.prefix_cache_misses += 1;
+        } else {
+            self.prefix_cache_hits += 1;
+            self.prefix_cache_hit_tokens += num_tokens as u64;
+        }
+        (hit_blocks, num_tokens)
+    }
+
+    /// Same lookup as [`Self::find_prefix_cache_hit`] without touching the
+    /// counters. Returns nothing when prefix caching is disabled.
+    pub fn lookup_prefix_cache_hit(&self, block_hashes: &[BlockHash]) -> (Vec<BlockId>, usize) {
+        if !self.config.enable_prefix_cache {
             return (Vec::new(), 0);
         }
 
@@ -182,13 +202,28 @@ impl BlockPool {
             }
         }
 
-        if hit_blocks.is_empty() {
-            self.prefix_cache_misses += 1;
-        } else {
-            self.prefix_cache_hits += 1;
-        }
-
         (hit_blocks, num_tokens)
+    }
+
+    /// Record one prefix cache lookup: a hit if `hit_tokens > 0` (adds to the
+    /// hit-token total), otherwise a miss.
+    pub fn record_prefix_lookup(&mut self, hit_tokens: usize) {
+        if hit_tokens > 0 {
+            self.prefix_cache_hits += 1;
+            self.prefix_cache_hit_tokens += hit_tokens as u64;
+        } else {
+            self.prefix_cache_misses += 1;
+        }
+    }
+
+    /// Whether prefix caching is enabled for this pool.
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.config.enable_prefix_cache
+    }
+
+    /// Total tokens served from the prefix cache across all recorded hits.
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.prefix_cache_hit_tokens
     }
 
     /// Number of prefix cache lookups that found cached blocks.
@@ -536,6 +571,50 @@ mod tests {
 
         // All blocks allocated, CoW should fail
         assert!(pool.cow_allocate(blocks[0]).is_none());
+    }
+
+    #[test]
+    fn test_lookup_does_not_count_and_record_tracks_hit_tokens() {
+        let mut pool = BlockPool::new(test_config(8));
+        let blocks = pool.allocate(2).unwrap();
+        let hash0 = BlockHash::from_tokens(&[1, 2, 3], None);
+        let hash1 = BlockHash::from_tokens(&[4, 5, 6], Some(hash0));
+        pool.set_block_tokens(blocks[0], 16);
+        pool.set_block_tokens(blocks[1], 16);
+        pool.cache_block(blocks[0], hash0);
+        pool.cache_block(blocks[1], hash1);
+        pool.free(&blocks);
+
+        // Uncounted lookup (retries of a waiting sequence must not count)
+        for _ in 0..3 {
+            let (hit, tokens) = pool.lookup_prefix_cache_hit(&[hash0, hash1]);
+            assert_eq!(hit.len(), 2);
+            assert_eq!(tokens, 32);
+        }
+        assert_eq!(pool.prefix_cache_hits(), 0);
+        assert_eq!(pool.prefix_cache_misses(), 0);
+        assert_eq!(pool.prefix_cache_hit_tokens(), 0);
+
+        pool.record_prefix_lookup(32);
+        pool.record_prefix_lookup(16);
+        pool.record_prefix_lookup(0);
+        assert_eq!(pool.prefix_cache_hits(), 2);
+        assert_eq!(pool.prefix_cache_misses(), 1);
+        assert_eq!(pool.prefix_cache_hit_tokens(), 48);
+
+        // Counted lookup also accumulates hit tokens
+        let _ = pool.find_prefix_cache_hit(&[hash0]);
+        assert_eq!(pool.prefix_cache_hit_tokens(), 64);
+    }
+
+    #[test]
+    fn test_lookup_disabled_returns_nothing() {
+        let mut cfg = test_config(4);
+        cfg.enable_prefix_cache = false;
+        let pool = BlockPool::new(cfg);
+        let h = BlockHash::from_tokens(&[1], None);
+        assert!(pool.lookup_prefix_cache_hit(&[h]).0.is_empty());
+        assert!(!pool.prefix_cache_enabled());
     }
 
     #[test]

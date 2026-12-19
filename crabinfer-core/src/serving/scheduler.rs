@@ -105,6 +105,35 @@ impl SchedulerOutput {
     }
 }
 
+/// Salted hash chain for prompt blocks `[from_block, to_block)`.
+///
+/// The single hashing path shared by admission-time lookup and
+/// `register_completed_blocks`, so both produce identical hashes. `prev` is the
+/// hash of block `from_block - 1` (None when `from_block == 0`).
+fn salted_block_hash_chain(
+    prompt_tokens: &[u32],
+    block_size: usize,
+    salt: Option<&str>,
+    prev: Option<BlockHash>,
+    from_block: usize,
+    to_block: usize,
+) -> Vec<BlockHash> {
+    let mut prev = prev;
+    let to_block = to_block.min(prompt_tokens.len() / block_size);
+    (from_block..to_block)
+        .map(|block_idx| {
+            let start = block_idx * block_size;
+            let hash = BlockHash::from_tokens_salted(
+                &prompt_tokens[start..start + block_size],
+                prev,
+                salt,
+            );
+            prev = Some(hash);
+            hash
+        })
+        .collect()
+}
+
 /// Token-budget continuous batching scheduler.
 ///
 /// Manages the lifecycle of sequences from arrival through completion,
@@ -474,8 +503,20 @@ impl Scheduler {
                 }
             };
 
+            // Admission-time prefix cache lookup: a sequence with no computed KV
+            // (new, or preempted and freed) reuses cached full prompt blocks.
+            let fresh_admission = seq.num_computed_tokens() == 0;
+            let (hit_blocks, hit_hashes) = if fresh_admission {
+                self.lookup_prefix_cache(seq_id)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let seq = &self.sequences[&seq_id];
+            let block_size = self.kv_cache.block_size();
+            let hit_tokens = hit_blocks.len() * block_size;
+
             // How many tokens does this sequence need to process?
-            let num_uncomputed = seq.num_uncomputed_tokens();
+            let num_uncomputed = seq.num_uncomputed_tokens().saturating_sub(hit_tokens);
             if num_uncomputed == 0 {
                 self.waiting.pop_front();
                 continue;
@@ -485,14 +526,20 @@ impl Scheduler {
             let num_tokens = num_uncomputed.min(*remaining_budget);
 
             // Calculate how many blocks we need
-            let total_tokens_after = seq.num_computed_tokens() + num_tokens;
-            let block_size = self.kv_cache.block_size();
+            let total_tokens_after = seq.num_computed_tokens() + hit_tokens + num_tokens;
             let blocks_needed = (total_tokens_after + block_size - 1) / block_size;
-            let existing_blocks = seq.blocks.num_blocks();
+            let existing_blocks = seq.blocks.num_blocks() + hit_blocks.len();
             let new_blocks_needed = blocks_needed.saturating_sub(existing_blocks);
+            // Cached blocks sitting in the free queue (ref_count 0) are taken out
+            // of it when touched, so they consume free capacity too.
+            let rescued_blocks = hit_blocks
+                .iter()
+                .filter(|&&b| self.kv_cache.block_ref_count(b) == 0)
+                .count();
 
             // Check if we can allocate
-            if new_blocks_needed > 0 && !self.kv_cache.can_allocate(new_blocks_needed) {
+            let free_needed = new_blocks_needed + rescued_blocks;
+            if free_needed > 0 && !self.kv_cache.can_allocate(free_needed) {
                 // Not enough blocks — stop scheduling new requests.
                 // (Could preempt running sequences, but vLLM V1 just stops.)
                 break;
@@ -501,20 +548,32 @@ impl Scheduler {
             // Pop from waiting queue and allocate
             self.waiting.pop_front();
 
-            // Look up prefix cache before mutably borrowing the sequence
-            let prefix_blocks = self.lookup_prefix_cache(seq_id);
-
             let seq = self.sequences.get_mut(&seq_id).unwrap();
+            // Hit tokens count as computed before sizing the allocation, so
+            // allocate_slots covers hit_tokens + num_tokens and the batch builder
+            // starts positions/slots at hit_tokens.
+            seq.blocks.num_computed_tokens += hit_tokens;
             let alloc_result = self.kv_cache.allocate_slots(
                 &mut seq.blocks,
                 num_tokens,
-                prefix_blocks.as_deref(),
+                if hit_blocks.is_empty() { None } else { Some(&hit_blocks) },
             );
 
             if alloc_result.is_none() {
-                // Allocation failed despite the check — put back in queue
+                // Allocation failed despite the check: release touched cached
+                // blocks, restore state, put back in queue.
+                self.kv_cache.free(&mut seq.blocks);
                 self.waiting.push_front(seq_id);
                 break;
+            }
+
+            if fresh_admission {
+                // `seq.block_hashes` (NOT seq.blocks.block_hashes) is the
+                // register_completed_blocks cursor: the hit blocks are already
+                // registered, the chain continues from the last hit hash.
+                seq.block_hashes = hit_hashes;
+                seq.num_prefix_cached_tokens = hit_tokens;
+                self.kv_cache.record_prefix_lookup(hit_tokens);
             }
 
             seq.status = SequenceStatus::Running;
@@ -608,21 +667,53 @@ impl Scheduler {
         Some(new_blocks)
     }
 
-    /// Look up prefix cache for a sequence.
+    /// Admission-time prefix cache lookup for a sequence.
     ///
-    /// Returns block IDs that can be reused from the prefix cache.
-    fn lookup_prefix_cache(&mut self, seq_id: SeqId) -> Option<Vec<super::block::BlockId>> {
-        let seq = self.sequences.get(&seq_id)?;
-        if seq.block_hashes.is_empty() {
-            return None;
+    /// Hashes the prompt's full blocks with the same salted chain as
+    /// `register_completed_blocks` and returns the longest cached prefix as
+    /// `(block_ids, hashes)`. At most `(num_tokens - 1) / block_size` blocks are
+    /// reused so at least one token is always recomputed (logits for sampling).
+    /// Does not touch the blocks or the hit/miss counters.
+    fn lookup_prefix_cache(&self, seq_id: SeqId) -> (Vec<super::block::BlockId>, Vec<BlockHash>) {
+        let seq = match self.sequences.get(&seq_id) {
+            Some(s) => s,
+            None => return (Vec::new(), Vec::new()),
+        };
+        if !self.kv_cache.prefix_cache_enabled() {
+            return (Vec::new(), Vec::new());
         }
-        let hashes = seq.block_hashes.clone();
-        let (cached_blocks, _num_tokens) = self.kv_cache.get_computed_blocks(&hashes);
-        if cached_blocks.is_empty() {
-            None
-        } else {
-            Some(cached_blocks)
+        let block_size = self.kv_cache.block_size();
+        let max_blocks = (seq.prompt_tokens.len() / block_size)
+            .min(seq.num_tokens().saturating_sub(1) / block_size);
+        if max_blocks == 0 {
+            return (Vec::new(), Vec::new());
         }
+        let mut hashes = salted_block_hash_chain(
+            &seq.prompt_tokens,
+            block_size,
+            seq.sampling_params.cache_salt.as_deref(),
+            None,
+            0,
+            max_blocks,
+        );
+        let (cached_blocks, _num_tokens) = self.kv_cache.lookup_computed_blocks(&hashes);
+        hashes.truncate(cached_blocks.len());
+        (cached_blocks, hashes)
+    }
+
+    /// Prefix cache lookups that reused at least one block (one per admission).
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.kv_cache.prefix_cache_hits()
+    }
+
+    /// Prefix cache lookups that reused nothing (one per admission).
+    pub fn prefix_cache_misses(&self) -> u64 {
+        self.kv_cache.prefix_cache_misses()
+    }
+
+    /// Total prompt tokens served from the prefix cache.
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.kv_cache.prefix_cache_hit_tokens()
     }
 
     /// Update a sequence after a forward pass completes.
@@ -681,26 +772,22 @@ impl Scheduler {
             )
         };
 
-        // Compute hashes for all newly-complete unregistered blocks.
-        let mut prev = prev_hash;
-        let mut new_entries: Vec<(usize, BlockHash)> = Vec::new(); // (block_id, hash)
-
-        for block_idx in already_registered.. {
-            let block_start = block_idx * block_size;
-            let block_end = block_start + block_size;
-
-            // Stop if this block isn't fully computed yet or we're past the prompt.
-            if block_end > num_computed || block_start >= prompt_tokens.len() {
-                break;
-            }
-
-            let block_tokens = &prompt_tokens[block_start..block_end];
-            let hash = BlockHash::from_tokens_salted(block_tokens, prev, salt.as_deref());
-            let block_id = block_ids[block_idx];
-
-            new_entries.push((block_id, hash));
-            prev = Some(hash);
-        }
+        // Compute hashes for all newly-complete unregistered full prompt blocks
+        // (same chain as the admission-time lookup).
+        let end_block = prompt_tokens.len().min(num_computed) / block_size;
+        let hashes = salted_block_hash_chain(
+            &prompt_tokens,
+            block_size,
+            salt.as_deref(),
+            prev_hash,
+            already_registered,
+            end_block,
+        );
+        let new_entries: Vec<(usize, BlockHash)> = hashes
+            .into_iter()
+            .enumerate()
+            .map(|(i, hash)| (block_ids[already_registered + i], hash))
+            .collect();
 
         // Register each new entry with the KV cache, then push to seq.block_hashes.
         for (block_id, hash) in new_entries {
@@ -827,6 +914,181 @@ mod tests {
 
     fn default_params() -> SamplingParams {
         SamplingParams::default()
+    }
+
+    /// Admit `prompt` as a new request, run its full prefill (registering
+    /// blocks), then finish it so its blocks return to the cache. Returns the
+    /// physical block ids it used.
+    fn run_and_finish(sched: &mut Scheduler, prompt: Vec<u32>, params: SamplingParams) -> Vec<usize> {
+        let id = sched.add_request(prompt, params);
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id).unwrap();
+        let n = s.num_tokens;
+        sched.update_after_step(id, n);
+        sched.register_completed_blocks(id);
+        let blocks = sched.get_sequence(id).unwrap().blocks.block_ids.clone();
+        sched.finish_sequence(id, FinishReason::MaxTokens);
+        let out = sched.schedule();
+        assert!(out.finished.contains(&id));
+        sched.remove_finished(id);
+        blocks
+    }
+
+    #[test]
+    fn prefix_reuse_second_request() {
+        let mut sched = test_scheduler(32);
+        let prompt: Vec<u32> = (0u32..40).collect();
+        let a_blocks = run_and_finish(&mut sched, prompt.clone(), default_params());
+        assert_eq!(sched.prefix_cache_hit_tokens(), 0);
+        assert_eq!(sched.prefix_cache_misses(), 1);
+
+        let id_b = sched.add_request(prompt.clone(), default_params());
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+        assert_eq!(s.num_tokens, 8, "only the uncached tail is prefilled");
+        assert!(s.is_first_schedule);
+        let seq = sched.get_sequence(id_b).unwrap();
+        assert_eq!(seq.num_computed_tokens(), 32);
+        assert_eq!(seq.num_prefix_cached_tokens, 32);
+        assert_eq!(seq.block_hashes.len(), 2);
+        assert_eq!(&seq.blocks.block_ids[..2], &a_blocks[..2]);
+        assert_eq!(seq.blocks.block_ids.len(), 3);
+        // Batch builder input starts at the hit boundary
+        assert_eq!(seq.get_input_tokens_owned(8), (32u32..40).collect::<Vec<_>>());
+        assert_eq!(sched.prefix_cache_hits(), 1);
+        assert_eq!(sched.prefix_cache_hit_tokens(), 32);
+    }
+
+    #[test]
+    fn prefix_reuse_full_prompt_hit_backs_off() {
+        let mut sched = test_scheduler(32);
+        let prompt: Vec<u32> = (0u32..32).collect();
+        run_and_finish(&mut sched, prompt.clone(), default_params());
+
+        let id_b = sched.add_request(prompt, default_params());
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+        let seq = sched.get_sequence(id_b).unwrap();
+        assert_eq!(seq.num_computed_tokens(), 16, "last block is recomputed for logits");
+        assert_eq!(s.num_tokens, 16);
+        assert_eq!(sched.prefix_cache_hit_tokens(), 16);
+    }
+
+    #[test]
+    fn prefix_reuse_salt_isolation() {
+        let mut sched = test_scheduler(32);
+        let prompt: Vec<u32> = (0u32..40).collect();
+        let mut pa = default_params();
+        pa.cache_salt = Some("tenant-a".into());
+        let mut pb = default_params();
+        pb.cache_salt = Some("tenant-b".into());
+        run_and_finish(&mut sched, prompt.clone(), pa);
+
+        let id_b = sched.add_request(prompt, pb);
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+        assert_eq!(s.num_tokens, 40);
+        assert_eq!(sched.get_sequence(id_b).unwrap().num_computed_tokens(), 0);
+        assert_eq!(sched.prefix_cache_hit_tokens(), 0);
+        assert_eq!(sched.prefix_cache_misses(), 2);
+    }
+
+    #[test]
+    fn prefix_reuse_disabled() {
+        let mut kv = test_kv_config(32);
+        kv.enable_prefix_cache = false;
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_num_batched_tokens: 256,
+            max_num_seqs: 8,
+            kv_cache: kv,
+            watermark_low: 0.80,
+            watermark_high: 0.95,
+        });
+        let prompt: Vec<u32> = (0u32..40).collect();
+        run_and_finish(&mut sched, prompt.clone(), default_params());
+        let id_b = sched.add_request(prompt, default_params());
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+        assert_eq!(s.num_tokens, 40);
+        assert_eq!(sched.prefix_cache_hit_tokens(), 0);
+        assert_eq!(sched.prefix_cache_hits(), 0);
+        assert_eq!(sched.prefix_cache_misses(), 2);
+    }
+
+    #[test]
+    fn prefix_counters_once_per_admission() {
+        // 5 blocks total. A fills 3 (40 tokens) and stays running; B (same
+        // prompt) hits A's 2 full blocks but cannot get its tail block while
+        // a third sequence holds the rest, so it waits across several steps.
+        // Watermarks disabled so a full pool blocks on allocation (the retry
+        // path) instead of triggering watermark preemption.
+        let mut sched = Scheduler::new(SchedulerConfig {
+            max_num_batched_tokens: 256,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(5),
+            watermark_low: 2.0,
+            watermark_high: 2.0,
+        });
+        let prompt: Vec<u32> = (0u32..40).collect();
+        let id_a = sched.add_request(prompt.clone(), default_params());
+        sched.schedule();
+        sched.update_after_step(id_a, 40);
+        sched.register_completed_blocks(id_a);
+        // Filler takes the remaining 2 blocks.
+        // 31 tokens so its decode slot (token 32) still fits in 2 blocks.
+        let id_f = sched.add_request((1000u32..1031).collect(), default_params());
+        sched.schedule();
+        sched.update_after_step(id_f, 31);
+        assert_eq!(sched.num_free_blocks(), 0);
+        let misses_before = sched.prefix_cache_misses();
+
+        let id_b = sched.add_request(prompt, default_params());
+        for _ in 0..3 {
+            let out = sched.schedule();
+            assert!(out.scheduled.iter().all(|s| s.seq_id != id_b));
+        }
+        assert_eq!(sched.prefix_cache_hits(), 0, "retries are not counted");
+        assert_eq!(sched.prefix_cache_misses(), misses_before);
+
+        // Free the filler: B is admitted with a 32-token hit, counted once.
+        sched.finish_sequence(id_f, FinishReason::MaxTokens);
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+        assert_eq!(s.num_tokens, 8);
+        assert_eq!(sched.prefix_cache_hits(), 1);
+        assert_eq!(sched.prefix_cache_hit_tokens(), 32);
+        // A's blocks are shared with B
+        let a0 = sched.get_sequence(id_a).unwrap().blocks.block_ids[0];
+        assert_eq!(sched.kv_cache().block_ref_count(a0), 2);
+    }
+
+    #[test]
+    fn prefix_reuse_register_continues_chain() {
+        let mut sched = test_scheduler(32);
+        let prompt: Vec<u32> = (0u32..56).collect(); // 3 full blocks + 8
+        // A only had the first 40 tokens (2 full blocks cached).
+        run_and_finish(&mut sched, prompt[..40].to_vec(), default_params());
+
+        let id_b = sched.add_request(prompt.clone(), default_params());
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+        assert_eq!(s.num_tokens, 24);
+        sched.update_after_step(id_b, 24);
+        sched.register_completed_blocks(id_b);
+        let seq = sched.get_sequence(id_b).unwrap();
+        // 2 hit hashes + 1 newly registered block, same chain as a cold run.
+        let want = salted_block_hash_chain(&prompt, 16, None, None, 0, 3);
+        assert_eq!(seq.block_hashes, want);
+
+        // A third request now hits all 3 blocks.
+        let blocks_b = seq.blocks.block_ids.clone();
+        sched.finish_sequence(id_b, FinishReason::MaxTokens);
+        sched.schedule();
+        let id_c = sched.add_request(prompt, default_params());
+        let out = sched.schedule();
+        let s = out.scheduled.iter().find(|s| s.seq_id == id_c).unwrap();
+        assert_eq!(s.num_tokens, 8);
+        assert_eq!(&sched.get_sequence(id_c).unwrap().blocks.block_ids[..3], &blocks_b[..3]);
     }
 
     #[test]
