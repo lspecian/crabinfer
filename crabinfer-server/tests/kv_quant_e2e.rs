@@ -1,7 +1,7 @@
 //! HTTP-level tests for KV cache quantization (`--kv`) through the real
 //! server state and router: startup refusals, the pinned KV byte budget
 //! (`--kv-cache-memory-bytes`) and the KV mode / bytes-per-block gauges.
-//! CPU only, no network. int8 serving (13-06); k8v4 serving is added by 13-09.
+//! CPU only, no network. int8 serving (13-06); k8v4 serving (13-09, head-64 fixture).
 
 use std::sync::Arc;
 
@@ -331,3 +331,126 @@ async fn int8_prefix_hit_identical_output() {
 }
 
 // ── k8v4 serving (13-09) ──
+
+/// Head-64 tiny Llama (2 layers, 4q/2kv heads, hidden 256): the smallest
+/// fixture k8v4 accepts (head_size % 32 == 0).
+fn head64_state(dir: &std::path::Path, kv: &str, kv_bytes: Option<u64>) -> Result<Arc<AppState>, String> {
+    tiny_llama::write_tiny_llama_with(dir, &tiny_llama::TinyLlamaSpec::head64()).map_err(|e| e.to_string())?;
+    build_state(&base_config(dir, kv, kv_bytes)).map_err(|e| e.to_string())
+}
+
+fn head64_config() -> ModelConfig {
+    let spec = tiny_llama::TinyLlamaSpec::head64();
+    ModelConfig {
+        hidden_size: spec.hidden(),
+        num_heads: spec.num_heads,
+        num_kv_heads: spec.num_kv_heads,
+        num_layers: spec.num_layers,
+        head_size: spec.head_size,
+        rope_dim: spec.head_size,
+        ..tiny_llama_config()
+    }
+}
+
+fn head64_bpb(kv: KVCacheDType) -> u64 {
+    let mc = head64_config();
+    KvCacheSpec::new(kv, candle_core::DType::F32, &mc, mc.num_layers, 16).unwrap().bytes_per_block() as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k8v4_serves_and_reports_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = head64_state(dir.path(), "k8v4", None).expect("k8v4 build_state");
+    let report = state.kv_budget.clone().expect("kv budget report");
+    assert_eq!(report.kv_mode, "k8v4");
+    let bpb = head64_bpb(KVCacheDType::K8V4);
+    assert_eq!(report.bytes_per_block, bpb);
+    // Per token-head at D=64: K 64 + 4 (scale), V 32 + 2 * 4 (group scales).
+    assert_eq!(bpb, (2 * 2 * 16 * (64 + 4 + 32 + 8)) as u64);
+
+    let (status, body) = chat(&state, "hello there", 8).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let text = body["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    assert!(!text.is_empty(), "body: {body}");
+    let finish = body["choices"][0]["finish_reason"].as_str().unwrap_or_default();
+    let completion = body["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        completion == 8 || finish == "stop",
+        "completion_tokens {completion}, finish {finish}: {body}"
+    );
+
+    let (_, m) = get_text(&state, "/metrics").await;
+    assert!(m.contains("crabinfer_kv_cache_dtype{dtype=\"k8v4\"} 1"), "{m}");
+    assert_eq!(metric(&m, "crabinfer_kv_bytes_per_block"), Some(bpb as f64));
+    let budget = metric(&m, "crabinfer_kv_budget_bytes").expect("budget gauge");
+    let allocated = metric(&m, "crabinfer_kv_allocated_bytes").expect("allocated gauge");
+    assert!(allocated <= budget, "allocated {allocated} > budget {budget}");
+}
+
+/// Same pinned KV bytes, fp16 (startup only: the CPU backend has no F16
+/// cache kernels with F32 activations) vs k8v4 (serves a request): k8v4
+/// has >= 2.3x the blocks at D=64 (256 vs 108 bytes per token-head,
+/// 2.37x), exactly the pure helper's prediction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k8v4_block_ratio_at_equal_budget() {
+    let mc = head64_config();
+    let f16_bpb = head64_bpb(KVCacheDType::F16);
+    let pinned = 100 * f16_bpb;
+    let blocks = |state: &Arc<AppState>| state.kv_budget.clone().expect("report").blocks_per_worker;
+
+    let d1 = tempfile::tempdir().unwrap();
+    let fp16 = head64_state(d1.path(), "fp16", Some(pinned)).expect("fp16 build_state");
+    let n_fp16 = blocks(&fp16);
+    assert_eq!(n_fp16, 100);
+    drop(fp16);
+
+    let d2 = tempfile::tempdir().unwrap();
+    let k8v4 = head64_state(d2.path(), "k8v4", Some(pinned)).expect("k8v4 build_state");
+    let n_k8v4 = blocks(&k8v4);
+    let (status, body) = chat(&k8v4, "ratio check", 4).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let budget = MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0);
+    let cfg = ServerConfig {
+        kv_cache_dtype: "k8v4".into(),
+        kv_cache_memory_bytes: Some(pinned),
+        ..ServerConfig::default()
+    };
+    let plan = kv_blocks_for(&cfg, &mc, mc.num_layers, candle_core::DType::F32, &budget, None).unwrap();
+    assert_eq!(n_k8v4, plan.split.blocks_per_worker as u64, "server blocks != pure helper prediction");
+    assert_eq!(n_k8v4, pinned / head64_bpb(KVCacheDType::K8V4));
+    let ratio = n_k8v4 as f64 / n_fp16 as f64;
+    eprintln!("k8v4/fp16 blocks at {pinned} B: {n_k8v4}/{n_fp16} = {ratio:.3}");
+    assert!(ratio >= 2.3, "k8v4/fp16 block ratio {ratio}");
+
+    let (_, m) = get_text(&k8v4, "/metrics").await;
+    assert_eq!(metric(&m, "crabinfer_kv_cache_blocks_total"), Some(n_k8v4 as f64));
+    let allocated = metric(&m, "crabinfer_kv_allocated_bytes").unwrap();
+    assert!(allocated <= pinned as f64, "allocated {allocated} > pinned {pinned}");
+}
+
+/// A repeated prompt spanning >= 3 full blocks under k8v4: the second
+/// request is a prefix-cache hit (k8v4-tagged block hashes) with identical
+/// greedy output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k8v4_prefix_hit_identical_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = head64_state(dir.path(), "k8v4", None).expect("k8v4 build_state");
+    let prompt = "the k8v4 prefix cache test prompt repeats itself, the k8v4 prefix cache test prompt \
+                  repeats itself, and it is long enough to fill several sixteen token blocks";
+    let (s1, b1) = chat(&state, prompt, 12).await;
+    assert_eq!(s1, StatusCode::OK, "body: {b1}");
+    assert!(b1["usage"]["prompt_tokens"].as_u64().unwrap_or(0) >= 48, "prompt too short: {b1}");
+    let (_, m) = get_text(&state, "/metrics").await;
+    let hits0 = metric(&m, "crabinfer_prefix_cache_hit_tokens_total").unwrap();
+    let (s2, b2) = chat(&state, prompt, 12).await;
+    assert_eq!(s2, StatusCode::OK, "body: {b2}");
+    let (_, m) = get_text(&state, "/metrics").await;
+    let hits1 = metric(&m, "crabinfer_prefix_cache_hit_tokens_total").unwrap();
+    eprintln!("k8v4 prefix hit tokens: {hits0} -> {hits1}");
+    assert!(hits1 >= hits0 + 48.0, "second request should hit >= 3 blocks: {hits0} -> {hits1}");
+    let t1 = b1["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    let t2 = b2["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    assert!(!t1.is_empty());
+    assert_eq!(t1, t2, "prefix hit changed k8v4 greedy output");
+}
