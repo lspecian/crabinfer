@@ -45,8 +45,9 @@ struct Cli {
     #[arg(long)]
     num_draft_tokens: Option<u32>,
 
-    /// Speculation mode: auto|off|ngram|mtp|model (default: model with
-    /// --draft-model, else off). ngram/mtp speculate greedy requests only;
+    /// Speculation mode: auto|off|ngram|mtp|model (default: auto, which
+    /// picks n-gram, MTP, the --draft-model or none per request from
+    /// measured acceptance and cost). ngram/mtp speculate greedy requests only;
     /// the model source also speculates sampled requests with
     /// temperature-only scaling (top_p/top_k/penalties are ignored on that
     /// path, as in v1.0)
