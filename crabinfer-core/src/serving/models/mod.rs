@@ -255,19 +255,18 @@ pub trait ModelRunner: Send + Sync {
 }
 
 /// Rows `rows` (ascending) of `x` along dim 0. Returns `x` itself when `rows`
-/// is every row (pure decode: no copy), a narrow for a contiguous range, else
-/// an index_select.
+/// is every row (pure decode: no copy), else a fresh tensor (index_select).
+///
+/// Never a `narrow` view: the CUDA fused RMSNorm / norm+linear kernels take
+/// the raw storage and ignore the layout start offset, so a view of the last
+/// row would be normalized as row 0.
 pub fn select_rows(x: &Tensor, rows: &[usize]) -> Result<Tensor> {
-    let n = x.dim(0)?;
-    let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
-    match rows.first() {
-        Some(&0) if contiguous && rows.len() == n => Ok(x.clone()),
-        Some(&start) if contiguous => x.narrow(0, start, rows.len()),
-        _ => {
-            let idx: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
-            x.index_select(&Tensor::new(idx.as_slice(), x.device())?, 0)
-        }
+    let all = rows.len() == x.dim(0)? && rows.iter().enumerate().all(|(i, &r)| i == r);
+    if all {
+        return Ok(x.clone());
     }
+    let idx: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
+    x.index_select(&Tensor::new(idx.as_slice(), x.device())?, 0)
 }
 
 /// The last row of each `query_start_loc` segment: the rows a plain engine

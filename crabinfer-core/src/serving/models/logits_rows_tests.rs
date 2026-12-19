@@ -15,7 +15,7 @@ use candle_core::{DType, Device, Tensor};
 
 use super::{last_token_rows, select_rows, ForwardContext, ModelConfig, ModelRunner};
 use crate::serving::engine_loop::allocate_kv_caches;
-use crate::serving::kernels::{CpuBackend, BLOCK_SIZE};
+use crate::serving::kernels::{CpuBackend, KernelBackend, BLOCK_SIZE};
 use crate::serving::quantization::QuantizationMethod;
 use crate::serving::safetensors_loader::load_model_from_safetensors;
 use crate::serving::testing::{tiny_llama, tiny_mimo, tiny_moe, tiny_qwen_moe};
@@ -33,7 +33,7 @@ struct Batch {
     all_decode: bool,
 }
 
-fn batch(seqs: &[(&[u32], usize)], vocab: usize) -> Batch {
+fn batch(seqs: &[(&[u32], usize)], vocab: usize, dev: &Device) -> Batch {
     // seq i owns blocks [2i, 2i+1].
     let (mut ids, mut pos, mut slots, mut qsl, mut lens) = (vec![], vec![], vec![], vec![0usize], vec![]);
     for (i, (toks, start)) in seqs.iter().enumerate() {
@@ -46,7 +46,7 @@ fn batch(seqs: &[(&[u32], usize)], vocab: usize) -> Batch {
         qsl.push(qsl.last().unwrap() + toks.len());
         lens.push(start + toks.len());
     }
-    let dev = Device::Cpu;
+    let dev = dev.clone();
     let bt: Vec<i32> = (0..seqs.len() as i32).flat_map(|i| [2 * i, 2 * i + 1]).collect();
     Batch {
         ids: Tensor::new(ids.as_slice(), &dev).unwrap(),
@@ -60,7 +60,7 @@ fn batch(seqs: &[(&[u32], usize)], vocab: usize) -> Batch {
     }
 }
 
-fn ctx<'a>(b: &'a Batch, kv: &'a [(Tensor, Tensor)], backend: &'a CpuBackend) -> ForwardContext<'a> {
+fn ctx<'a>(b: &'a Batch, kv: &'a [(Tensor, Tensor)], backend: &'a dyn KernelBackend) -> ForwardContext<'a> {
     ForwardContext {
         positions: &b.positions,
         block_table: &b.block_table,
@@ -79,8 +79,12 @@ fn bits(t: &Tensor) -> Vec<u32> {
     t.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().map(|x| x.to_bits()).collect()
 }
 
-/// Same shape, max |diff| <= 1e-5 * max(1, max |want|), same argmax per row.
+/// Same shape, max |diff| <= tol * max(1, max |want|), same argmax per row.
 fn assert_close(what: &str, got: &Tensor, want: &Tensor) {
+    assert_close_tol(what, got, want, 1e-5)
+}
+
+fn assert_close_tol(what: &str, got: &Tensor, want: &Tensor, tol: f32) {
     assert_eq!(got.dims(), want.dims(), "{what}: shape");
     let g: Vec<Vec<f32>> = got.to_dtype(DType::F32).unwrap().to_vec2().unwrap();
     let w: Vec<Vec<f32>> = want.to_dtype(DType::F32).unwrap().to_vec2().unwrap();
@@ -88,50 +92,64 @@ fn assert_close(what: &str, got: &Tensor, want: &Tensor) {
     for (r, (gr, wr)) in g.iter().zip(&w).enumerate() {
         let scale = wr.iter().fold(1f32, |m, x| m.max(x.abs()));
         let diff = gr.iter().zip(wr).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        assert!(diff <= 1e-5 * scale, "{what} row {r}: max|diff| {diff} (scale {scale})");
+        assert!(diff <= tol * scale, "{what} row {r}: max|diff| {diff} (scale {scale})");
         assert_eq!(argmax(gr), argmax(wr), "{what} row {r}: argmax");
     }
 }
 
-fn kv_for(m: &dyn ModelRunner) -> Vec<(Tensor, Tensor)> {
+fn kv_for(m: &dyn ModelRunner, dev: &Device) -> Vec<(Tensor, Tensor)> {
     let c: &ModelConfig = m.config();
-    allocate_kv_caches(m.num_kv_layers(), 8, c.num_kv_heads, c.head_size, BLOCK_SIZE, DType::F32, &Device::Cpu).unwrap()
+    allocate_kv_caches(m.num_kv_layers(), 8, c.num_kv_heads, c.head_size, BLOCK_SIZE, DType::F32, dev).unwrap()
 }
 
 /// For a prefill step and a mixed decode + continuation step: `forward_rows`
 /// equals the selected rows of `forward` bit for bit, and (when the model has
 /// a hidden output) `forward_with_hidden_rows` keeps the full hidden.
 fn check_model(name: &str, m: &dyn ModelRunner) {
-    let backend = CpuBackend::new();
+    check_model_on(name, m, &Device::Cpu, &CpuBackend::new(), 1e-5)
+}
+
+fn check_model_on(name: &str, m: &dyn ModelRunner, dev: &Device, backend: &dyn KernelBackend, tol: f32) {
     let v = m.config().vocab_size;
     let a: Vec<u32> = (3..8).collect();
     let b: Vec<u32> = (9..16).collect();
     let steps = [
-        batch(&[(&a, 0), (&b, 0)], v),
-        batch(&[(&[20], 5), (&[21, 22, 23], 7)], v),
+        batch(&[(&a, 0), (&b, 0)], v, dev),
+        batch(&[(&[20], 5), (&[21, 22, 23], 7)], v, dev),
         // Pure decode: every row is sampled -> identical GEMM, bit-exact.
-        batch(&[(&[24], 6), (&[25], 10)], v),
+        batch(&[(&[24], 6), (&[25], 10)], v, dev),
     ];
+    // Single-sequence prefill (the common server case): rows = [T-1], a
+    // contiguous range -> the narrow (non-zero start offset) path.
+    {
+        let solo = batch(&[(&b, 0)], v, dev);
+        let rows = last_token_rows(&solo.qsl);
+        assert_eq!(rows, vec![b.len() - 1]);
+        let (kf, kr) = (kv_for(m, dev), kv_for(m, dev));
+        let full = m.forward(&solo.ids, &ctx(&solo, &kf, backend)).unwrap();
+        let got = m.forward_rows(&solo.ids, &ctx(&solo, &kr, backend), &rows).unwrap();
+        assert_close_tol(&format!("{name} single-sequence prefill"), &got, &select_rows(&full, &rows).unwrap(), tol);
+    }
     // Full-logits reference and the row-restricted run each get their own
     // cache; both write the same K/V in the same order.
-    let (kv_full, kv_rows) = (kv_for(m), kv_for(m));
+    let (kv_full, kv_rows) = (kv_for(m, dev), kv_for(m, dev));
     for (step, bt) in steps.iter().enumerate() {
         let rows = last_token_rows(&bt.qsl);
-        let full = m.forward(&bt.ids, &ctx(bt, &kv_full, &backend)).unwrap();
+        let full = m.forward(&bt.ids, &ctx(bt, &kv_full, backend)).unwrap();
         assert_eq!(full.dims(), &[bt.qsl[bt.qsl.len() - 1], v], "{name}: full logits shape");
-        let got = m.forward_rows(&bt.ids, &ctx(bt, &kv_rows, &backend), &rows).unwrap();
+        let got = m.forward_rows(&bt.ids, &ctx(bt, &kv_rows, backend), &rows).unwrap();
         assert_eq!(got.dims(), &[rows.len(), v], "{name} step {step}: rows logits shape");
-        assert_close(&format!("{name} step {step}"), &got, &select_rows(&full, &rows).unwrap());
+        assert_close_tol(&format!("{name} step {step}"), &got, &select_rows(&full, &rows).unwrap(), tol);
         if bt.all_decode {
             assert_eq!(bits(&got), bits(&full), "{name}: decode step must be bit-identical");
         }
 
         // Hidden variant (MTP): same logits rows, hidden over every row.
-        let (kh_full, kh_rows) = (kv_for(m), kv_for(m));
+        let (kh_full, kh_rows) = (kv_for(m, dev), kv_for(m, dev));
         if step == 0 {
-            let (lf, hf) = m.forward_with_hidden(&bt.ids, &ctx(bt, &kh_full, &backend)).unwrap();
-            let (lr, hr) = m.forward_with_hidden_rows(&bt.ids, &ctx(bt, &kh_rows, &backend), &rows).unwrap();
-            assert_close(&format!("{name} hidden variant"), &lr, &select_rows(&lf, &rows).unwrap());
+            let (lf, hf) = m.forward_with_hidden(&bt.ids, &ctx(bt, &kh_full, backend)).unwrap();
+            let (lr, hr) = m.forward_with_hidden_rows(&bt.ids, &ctx(bt, &kh_rows, backend), &rows).unwrap();
+            assert_close_tol(&format!("{name} hidden variant"), &lr, &select_rows(&lf, &rows).unwrap(), tol);
             match (hf, hr) {
                 (Some(hf), Some(hr)) => {
                     assert_eq!(hr.dim(0).unwrap(), bt.qsl[bt.qsl.len() - 1], "{name}: hidden must keep every row");
@@ -153,6 +171,11 @@ fn select_rows_and_last_token_rows() {
     assert_eq!(select_rows(&x, &[1, 2]).unwrap().to_vec2::<f32>().unwrap(), vec![vec![3., 4., 5.], vec![6., 7., 8.]]);
     assert_eq!(select_rows(&x, &[0, 3]).unwrap().to_vec2::<f32>().unwrap(), vec![vec![0., 1., 2.], vec![9., 10., 11.]]);
     assert_eq!(select_rows(&x, &[3]).unwrap().dims(), &[1, 3]);
+    // Non-identity selections are fresh tensors at offset 0 (CUDA fused
+    // kernels ignore layout offsets), never narrow views.
+    for rows in [vec![3usize], vec![1, 2], vec![0, 3]] {
+        assert_eq!(select_rows(&x, &rows).unwrap().layout().start_offset(), 0, "{rows:?}");
+    }
 }
 
 #[test]
@@ -216,6 +239,27 @@ fn forward_rows_bit_identical_gguf_llama() {
     let ct = candle_core::quantized::gguf_file::Content::read(&mut f).unwrap();
     let m = super::load_model_from_gguf(ct, &mut f, &Device::Cpu, QuantizationMethod::None).unwrap();
     check_model("gguf_smollm2", m.as_ref());
+}
+
+/// Regression (CUDA): the CUDA fused RMSNorm / norm+linear kernels read the
+/// raw storage and ignore a tensor's layout start offset, so a `narrow`ed
+/// last row (a contiguous view at offset (T-1)*H) normalized row 0 instead.
+/// Covers the GGUF-free fixtures with every final-norm variant.
+#[cfg(feature = "cuda")]
+#[test]
+fn forward_rows_matches_full_forward_cuda() {
+    let _g = crate::serving::testing::gpu_test_lock();
+    let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else { return };
+    let backend = crate::serving::kernels::detect_backend(Some(&dev));
+    let d = tempfile::tempdir().unwrap();
+    tiny_llama::write_tiny_llama(&d.path().join("llama")).unwrap();
+    tiny_mimo::write_tiny_mimo(&d.path().join("mimo"), tiny_mimo::TinyMimoVariant::AttnNoisy).unwrap();
+    tiny_qwen_moe::write_tiny_qwen_moe(&d.path().join("qmoe"), &tiny_qwen_moe::qwen3_moe_params()).unwrap();
+    for name in ["llama", "mimo", "qmoe"] {
+        let m = load_model_from_safetensors(&d.path().join(name), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        // cuBLAS may pick a different GEMM for M=2 vs M=12.
+        check_model_on(name, m.as_ref(), &dev, backend.as_ref(), 1e-4);
+    }
 }
 
 // ─── Engine: before/after equivalence ──────────────────────────────────────
