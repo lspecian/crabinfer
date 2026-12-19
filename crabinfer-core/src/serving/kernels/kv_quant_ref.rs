@@ -316,6 +316,302 @@ pub fn gather_int8(
     (ko, vo)
 }
 
+// ─── k8v4: int8 K, H32-rotated 4-bit V (13-08) ─────────────────────────────
+//
+// Planes (see `KvCacheSpec::planes`):
+//
+// - k:       U8 `[N, H, D/16, B, 16]`  (int8, exactly as `--kv int8`)
+// - k_scale: F32 `[N, H, B]`
+// - v:       U8 `[N, H, B, D/2]`  (token-major; byte j holds dims 2j (low
+//            nibble) and 2j+1 (high nibble))
+// - v_scale: F32 `[N, H, B, D/32]` (one scale per 32-element group)
+//
+// V write, per 32-element group: y = H32(sanitize(v)), s = absmax(y) / 7,
+// q = clamp(rint(y / s), -8, 7), stored as q + 8. H32 is the normalized
+// Walsh-Hadamard transform (`h32`), its own inverse. Decode accumulates
+// p * s_g * (code - 8) in the rotated domain and applies H32 once per group
+// to the normalized output; gather applies H32 per token-group. K (with its
+// optional 13-06b smoothing) is identical to int8.
+
+/// Values per V group (and H32 size).
+pub const V4_GROUP: usize = 32;
+/// Largest 4-bit code magnitude used for the scale (`s = absmax / 7`).
+pub const V4_QMAX: f32 = 7.0;
+/// `1 / sqrt(32)` as f32 (the CUDA kernel uses the same literal).
+pub const H32_NORM: f32 = 0.176_776_695_296_636_87;
+
+/// Normalized 32-point fast Walsh-Hadamard transform in place (Sylvester
+/// order). Butterflies m = 1, 2, 4, 8, 16 exactly like the CUDA warp version
+/// (lane i: `o = x[i ^ m]`, `x[i] = (i & m) ? o - x[i] : x[i] + o`), then a
+/// scale by 1/sqrt(32). Bit-identical to the kernel; an involution up to
+/// rounding.
+pub fn h32(x: &mut [f32; 32]) {
+    let mut m = 1;
+    while m < V4_GROUP {
+        for i in 0..V4_GROUP {
+            if i & m == 0 {
+                let (a, b) = (x[i], x[i | m]);
+                x[i] = a + b;
+                x[i | m] = a - b;
+            }
+        }
+        m <<= 1;
+    }
+    x.iter_mut().for_each(|v| *v *= H32_NORM);
+}
+
+/// Scale for a 4-bit group absmax (0 when subnormal or zero, like int8).
+pub fn v4_scale(absmax: f32) -> f32 {
+    let s = absmax / V4_QMAX;
+    if s >= f32::MIN_POSITIVE {
+        s
+    } else {
+        0.0
+    }
+}
+
+/// Symmetric 4-bit quantization of one (already rotated, finite) group:
+/// `s = absmax / 7`, `q = clamp(rint(y * (1 / s)), -8, 7) + 8`, packed as
+/// low nibble = even element, high nibble = odd element. A zero group gives
+/// scale 0 and code 8 (value 0) everywhere.
+pub fn quantize_v4_group(y: &[f32; 32]) -> ([u8; 16], f32) {
+    let absmax = y.iter().fold(0f32, |m, &v| m.max(v.abs()));
+    let s = v4_scale(absmax);
+    let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+    let code = |v: f32| -> u8 { ((v * inv).round_ties_even().clamp(-8.0, V4_QMAX) as i32 + 8) as u8 };
+    let mut out = [0u8; 16];
+    for (j, o) in out.iter_mut().enumerate() {
+        *o = code(y[2 * j]) | (code(y[2 * j + 1]) << 4);
+    }
+    (out, s)
+}
+
+/// 4-bit code (0..=15) of element `i` of a packed group.
+pub fn v4_code(packed: &[u8], i: usize) -> u8 {
+    (packed[i / 2] >> ((i & 1) * 4)) & 0xF
+}
+
+/// `(code - 8) * s` per element (rotated domain).
+pub fn dequantize_v4_group(packed: &[u8; 16], s: f32) -> [f32; 32] {
+    let mut y = [0f32; 32];
+    for (i, v) in y.iter_mut().enumerate() {
+        *v = (v4_code(packed, i) as i32 - 8) as f32 * s;
+    }
+    y
+}
+
+/// Index of byte `j` (dims 2j, 2j+1) of (slot, head) in the k8v4 V plane.
+pub fn v4_index(slot: usize, head: usize, j: usize, h: usize, dim: usize, b: usize) -> usize {
+    scale_index(slot, head, h, b) * (dim / 2) + j
+}
+
+/// Index of group `g` of (slot, head) in the k8v4 `[N, H, B, D/32]` V scale plane.
+pub fn v4_scale_index(slot: usize, head: usize, g: usize, h: usize, dim: usize, b: usize) -> usize {
+    scale_index(slot, head, h, b) * (dim / V4_GROUP) + g
+}
+
+/// Quantize and store one (token, head) K/V pair at `slot` in k8v4 planes.
+/// K exactly as [`write_int8_token`] (incl. smoothing); V per 32-group:
+/// sanitize, [`h32`], [`quantize_v4_group`].
+#[allow(clippy::too_many_arguments)]
+pub fn write_k8v4_token(
+    k_cache: &mut [u8],
+    v_cache: &mut [u8],
+    k_scale: &mut [f32],
+    v_scale: &mut [f32],
+    slot: usize,
+    head: usize,
+    k: &[f32],
+    v: &[f32],
+    h: usize,
+    dim: usize,
+    b: usize,
+    ksm: Option<&[f32]>,
+) {
+    let (kq, ks) = match smooth_row(ksm, head, dim) {
+        Some(s) => quantize_int8(&smooth_k(k, s)),
+        None => quantize_int8(k),
+    };
+    for (d, &c) in kq.iter().enumerate() {
+        k_cache[k_index(slot, head, d, h, dim, b)] = c as u8;
+    }
+    k_scale[scale_index(slot, head, h, b)] = ks;
+    for g in 0..dim / V4_GROUP {
+        let mut y = [0f32; 32];
+        for (i, yi) in y.iter_mut().enumerate() {
+            *yi = sanitize(v[g * V4_GROUP + i]);
+        }
+        h32(&mut y);
+        let (packed, s) = quantize_v4_group(&y);
+        let base = v4_index(slot, head, g * V4_GROUP / 2, h, dim, b);
+        v_cache[base..base + 16].copy_from_slice(&packed);
+        v_scale[v4_scale_index(slot, head, g, h, dim, b)] = s;
+    }
+}
+
+/// Dequantized K (smoothing multiplied back) and original-basis V
+/// (`h32(deq(..))` per group) of one (slot, head).
+#[allow(clippy::too_many_arguments)]
+pub fn read_k8v4_token(
+    k_cache: &[u8],
+    v_cache: &[u8],
+    k_scale: &[f32],
+    v_scale: &[f32],
+    slot: usize,
+    head: usize,
+    h: usize,
+    dim: usize,
+    b: usize,
+    ksm: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
+    let ks = k_scale[scale_index(slot, head, h, b)];
+    let mut k: Vec<f32> = (0..dim).map(|d| (k_cache[k_index(slot, head, d, h, dim, b)] as i8) as f32 * ks).collect();
+    if let Some(s) = smooth_row(ksm, head, dim) {
+        k.iter_mut().zip(s).for_each(|(x, f)| *x *= f);
+    }
+    let mut v = Vec::with_capacity(dim);
+    for g in 0..dim / V4_GROUP {
+        let base = v4_index(slot, head, g * V4_GROUP / 2, h, dim, b);
+        let packed: [u8; 16] = v_cache[base..base + 16].try_into().unwrap();
+        let mut y = dequantize_v4_group(&packed, v_scale[v4_scale_index(slot, head, g, h, dim, b)]);
+        h32(&mut y);
+        v.extend_from_slice(&y);
+    }
+    (k, v)
+}
+
+/// Quantize-on-write for a batch into k8v4 planes (`[T, H, D]` row-major
+/// inputs, `slots[t] < 0` skipped).
+#[allow(clippy::too_many_arguments)]
+pub fn reshape_and_cache_k8v4(
+    key: &[f32],
+    value: &[f32],
+    k_cache: &mut [u8],
+    v_cache: &mut [u8],
+    k_scale: &mut [f32],
+    v_scale: &mut [f32],
+    slots: &[i32],
+    h: usize,
+    dim: usize,
+    b: usize,
+    ksm: Option<&[f32]>,
+) {
+    for (t, &slot) in slots.iter().enumerate() {
+        if slot < 0 {
+            continue;
+        }
+        for head in 0..h {
+            let o = (t * h + head) * dim;
+            write_k8v4_token(
+                k_cache, v_cache, k_scale, v_scale, slot as usize, head,
+                &key[o..o + dim], &value[o..o + dim], h, dim, b, ksm,
+            );
+        }
+    }
+}
+
+/// Decode attention over k8v4 pages, following the CUDA kernel: scores as
+/// int8 (`(sum_d q'[d] * k_i8[d]) * ks * scale`), V accumulated in the
+/// rotated domain `o_rot[d] = sum_t p_t * vs_t[d / 32] * (code_t[d] - 8)`,
+/// then one [`h32`] per 32-group of the normalized output.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_attention_k8v4(
+    out: &mut [f32],
+    q: &[f32],
+    k_cache: &[u8],
+    v_cache: &[u8],
+    k_scale: &[f32],
+    v_scale: &[f32],
+    block_tables: &[i32],
+    context_lens: &[i32],
+    g: &Int8DecodeGeom,
+    ksm: Option<&[f32]>,
+) {
+    let (nh, hkv, dim, b) = (g.num_heads, g.num_kv_heads, g.head_size, g.block_size);
+    let gqa = nh / hkv;
+    out.iter_mut().for_each(|v| *v = 0.0);
+    for (seq, &cl) in context_lens.iter().enumerate() {
+        let ctx = cl.max(0) as usize;
+        if ctx == 0 {
+            continue;
+        }
+        let slot_of = |t: usize| -> usize { block_tables[seq * g.bt_stride + t / b] as usize * b + t % b };
+        for head in 0..nh {
+            let kvh = head / gqa;
+            let qo = (seq * nh + head) * dim;
+            let qv: Vec<f32> = match smooth_row(ksm, kvh, dim) {
+                Some(s) => q[qo..qo + dim].iter().zip(s).map(|(a, f)| a * f).collect(),
+                None => q[qo..qo + dim].to_vec(),
+            };
+            let mut scores = Vec::with_capacity(ctx);
+            for t in 0..ctx {
+                let slot = slot_of(t);
+                let mut dot = 0f32;
+                for (d, &qd) in qv.iter().enumerate() {
+                    dot += qd * (k_cache[k_index(slot, kvh, d, hkv, dim, b)] as i8) as f32;
+                }
+                scores.push(dot * k_scale[scale_index(slot, kvh, hkv, b)] * g.scale);
+            }
+            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - m).exp();
+                sum += *s;
+            }
+            if sum <= 0.0 {
+                continue;
+            }
+            let o = &mut out[qo..qo + dim];
+            for (t, &p) in scores.iter().enumerate() {
+                let slot = slot_of(t);
+                let pn = p / sum;
+                let base = v4_index(slot, kvh, 0, hkv, dim, b);
+                let row = &v_cache[base..base + dim / 2];
+                for (d, od) in o.iter_mut().enumerate() {
+                    let vs = v_scale[v4_scale_index(slot, kvh, d / V4_GROUP, hkv, dim, b)];
+                    *od += pn * vs * (v4_code(row, d) as i32 - 8) as f32;
+                }
+            }
+            for grp in o.chunks_exact_mut(V4_GROUP) {
+                let a: &mut [f32; 32] = grp.try_into().unwrap();
+                h32(a);
+            }
+        }
+    }
+}
+
+/// Dequantizing gather over k8v4 pages: `[sum(ctx_lens), H, D]` K and
+/// original-basis V (f32), same order as [`gather_int8`].
+#[allow(clippy::too_many_arguments)]
+pub fn gather_k8v4(
+    k_cache: &[u8],
+    v_cache: &[u8],
+    k_scale: &[f32],
+    v_scale: &[f32],
+    block_table: &[i32],
+    bt_stride: usize,
+    ctx_lens: &[usize],
+    h: usize,
+    dim: usize,
+    b: usize,
+    ksm: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>) {
+    let total: usize = ctx_lens.iter().sum();
+    let mut ko = Vec::with_capacity(total * h * dim);
+    let mut vo = Vec::with_capacity(total * h * dim);
+    for (s, &n) in ctx_lens.iter().enumerate() {
+        for t in 0..n {
+            let slot = block_table[s * bt_stride + t / b] as usize * b + t % b;
+            for head in 0..h {
+                let (k, v) = read_k8v4_token(k_cache, v_cache, k_scale, v_scale, slot, head, h, dim, b, ksm);
+                ko.extend(k);
+                vo.extend(v);
+            }
+        }
+    }
+    (ko, vo)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -653,6 +949,349 @@ pub(crate) mod tests {
         assert!(err(&a) < err(&c));
     }
 
+    // ─── k8v4 (13-08) ──────────────────────────────────────────────────
+
+    /// Allocated k8v4 planes for `num_blocks` blocks on `dev`.
+    pub(crate) struct K8v4Planes {
+        pub k: Tensor,
+        pub v: Tensor,
+        pub ks: Tensor,
+        pub vs: Tensor,
+        pub sm: Option<Tensor>,
+    }
+
+    impl K8v4Planes {
+        pub fn new(num_blocks: usize, h: usize, d: usize, b: usize, dev: &Device) -> Self {
+            Self {
+                k: Tensor::zeros((num_blocks, h, d / 16, b, 16), DType::U8, dev).unwrap(),
+                v: Tensor::zeros((num_blocks, h, b, d / 2), DType::U8, dev).unwrap(),
+                ks: Tensor::zeros((num_blocks, h, b), DType::F32, dev).unwrap(),
+                vs: Tensor::zeros((num_blocks, h, b, d / V4_GROUP), DType::F32, dev).unwrap(),
+                sm: None,
+            }
+        }
+        pub fn with_smooth(mut self, s: Option<&[f32]>, h: usize, d: usize, dev: &Device) -> Self {
+            self.sm = s.map(|s| Tensor::from_vec(s.to_vec(), (h, d), dev).unwrap());
+            self
+        }
+        pub fn layer(&self) -> KvQuantLayer<'_> {
+            KvQuantLayer { mode: KvQuantMode::K8V4, k_scale: &self.ks, v_scale: &self.vs, k_smooth: self.sm.as_ref() }
+        }
+        pub fn host(&self) -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>) {
+            (
+                self.k.flatten_all().unwrap().to_vec1().unwrap(),
+                self.v.flatten_all().unwrap().to_vec1().unwrap(),
+                self.ks.flatten_all().unwrap().to_vec1().unwrap(),
+                self.vs.flatten_all().unwrap().to_vec1().unwrap(),
+            )
+        }
+    }
+
+    /// Independent per-row reference: original-basis V after the k8v4
+    /// round trip, `h32(deq(q(h32(sanitize(v)))))` per 32-group.
+    pub(crate) fn k8v4_v_roundtrip(v: &[f32]) -> Vec<f32> {
+        v.chunks_exact(V4_GROUP)
+            .flat_map(|c| {
+                let mut y: [f32; 32] = std::array::from_fn(|i| sanitize(c[i]));
+                h32(&mut y);
+                let (p, s) = quantize_v4_group(&y);
+                let mut r = dequantize_v4_group(&p, s);
+                h32(&mut r);
+                r
+            })
+            .collect()
+    }
+
+    fn arr32(v: &[f32]) -> [f32; 32] {
+        v.try_into().unwrap()
+    }
+
+    #[test]
+    fn k8v4_h32_involution() {
+        let mut worst = (0f32, 0f32);
+        for seed in 0..200u64 {
+            let mag = [1e-3f32, 1.0, 37.0, 1e3][seed as usize % 4];
+            let x: Vec<f32> = pseudo_random(32, 5000 + seed).into_iter().map(|v| v * mag).collect();
+            let mut y = arr32(&x);
+            h32(&mut y);
+            let n0: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let n1: f32 = y.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let nrel = (n0 - n1).abs() / n0;
+            assert!(nrel <= 1e-5, "norm not preserved: {n0} vs {n1}");
+            h32(&mut y);
+            for (a, b) in x.iter().zip(&y) {
+                let e = (a - b).abs() / mag;
+                assert!(e <= 1e-6, "h32(h32(x)) != x: {a} vs {b} (rel {e})");
+                worst.0 = worst.0.max(e);
+            }
+            worst.1 = worst.1.max(nrel);
+        }
+        // A unit vector maps to a constant +-1/sqrt(32) row of H.
+        let mut e0 = [0f32; 32];
+        e0[0] = 1.0;
+        h32(&mut e0);
+        assert!(e0.iter().all(|&v| v == H32_NORM));
+        eprintln!("kv_quant k8v4 h32: max |h32(h32(x)) - x|/mag {:.2e}, max norm rel err {:.2e}", worst.0, worst.1);
+    }
+
+    #[test]
+    fn k8v4_v4_roundtrip() {
+        for seed in 0..300u64 {
+            let mag = [1e-4f32, 0.1, 1.0, 50.0, 6e4][seed as usize % 5];
+            let y = arr32(&pseudo_random(32, 7000 + seed).into_iter().map(|v| v * mag).collect::<Vec<_>>());
+            let absmax = y.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let (p, s) = quantize_v4_group(&y);
+            assert!((s - absmax / 7.0).abs() <= 1e-6 * s);
+            let r = dequantize_v4_group(&p, s);
+            for (a, b) in y.iter().zip(&r) {
+                assert!((a - b).abs() <= s / 2.0 * (1.0 + 1e-5) + 1e-6, "{a} vs {b} (s {s})");
+            }
+            // Codes span -7..=7 (absmax maps to +-7; -8 is never needed).
+            assert!((0..32).all(|i| (1..=15).contains(&v4_code(&p, i))));
+            // Packing: low nibble = even element.
+            let q0 = (y[0] / s).round_ties_even() as i32 + 8;
+            assert_eq!((p[0] & 0xF) as i32, q0);
+        }
+        let (p, s) = quantize_v4_group(&[0.0; 32]);
+        assert_eq!(s, 0.0);
+        assert!(p.iter().all(|&b| b == 0x88), "zero group codes are 8");
+        assert!(dequantize_v4_group(&p, s).iter().all(|&v| v == 0.0));
+        // Subnormal absmax collapses too.
+        let mut tiny = [0f32; 32];
+        tiny[3] = 1e-40;
+        assert_eq!(quantize_v4_group(&tiny).1, 0.0);
+    }
+
+    #[test]
+    fn k8v4_value_error_bound() {
+        let mut worst = 0f32;
+        for seed in 0..200u64 {
+            let mut v = pseudo_random(128, 9000 + seed);
+            // Outlier channels (what the rotation is for).
+            v[5] *= 40.0;
+            v[70] = -25.0;
+            let r = k8v4_v_roundtrip(&v);
+            for g in 0..4 {
+                let c = &v[g * 32..(g + 1) * 32];
+                let mut y = arr32(c);
+                h32(&mut y);
+                let s = v4_scale(y.iter().fold(0f32, |m, x| m.max(x.abs())));
+                let err: f32 = c.iter().zip(&r[g * 32..(g + 1) * 32]).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                let bound = (32f32).sqrt() * s / 2.0 * (1.0 + 1e-4) + 1e-6;
+                assert!(err <= bound, "group {g}: L2 err {err} > {bound}");
+                worst = worst.max(err / bound);
+            }
+        }
+        eprintln!("kv_quant k8v4 V error: worst L2 / bound {worst:.3}");
+    }
+
+    #[test]
+    fn k8v4_nonfinite() {
+        let dev = Device::Cpu;
+        let cpu = CpuBackend::new();
+        let (h, d) = (1usize, 64usize);
+        let mut v = pseudo_random(d, 41);
+        v[1] = f32::NAN;
+        v[33] = f32::INFINITY;
+        v[40] = f32::NEG_INFINITY;
+        let mut k = pseudo_random(d, 42);
+        k[0] = f32::NAN;
+        k[9] = f32::INFINITY;
+        let p = K8v4Planes::new(1, h, d, B, &dev);
+        let kt = Tensor::from_vec(k, (1, h, d), &dev).unwrap();
+        let vt = Tensor::from_vec(v.clone(), (1, h, d), &dev).unwrap();
+        let sm = Tensor::new(&[3i32], &dev).unwrap();
+        cpu.reshape_and_cache_quant(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+        let (_, _, ks, vs) = p.host();
+        assert!(ks.iter().chain(&vs).all(|x| x.is_finite()));
+        let bt = Tensor::new(&[[0i32]], &dev).unwrap();
+        let (gk, gv) = cpu.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[4], h, d, B, DType::F32).unwrap();
+        let gk: Vec<f32> = gk.flatten_all().unwrap().to_vec1().unwrap();
+        let gv: Vec<f32> = gv.flatten_all().unwrap().to_vec1().unwrap();
+        assert!(gk.iter().chain(&gv).all(|x| x.is_finite()));
+        // Group 1 holds +-65504; the reconstruction stays within one step.
+        let row = &gv[3 * d..4 * d];
+        assert!((row[33] - KV_FINITE_MAX).abs() < 65504.0 * 0.15, "{}", row[33]);
+        let q = Tensor::from_vec(pseudo_random(2 * d, 43), (1, 2, d), &dev).unwrap();
+        let cl = Tensor::new(&[4i32], &dev).unwrap();
+        let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: h, scale: 0.125, max_context_len: 4 };
+        let o = Tensor::zeros((1, 2, d), DType::F32, &dev).unwrap();
+        cpu.paged_attention_quant(&o, &q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+        assert!(o.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().all(|x| x.is_finite()));
+    }
+
+    /// Writes `ctx` sequences (shuffled table) into k8v4 planes and a float
+    /// cache that holds the independently dequantized K and inverse-rotated V.
+    #[allow(clippy::type_complexity)]
+    fn k8v4_fill_cpu(
+        ctx: &[usize],
+        h: usize,
+        d: usize,
+        seed: u64,
+        ksm: Option<&[f32]>,
+    ) -> (K8v4Planes, (Tensor, Tensor), Tensor, usize) {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        let max_blocks = ctx.iter().map(|c| c.div_ceil(B)).max().unwrap();
+        let num_blocks = ctx.len() * max_blocks + 1;
+        // Shuffled, disjoint blocks per sequence.
+        let mut table = vec![0i32; ctx.len() * max_blocks];
+        for (i, t) in table.iter_mut().enumerate() {
+            *t = ((i * 7 + 3) % (num_blocks - 1)) as i32 + 1;
+        }
+        let p = K8v4Planes::new(num_blocks, h, d, B, &dev).with_smooth(ksm, h, d, &dev);
+        let (fk, fv) = cpu.allocate_kv_caches(1, num_blocks, h, d, DType::F32, &dev).unwrap();
+        for (s, &n) in ctx.iter().enumerate() {
+            let k: Vec<f32> = pseudo_random(n * h * d, seed + s as u64).iter().map(|v| v * 2.0).collect();
+            let mut v: Vec<f32> = pseudo_random(n * h * d, seed + 100 + s as u64);
+            v.iter_mut().step_by(29).for_each(|x| *x *= 9.0);
+            let slots: Vec<i32> =
+                (0..n).map(|t| table[s * max_blocks + t / B] * B as i32 + (t % B) as i32).collect();
+            let sm = Tensor::new(slots.as_slice(), &dev).unwrap();
+            let kt = Tensor::from_vec(k.clone(), (n, h, d), &dev).unwrap();
+            let vt = Tensor::from_vec(v.clone(), (n, h, d), &dev).unwrap();
+            cpu.reshape_and_cache_quant(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+            let mut kd = Vec::new();
+            let mut vd = Vec::new();
+            for r in 0..n * h {
+                let row = &k[r * d..(r + 1) * d];
+                let s = smooth_row(ksm, r % h, d);
+                let (q, sc) = match s {
+                    Some(f) => quantize_int8(&smooth_k(row, f)),
+                    None => quantize_int8(row),
+                };
+                let mut x = dequantize_int8(&q, sc);
+                if let Some(f) = s {
+                    x.iter_mut().zip(f).for_each(|(a, f)| *a *= f);
+                }
+                kd.extend(x);
+                vd.extend(k8v4_v_roundtrip(&v[r * d..(r + 1) * d]));
+            }
+            let kd = Tensor::from_vec(kd, (n, h, d), &dev).unwrap();
+            let vd = Tensor::from_vec(vd, (n, h, d), &dev).unwrap();
+            cpu.reshape_and_cache(&kd, &vd, &fk[0], &fv[0], &sm).unwrap();
+        }
+        let bt = Tensor::from_vec(table, (ctx.len(), max_blocks), &dev).unwrap();
+        (p, (fk.into_iter().next().unwrap(), fv.into_iter().next().unwrap()), bt, max_blocks)
+    }
+
+    fn cpu_k8v4_decode_case(ksm_fn: impl Fn(usize, usize) -> Option<Vec<f32>>, label: &str) {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        let (nh, h) = (4usize, 2usize);
+        for &d in &[64usize, 128] {
+            let ctx = [1usize, 17, 40];
+            let ksm = ksm_fn(h, d);
+            let (p, (fk, fv), bt, _) = k8v4_fill_cpu(&ctx, h, d, 600 + d as u64, ksm.as_deref());
+            let q = Tensor::from_vec(pseudo_random(ctx.len() * nh * d, 19), (ctx.len(), nh, d), &dev).unwrap();
+            let cl = Tensor::new(&ctx.map(|c| c as i32)[..], &dev).unwrap();
+            let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: h, scale: 1.0 / (d as f32).sqrt(), max_context_len: 40 };
+            let out_q = Tensor::zeros((ctx.len(), nh, d), DType::F32, &dev).unwrap();
+            let out_f = Tensor::zeros((ctx.len(), nh, d), DType::F32, &dev).unwrap();
+            cpu.paged_attention_quant(&out_q, &q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+            cpu.paged_attention(&out_f, &q, &fk, &fv, &bt, &cl, &cfg).unwrap();
+            let a: Vec<f32> = out_q.flatten_all().unwrap().to_vec1().unwrap();
+            let b: Vec<f32> = out_f.flatten_all().unwrap().to_vec1().unwrap();
+            let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let mag = b.iter().fold(0f32, |m, x| m.max(x.abs()));
+            eprintln!("kv_quant k8v4 {label} D={d}: rotated decode vs dequant-then-attend max diff {diff:.2e} (|out| max {mag:.3})");
+            assert!(diff <= 1e-5 * mag.max(1.0), "k8v4 {label} D={d}: max diff {diff}");
+            assert!(mag > 1e-2);
+        }
+    }
+
+    #[test]
+    fn cpu_k8v4_decode_rotated_equals_dequant_then_attend() {
+        cpu_k8v4_decode_case(|_, _| None, "plain");
+    }
+
+    #[test]
+    fn cpu_k8v4_smooth_decode_rotated_equals_dequant_then_attend() {
+        cpu_k8v4_decode_case(|h, d| Some(outlier_k(1, h, d, 77).1), "smooth");
+    }
+
+    #[test]
+    fn cpu_k8v4_gather_returns_original_basis() {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        let (h, d) = (2usize, 64usize);
+        let ctx = [17usize, 40];
+        for ksm in [None, Some(outlier_k(1, h, d, 31).1)] {
+            let (p, (fk, fv), bt, _) = k8v4_fill_cpu(&ctx, h, d, 700, ksm.as_deref());
+            let (gk, gv) = cpu.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &ctx, h, d, B, DType::F32).unwrap();
+            assert_eq!(gk.dims(), &[57, h, d]);
+            // Equals the float cache of the independent dequant reference.
+            let (wk, wv) = cpu.gather_kv(&fk, &fv, &bt, &ctx, h, d, B, DType::F32).unwrap();
+            assert_eq!(gk.flatten_all().unwrap().to_vec1::<f32>().unwrap(), wk.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+            assert_eq!(gv.flatten_all().unwrap().to_vec1::<f32>().unwrap(), wv.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+            // And V is h32(deq(..)) of the raw plane bytes.
+            let (_, vb, _, vsc) = p.host();
+            let gv: Vec<f32> = gv.flatten_all().unwrap().to_vec1().unwrap();
+            let bt_h: Vec<i32> = bt.flatten_all().unwrap().to_vec1().unwrap();
+            let mb = bt.dims()[1];
+            let mut i = 0;
+            for (s, &n) in ctx.iter().enumerate() {
+                for t in 0..n {
+                    let slot = bt_h[s * mb + t / B] as usize * B + t % B;
+                    for head in 0..h {
+                        for g in 0..d / V4_GROUP {
+                            let base = v4_index(slot, head, g * 16, h, d, B);
+                            let mut y = dequantize_v4_group(&vb[base..base + 16].try_into().unwrap(), vsc[v4_scale_index(slot, head, g, h, d, B)]);
+                            h32(&mut y);
+                            assert_eq!(&gv[i..i + 32], &y[..]);
+                            i += 32;
+                        }
+                    }
+                }
+            }
+            assert_eq!(i, gv.len());
+        }
+        // Padding slots are skipped and leave the planes untouched.
+        let p = K8v4Planes::new(2, h, d, B, &dev);
+        let before = p.host();
+        let x = Tensor::ones((1, h, d), DType::F32, &dev).unwrap();
+        cpu.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &p.layer(), &Tensor::new(&[-1i32], &dev).unwrap()).unwrap();
+        assert!(before == p.host());
+    }
+
+    #[test]
+    fn cpu_k8v4_rejects_bad_geometry() {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        // D = 48 is not a multiple of 32.
+        let p = K8v4Planes::new(1, 1, 48, B, &dev);
+        let x = Tensor::zeros((1, 1, 48), DType::F32, &dev).unwrap();
+        let sm = Tensor::new(&[0i32], &dev).unwrap();
+        let e = cpu.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &p.layer(), &sm).unwrap_err().to_string();
+        assert!(e.contains("head_size % 32"), "{e}");
+        // int8-shaped planes under the k8v4 mode are refused.
+        let i8p = Int8Planes::new(1, 1, 64, B, &dev);
+        let x = Tensor::zeros((1, 1, 64), DType::F32, &dev).unwrap();
+        let k8 = KvQuantLayer::new(KvQuantMode::K8V4, &i8p.ks, &i8p.vs);
+        assert!(cpu.reshape_and_cache_quant(&x, &x, &i8p.k, &i8p.v, &k8, &sm).is_err());
+    }
+
+    #[test]
+    fn cpu_k8v4_copy_blocks_quant() {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        let (h, d, n) = (2usize, 64usize, 20usize);
+        let p = K8v4Planes::new(8, h, d, B, &dev);
+        let k = Tensor::from_vec(pseudo_random(n * h * d, 1), (n, h, d), &dev).unwrap();
+        let v = Tensor::from_vec(pseudo_random(n * h * d, 2), (n, h, d), &dev).unwrap();
+        let slots: Vec<i32> = (0..n as i32).map(|t| [3, 0][t as usize / B] * B as i32 + t % B as i32).collect();
+        cpu.reshape_and_cache_quant(&k, &v, &p.k, &p.v, &p.layer(), &Tensor::new(slots.as_slice(), &dev).unwrap()).unwrap();
+        cpu.copy_blocks_quant(&p.k, &p.v, &p.layer(), &Tensor::new(&[3i32, 5, 0, 6], &dev).unwrap()).unwrap();
+        let gather = |t: [i32; 2]| {
+            let bt = Tensor::new(&[t], &dev).unwrap();
+            let (a, b) = cpu.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[n], h, d, B, DType::F32).unwrap();
+            (a.flatten_all().unwrap().to_vec1::<f32>().unwrap(), b.flatten_all().unwrap().to_vec1::<f32>().unwrap())
+        };
+        let (a, b) = (gather([3, 0]), gather([5, 6]));
+        assert_eq!(a, b, "copied k8v4 blocks differ from the source");
+        assert!(a.1.iter().any(|&x| x != 0.0));
+    }
+
     struct NoQuant;
     impl KernelBackend for NoQuant {
         fn name(&self) -> &'static str { "noquant" }
@@ -666,7 +1305,7 @@ pub(crate) mod tests {
     fn cpu_supports() {
         let cpu = CpuBackend::new();
         assert!(cpu.supports_kv_quant(KvQuantMode::Int8));
-        assert!(!cpu.supports_kv_quant(KvQuantMode::K8V4));
+        assert!(cpu.supports_kv_quant(KvQuantMode::K8V4));
         assert!(!cpu.supports_kv_quant(KvQuantMode::None));
         let nq = NoQuant;
         assert!(!nq.supports_kv_quant(KvQuantMode::Int8));
@@ -676,9 +1315,11 @@ pub(crate) mod tests {
         let sm = Tensor::new(&[0i32], &dev).unwrap();
         let err = nq.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &p.layer(), &sm).unwrap_err().to_string();
         assert!(err.contains("noquant") && err.contains("int8"), "{err}");
-        // K8V4 is refused by the CPU backend until 13-08.
+        // K8V4 with int8-shaped planes is refused (shape check, 13-08).
         let k8 = KvQuantLayer::new(KvQuantMode::K8V4, &p.ks, &p.vs);
         assert!(cpu.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &k8, &sm).is_err());
+        let none = KvQuantLayer::new(KvQuantMode::None, &p.ks, &p.vs);
+        assert!(cpu.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &none, &sm).is_err());
     }
 
     #[test]

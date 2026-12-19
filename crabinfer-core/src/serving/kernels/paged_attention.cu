@@ -177,6 +177,26 @@ extern "C" __global__ void copy_blocks_bf16(
 // k_smooth (13-06b, MODE 1 only, may be null): static per-channel K
 // smoothing factors f32 [num_kv_heads, head_size]. K was stored as k / s, so
 // the factor is folded into the query once: q'[d] = q[d] * s[kv_head, d].
+// MODE 2 = k8v4 (13-08): K exactly as MODE 1 (incl. k_smooth); V is 4-bit
+// codes of the H32-rotated value, token-major [N, H, B, D/2] (byte j = dims
+// 2j low / 2j+1 high nibble) with f32 scales v_scale [N, H, B, D/32]. The
+// value term is p * vs[d/32] * (code - 8) in the rotated domain, and one H32
+// per warp (= one 32-dim group, thread d owns dim d since D <= 256) maps the
+// normalized output back. Requires head_size % 32 == 0 and <= 256.
+
+// Normalized 32-point Walsh-Hadamard transform across a warp (13-08): lane
+// i holds element i. Butterflies m = 1..16, then * 1/sqrt(32). Its own
+// inverse. Explicit _rn ops keep it bit-identical to kv_quant_ref::h32.
+// All 32 lanes must call it.
+__device__ __forceinline__ float kvq_h32(float v) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const float o = __shfl_xor_sync(0xffffffff, v, m);
+        v = (lane & m) ? __fsub_rn(o, v) : __fadd_rn(v, o);
+    }
+    return __fmul_rn(v, 0.17677669529663687f);
+}
 
 template <typename scalar_t, typename cache_t, int MODE>
 __global__ void paged_attention_v1_kernel(
@@ -220,7 +240,7 @@ __global__ void paged_attention_v1_kernel(
         const int d = tid * dims_per_thread + i;
         if (d < head_size) {
             q_vals[i] = (float)query[q_base + d];
-            if (MODE == 1 && k_smooth != nullptr) {
+            if (MODE >= 1 && k_smooth != nullptr) {
                 q_vals[i] = __fmul_rn(q_vals[i], k_smooth[kv_head * head_size + d]);
             }
         } else {
@@ -282,7 +302,7 @@ __global__ void paged_attention_v1_kernel(
             for (int w = 0; w < num_warps; w++) {
                 score += warp_dots[w];
             }
-            if (MODE == 1) {
+            if (MODE >= 1) {
                 score *= k_scale[(physical_block * num_kv_heads + kv_head) * block_size + block_offset];
             }
             score *= scale;
@@ -320,7 +340,17 @@ __global__ void paged_attention_v1_kernel(
                                  + kv_head * vc_head_stride
                                  + d * block_size
                                  + block_offset;
-                acc[i] += p_v * (float)value_cache[vc_idx];
+                if (MODE == 2) {
+                    // k8v4: token-major nibbles + per-group scales (13-08).
+                    const long long tok_row = (long long)(physical_block * num_kv_heads + kv_head) * block_size
+                                            + block_offset;
+                    const unsigned char byte =
+                        ((const unsigned char*)value_cache)[tok_row * (head_size / 2) + d / 2];
+                    const int code = (d & 1) ? (byte >> 4) : (byte & 0xF);
+                    acc[i] += p_v * v_scale[tok_row * (head_size / 32) + d / 32] * (float)(code - 8);
+                } else {
+                    acc[i] += p_v * (float)value_cache[vc_idx];
+                }
             }
         }
         // All threads have read s_score before the next token overwrites
@@ -334,7 +364,13 @@ __global__ void paged_attention_v1_kernel(
         for (int i = 0; i < dims_per_thread; i++) {
             const int d = tid * dims_per_thread + i;
             if (d < head_size) {
-                output[o_base + d] = (scalar_t)(acc[i] / exp_sum);
+                if (MODE == 2) {
+                    // Warp-uniform (head_size % 32 == 0, one dim per thread):
+                    // inverse rotation of this 32-dim group, once per (seq, head).
+                    output[o_base + d] = (scalar_t)kvq_h32(acc[i] / exp_sum);
+                } else {
+                    output[o_base + d] = (scalar_t)(acc[i] / exp_sum);
+                }
             }
         }
     }
@@ -1703,4 +1739,218 @@ extern "C" __global__ void copy_blocks_u8(
     const int* block_mapping, int numel_per_block
 ) {
     copy_blocks_kernel<unsigned char>(key_cache, value_cache, block_mapping, numel_per_block);
+}
+
+// ─── k8v4 KV cache (13-08) ────────────────────────────────────────────────
+//
+// 8-bit keys (identical to int8, incl. 13-06b k_smooth) and H32-rotated
+// 4-bit values, matching kv_quant_ref.rs:
+//   y = H32(sanitize(v)) per 32-element group (one warp)
+//   s = absmax(y) / 7 (0 if subnormal/zero),  q = clamp(rint(y / s), -8, 7)
+//   byte j of a token-head = (q[2j] + 8) | (q[2j+1] + 8) << 4
+// Planes: K [N, H, D/16, B, 16] int8, k_scale [N, H, B]; V [N, H, B, D/2]
+// bytes, v_scale [N, H, B, D/32]. Requires head_size % 32 == 0 (so every
+// group is a whole warp and the V branches are warp-uniform).
+
+// Grid: (num_tokens, num_kv_heads). Block: KVQ_THREADS (multiple of 32).
+template <typename scalar_t>
+__device__ __forceinline__ void reshape_and_cache_k8v4_impl(
+    const scalar_t* __restrict__ key,
+    const scalar_t* __restrict__ value,
+    signed char* __restrict__ key_cache,     // [N, H, D/16, B, 16]
+    unsigned char* __restrict__ value_cache, // [N, H, B, D/2]
+    float* __restrict__ k_scale,             // [N, H, B]
+    float* __restrict__ v_scale,             // [N, H, B, D/32]
+    const int* __restrict__ slot_mapping,
+    int key_stride,
+    int value_stride,
+    int num_heads,
+    int head_size,
+    int block_size,
+    const float* __restrict__ k_smooth       // [H, D] or null
+) {
+    __shared__ float s_kmax[4];
+    const int token = blockIdx.x;
+    const int head = blockIdx.y;
+    const int slot = slot_mapping[token];
+    if (slot < 0) return;  // padding; uniform across the block
+    const long long blk = slot / block_size;
+    const int off = slot % block_size;
+    const scalar_t* k_src = key + (long long)token * key_stride + head * head_size;
+    const scalar_t* v_src = value + (long long)token * value_stride + head * head_size;
+    const float* sm = k_smooth != nullptr ? k_smooth + (long long)head * head_size : nullptr;
+
+    // K: int8 per (token, head), exactly as reshape_and_cache_int8_impl.
+    float kmax = 0.0f;
+    for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
+        kmax = fmaxf(kmax, fabsf(kvq_k_in(k_src[d], sm, d)));
+    }
+    kmax = kvq_block_max(kmax, s_kmax);
+    float ks = __fdiv_rn(kmax, 127.0f);
+    if (!(ks >= KVQ_FLT_MIN)) ks = 0.0f;
+    const float kinv = ks > 0.0f ? __fdiv_rn(1.0f, ks) : 0.0f;
+    const long long head_stride = (long long)head_size * block_size;
+    const long long base = (blk * num_heads + head) * head_stride;
+    for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
+        key_cache[base + (long long)(d / 16) * block_size * 16 + off * 16 + (d % 16)] =
+            kvq_quantize(kvq_k_in(k_src[d], sm, d), kinv);
+    }
+    const long long tok_row = (blk * num_heads + head) * block_size + off;
+    if (threadIdx.x == 0) k_scale[tok_row] = ks;
+
+    // V: one warp per 32-element group.
+    for (int d0 = 0; d0 < head_size; d0 += blockDim.x) {
+        const int d = d0 + threadIdx.x;
+        if (d < head_size) {  // warp-uniform
+            const float y = kvq_h32(kvq_sanitize((float)v_src[d]));
+            float m = fabsf(y);
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+            float s = __fdiv_rn(m, 7.0f);
+            if (!(s >= KVQ_FLT_MIN)) s = 0.0f;
+            const float inv = s > 0.0f ? __fdiv_rn(1.0f, s) : 0.0f;
+            int q = __float2int_rn(__fmul_rn(y, inv));
+            q = q > 7 ? 7 : (q < -8 ? -8 : q);
+            const int c = q + 8;
+            const int hi = __shfl_down_sync(0xffffffff, c, 1);
+            if ((d & 1) == 0) {
+                value_cache[tok_row * (head_size / 2) + d / 2] = (unsigned char)(c | (hi << 4));
+            }
+            if ((d & 31) == 0) v_scale[tok_row * (head_size / 32) + d / 32] = s;
+        }
+    }
+}
+
+#define KVQ_RESHAPE_K8V4(suffix, T)                                                   \
+extern "C" __global__ void reshape_and_cache_k8v4_##suffix(                           \
+    const T* key, const T* value,                                                     \
+    unsigned char* key_cache, unsigned char* value_cache,                             \
+    float* k_scale, float* v_scale, const int* slot_mapping,                          \
+    int key_stride, int value_stride, int num_heads, int head_size, int block_size,   \
+    const float* k_smooth                                                             \
+) {                                                                                   \
+    reshape_and_cache_k8v4_impl<T>(                                                   \
+        key, value, (signed char*)key_cache, value_cache,                             \
+        k_scale, v_scale, slot_mapping, key_stride, value_stride,                     \
+        num_heads, head_size, block_size, k_smooth);                                  \
+}
+
+KVQ_RESHAPE_K8V4(f32, float)
+KVQ_RESHAPE_K8V4(f16, __half)
+KVQ_RESHAPE_K8V4(bf16, __nv_bfloat16)
+
+// Decode attention over k8v4 pages: MODE 2 of paged_attention_v1_kernel
+// (same launch config and arguments as the int8 entry points).
+#define KVQ_PAGED_ATTN_K8V4(suffix, T)                                                \
+extern "C" __global__ void paged_attention_v1_k8v4_##suffix(                          \
+    T* output, const T* query,                                                        \
+    const unsigned char* key_cache, const unsigned char* value_cache,                 \
+    const float* k_scale, const float* v_scale,                                       \
+    const int* block_tables, const int* context_lens,                                 \
+    int num_kv_heads, float scale, int max_blocks_per_seq,                            \
+    int q_stride, int kv_block_stride, int kv_head_stride,                            \
+    int head_size, int block_size, const float* k_smooth                              \
+) {                                                                                   \
+    paged_attention_v1_kernel<T, signed char, 2>(                                     \
+        output, query,                                                                \
+        (const signed char*)key_cache, (const signed char*)value_cache,               \
+        block_tables, context_lens,                                                   \
+        num_kv_heads, scale, max_blocks_per_seq,                                      \
+        q_stride, kv_block_stride, kv_head_stride,                                    \
+        head_size, block_size, k_scale, v_scale, k_smooth);                           \
+}
+
+KVQ_PAGED_ATTN_K8V4(f32, float)
+KVQ_PAGED_ATTN_K8V4(f16, __half)
+KVQ_PAGED_ATTN_K8V4(bf16, __nv_bfloat16)
+
+// Dequantizing gather: K as gather_kv_int8_impl; V = H32((code - 8) * s)
+// per 32-group (original basis). blockDim and H * D are multiples of 32, so
+// each warp handles exactly one group per iteration.
+template <typename out_t>
+__device__ __forceinline__ void gather_kv_k8v4_impl(
+    out_t* __restrict__ k_out,
+    out_t* __restrict__ v_out,
+    const signed char* __restrict__ key_cache,
+    const unsigned char* __restrict__ value_cache,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const int* __restrict__ block_table,
+    int bt_stride,
+    const int* __restrict__ tok_seq,
+    const int* __restrict__ tok_pos,
+    int num_kv_heads,
+    int head_size,
+    int block_size,
+    const float* __restrict__ k_smooth      // [H, D] or null
+) {
+    const long long t = blockIdx.x;
+    const int seq = tok_seq[t];
+    const int pos = tok_pos[t];
+    const long long blk = block_table[(long long)seq * bt_stride + pos / block_size];
+    const int off = pos % block_size;
+    const int n = num_kv_heads * head_size;
+    const long long head_stride = (long long)head_size * block_size;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {  // warp-uniform
+        const int h = i / head_size;
+        const int d = i % head_size;
+        const long long base = (blk * num_kv_heads + h) * head_stride;
+        const long long tok_row = (blk * num_kv_heads + h) * block_size + off;
+        float k = __fmul_rn((float)key_cache[base + (long long)(d / 16) * block_size * 16 + off * 16 + d % 16], k_scale[tok_row]);
+        if (k_smooth != nullptr) k = __fmul_rn(k, k_smooth[i]);
+        const unsigned char byte = value_cache[tok_row * (head_size / 2) + d / 2];
+        const int code = (d & 1) ? (byte >> 4) : (byte & 0xF);
+        const float y = __fmul_rn((float)(code - 8), v_scale[tok_row * (head_size / 32) + d / 32]);
+        const float v = kvq_h32(y);
+        k_out[t * n + i] = (out_t)k;
+        v_out[t * n + i] = (out_t)v;
+    }
+}
+
+#define KVQ_GATHER_K8V4(suffix, T)                                                    \
+extern "C" __global__ void gather_kv_k8v4_##suffix(                                   \
+    T* k_out, T* v_out,                                                               \
+    const unsigned char* key_cache, const unsigned char* value_cache,                 \
+    const float* k_scale, const float* v_scale,                                       \
+    const int* block_table, int bt_stride, const int* tok_seq, const int* tok_pos,    \
+    int num_kv_heads, int head_size, int block_size, const float* k_smooth            \
+) {                                                                                   \
+    gather_kv_k8v4_impl<T>(k_out, v_out,                                              \
+        (const signed char*)key_cache, value_cache,                                   \
+        k_scale, v_scale, block_table, bt_stride, tok_seq, tok_pos,                   \
+        num_kv_heads, head_size, block_size, k_smooth);                               \
+}
+
+KVQ_GATHER_K8V4(f32, float)
+KVQ_GATHER_K8V4(f16, __half)
+KVQ_GATHER_K8V4(bf16, __nv_bfloat16)
+
+// Test-only: H32 of each 32-element row of x (one warp per row; 13-08 parity).
+extern "C" __global__ void kvq_h32_test(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockIdx.x * blockDim.x >= n) return;  // block-uniform; n % 32 == 0
+    const float v = i < n ? x[i] : 0.0f;
+    const float y = kvq_h32(v);
+    if (i < n) x[i] = y;
+}
+
+// Single-plane copy_blocks (13-08): k8v4's K/V data and scale planes have
+// different elements per block, so each plane is copied separately.
+template <typename T>
+__device__ __forceinline__ void copy_blocks_plane_impl(
+    T* __restrict__ plane, const int* __restrict__ block_mapping, int numel_per_block
+) {
+    const int pair_idx = blockIdx.x;
+    const long long src = (long long)block_mapping[pair_idx * 2] * numel_per_block;
+    const long long dst = (long long)block_mapping[pair_idx * 2 + 1] * numel_per_block;
+    for (int i = threadIdx.x; i < numel_per_block; i += blockDim.x) {
+        plane[dst + i] = plane[src + i];
+    }
+}
+
+extern "C" __global__ void copy_blocks_plane_u8(unsigned char* plane, const int* block_mapping, int numel_per_block) {
+    copy_blocks_plane_impl<unsigned char>(plane, block_mapping, numel_per_block);
+}
+
+extern "C" __global__ void copy_blocks_plane_f32(float* plane, const int* block_mapping, int numel_per_block) {
+    copy_blocks_plane_impl<float>(plane, block_mapping, numel_per_block);
 }

@@ -282,7 +282,7 @@ impl KernelBackend for CpuBackend {
     }
 
     fn supports_kv_quant(&self, mode: KvQuantMode) -> bool {
-        mode == KvQuantMode::Int8
+        matches!(mode, KvQuantMode::Int8 | KvQuantMode::K8V4)
     }
 
     fn reshape_and_cache_quant(
@@ -316,7 +316,11 @@ impl KernelBackend for CpuBackend {
             )
         };
         let ksm = smooth_host(q, "reshape_and_cache_quant", g.h, g.d)?;
-        kv_quant_ref::reshape_and_cache_int8(&k, &v, kc, vc, ks, vs, &slots, g.h, g.d, g.b, ksm.as_deref());
+        if g.mode == KvQuantMode::K8V4 {
+            kv_quant_ref::reshape_and_cache_k8v4(&k, &v, kc, vc, ks, vs, &slots, g.h, g.d, g.b, ksm.as_deref());
+        } else {
+            kv_quant_ref::reshape_and_cache_int8(&k, &v, kc, vc, ks, vs, &slots, g.h, g.d, g.b, ksm.as_deref());
+        }
         Ok(())
     }
 
@@ -354,7 +358,11 @@ impl KernelBackend for CpuBackend {
             let ks = cpu_slice::<f32>(q.k_scale)?;
             let vs = cpu_slice::<f32>(q.v_scale)?;
             let ksm = smooth_host(q, "paged_attention_quant", g.h, g.d)?;
-            kv_quant_ref::paged_attention_int8(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom, ksm.as_deref());
+            if g.mode == KvQuantMode::K8V4 {
+                kv_quant_ref::paged_attention_k8v4(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom, ksm.as_deref());
+            } else {
+                kv_quant_ref::paged_attention_int8(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom, ksm.as_deref());
+            }
         }
         // SAFETY: output is freshly allocated by the caller (as in paged_attention).
         unsafe {
@@ -403,7 +411,11 @@ impl KernelBackend for CpuBackend {
             let ks = cpu_slice::<f32>(q.k_scale)?;
             let vs = cpu_slice::<f32>(q.v_scale)?;
             let ksm = smooth_host(q, "gather_kv_quant", g.h, g.d)?;
-            kv_quant_ref::gather_int8(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
+            if g.mode == KvQuantMode::K8V4 {
+                kv_quant_ref::gather_k8v4(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
+            } else {
+                kv_quant_ref::gather_int8(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
+            }
         };
         let dev = key_cache.device();
         // Casts below act on dequantized f32 values, never on the int8 cache.
@@ -422,8 +434,12 @@ impl KernelBackend for CpuBackend {
         let _ = Int8Planes::check(self, "copy_blocks_quant", key_cache, value_cache, q)?;
         let mapping: Vec<i32> = block_mapping.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
         let num_blocks = key_cache.dims()[0];
-        let data_per_block = key_cache.elem_count() / num_blocks;
-        let scale_per_block = q.k_scale.elem_count() / num_blocks;
+        // Elements per block are per plane (k8v4's V and V-scale planes
+        // differ from K's; for int8 all pairs are equal).
+        let k_per_block = key_cache.elem_count() / num_blocks;
+        let v_per_block = value_cache.elem_count() / num_blocks;
+        let ks_per_block = q.k_scale.elem_count() / num_blocks;
+        let vs_per_block = q.v_scale.elem_count() / num_blocks;
         // SAFETY: single-threaded engine loop (same contract as `cpu_f32_mut`).
         let (kc, vc, ks, vs) = unsafe {
             (
@@ -438,10 +454,10 @@ impl KernelBackend for CpuBackend {
             if src >= num_blocks || dst >= num_blocks {
                 candle_core::bail!("copy_blocks_quant: block pair ({src}, {dst}) out of range ({num_blocks})");
             }
-            kc.copy_within(src * data_per_block..(src + 1) * data_per_block, dst * data_per_block);
-            vc.copy_within(src * data_per_block..(src + 1) * data_per_block, dst * data_per_block);
-            ks.copy_within(src * scale_per_block..(src + 1) * scale_per_block, dst * scale_per_block);
-            vs.copy_within(src * scale_per_block..(src + 1) * scale_per_block, dst * scale_per_block);
+            kc.copy_within(src * k_per_block..(src + 1) * k_per_block, dst * k_per_block);
+            vc.copy_within(src * v_per_block..(src + 1) * v_per_block, dst * v_per_block);
+            ks.copy_within(src * ks_per_block..(src + 1) * ks_per_block, dst * ks_per_block);
+            vs.copy_within(src * vs_per_block..(src + 1) * vs_per_block, dst * vs_per_block);
         }
         Ok(())
     }
@@ -510,11 +526,13 @@ fn gather_kv_typed<T: candle_core::WithDType>(
 
 // ─── Int8 KV helpers (13-04) ──────────────────────────────────────────────
 
-/// Validated geometry of an int8 cache layer: `(H, D, B)`.
+/// Validated geometry of an int8 or k8v4 cache layer: `(H, D, B)`.
 struct Int8Planes {
     h: usize,
     d: usize,
     b: usize,
+    /// `Int8` or `K8V4` (13-08).
+    mode: KvQuantMode,
 }
 
 impl Int8Planes {
@@ -525,7 +543,7 @@ impl Int8Planes {
         value_cache: &Tensor,
         q: &KvQuantLayer,
     ) -> Result<Self> {
-        if q.mode != KvQuantMode::Int8 {
+        if !matches!(q.mode, KvQuantMode::Int8 | KvQuantMode::K8V4) {
             candle_core::bail!("{op} ({}) not supported on {} backend", q.mode, be.name());
         }
         if key_cache.dtype() != DType::U8 || value_cache.dtype() != DType::U8 {
@@ -539,6 +557,9 @@ impl Int8Planes {
                 candle_core::bail!("{op}: caches and scales must be contiguous");
             }
         }
+        if q.mode == KvQuantMode::K8V4 {
+            return Self::check_k8v4(op, key_cache, value_cache, q);
+        }
         let (n, h, d, b) = value_cache.dims4()?;
         if key_cache.dims() != [n, h, d / 16, b, 16] || q.k_scale.dims() != [n, h, b] || q.v_scale.dims() != [n, h, b] {
             candle_core::bail!(
@@ -546,7 +567,27 @@ impl Int8Planes {
                 key_cache.dims(), value_cache.dims(), q.k_scale.dims(), q.v_scale.dims()
             );
         }
-        Ok(Self { h, d, b })
+        Ok(Self { h, d, b, mode: q.mode })
+    }
+
+    /// k8v4 planes: k `[N,H,D/16,B,16]`, v `[N,H,B,D/2]`, ks `[N,H,B]`,
+    /// vs `[N,H,B,D/32]`; D % 32 == 0 and D <= 256.
+    fn check_k8v4(op: &str, key_cache: &Tensor, value_cache: &Tensor, q: &KvQuantLayer) -> Result<Self> {
+        let (n, h, b, half) = value_cache.dims4()?;
+        let d = half * 2;
+        if d == 0 || d % kv_quant_ref::V4_GROUP != 0 || d > 256 {
+            candle_core::bail!("{op}: k8v4 requires head_size % 32 == 0 and head_size <= 256 (head_size = {d})");
+        }
+        if key_cache.dims() != [n, h, d / 16, b, 16]
+            || q.k_scale.dims() != [n, h, b]
+            || q.v_scale.dims() != [n, h, b, d / kv_quant_ref::V4_GROUP]
+        {
+            candle_core::bail!(
+                "{op}: k8v4 plane shapes k {:?} v {:?} ks {:?} vs {:?} are inconsistent",
+                key_cache.dims(), value_cache.dims(), q.k_scale.dims(), q.v_scale.dims()
+            );
+        }
+        Ok(Self { h, d, b, mode: KvQuantMode::K8V4 })
     }
 }
 
