@@ -250,7 +250,7 @@ impl CudaGraphExecHandle {
     ///
     /// Always ends the capture (so the stream leaves capture mode), even when
     /// the result is an error. Returns an error if the captured graph contains
-    /// a host-to-device memcpy node. candle uploads per-op layout metadata
+    /// a host-to-device or device-to-host memcpy node. candle uploads per-op layout metadata
     /// (dims/strides for `index_select`, reductions and strided element-wise
     /// ops) from a temporary host `Vec` with `cuMemcpyHtoDAsync`. Under
     /// capture that becomes a memcpy node that re-reads the *host address* on
@@ -316,7 +316,13 @@ impl CudaGraphExecHandle {
                 let src_type = unsafe {
                     std::ptr::addr_of!((*p.as_ptr()).srcMemoryType).cast::<u32>().read()
                 };
-                if ok && src_type == sys::CUmemorytype::CU_MEMORYTYPE_HOST as u32 {
+                // Device-to-host copies (a `to_vec`/`to_device(Cpu)` inside the
+                // forward) write a temporary host buffer on every replay: same hazard.
+                let dst_type = unsafe {
+                    std::ptr::addr_of!((*p.as_ptr()).dstMemoryType).cast::<u32>().read()
+                };
+                let host = sys::CUmemorytype::CU_MEMORYTYPE_HOST as u32;
+                if ok && (src_type == host || dst_type == host) {
                     host_copies += 1;
                 }
             }
@@ -324,8 +330,9 @@ impl CudaGraphExecHandle {
         if host_copies > 0 {
             destroy(graph);
             candle_core::bail!(
-                "captured graph contains {host_copies} host-to-device copies (layout metadata \
-                 uploaded by a candle op); replay would read freed host memory"
+                "captured graph contains {host_copies} host memory copies (layout metadata \
+                 uploaded by a candle op, or a device-to-host read); replay would access freed \
+                 host memory"
             );
         }
 

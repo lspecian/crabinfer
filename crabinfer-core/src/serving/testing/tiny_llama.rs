@@ -426,7 +426,6 @@ mod cuda_tests {
     }
 
     /// Illegal op a [`CaptureSaboteur`] performs inside a capture.
-    #[allow(dead_code)]
     #[derive(Clone, Copy, Debug)]
     enum Sabotage {
         /// Synchronize the capturing stream before the forward: the capture is
@@ -620,6 +619,22 @@ mod cuda_tests {
             assert_eq!((captured_all, replays_all), (0, 0), "{mode:?}");
             assert_eq!(all, eager, "{mode:?}: output differs with all captures failing");
         }
+    }
+
+    /// A device-to-host copy inside a capture does not fail the capture: it
+    /// becomes a memcpy node writing a freed host buffer on every replay (heap
+    /// corruption). `end_capture` must reject such graphs; the engine runs eager.
+    #[test]
+    fn engine_rejects_graphs_with_device_to_host_copies() {
+        let _g = gpu_lock();
+        let _g2 = crate::serving::testing::gpu_test_lock();
+        let Some(dev) = cuda() else { return };
+        let (eager, _, _) = engine_greedy(&dev, ServingDType::F32, true);
+        let (out, captured, replays, fired) =
+            engine_greedy_sabotaged(&dev, Sabotage::DeviceToHost, usize::MAX);
+        assert!(fired >= 4, "{fired}");
+        assert_eq!((captured, replays), (0, 0), "graphs with D2H host copies must be rejected");
+        assert_eq!(out, eager);
     }
 
     // ─── Context-aware prefill on CUDA (13-01) ──────────────────────────
