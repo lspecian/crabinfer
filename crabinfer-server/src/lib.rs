@@ -325,6 +325,69 @@ fn chat_template_arch(model_type: &str) -> &'static str {
     }
 }
 
+/// Template family named by the model's own Jinja `chat_template`, from its
+/// control tokens. `None` when the template is not one we render.
+fn chat_template_family(template: &str) -> Option<&'static str> {
+    if template.contains("<|im_start|>") {
+        // Phi-4 style `<|im_start|>role<|im_sep|>` is not plain ChatML.
+        (!template.contains("<|im_sep|>")).then_some("chatml")
+    } else if template.contains("<|start_header_id|>") {
+        Some("llama")
+    } else if template.contains("<start_of_turn>") {
+        Some("gemma3")
+    } else if template.contains("<|user|>") && template.contains("<|end|>") {
+        Some("phi3")
+    } else {
+        None
+    }
+}
+
+/// Chat template architecture for a model.
+///
+/// There is no Jinja renderer, so the model's own `chat_template`
+/// (tokenizer_config.json or GGUF `tokenizer.chat_template`) picks the
+/// family when present; without one, ChatML control tokens in the vocab
+/// (and no Llama-3 header tokens) mean ChatML. Otherwise `heuristic` (the
+/// architecture-derived name) is kept. Models whose heuristic already renders
+/// ChatML (Qwen) keep their label.
+pub(crate) fn detect_chat_arch(heuristic: &str, chat_template: Option<&str>, vocab_has: impl Fn(&str) -> bool) -> String {
+    let family = match chat_template {
+        Some(t) => chat_template_family(t),
+        None => (vocab_has("<|im_start|>") && !vocab_has("<|start_header_id|>")).then_some("chatml"),
+    };
+    match family {
+        Some("chatml") if matches!(heuristic, "qwen2" | "qwen3") => heuristic.to_string(),
+        Some(f) => f.to_string(),
+        None => heuristic.to_string(),
+    }
+}
+
+/// `chat_template` from `<dir>/tokenizer_config.json`: a string, or a list of
+/// `{name, template}` (the `default` entry, else the first).
+pub(crate) fn safetensors_chat_template(dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    match v.get("chat_template")? {
+        serde_json::Value::String(t) => Some(t.clone()),
+        serde_json::Value::Array(list) => {
+            let pick = list
+                .iter()
+                .find(|e| e.get("name").and_then(|n| n.as_str()) == Some("default"))
+                .or_else(|| list.first())?;
+            pick.get("template").and_then(|t| t.as_str()).map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+/// GGUF `tokenizer.chat_template`, if present.
+pub(crate) fn gguf_chat_template(ct: &candle_core::quantized::gguf_file::Content) -> Option<String> {
+    ct.metadata
+        .get("tokenizer.chat_template")
+        .and_then(|v| v.to_string().ok())
+        .cloned()
+}
+
 /// Load the GGUF model directly and create the PagedAttention serving engine.
 ///
 /// When `config.workers > 1`, multiple engine workers are created sharing the
@@ -418,7 +481,8 @@ fn load_serving_engine(
     ).map_err(|e| format!("Dtype resolution failed: {e}"))?;
 
     // ── Load model + tokenizer + model info (branching on format) ──
-    let (model, model_info, model_id, tokenizer, eos_token_id) = if is_safetensors {
+    let mut gguf_chat_arch: Option<String> = None;
+    let (model, mut model_info, model_id, tokenizer, eos_token_id) = if is_safetensors {
         tracing::info!("Detected HuggingFace safetensors directory");
         tracing::info!("Loading paged-attention model from safetensors...");
 
@@ -445,10 +509,23 @@ fn load_serving_engine(
                 .unwrap_or("unknown")
                 .to_string()
         });
-        // Detect architecture from config.json model_type for chat template selection
+        // Tokenizer: expect tokenizer.json inside the model directory
+        let tokenizer_path = model_path.join("tokenizer.json");
+        let tokenizer = if tokenizer_path.exists() {
+            tracing::info!("Loading tokenizer from: {}", tokenizer_path.display());
+            tokenizers::Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| format!("Failed to load tokenizer: {e}"))?
+        } else {
+            return Err(format!(
+                "No tokenizer.json found in {}", model_path.display()
+            ).into());
+        };
+
+        // Chat template architecture: the model's own chat_template (or ChatML
+        // tokens in the vocab) first, config.json model_type as the fallback.
         let architecture = {
             let config_path = model_path.join("config.json");
-            if config_path.exists() {
+            let heuristic = if config_path.exists() {
                 let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
                 let config_json: serde_json::Value =
                     serde_json::from_str(&config_text).unwrap_or_default();
@@ -456,11 +533,14 @@ fn load_serving_engine(
                     .get("model_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("llama");
-                chat_template_arch(model_type).to_string()
+                chat_template_arch(model_type)
             } else {
-                "llama".to_string()
-            }
+                "llama"
+            };
+            let template = safetensors_chat_template(model_path);
+            detect_chat_arch(heuristic, template.as_deref(), |t| tokenizer.token_to_id(t).is_some())
         };
+        tracing::info!("Chat template: {architecture}");
 
         let model_info = ModelInfo {
             model_name: model_name.clone(),
@@ -476,17 +556,6 @@ fn load_serving_engine(
             expert_used_count: 0,
         };
 
-        // Tokenizer: expect tokenizer.json inside the model directory
-        let tokenizer_path = model_path.join("tokenizer.json");
-        let tokenizer = if tokenizer_path.exists() {
-            tracing::info!("Loading tokenizer from: {}", tokenizer_path.display());
-            tokenizers::Tokenizer::from_file(&tokenizer_path)
-                .map_err(|e| format!("Failed to load tokenizer: {e}"))?
-        } else {
-            return Err(format!(
-                "No tokenizer.json found in {}", model_path.display()
-            ).into());
-        };
 
         // Detect EOS from tokenizer (no GGUF metadata available)
         let eos = tokenizer.token_to_id("<|endoftext|>")
@@ -505,6 +574,7 @@ fn load_serving_engine(
             .map_err(|e| format!("Failed to read GGUF content: {e}"))?;
 
         let model_info = extract_model_info(&ct, model_path)?;
+        let gguf_template = gguf_chat_template(&ct);
         // Use the HF repo ID if we downloaded from Hub, otherwise use GGUF metadata name
         let model_id = hf_repo_id.clone().unwrap_or_else(|| model_info.model_name.clone());
 
@@ -518,6 +588,11 @@ fn load_serving_engine(
             .map_err(|e| format!("Failed to load model: {e}"))?;
 
         let tokenizer = load_tokenizer(model_path)?;
+        // Chat template from the GGUF's own template (or vocab), applied after
+        // arch_name below so error messages keep general.architecture.
+        gguf_chat_arch = Some(detect_chat_arch(&model_info.architecture, gguf_template.as_deref(), |t| {
+            tokenizer.token_to_id(t).is_some()
+        }));
 
         let eos = gguf_eos
             .or_else(|| tokenizer.token_to_id("<|endoftext|>"))
@@ -581,6 +656,10 @@ fn load_serving_engine(
     } else {
         model_info.architecture.clone()
     };
+    if let Some(a) = gguf_chat_arch.take() {
+        tracing::info!("Chat template: {a}");
+        model_info.architecture = a;
+    }
     // The target cache has num_kv_layers() layers (target + MTP layers); the
     // KvCacheSpec counts data plus scale planes for quantized modes.
     let kv_model_config = kv_layer_config(model.as_ref());
@@ -1298,6 +1377,90 @@ mod tests {
         assert_eq!(super::chat_template_arch("olmoe"), "llama");
         assert_eq!(super::chat_template_arch("qwen2"), "qwen2");
         assert_eq!(super::chat_template_arch("something_else"), "llama");
+    }
+
+    const SMOL_TEMPLATE: &str = "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
+    const LLAMA3_TEMPLATE: &str = "{{- bos_token }}{%- for message in messages %}{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n'+ message['content'] | trim + '<|eot_id|>' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{%- endif %}";
+    const QWEN_TEMPLATE: &str = "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>' + '\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %}";
+
+    /// Regression: SmolLM2 (model_type / general.architecture "llama", ChatML
+    /// template) was rendered with the Llama-3 template.
+    #[test]
+    fn chat_arch_prefers_model_template() {
+        let none = |_: &str| false;
+        // SmolLM2: llama model_type, ChatML template -> chatml.
+        assert_eq!(super::detect_chat_arch("llama", Some(SMOL_TEMPLATE), none), "chatml");
+        // Qwen keeps its label (same ChatML rendering) for both HF and GGUF names.
+        assert_eq!(super::detect_chat_arch("qwen2", Some(QWEN_TEMPLATE), none), "qwen2");
+        assert_eq!(super::detect_chat_arch("qwen3", Some(QWEN_TEMPLATE), none), "qwen3");
+        // Llama 3 stays llama.
+        assert_eq!(super::detect_chat_arch("llama", Some(LLAMA3_TEMPLATE), none), "llama");
+        // Unrecognised template / no template: architecture heuristic.
+        assert_eq!(super::detect_chat_arch("mistral", Some("{{ '[INST] ' + m + ' [/INST]' }}"), none), "mistral");
+        assert_eq!(super::detect_chat_arch("llama", None, none), "llama");
+        // Phi-4 style (<|im_start|>..<|im_sep|>) is not plain ChatML: keep the heuristic.
+        assert_eq!(super::detect_chat_arch("phi3", Some("<|im_start|>user<|im_sep|>{{m}}<|im_end|>"), none), "phi3");
+        // No template: ChatML control tokens in the vocab (and no Llama-3 header tokens).
+        let chatml_vocab = |t: &str| t == "<|im_start|>" || t == "<|im_end|>";
+        assert_eq!(super::detect_chat_arch("llama", None, chatml_vocab), "chatml");
+        let both = |t: &str| t == "<|im_start|>" || t == "<|start_header_id|>";
+        assert_eq!(super::detect_chat_arch("llama", None, both), "llama");
+        // The resolved name renders ChatML through the shared template code.
+        let msgs = vec![crate::types::common::ChatMessage {
+            role: "user".to_string(),
+            content: Some("hi".into()),
+            tool_call_id: None,
+            tool_calls: None,
+            name: None,
+        }];
+        let p = crate::chat_template::apply_chat_template(&super::detect_chat_arch("llama", Some(SMOL_TEMPLATE), none), &msgs);
+        assert_eq!(p, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+    }
+
+    /// tokenizer_config.json `chat_template`: a string, or a list of named templates.
+    #[test]
+    fn safetensors_chat_template_string_or_list() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(super::safetensors_chat_template(d.path()), None);
+        std::fs::write(d.path().join("tokenizer_config.json"), serde_json::json!({"chat_template": SMOL_TEMPLATE}).to_string()).unwrap();
+        assert_eq!(super::safetensors_chat_template(d.path()).as_deref(), Some(SMOL_TEMPLATE));
+        let list = serde_json::json!({"chat_template": [
+            {"name": "tool_use", "template": "x"},
+            {"name": "default", "template": LLAMA3_TEMPLATE},
+        ]});
+        std::fs::write(d.path().join("tokenizer_config.json"), list.to_string()).unwrap();
+        assert_eq!(super::safetensors_chat_template(d.path()).as_deref(), Some(LLAMA3_TEMPLATE));
+    }
+
+    /// On-disk models (skipped when absent): SmolLM2 safetensors + GGUF -> chatml,
+    /// Qwen2.5 unchanged.
+    #[test]
+    fn chat_arch_on_disk_models() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let models = std::path::Path::new(&home).join(".crabinfer/models");
+        let st = |name: &str| -> Option<String> {
+            let dir = models.join(name);
+            let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+            let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).ok()?;
+            let mt = cfg["model_type"].as_str()?.to_string();
+            let tmpl = super::safetensors_chat_template(&dir);
+            Some(super::detect_chat_arch(super::chat_template_arch(&mt), tmpl.as_deref(), |t| tok.token_to_id(t).is_some()))
+        };
+        if let Some(a) = st("smollm2-360m-instruct-st") {
+            assert_eq!(a, "chatml");
+        }
+        if let Some(a) = st("qwen2.5-0.5b-instruct") {
+            assert_eq!(a, "qwen2");
+        }
+        let gguf = models.join("smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf");
+        if let Ok(mut f) = std::fs::File::open(&gguf) {
+            let ct = candle_core::quantized::gguf_file::Content::read(&mut f).unwrap();
+            let arch = ct.metadata["general.architecture"].to_string().unwrap().clone();
+            assert_eq!(arch, "llama");
+            let tmpl = super::gguf_chat_template(&ct);
+            assert!(tmpl.is_some());
+            assert_eq!(super::detect_chat_arch(&arch, tmpl.as_deref(), |_| false), "chatml");
+        }
     }
 
     /// Verify is_hf_repo_id returns true for HF repo IDs, triggering the download branch.
