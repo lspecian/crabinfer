@@ -491,6 +491,11 @@ if needle_ran and not any_needle_informative:
 if not has16 and ok:
     print("16K: no valid 16K cell (BLOCKED or not requested)")
 print(verdict)
+# Per-cell status reflects the gated checks of the strict tier (it used to stay
+# "PASS" for any non-BLOCKED cell, even one whose checks failed).
+for c in cells:
+    if c["status"] != "BLOCKED":
+        c["status"] = "PASS" if cell_ok(c, tiers[0]) else "FAIL"
 json.dump({"mode": mode, "thresholds_version": T["version"], "verdict": verdict, "exit_code": code,
            "cells": cells, "needle_informative": any_needle_informative},
           open(os.path.join(out_dir, "gate-result.json"), "w"), indent=2)
