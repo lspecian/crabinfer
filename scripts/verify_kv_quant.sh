@@ -4,17 +4,31 @@
 # Checks (select with --check NAME; later plans add more):
 #   chunked  An ~8K-token prompt gives the same greedy output with
 #            --max-num-batched-tokens 512 (16 prefill chunks, each attending to
-#            the cached context) and 8192 (single-shot prefill). PASS iff both
-#            arms return 200 and the texts are byte-identical, or at least the
-#            first 32 of 64 tokens are identical (divergence index and top-1/top-2
-#            logprob margins of both arms are printed).
+#            the cached context) and 8192 (single-shot prefill), both with
+#            --kv MODE. PASS iff both arms return 200 and the texts are
+#            byte-identical, or at least the first chunked_identical_prefix[MODE]
+#            (thresholds JSON: fp16 32, int8 32, k8v4 16) of 64 tokens are
+#            identical (divergence index and top-1/top-2 logprob margins of both
+#            arms are printed).
+#   blocks   (13-06) Startup KV blocks at the same --gpu-memory-utilization 0.5:
+#            fp16 arm, then --kv MODE. PASS iff blocks(MODE)/blocks(fp16) >= 1.85
+#            (int8) / 2.3 (k8v4), allocated <= budget and one completion
+#            succeeds in both arms.
+#   vram     (13-06) Equal block count, measured VRAM: fp16 with
+#            --kv-cache-memory-bytes 1 GiB gives n blocks; MODE with
+#            n * bytes_per_block(MODE) must give n blocks too. PASS iff the
+#            nvidia-smi used-MiB drop (fp16 - MODE, idle after /health) is >= 85%
+#            of n * (bpb_fp16 - bpb_MODE), and both arms serve a completion.
 #
 # The caller holds the GPU lock: flock /tmp/crabinfer-gpu.lock scripts/verify_kv_quant.sh ...
 #
-# Usage: verify_kv_quant.sh --check chunked [--model GGUF] [--server-bin PATH]
-#        [--port 18093] [--tokens 64]
+# Usage: verify_kv_quant.sh --check chunked|blocks|vram [--kv MODE (default int8)]
+#        [--model PATH] [--model-dtype f32] [--server-bin PATH]
+#        [--server-features cuda] [--expect-fa2] [--port 18093] [--tokens 64]
 #   Without --server-bin, crabinfer-server is built (release, --no-default-features
-#   --features cuda) and target/release/crabinfer-server is used.
+#   --features <server-features>) into ${CARGO_TARGET_DIR:-target}/release.
+#   --expect-fa2 (chunked): every arm must raise
+#   crabinfer_attention_fa2_varlen_calls_total and log "FA2 varlen prefill active".
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,7 +37,10 @@ MODEL="$HOME/.crabinfer/models/smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf"
 BIN=""
 PORT="18093"
 TOKENS="64"
-MIN_PREFIX="32"   # frozen as chunked_identical_prefix.fp16 in 13-05
+KV="int8"
+MODEL_DTYPE="f32"
+FEATURES="cuda"
+EXPECT_FA2=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) CHECK="$2"; shift 2;;
@@ -31,14 +48,21 @@ while [[ $# -gt 0 ]]; do
     --server-bin) BIN="$2"; shift 2;;
     --port) PORT="$2"; shift 2;;
     --tokens) TOKENS="$2"; shift 2;;
+    --kv) KV="$2"; shift 2;;
+    --model-dtype) MODEL_DTYPE="$2"; shift 2;;
+    --server-features) FEATURES="$2"; shift 2;;
+    --expect-fa2) EXPECT_FA2=1; shift;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
-[[ -n "$CHECK" ]] || { echo "need --check NAME (chunked)" >&2; exit 2; }
-[[ -f "$MODEL" ]] || { echo "model not found: $MODEL" >&2; exit 2; }
+[[ -n "$CHECK" ]] || { echo "need --check NAME (chunked|blocks|vram)" >&2; exit 2; }
+[[ -e "$MODEL" ]] || { echo "model not found: $MODEL" >&2; exit 2; }
+# Frozen in 13-05 (docs/validation/kv-quality-thresholds.json).
+THRESHOLDS="$ROOT/docs/validation/kv-quality-thresholds.json"
+MIN_PREFIX=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1]))["chunked_identical_prefix"]; print(t.get(sys.argv[2], t["fp16"]))' "$THRESHOLDS" "$KV")
 
 if [[ -z "$BIN" ]]; then
-  ( cd "$ROOT" && cargo build --release -p crabinfer-server --no-default-features --features cuda )
+  ( cd "$ROOT" && cargo build --release -p crabinfer-server --no-default-features --features "$FEATURES" )
   BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/crabinfer-server"
 fi
 [[ -x "$BIN" ]] || { echo "server binary not executable: $BIN" >&2; exit 2; }
@@ -91,11 +115,33 @@ post() {
 
 prompt_tokens() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["prompt_tokens"])' "$1"; }
 
+# metric NAME: value of an unlabelled /metrics sample (empty if absent).
+metric() {
+  curl -sf "http://127.0.0.1:$PORT/metrics" | awk -v n="$1" '$1 == n { print $NF; exit }'
+}
+
+# fa2_calls: crabinfer_attention_fa2_varlen_calls_total (0 if absent).
+fa2_calls() { local v; v=$(metric crabinfer_attention_fa2_varlen_calls_total); echo "${v:-0}"; }
+
+# expect_fa2_rose ARM BEFORE LOG: with --expect-fa2, the counter must have
+# risen since BEFORE and the server log must show the one-time FA2 line.
+FA2_REPORT=""
+expect_fa2_rose() {
+  (( EXPECT_FA2 )) || return 0
+  local after; after=$(fa2_calls)
+  local logged=no; grep -q "FA2 varlen prefill active" "$3" && logged=yes
+  FA2_REPORT+="  arm $1: fa2_varlen_calls $2 -> $after, log line: $logged"$'\n'
+  if ! python3 -c 'import sys; sys.exit(0 if float(sys.argv[2]) > float(sys.argv[1]) else 1)' "$2" "$after" || [[ $logged != yes ]]; then
+    printf "%s" "$FA2_REPORT"; echo "VERDICT: FAIL (FA2 expected but not observed in arm $1)"; exit 1
+  fi
+}
+
 check_chunked() {
   # Prefix caching off: the sizing probes share the prompt, and a prefix hit
   # would turn arm B into "cached prefix + short suffix" instead of a
   # single-shot prefill.
-  local common=(--dtype f32 --max-model-len 8192 --enforce-eager --disable-prefix-cache)
+  local common=(--dtype "$MODEL_DTYPE" --kv "$KV" --max-model-len 8192 --enforce-eager --disable-prefix-cache)
+  echo "== chunked check: --kv $KV, --dtype $MODEL_DTYPE, required identical prefix $MIN_PREFIX/$TOKENS"
   local lo=7600 hi=8100
 
   echo "== arm B (--max-num-batched-tokens 8192): sizing the prompt to [$lo, $hi] tokens"
@@ -112,13 +158,18 @@ check_chunked() {
   done
   (( n >= lo && n <= hi )) || { echo "could not size prompt into [$lo, $hi] (last $n)"; exit 1; }
   write_request "$reps" "$TOKENS" "$WORK/req.json"
+  local f0; f0=$(fa2_calls)
   local code_b; code_b=$(post "$WORK/req.json" "$WORK/b.out")
+  expect_fa2_rose B "$f0" "$WORK/b.log"
   stop_server
 
   echo "== arm A (--max-num-batched-tokens 512)"
   start_server "$WORK/a.log" "${common[@]}" --max-num-batched-tokens 512
+  f0=$(fa2_calls)
   local code_a; code_a=$(post "$WORK/req.json" "$WORK/a.out")
+  expect_fa2_rose A "$f0" "$WORK/a.log"
   stop_server
+  if [[ -n "$FA2_REPORT" ]]; then printf "FA2:\n%s" "$FA2_REPORT"; fi
 
   python3 - "$WORK/a.out" "$code_a" "$WORK/b.out" "$code_b" "$TOKENS" "$MIN_PREFIX" <<'EOF'
 import hashlib, json, sys
@@ -167,7 +218,103 @@ sys.exit(1)
 EOF
 }
 
+# one_completion OUT: one short greedy chat completion; prints the HTTP code.
+one_completion() {
+  python3 -c 'import json,sys; json.dump({"model":"x","messages":[{"role":"user","content":"Name three colors."}],"max_tokens":16,"temperature":0}, open(sys.argv[1],"w"))' "$WORK/one.json"
+  post "$WORK/one.json" "$1"
+}
+
+# completion_len OUT: characters of the completion text (0 on any error).
+completion_len() {
+  python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["choices"][0]["message"].get("content") or ""))' "$1" 2>/dev/null || echo 0
+}
+
+check_blocks() {
+  local common=(--dtype "$MODEL_DTYPE" --gpu-memory-utilization 0.5 --max-model-len 8192 --enforce-eager)
+  local min_ratio
+  case "$KV" in
+    int8) min_ratio=1.85;;
+    k8v4) min_ratio=2.3;;
+    *) echo "--check blocks needs --kv int8|k8v4" >&2; exit 2;;
+  esac
+  local arm blocks alloc budget bpb code len ok=1
+  local -A B
+  printf "%-6s %-8s %-16s %-16s %-16s %s\n" arm blocks bytes_per_block allocated_bytes budget_bytes completion > "$WORK/blocks.tbl"
+  for arm in fp16 "$KV"; do
+    start_server "$WORK/blocks-$arm.log" "${common[@]}" --kv "$arm"
+    blocks=$(metric crabinfer_kv_cache_blocks_total)
+    alloc=$(metric crabinfer_kv_allocated_bytes)
+    budget=$(metric crabinfer_kv_budget_bytes)
+    bpb=$(metric crabinfer_kv_bytes_per_block)
+    code=$(one_completion "$WORK/blocks-$arm.out")
+    stop_server
+    len=$(completion_len "$WORK/blocks-$arm.out")
+    printf "%-6s %-8s %-16s %-16s %-16s HTTP %s, %s chars\n" "$arm" "$blocks" "$bpb" "$alloc" "$budget" "$code" "$len" >> "$WORK/blocks.tbl"
+    [[ "$code" == 200 && "$len" -gt 0 ]] || { echo "arm $arm: completion failed (HTTP $code)"; ok=0; }
+    python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "$alloc" "$budget" \
+      || { echo "arm $arm: allocated $alloc > budget $budget"; ok=0; }
+    B[$arm]=$blocks
+  done
+  echo; cat "$WORK/blocks.tbl"
+  local ratio
+  ratio=$(python3 -c 'import sys; print(f"{int(sys.argv[2]) / int(sys.argv[1]):.4f}")' "${B[fp16]}" "${B[$KV]}")
+  echo "blocks ratio $KV/fp16 = $ratio (required >= $min_ratio)"
+  if (( ok )) && python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$ratio" "$min_ratio"; then
+    echo "VERDICT: PASS"
+  else
+    echo "VERDICT: FAIL"; exit 1
+  fi
+}
+
+vram_used() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' '; }
+
+check_vram() {
+  local common=(--dtype "$MODEL_DTYPE" --max-model-len 8192 --enforce-eager)
+  local bytes=$((1 << 30))
+  case "$KV" in int8|k8v4) ;; *) echo "--check vram needs --kv int8|k8v4" >&2; exit 2;; esac
+  # Arm fp16: n blocks at 1 GiB.
+  start_server "$WORK/vram-fp16.log" "${common[@]}" --kv fp16 --kv-cache-memory-bytes "$bytes"
+  sleep 3
+  local used16 n bpb16 code16
+  used16=$(vram_used)
+  n=$(metric crabinfer_kv_cache_blocks_total)
+  bpb16=$(metric crabinfer_kv_bytes_per_block)
+  code16=$(one_completion "$WORK/vram-fp16.out")
+  stop_server
+  # Probe the quantized bytes per block, then pin MODE to exactly n blocks.
+  start_server "$WORK/vram-probe.log" "${common[@]}" --kv "$KV" --kv-cache-memory-bytes "$bytes"
+  local bpbq; bpbq=$(metric crabinfer_kv_bytes_per_block)
+  stop_server
+  start_server "$WORK/vram-$KV.log" "${common[@]}" --kv "$KV" --kv-cache-memory-bytes "$((n * bpbq))"
+  sleep 3
+  local usedq nq codeq
+  usedq=$(vram_used)
+  nq=$(metric crabinfer_kv_cache_blocks_total)
+  codeq=$(one_completion "$WORK/vram-$KV.out")
+  stop_server
+  python3 - "$n" "$nq" "$bpb16" "$bpbq" "$used16" "$usedq" "$code16" "$codeq" \
+    "$(completion_len "$WORK/vram-fp16.out")" "$(completion_len "$WORK/vram-$KV.out")" "$KV" <<'PYEOF'
+import sys
+n, nq, bpb16, bpbq, used16, usedq = (int(float(x)) for x in sys.argv[1:7])
+code16, codeq, len16, lenq, kv = sys.argv[7:12]
+exp = n * (bpb16 - bpbq)
+meas = (used16 - usedq) * (1 << 20)
+print(f"\n{'arm':<6} {'blocks':<8} {'bytes_per_block':<16} {'kv_bytes':<12} {'used_MiB':<9} completion")
+print(f"{'fp16':<6} {n:<8} {bpb16:<16} {n * bpb16:<12} {used16:<9} HTTP {code16}, {len16} chars")
+print(f"{kv:<6} {nq:<8} {bpbq:<16} {nq * bpbq:<12} {usedq:<9} HTTP {codeq}, {lenq} chars")
+print(f"expected KV drop {exp / 2**20:.1f} MiB ({exp / (n * bpb16):.1%} of fp16 KV); "
+      f"measured {meas / 2**20:.1f} MiB = {meas / max(exp, 1):.1%} of expected (required >= 85%)")
+ok = nq == n and code16 == codeq == "200" and int(len16) > 0 and int(lenq) > 0 and meas >= 0.85 * exp
+if nq != n:
+    print(f"block count mismatch: {kv} has {nq}, fp16 has {n}")
+print("VERDICT: PASS" if ok else "VERDICT: FAIL")
+sys.exit(0 if ok else 1)
+PYEOF
+}
+
 case "$CHECK" in
   chunked) check_chunked;;
+  blocks) check_blocks;;
+  vram) check_vram;;
   *) echo "unknown check: $CHECK" >&2; exit 2;;
 esac

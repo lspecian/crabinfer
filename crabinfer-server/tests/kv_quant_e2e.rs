@@ -1,7 +1,7 @@
 //! HTTP-level tests for KV cache quantization (`--kv`) through the real
 //! server state and router: startup refusals, the pinned KV byte budget
 //! (`--kv-cache-memory-bytes`) and the KV mode / bytes-per-block gauges.
-//! CPU only, no network. int8 / k8v4 serving is added by 13-06 / 13-09.
+//! CPU only, no network. int8 serving (13-06); k8v4 serving is added by 13-09.
 
 use std::sync::Arc;
 
@@ -212,5 +212,122 @@ fn budget_ratio_fp16_vs_int8_startup() {
 }
 
 // ── int8 serving (13-06) ──
+
+async fn chat(state: &Arc<AppState>, content: &str, max_tokens: u32) -> (StatusCode, Value) {
+    post_json(
+        state,
+        "/v1/chat/completions",
+        json!({"model": "x", "messages": [{"role": "user", "content": content}],
+               "max_tokens": max_tokens, "temperature": 0}),
+    )
+    .await
+}
+
+fn int8_bpb() -> u64 {
+    let mc = tiny_llama_config();
+    KvCacheSpec::new(KVCacheDType::Int8, candle_core::DType::F32, &mc, mc.num_layers, 16)
+        .unwrap()
+        .bytes_per_block() as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int8_serves_and_reports_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dense_state(dir.path(), "int8", None).expect("int8 build_state");
+    let report = state.kv_budget.clone().expect("kv budget report");
+    assert_eq!(report.kv_mode, "int8");
+    assert_eq!(report.bytes_per_block, int8_bpb());
+
+    let (status, body) = chat(&state, "hello there", 8).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let text = body["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    assert!(!text.is_empty(), "body: {body}");
+    let finish = body["choices"][0]["finish_reason"].as_str().unwrap_or_default();
+    let completion = body["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        completion == 8 || finish == "stop",
+        "completion_tokens {completion}, finish {finish}: {body}"
+    );
+
+    let (_, m) = get_text(&state, "/metrics").await;
+    assert!(m.contains("crabinfer_kv_cache_dtype{dtype=\"int8\"} 1"), "{m}");
+    assert_eq!(metric(&m, "crabinfer_kv_bytes_per_block"), Some(int8_bpb() as f64));
+    let budget = metric(&m, "crabinfer_kv_budget_bytes").expect("budget gauge");
+    let allocated = metric(&m, "crabinfer_kv_allocated_bytes").expect("allocated gauge");
+    assert!(allocated <= budget, "allocated {allocated} > budget {budget}");
+    // 13-06: FA2 counter is always exported (0 in this cpu-only build).
+    assert!(metric(&m, "crabinfer_attention_fa2_varlen_calls_total").is_some(), "{m}");
+}
+
+/// Same pinned KV bytes, fp16 (startup only: the CPU backend has no F16
+/// cache kernels) vs int8 (serves a request): int8 has >= 1.55x the blocks
+/// at head 16 (64 vs 40 bytes per token-head, 1.6x), exactly the pure
+/// helper's prediction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int8_block_ratio_at_equal_budget() {
+    let mc = tiny_llama_config();
+    let f16_bpb = KvCacheSpec::new(KVCacheDType::F16, candle_core::DType::F32, &mc, mc.num_layers, 16)
+        .unwrap()
+        .bytes_per_block() as u64;
+    let pinned = 100 * f16_bpb;
+    let blocks = |state: &Arc<AppState>| state.kv_budget.clone().expect("report").blocks_per_worker;
+
+    let d1 = tempfile::tempdir().unwrap();
+    let fp16 = dense_state(d1.path(), "fp16", Some(pinned)).expect("fp16 build_state");
+    let n_fp16 = blocks(&fp16);
+    assert_eq!(n_fp16, 100);
+    drop(fp16);
+
+    let d2 = tempfile::tempdir().unwrap();
+    let int8 = dense_state(d2.path(), "int8", Some(pinned)).expect("int8 build_state");
+    let n_int8 = blocks(&int8);
+    let (status, body) = chat(&int8, "ratio check", 4).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let budget = MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0);
+    let cfg = ServerConfig {
+        kv_cache_dtype: "int8".into(),
+        kv_cache_memory_bytes: Some(pinned),
+        ..ServerConfig::default()
+    };
+    let plan = kv_blocks_for(&cfg, &mc, mc.num_layers, candle_core::DType::F32, &budget, None).unwrap();
+    assert_eq!(n_int8, plan.split.blocks_per_worker as u64, "server blocks != pure helper prediction");
+    assert_eq!(n_int8, pinned / int8_bpb());
+    let ratio = n_int8 as f64 / n_fp16 as f64;
+    eprintln!("int8/fp16 blocks at {pinned} B: {n_int8}/{n_fp16} = {ratio:.3}");
+    assert!(ratio >= 1.55, "int8/fp16 block ratio {ratio}");
+
+    let (_, m) = get_text(&int8, "/metrics").await;
+    assert_eq!(metric(&m, "crabinfer_kv_cache_blocks_total"), Some(n_int8 as f64));
+    let allocated = metric(&m, "crabinfer_kv_allocated_bytes").unwrap();
+    assert!(allocated <= pinned as f64, "allocated {allocated} > pinned {pinned}");
+}
+
+/// A repeated prompt spanning >= 3 full blocks under int8: the second
+/// request is a prefix-cache hit (int8-tagged block hashes) with identical
+/// greedy output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int8_prefix_hit_identical_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dense_state(dir.path(), "int8", None).expect("int8 build_state");
+    let prompt = "the int8 prefix cache test prompt repeats itself, the int8 prefix cache test prompt \
+                  repeats itself, and it is long enough to fill several sixteen token blocks";
+    let (s1, b1) = chat(&state, prompt, 12).await;
+    assert_eq!(s1, StatusCode::OK, "body: {b1}");
+    assert!(b1["usage"]["prompt_tokens"].as_u64().unwrap_or(0) >= 48, "prompt too short: {b1}");
+    let (_, m) = get_text(&state, "/metrics").await;
+    let hits0 = metric(&m, "crabinfer_prefix_cache_hit_tokens_total").unwrap();
+
+    let (s2, b2) = chat(&state, prompt, 12).await;
+    assert_eq!(s2, StatusCode::OK, "body: {b2}");
+    let (_, m) = get_text(&state, "/metrics").await;
+    let hits1 = metric(&m, "crabinfer_prefix_cache_hit_tokens_total").unwrap();
+    eprintln!("int8 prefix hit tokens: {hits0} -> {hits1}");
+    assert!(hits1 >= hits0 + 48.0, "second request should hit >= 3 blocks: {hits0} -> {hits1}");
+    let t1 = b1["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    let t2 = b2["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    assert!(!t1.is_empty());
+    assert_eq!(t1, t2, "prefix hit changed int8 greedy output");
+}
 
 // ── k8v4 serving (13-09) ──
