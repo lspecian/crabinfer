@@ -14,8 +14,13 @@
 //! `repetition_penalty` are ignored by the Model path, exactly as before.
 //!
 //! Logprob requests are never speculated (the verify path does not compute
-//! per-token logprobs yet). Guided requests are not speculated in 15-01
-//! (15-04 relaxes this for greedy).
+//! per-token logprobs yet).
+//!
+//! Guided requests are speculated when they decode greedily (temperature 0)
+//! by every source: verify walks the rows with the sequence's FSM (mask ->
+//! argmax -> compare -> commit, see `verify::guided_verify_walk`). Sampled
+//! guided requests stay `GuidedUnsupported` (accept/reject over a masked,
+//! state-dependent distribution is not implemented).
 
 use crate::serving::sequence::SamplingParams;
 
@@ -70,7 +75,7 @@ pub fn eligibility(kind: DraftKind, params: &SamplingParams, is_guided: bool) ->
     if params.logprobs {
         return Some(SkipReason::Logprobs);
     }
-    if is_guided {
+    if is_guided && params.temperature >= 1e-7 {
         return Some(SkipReason::GuidedUnsupported);
     }
     match kind {
@@ -109,12 +114,28 @@ mod tests {
     }
 
     #[test]
-    fn logprobs_and_guided_skip() {
+    fn logprobs_skip() {
         let p = SamplingParams { logprobs: true, ..greedy() };
         for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
             assert_eq!(eligibility(k, &p, false), Some(SkipReason::Logprobs));
-            assert_eq!(eligibility(k, &greedy(), true), Some(SkipReason::GuidedUnsupported));
+            assert_eq!(eligibility(k, &p, true), Some(SkipReason::Logprobs));
         }
+    }
+
+    /// 15-04: guided greedy is eligible for every source; guided sampled is not.
+    #[test]
+    fn guided_greedy_eligible_guided_sampled_not() {
+        for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
+            assert_eq!(eligibility(k, &greedy(), true), None, "{k:?}");
+        }
+        let sampled = SamplingParams { temperature: 0.7, ..greedy() };
+        for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
+            assert_eq!(eligibility(k, &sampled, true), Some(SkipReason::GuidedUnsupported), "{k:?}");
+        }
+        // Greedy guided with a logit processor: the plain-greedy rule still applies.
+        let penalised = SamplingParams { repetition_penalty: 1.2, ..greedy() };
+        assert_eq!(eligibility(DraftKind::Ngram, &penalised, true), Some(SkipReason::Sampling));
+        assert_eq!(eligibility(DraftKind::Model, &penalised, true), None);
     }
 
     #[test]

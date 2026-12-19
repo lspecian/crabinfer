@@ -1669,6 +1669,12 @@ impl ServingEngineInner {
         }
     }
 
+    /// The guided FSM of a sequence (tests: 15-04 FSM invariant).
+    #[cfg(test)]
+    pub(crate) fn guided_state_for_test(&self, seq_id: SeqId) -> Option<&GuidedState> {
+        self.guided_states.get(&seq_id)
+    }
+
     /// The paged KV cache layers (tests).
     #[cfg(test)]
     pub(crate) fn kv_caches_for_test(&self) -> &[(Tensor, Tensor)] {

@@ -22,6 +22,10 @@ pub enum GuidedConstraint {
 }
 
 /// Per-sequence guided decoding state tracking DFA position.
+///
+/// `Clone` is cheap (the index is shared through an `Arc`, the state id is
+/// `Copy`); speculative verify walks a clone over the draft rows.
+#[derive(Clone)]
 pub struct GuidedState {
     index: Arc<Index>,
     current_state: StateId,
@@ -58,6 +62,19 @@ impl GuidedState {
     /// Check if the current state is a valid final (accepting) state.
     pub fn is_complete(&self) -> bool {
         self.index.is_final_state(&self.current_state)
+    }
+
+    /// Same DFA and same position (tests: FSM state == FSM advanced over
+    /// exactly the committed tokens).
+    #[cfg(test)]
+    pub(crate) fn same_position(&self, other: &GuidedState) -> bool {
+        Arc::ptr_eq(&self.index, &other.index) && self.current_state == other.current_state
+    }
+
+    /// A fresh state on the same DFA (tests).
+    #[cfg(test)]
+    pub(crate) fn restarted(&self) -> GuidedState {
+        GuidedState::new(self.index.clone())
     }
 
     /// Check if there are valid non-EOS continuations from the current state.
