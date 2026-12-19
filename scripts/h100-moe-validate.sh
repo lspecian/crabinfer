@@ -50,7 +50,7 @@ log() { echo "[h100-moe] $*" >&2; }
 
 UV_RUN=(uv run --index-url https://pypi.org/simple --extra-index-url "$TORCH_INDEX"
         --with "torch==2.16.0" --with "transformers==5.27.1"
-        --with "safetensors==0.8.0" --with tokenizers python -I)
+        --with "safetensors==0.8.0" --with "tokenizers==0.23.3" python -I)
 
 if [[ "$DRY" == 1 ]]; then
   log "dry run: $MODEL -> $WORK; HF bf16 on cuda via $TORCH_INDEX; server port $PORT; gate agreement >= $MIN_AGREE, fused_half"
