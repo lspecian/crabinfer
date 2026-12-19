@@ -30,6 +30,7 @@ pub mod speculative;
 pub mod guided;
 pub mod swap;
 pub mod expert_parallel;
+pub mod expert_offload;
 pub mod nccl;
 pub mod pipeline_parallel;
 pub mod tensor_parallel;
