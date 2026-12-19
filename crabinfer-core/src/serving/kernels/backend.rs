@@ -153,6 +153,18 @@ pub trait KernelBackend: Send + Sync {
         table.index_select(ids, 0)
     }
 
+    /// Row-broadcast bias add: `x[t, :] + bias[:]`.
+    ///
+    /// - `x`: `[num_tokens, n]`
+    /// - `bias`: `[n]`, same dtype as `x`
+    ///
+    /// The CUDA backend overrides this with a flat kernel: candle's
+    /// `broadcast_add` uploads the broadcast layout from host memory when
+    /// `num_tokens > 1`, which cannot be recorded in a CUDA graph.
+    fn bias_add(&self, x: &Tensor, bias: &Tensor) -> Result<Tensor> {
+        x.broadcast_add(bias)
+    }
+
     /// Fused SiLU activation + element-wise multiply.
     ///
     /// Computes `output = silu(gate) * up` in a single kernel pass,

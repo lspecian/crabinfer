@@ -1220,6 +1220,38 @@ extern "C" __global__ void gptq_dequant_f32(
     output[out_idx * in_features + in_idx] = w_float;
 }
 
+// ─── bias_add ─────────────────────────────────────────────────────────────
+//
+// out[i] = x[i] + bias[i % n] for a contiguous [rows, n] x. Takes no
+// host-uploaded layout (unlike candle's broadcast_add), so it is graph-safe.
+
+template <typename scalar_t>
+__global__ void bias_add_kernel(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ x,
+    const scalar_t* __restrict__ bias,
+    int total,
+    int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    out[i] = (scalar_t)((float)x[i] + (float)bias[i % n]);
+}
+
+extern "C" __global__ void bias_add_f32(float* out, const float* x, const float* b, int total, int n) {
+    bias_add_kernel<float>(out, x, b, total, n);
+}
+
+extern "C" __global__ void bias_add_f16(__half* out, const __half* x, const __half* b, int total, int n) {
+    bias_add_kernel<__half>(out, x, b, total, n);
+}
+
+extern "C" __global__ void bias_add_bf16(
+    __nv_bfloat16* out, const __nv_bfloat16* x, const __nv_bfloat16* b, int total, int n
+) {
+    bias_add_kernel<__nv_bfloat16>(out, x, b, total, n);
+}
+
 // ─── embedding_gather ─────────────────────────────────────────────────────
 //
 // out[t, :] = table[ids[t], :]. One block per token. Unlike candle's

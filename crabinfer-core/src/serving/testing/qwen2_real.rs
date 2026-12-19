@@ -206,3 +206,32 @@ fn qwen2_gptq_real_cuda_says_paris() {
         assert!(text.contains("Paris"), "marlin={marlin}: got {text:?}");
     }
 }
+
+/// Regression: Qwen's q/k/v bias used candle `broadcast_add`, which uploads the
+/// broadcast layout from host memory for >1 rows; CUDA graph capture for
+/// batch >= 2 then failed ("captured graph contains 72 host-to-device copies")
+/// and poisoned the context (first request 500). The backend bias add must be
+/// capturable.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "CUDA graph capture; run alone with --ignored (capture is context-wide)"]
+fn cuda_bias_add_is_graph_capturable() {
+    use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
+    let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else { return };
+    let backend = detect_backend(Some(&dev));
+    let x = Tensor::randn(0f32, 1.0, (4, 128), &dev).unwrap();
+    let b = Tensor::randn(0f32, 1.0, 128, &dev).unwrap();
+    let want: Vec<f32> = x.broadcast_add(&b).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let _ = backend.bias_add(&x, &b).unwrap(); // load the module outside capture
+    let Device::Cuda(cd) = &dev else { unreachable!() };
+    let stream = cd.cuda_stream();
+    dev.synchronize().unwrap();
+    stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+    let out = backend.bias_add(&x, &b);
+    let graph = crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream)
+        .expect("bias_add must capture without host copies");
+    let out = out.unwrap();
+    graph.launch().unwrap();
+    let got: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();
+    assert_eq!(got, want);
+}

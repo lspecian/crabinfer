@@ -587,6 +587,72 @@ impl KernelBackend for CudaBackend {
         Ok(output)
     }
 
+    fn bias_add(&self, x: &Tensor, bias: &Tensor) -> Result<Tensor> {
+        let fallback = x.rank() != 2
+            || bias.rank() != 1
+            || x.dtype() != bias.dtype()
+            || x.dims()[1] != bias.dims()[0]
+            || !x.is_contiguous()
+            || !bias.is_contiguous()
+            || !matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16);
+        if fallback {
+            return x.broadcast_add(bias);
+        }
+        let total = x.elem_count();
+        let n = bias.dims()[0];
+        let output = Tensor::zeros(x.shape(), x.dtype(), x.device())?;
+        if total == 0 {
+            return Ok(output);
+        }
+        let func_name = match x.dtype() {
+            DType::F32 => "bias_add_f32",
+            DType::F16 => "bias_add_f16",
+            DType::BF16 => "bias_add_bf16",
+            _ => unreachable!(),
+        };
+        let func = self.get_func(func_name)?;
+        let threads = 256u32;
+        let cfg = LaunchConfig {
+            grid_dim: (((total as u32) + threads - 1) / threads, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        {
+            let (o_st, _) = output.storage_and_layout();
+            let (x_st, x_lay) = x.storage_and_layout();
+            let (b_st, b_lay) = bias.storage_and_layout();
+            let o_cuda = as_cuda(&o_st)?;
+            let x_cuda = as_cuda(&x_st)?;
+            let b_cuda = as_cuda(&b_st)?;
+            let arg_total = total as i32;
+            let arg_n = n as i32;
+            macro_rules! launch {
+                ($t:ty) => {{
+                    let xs = x_cuda.as_cuda_slice::<$t>()?;
+                    let x_view = xs.slice(x_lay.start_offset()..);
+                    let bs = b_cuda.as_cuda_slice::<$t>()?;
+                    let b_view = bs.slice(b_lay.start_offset()..);
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<$t>()?);
+                    builder.arg(&x_view);
+                    builder.arg(&b_view);
+                    builder.arg(&arg_total);
+                    builder.arg(&arg_n);
+                    unsafe { builder.launch(cfg) }.map_err(|e| {
+                        candle_core::Error::Msg(format!("{func_name} launch: {e}"))
+                    })?;
+                }};
+            }
+            match x.dtype() {
+                DType::F32 => launch!(f32),
+                DType::F16 => launch!(f16),
+                DType::BF16 => launch!(bf16),
+                _ => unreachable!(),
+            }
+        }
+        Ok(output)
+    }
+
     fn fused_silu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         let total_elements = gate.elem_count();
         let output = Tensor::zeros(gate.shape(), gate.dtype(), gate.device())?;
@@ -2214,6 +2280,31 @@ mod tests {
         let sum: f32 = result.to_dtype(DType::F32).unwrap()
             .abs().unwrap().sum_all().unwrap().to_scalar().unwrap();
         assert!(sum > 0.01, "F16 fused_silu_mul should produce non-zero output");
+    }
+
+    /// Graph-safe bias add must match candle's broadcast_add (all dtypes,
+    /// non-zero start offset for the bias view).
+    #[test]
+    fn test_cuda_bias_add_matches_broadcast_add() {
+        let dev = match cuda_device() {
+            Some(d) => d,
+            None => { eprintln!("SKIP: no CUDA device"); return; }
+        };
+        let backend = CudaBackend::new(0).unwrap();
+        let x = Tensor::randn(0f32, 1.0, (5, 96), &dev).unwrap();
+        let b_full = Tensor::randn(0f32, 1.0, 100, &dev).unwrap();
+        let b = b_full.narrow(0, 4, 96).unwrap();
+        for (dtype, tol) in [(DType::F32, 1e-6f32), (DType::F16, 1e-2), (DType::BF16, 5e-2)] {
+            let (x, b) = (x.to_dtype(dtype).unwrap(), b.to_dtype(dtype).unwrap());
+            let want: Vec<f32> = x.broadcast_add(&b).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let got: Vec<f32> = backend.bias_add(&x, &b).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(d < tol, "{dtype:?}: max diff {d}");
+        }
+        // Offset bias view (narrow) must also be honoured in F32 without a copy.
+        let got: Vec<f32> = backend.bias_add(&x, &b_full.narrow(0, 4, 96).unwrap()).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let want: Vec<f32> = x.broadcast_add(&b).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(got, want);
     }
 
     /// The CUDA kernel must match the candle reference for both pairings,
