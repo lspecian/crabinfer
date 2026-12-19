@@ -46,8 +46,12 @@ pub struct ServerConfig {
     pub disable_prefix_cache: bool,
     /// Weight quantization method (none, int8). Default: none.
     pub quantization: String,
-    /// KV cache data type (auto, fp16, bf16). Default: auto.
+    /// KV cache mode (auto, fp16, bf16, int8, k8v4; fp8 is refused). Default: auto.
+    /// `--kv` and `--kv-cache-dtype` both land here (see `config::resolve_kv_flags`).
     pub kv_cache_dtype: String,
+    /// Pinned KV cache byte budget (`--kv-cache-memory-bytes`). Overrides the
+    /// VRAM/RAM-derived budget. None = derive from the device.
+    pub kv_cache_memory_bytes: Option<u64>,
     /// Model weight computation dtype (auto, f32, f16, bf16). Default: auto.
     pub dtype: String,
     /// Maximum model context length. None = use model default.
@@ -221,6 +225,7 @@ impl Default for ServerConfig {
             disable_prefix_cache: false,
             quantization: "none".to_string(),
             kv_cache_dtype: "auto".to_string(),
+            kv_cache_memory_bytes: None,
             dtype: "auto".to_string(),
             max_model_len: None,
             chat_template: None,
@@ -562,16 +567,20 @@ fn load_serving_engine(
     // activation reserve. Other devices: legacy RAM heuristic. The budget is split
     // once across all workers (and the draft model share).
     let num_workers = config.workers.max(1);
-    let kv_dtype_bytes = kv_cache_dtype
-        .resolve(resolved_serving_dtype)
-        .size_in_bytes();
-    // The target cache has num_kv_layers() layers (target + MTP layers).
+    // Architecture name for error messages (config.json model_type for
+    // safetensors, GGUF general.architecture otherwise).
+    let arch_name = if is_safetensors {
+        std::fs::read_to_string(model_path.join("config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("model_type").and_then(|m| m.as_str()).map(str::to_string))
+            .unwrap_or_else(|| model_info.architecture.clone())
+    } else {
+        model_info.architecture.clone()
+    };
+    // The target cache has num_kv_layers() layers (target + MTP layers); the
+    // KvCacheSpec counts data plus scale planes for quantized modes.
     let kv_model_config = kv_layer_config(model.as_ref());
-    let bytes_per_block = crabinfer_core::serving::gpu_memory::kv_block_bytes(
-        &kv_model_config,
-        kv_dtype_bytes,
-        config.block_size,
-    );
     let reserve = crabinfer_core::serving::gpu_memory::activation_reserve(
         &kv_model_config,
         config.max_num_batched_tokens,
@@ -582,30 +591,45 @@ fn load_serving_engine(
         config.gpu_memory_utilization,
         reserve,
     );
-    let split = budget.split(
-        bytes_per_block,
-        num_workers,
+    if let Some(n) = config.kv_cache_memory_bytes {
+        tracing::info!("KV budget pinned by --kv-cache-memory-bytes: {n} bytes (device-derived budget ignored)");
+    }
+    let kv_plan = kv_blocks_for(
+        config,
+        &model_config,
+        model.num_kv_layers(),
+        resolved_serving_dtype,
+        &budget,
         draft_model.is_some().then_some(0.15),
-    );
+    )
+    .map_err(|e| format!("{arch_name}: {e}"))?;
+    let bytes_per_block = kv_plan.bytes_per_block;
+    let split = kv_plan.split.clone();
     let target_blocks = split.blocks_per_worker;
     // Draft KV: the split's draft share is in TARGET block units; re-size it
     // with the DRAFT model's config in the float serving dtype (the draft
     // cache never uses a quantized KV mode, and always uses kernels::BLOCK_SIZE).
-    let draft_float_kv_bytes = resolved_serving_dtype.size_in_bytes();
-    let draft_bytes_per_block = draft_model.as_ref().map(|d| {
-        crabinfer_core::serving::gpu_memory::kv_block_bytes(
-            d.config(),
-            draft_float_kv_bytes,
-            crabinfer_core::serving::kernels::BLOCK_SIZE,
-        )
-    });
+    let draft_bytes_per_block = draft_model
+        .as_ref()
+        .map(|d| {
+            crabinfer_core::serving::quantization::KvCacheSpec::new(
+                crabinfer_core::serving::quantization::KVCacheDType::Auto,
+                resolved_serving_dtype,
+                d.config(),
+                d.config().num_layers,
+                crabinfer_core::serving::kernels::BLOCK_SIZE,
+            )
+            .map(|s| s.bytes_per_block())
+        })
+        .transpose()
+        .map_err(|e| format!("draft KV spec: {e}"))?;
     let draft_info = match (split.draft_blocks, draft_bytes_per_block) {
         (Some(b), Some(dbpb)) => Some(draft_kv_blocks(b, bytes_per_block, dbpb)),
         _ => None,
     };
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     tracing::info!(
-        "KV budget: total={:.2}GB fraction={:.2} used_now={:.2}GB reserve={:.2}GB kv={:.2}GB workers={} blocks_per_worker={} bytes_per_block={} kv_dtype={:?}",
+        "KV budget: total={:.2}GB fraction={:.2} used_now={:.2}GB reserve={:.2}GB kv={:.2}GB workers={} blocks_per_worker={} bytes_per_block={} kv_mode={}",
         budget.total as f64 / GB,
         budget.fraction,
         budget.used_now as f64 / GB,
@@ -614,7 +638,7 @@ fn load_serving_engine(
         num_workers,
         target_blocks,
         bytes_per_block,
-        kv_cache_dtype,
+        kv_plan.kv_mode,
     );
     if split.floor_override {
         tracing::warn!(
@@ -623,8 +647,15 @@ fn load_serving_engine(
     } else {
         let allocated = num_workers * target_blocks * bytes_per_block
             + draft_info.unwrap_or(0) * draft_bytes_per_block.unwrap_or(0);
-        debug_assert!(allocated <= split.kv_bytes);
         if allocated > split.kv_bytes {
+            if kv_plan.spec.is_quantized() {
+                return Err(format!(
+                    "KV allocation {allocated} bytes exceeds the KV budget {} bytes for --kv {}",
+                    split.kv_bytes, kv_plan.kv_mode
+                )
+                .into());
+            }
+            debug_assert!(allocated <= split.kv_bytes);
             tracing::warn!("KV allocation {allocated} exceeds budget {}", split.kv_bytes);
         }
     }
@@ -638,6 +669,7 @@ fn load_serving_engine(
         bytes_per_block: bytes_per_block as u64,
         blocks_per_worker: target_blocks as u64,
         workers: num_workers as u64,
+        kv_mode: kv_plan.kv_mode.clone(),
     };
 
     // ── Parse LoRA modules ──
@@ -777,7 +809,7 @@ fn load_serving_engine(
         engine_config.clone(),
         SpecSetup { config: spec_config.clone(), draft: draft_state },
     )
-    .map_err(|e| format!("Failed to start serving engine: {e}"))?;
+    .map_err(|e| format!("Failed to start serving engine ({arch_name}): {e}"))?;
 
     // ── Wrap in WorkerPool ──
     // For num_workers == 1, this is a thin wrapper with no overhead.
@@ -833,6 +865,60 @@ fn load_serving_engine(
     );
 
     Ok((None, Some(pool), model_info, model_id, Some(kv_report)))
+}
+
+/// KV cache layout and budget split chosen at startup.
+#[derive(Debug, Clone)]
+pub struct KvBlockPlan {
+    pub spec: crabinfer_core::serving::quantization::KvCacheSpec,
+    /// `spec.bytes_per_block()` (data + scale planes).
+    pub bytes_per_block: usize,
+    /// Resolved KV mode label: fp16, bf16, f32, int8 or k8v4.
+    pub kv_mode: String,
+    pub split: crabinfer_core::serving::gpu_memory::KvSplit,
+}
+
+/// Resolved KV mode label for metrics/logs: the float data dtype
+/// (fp16/bf16/f32) for unquantized caches, else int8/k8v4.
+pub fn kv_mode_label(spec: &crabinfer_core::serving::quantization::KvCacheSpec) -> String {
+    use crabinfer_core::serving::quantization::KvQuantMode;
+    match spec.mode {
+        KvQuantMode::None => match spec.data_dtype {
+            candle_core::DType::F16 => "fp16".to_string(),
+            candle_core::DType::BF16 => "bf16".to_string(),
+            candle_core::DType::F32 => "f32".to_string(),
+            other => format!("{other:?}").to_lowercase(),
+        },
+        m => m.as_str().to_string(),
+    }
+}
+
+/// Build the target KV spec from `config.kv_cache_dtype` and split `budget`
+/// (pinned by `config.kv_cache_memory_bytes` when set) across
+/// `config.workers` and an optional draft share. Pure: no allocation.
+///
+/// Errors (fp8, unsupported head_size, invalid mode) are startup errors.
+pub fn kv_blocks_for(
+    config: &ServerConfig,
+    model_config: &crabinfer_core::serving::models::ModelConfig,
+    num_kv_layers: usize,
+    serving_dtype: candle_core::DType,
+    budget: &crabinfer_core::serving::gpu_memory::MemoryBudget,
+    draft_frac: Option<f64>,
+) -> Result<KvBlockPlan, String> {
+    use crabinfer_core::serving::quantization::{KVCacheDType, KvCacheSpec};
+    let kv: KVCacheDType = config
+        .kv_cache_dtype
+        .parse()
+        .map_err(|e: String| format!("Invalid KV cache dtype: {e}"))?;
+    let spec = KvCacheSpec::new(kv, serving_dtype, model_config, num_kv_layers, config.block_size)?;
+    let bytes_per_block = spec.bytes_per_block();
+    let budget = budget
+        .clone()
+        .with_kv_bytes_override(config.kv_cache_memory_bytes.map(|b| b as usize));
+    let split = budget.split(bytes_per_block, config.workers.max(1), draft_frac);
+    let kv_mode = kv_mode_label(&spec);
+    Ok(KvBlockPlan { spec, bytes_per_block, kv_mode, split })
 }
 
 /// Model config with `num_layers = model.num_kv_layers()` (target layers plus
@@ -1250,5 +1336,57 @@ mod tests {
         let cfg = super::kv_layer_config(m.as_ref());
         assert_eq!(cfg.num_layers, tiny_llama::NUM_LAYERS);
         assert_eq!(kv_block_bytes(&cfg, 4, 16), kv_block_bytes(m.config(), 4, 16));
+    }
+
+    /// The server budget comes from KvCacheSpec: float matches the legacy
+    /// data-only formula (num_kv_layers included), quantized modes count
+    /// scale planes, and --kv-cache-memory-bytes pins the budget.
+    #[test]
+    fn kv_blocks_for_uses_spec_bytes() {
+        use crabinfer_core::serving::gpu_memory::{kv_block_bytes, MemoryBudget};
+        use crabinfer_core::serving::models::ModelConfig;
+        let mc = ModelConfig {
+            hidden_size: 512,
+            intermediate_size: 1024,
+            num_heads: 8,
+            num_kv_heads: 4,
+            num_layers: 6,
+            head_size: 64,
+            vocab_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_dim: 64,
+            max_seq_len: 1024,
+        };
+        let budget = MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0);
+        let mk = |kv: &str, bytes: Option<u64>| super::ServerConfig {
+            kv_cache_dtype: kv.to_string(),
+            kv_cache_memory_bytes: bytes,
+            ..super::ServerConfig::default()
+        };
+        // Float: identical to kv_block_bytes over num_kv_layers (7 = 6 + MTP).
+        let p = super::kv_blocks_for(&mk("fp16", None), &mc, 7, candle_core::DType::F32, &budget, None).unwrap();
+        let want = kv_block_bytes(&ModelConfig { num_layers: 7, ..mc.clone() }, 2, 16);
+        assert_eq!(p.bytes_per_block, want);
+        assert_eq!(p.kv_mode, "fp16");
+        let p = super::kv_blocks_for(&mk("auto", None), &mc, 6, candle_core::DType::F32, &budget, None).unwrap();
+        assert_eq!(p.kv_mode, "f32");
+        assert_eq!(p.bytes_per_block, kv_block_bytes(&mc, 4, 16));
+
+        // Pinned budget: block count follows the override exactly.
+        let pin = 1u64 << 24;
+        let f16 = super::kv_blocks_for(&mk("fp16", Some(pin)), &mc, 6, candle_core::DType::F16, &budget, None).unwrap();
+        assert_eq!(f16.split.kv_bytes, pin as usize);
+        assert_eq!(f16.split.blocks_per_worker, pin as usize / f16.bytes_per_block);
+        let i8 = super::kv_blocks_for(&mk("int8", Some(pin)), &mc, 6, candle_core::DType::F16, &budget, None).unwrap();
+        assert_eq!(i8.kv_mode, "int8");
+        // Scales are counted: more than data-only 1 byte/elem.
+        assert!(i8.bytes_per_block > kv_block_bytes(&mc, 1, 16));
+        assert!(i8.split.blocks_per_worker * i8.bytes_per_block <= pin as usize);
+        let ratio = i8.split.blocks_per_worker as f64 / f16.split.blocks_per_worker as f64;
+        assert!(ratio >= 1.85, "int8/fp16 block ratio {ratio}");
+
+        let err = super::kv_blocks_for(&mk("fp8", None), &mc, 6, candle_core::DType::F16, &budget, None).unwrap_err();
+        assert!(err.contains("sm_89"), "{err}");
     }
 }

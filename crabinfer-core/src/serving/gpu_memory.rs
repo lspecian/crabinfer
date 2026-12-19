@@ -85,6 +85,9 @@ pub struct MemoryBudget {
     pub fraction: f64,
     /// Reserve for activations / workspaces.
     pub activation_reserve: usize,
+    /// Pinned KV byte budget (`--kv-cache-memory-bytes`). When set,
+    /// [`kv_bytes`](Self::kv_bytes) returns it instead of the derived value.
+    pub kv_bytes_override: Option<usize>,
 }
 
 /// Result of splitting a [`MemoryBudget`] across workers (and a draft model).
@@ -102,10 +105,20 @@ pub struct KvSplit {
 impl MemoryBudget {
     /// Bytes available for KV cache.
     pub fn kv_bytes(&self) -> usize {
+        if let Some(b) = self.kv_bytes_override {
+            return b;
+        }
         let allowed = (self.total as f64 * self.fraction) as usize;
         allowed
             .saturating_sub(self.used_now)
             .saturating_sub(self.activation_reserve)
+    }
+
+    /// Pin the KV byte budget (overrides the VRAM/RAM-derived value).
+    /// `None` keeps the derived budget.
+    pub fn with_kv_bytes_override(mut self, bytes: Option<usize>) -> Self {
+        self.kv_bytes_override = bytes;
+        self
     }
 
     /// Build a budget from the live device. On CUDA uses measured VRAM (total
@@ -124,6 +137,7 @@ impl MemoryBudget {
                     used_now: info.used_bytes,
                     fraction,
                     activation_reserve,
+                    kv_bytes_override: None,
                 };
             }
         }
@@ -139,6 +153,7 @@ impl MemoryBudget {
             used_now: 0,
             fraction: 1.0,
             activation_reserve: 0,
+            kv_bytes_override: None,
         }
     }
 
@@ -531,7 +546,7 @@ mod tests {
     const GIB: usize = 1024 * 1024 * 1024;
 
     fn budget(total: usize, frac: f64, used: usize, reserve: usize) -> MemoryBudget {
-        MemoryBudget { total, used_now: used, fraction: frac, activation_reserve: reserve }
+        MemoryBudget { total, used_now: used, fraction: frac, activation_reserve: reserve, kv_bytes_override: None }
     }
 
     #[test]
@@ -539,6 +554,21 @@ mod tests {
         let b = budget(6 * GIB, 0.9, GIB, GIB / 2);
         let expected = (6.0 * GIB as f64 * 0.9) as usize - GIB - GIB / 2;
         assert_eq!(b.kv_bytes(), expected);
+    }
+
+    #[test]
+    fn budget_kv_bytes_override() {
+        let b = budget(6 * GIB, 0.9, GIB, GIB / 2);
+        let derived = b.kv_bytes();
+        let pinned = b.clone().with_kv_bytes_override(Some(12_345_678));
+        assert_eq!(pinned.kv_bytes(), 12_345_678);
+        // The override applies even when it exceeds the derived budget.
+        let big = b.clone().with_kv_bytes_override(Some(100 * GIB));
+        assert_eq!(big.kv_bytes(), 100 * GIB);
+        assert_eq!(b.clone().with_kv_bytes_override(None).kv_bytes(), derived);
+        let s = pinned.split(1_000, 2, None);
+        assert_eq!(s.kv_bytes, 12_345_678);
+        assert_eq!(s.blocks_per_worker, 12_345_678 / 1_000 / 2);
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub fn run(
     disable_prefix_cache: bool,
     quantization: Option<&str>,
     kv_cache_dtype: Option<&str>,
+    kv: Option<&str>,
+    kv_cache_memory_bytes: Option<u64>,
     max_model_len: Option<usize>,
     chat_template: Option<String>,
     swap_space: Option<f64>,
@@ -47,7 +49,14 @@ pub fn run(
     // 3. Apply env var overrides
     config::apply_env_overrides(&mut server_config);
 
-    // 4. Apply CLI overrides
+    // 4. Apply CLI overrides (--kv is an alias of --kv-cache-dtype)
+    let kv_cache_dtype = match config::resolve_kv_flags(kv, kv_cache_dtype) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
     let overrides = CliOverrides {
         model: model.map(|s| s.to_string()),
         host: host.map(|s| s.to_string()),
@@ -66,7 +75,8 @@ pub fn run(
         max_num_batched_tokens,
         disable_prefix_cache: if disable_prefix_cache { Some(true) } else { None },
         quantization: quantization.map(|s| s.to_string()),
-        kv_cache_dtype: kv_cache_dtype.map(|s| s.to_string()),
+        kv_cache_dtype,
+        kv_cache_memory_bytes,
         dtype: None,
         max_model_len,
         chat_template,

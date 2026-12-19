@@ -227,9 +227,17 @@ enum Commands {
         #[arg(long)]
         quantization: Option<String>,
 
-        /// KV cache data type: auto, fp16, bf16
+        /// KV cache data type: auto, fp16, bf16, int8, k8v4 (same values as --kv)
         #[arg(long)]
         kv_cache_dtype: Option<String>,
+
+        /// KV cache mode: auto, fp16, bf16, int8, k8v4. int8 ~1.9x and k8v4 ~2.4x the KV blocks of fp16. fp8 is not supported on this target.
+        #[arg(long, value_name = "MODE")]
+        kv: Option<String>,
+
+        /// Pin the KV cache byte budget (overrides the VRAM/RAM-derived budget)
+        #[arg(long, value_name = "N")]
+        kv_cache_memory_bytes: Option<u64>,
 
         /// Maximum model context length (overrides model default)
         #[arg(long)]
@@ -470,6 +478,8 @@ fn main() {
             disable_prefix_cache,
             quantization,
             kv_cache_dtype,
+            kv,
+            kv_cache_memory_bytes,
             max_model_len,
             chat_template,
             swap_space,
@@ -500,6 +510,8 @@ fn main() {
             disable_prefix_cache,
             quantization.as_deref(),
             kv_cache_dtype.as_deref(),
+            kv.as_deref(),
+            kv_cache_memory_bytes,
             max_model_len,
             chat_template,
             swap_space,

@@ -40,7 +40,11 @@ pub struct CrabInferConfig {
     pub max_num_batched_tokens: Option<usize>,
     pub disable_prefix_cache: Option<bool>,
     pub quantization: Option<String>,
+    /// KV cache mode (auto, fp16, bf16, int8, k8v4). TOML key `kv` is an alias.
+    #[serde(alias = "kv")]
     pub kv_cache_dtype: Option<String>,
+    /// Pinned KV cache byte budget (overrides the VRAM/RAM-derived budget).
+    pub kv_cache_memory_bytes: Option<u64>,
     pub dtype: Option<String>,
     pub max_model_len: Option<usize>,
     pub chat_template: Option<String>,
@@ -79,7 +83,10 @@ pub struct CliOverrides {
     pub max_num_batched_tokens: Option<usize>,
     pub disable_prefix_cache: Option<bool>,
     pub quantization: Option<String>,
+    /// Resolved `--kv` / `--kv-cache-dtype` (see [`resolve_kv_flags`]).
     pub kv_cache_dtype: Option<String>,
+    /// `--kv-cache-memory-bytes`.
+    pub kv_cache_memory_bytes: Option<u64>,
     pub dtype: Option<String>,
     pub max_model_len: Option<usize>,
     pub chat_template: Option<String>,
@@ -124,6 +131,7 @@ impl CrabInferConfig {
         merge!(disable_prefix_cache);
         merge!(quantization);
         merge!(kv_cache_dtype);
+        merge!(kv_cache_memory_bytes);
         merge!(dtype);
         merge!(max_model_len);
         merge!(chat_template);
@@ -161,6 +169,7 @@ impl CrabInferConfig {
             disable_prefix_cache: self.disable_prefix_cache.unwrap_or(false),
             quantization: self.quantization.clone().unwrap_or_else(|| "none".to_string()),
             kv_cache_dtype: self.kv_cache_dtype.clone().unwrap_or_else(|| "auto".to_string()),
+            kv_cache_memory_bytes: self.kv_cache_memory_bytes,
             dtype: self.dtype.clone().unwrap_or_else(|| "auto".to_string()),
             max_model_len: self.max_model_len,
             chat_template: self.chat_template.clone(),
@@ -218,6 +227,8 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_MAX_MODEL_LEN` -- override model context length
 /// - `CRABINFER_QUANTIZATION` -- weight quantization method
 /// - `CRABINFER_KV_CACHE_DTYPE` -- KV cache data type
+/// - `CRABINFER_KV` -- KV cache mode (alias of `CRABINFER_KV_CACHE_DTYPE`; wins on conflict, with a warning)
+/// - `CRABINFER_KV_CACHE_MEMORY_BYTES` -- pinned KV cache byte budget
 /// - `CRABINFER_DTYPE` -- model weight dtype (auto, f32, f16, bf16)
 /// - `CRABINFER_CHAT_TEMPLATE` -- chat template override
 /// - `CRABINFER_ENFORCE_EAGER` -- set to "1" or "true" to disable CUDA graphs
@@ -267,8 +278,23 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
     if let Ok(v) = env::var("CRABINFER_QUANTIZATION") {
         config.quantization = v;
     }
-    if let Ok(v) = env::var("CRABINFER_KV_CACHE_DTYPE") {
-        config.kv_cache_dtype = v;
+    let env_kv = env::var("CRABINFER_KV").ok();
+    let env_kv_dtype = env::var("CRABINFER_KV_CACHE_DTYPE").ok();
+    match resolve_kv_flags(env_kv.as_deref(), env_kv_dtype.as_deref()) {
+        Ok(Some(v)) => config.kv_cache_dtype = v,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("CRABINFER_KV and CRABINFER_KV_CACHE_DTYPE: {e}; using CRABINFER_KV");
+            if let Some(v) = env_kv {
+                config.kv_cache_dtype = v;
+            }
+        }
+    }
+    if let Ok(v) = env::var("CRABINFER_KV_CACHE_MEMORY_BYTES") {
+        match v.trim().parse::<u64>() {
+            Ok(n) => config.kv_cache_memory_bytes = Some(n),
+            Err(_) => tracing::warn!("ignoring invalid CRABINFER_KV_CACHE_MEMORY_BYTES={v:?}"),
+        }
     }
     if let Ok(v) = env::var("CRABINFER_DTYPE") {
         config.dtype = v;
@@ -315,6 +341,32 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
             Ok(d) if d >= 1 => config.mtp_depth = d,
             _ => tracing::warn!("ignoring invalid CRABINFER_MTP_DEPTH={v:?} (expected an integer >= 1)"),
         }
+    }
+}
+
+/// Merge `--kv` with `--kv-cache-dtype` (or the matching env vars).
+///
+/// Both are parsed as [`KVCacheDType`](crabinfer_core::serving::quantization::KVCacheDType).
+/// If both are set and parse to different modes this errors
+/// ("--kv and --kv-cache-dtype disagree"); otherwise whichever is set is
+/// returned (`--kv` spelling preferred when both agree). Invalid values error
+/// with the parser's message.
+pub fn resolve_kv_flags(kv: Option<&str>, kv_cache_dtype: Option<&str>) -> Result<Option<String>, String> {
+    use crabinfer_core::serving::quantization::KVCacheDType;
+    let parse = |flag: &str, v: &str| -> Result<KVCacheDType, String> {
+        v.parse::<KVCacheDType>().map_err(|e| format!("invalid {flag} {v:?}: {e}"))
+    };
+    match (kv, kv_cache_dtype) {
+        (Some(a), Some(b)) => {
+            let (pa, pb) = (parse("--kv", a)?, parse("--kv-cache-dtype", b)?);
+            if pa != pb {
+                return Err(format!("--kv and --kv-cache-dtype disagree (--kv {a}, --kv-cache-dtype {b})"));
+            }
+            Ok(Some(a.to_string()))
+        }
+        (Some(a), None) => parse("--kv", a).map(|_| Some(a.to_string())),
+        (None, Some(b)) => parse("--kv-cache-dtype", b).map(|_| Some(b.to_string())),
+        (None, None) => Ok(None),
     }
 }
 
@@ -379,6 +431,9 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     }
     if let Some(ref v) = overrides.kv_cache_dtype {
         config.kv_cache_dtype = v.clone();
+    }
+    if overrides.kv_cache_memory_bytes.is_some() {
+        config.kv_cache_memory_bytes = overrides.kv_cache_memory_bytes;
     }
     if let Some(ref v) = overrides.dtype {
         config.dtype = v.clone();
@@ -731,5 +786,58 @@ routing_policy = "cache-aware"
         apply_env_overrides(&mut sc);
         std::env::remove_var("CRABINFER_MTP_DEPTH");
         assert_eq!(sc.mtp_depth, 2);
+    }
+
+    #[test]
+    fn test_kv_flag_resolution() {
+        assert_eq!(resolve_kv_flags(None, None).unwrap(), None);
+        assert_eq!(resolve_kv_flags(Some("int8"), None).unwrap().as_deref(), Some("int8"));
+        assert_eq!(resolve_kv_flags(None, Some("k8v4")).unwrap().as_deref(), Some("k8v4"));
+        // Same mode under two spellings is fine.
+        assert_eq!(resolve_kv_flags(Some("int8"), Some("i8")).unwrap().as_deref(), Some("int8"));
+        let err = resolve_kv_flags(Some("int8"), Some("fp16")).unwrap_err();
+        assert!(err.contains("--kv and --kv-cache-dtype disagree"), "{err}");
+        assert!(resolve_kv_flags(Some("bogus"), None).is_err());
+        assert!(resolve_kv_flags(None, Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn test_kv_toml_alias_and_memory_bytes() {
+        let cfg: CrabInferConfig =
+            toml::from_str("kv = \"int8\"\nkv_cache_memory_bytes = 1048576\n").unwrap();
+        assert_eq!(cfg.kv_cache_dtype.as_deref(), Some("int8"));
+        let sc = cfg.to_server_config();
+        assert_eq!(sc.kv_cache_dtype, "int8");
+        assert_eq!(sc.kv_cache_memory_bytes, Some(1_048_576));
+        let cfg: CrabInferConfig = toml::from_str("kv_cache_dtype = \"k8v4\"\n").unwrap();
+        assert_eq!(cfg.to_server_config().kv_cache_dtype, "k8v4");
+        assert_eq!(CrabInferConfig::default().to_server_config().kv_cache_memory_bytes, None);
+        assert_eq!(ServerConfig::default().kv_cache_memory_bytes, None);
+    }
+
+    #[test]
+    fn test_kv_cli_overrides_and_env() {
+        let mut cfg = CrabInferConfig::default();
+        let overrides = CliOverrides {
+            kv_cache_dtype: resolve_kv_flags(Some("k8v4"), None).unwrap(),
+            kv_cache_memory_bytes: Some(4096),
+            ..Default::default()
+        };
+        cfg.merge_cli_overrides(&overrides);
+        assert_eq!(cfg.kv_cache_dtype.as_deref(), Some("k8v4"));
+        assert_eq!(cfg.kv_cache_memory_bytes, Some(4096));
+        let mut sc = ServerConfig::default();
+        apply_cli_overrides(&mut sc, &overrides);
+        assert_eq!(sc.kv_cache_dtype, "k8v4");
+        assert_eq!(sc.kv_cache_memory_bytes, Some(4096));
+
+        let mut sc = ServerConfig::default();
+        std::env::set_var("CRABINFER_KV", "int8");
+        std::env::set_var("CRABINFER_KV_CACHE_MEMORY_BYTES", "8192");
+        apply_env_overrides(&mut sc);
+        std::env::remove_var("CRABINFER_KV");
+        std::env::remove_var("CRABINFER_KV_CACHE_MEMORY_BYTES");
+        assert_eq!(sc.kv_cache_dtype, "int8");
+        assert_eq!(sc.kv_cache_memory_bytes, Some(8192));
     }
 }
