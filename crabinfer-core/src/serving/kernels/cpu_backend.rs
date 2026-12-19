@@ -58,88 +58,31 @@ impl KernelBackend for CpuBackend {
         let gqa_ratio = num_heads / num_kv_heads;
 
         // Compute in F32 whatever the query/cache dtype (F16/BF16 caches hold
-        // activations cast at the attention boundary).
+        // activations cast at the attention boundary). The caches are borrowed
+        // in place and only the blocks in the block tables are read: copying
+        // (or converting) the whole cache here made every layer of every
+        // decode step O(num_blocks) (seconds per token with a RAM-sized cache).
         let q_data: Vec<f32> = query.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-        let bt_data: Vec<i32> = block_tables.flatten_all()?.to_vec1()?;
-        let cl_data: Vec<i32> = context_lens.flatten_all()?.to_vec1()?;
-        let max_blocks_per_seq = block_tables.dims()[1];
-
-        let kc_data: Vec<f32> = key_cache.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-        let vc_data: Vec<f32> = value_cache.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-
-        let vc_block_stride = num_kv_heads * head_size * BLOCK_SIZE;
-        let vc_head_stride = head_size * BLOCK_SIZE;
-
-        // Key layout packing follows the cache element size.
-        let dtype_bytes = key_cache.dtype().size_in_bytes();
-        let x = 16 / dtype_bytes;
-        let kc_block_stride = num_kv_heads * (head_size / x) * BLOCK_SIZE * x;
-        let kc_head_stride = (head_size / x) * BLOCK_SIZE * x;
-
+        let bt_data: Vec<i32> = block_tables.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let cl_data: Vec<i32> = context_lens.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let geom = DecodeGeom {
+            num_seqs,
+            num_heads,
+            num_kv_heads,
+            head_size,
+            gqa_ratio,
+            max_blocks_per_seq: block_tables.dims()[1],
+            // Key layout packing follows the cache element size.
+            x: 16 / key_cache.dtype().size_in_bytes(),
+            scale: config.scale,
+        };
         let mut out_slice = vec![0f32; output.elem_count()];
-
-        for seq in 0..num_seqs {
-            let ctx_len = cl_data[seq] as usize;
-            if ctx_len == 0 {
-                continue;
-            }
-
-            for head in 0..num_heads {
-                let kv_head = head / gqa_ratio;
-                let q_offset = (seq * num_heads + head) * head_size;
-                let q_vec = &q_data[q_offset..q_offset + head_size];
-
-                let mut scores = Vec::with_capacity(ctx_len);
-                for tok in 0..ctx_len {
-                    let block_idx = tok / BLOCK_SIZE;
-                    let block_offset = tok % BLOCK_SIZE;
-                    let physical_block = bt_data[seq * max_blocks_per_seq + block_idx] as usize;
-
-                    let mut dot = 0.0f32;
-                    for d in 0..head_size {
-                        let d_outer = d / x;
-                        let d_inner = d % x;
-                        let k_idx = physical_block * kc_block_stride
-                            + kv_head * kc_head_stride
-                            + d_outer * BLOCK_SIZE * x
-                            + block_offset * x
-                            + d_inner;
-                        dot += q_vec[d] * kc_data[k_idx];
-                    }
-                    scores.push(dot * config.scale);
-                }
-
-                // Softmax
-                let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut exp_sum = 0.0f32;
-                for s in scores.iter_mut() {
-                    *s = (*s - max_score).exp();
-                    exp_sum += *s;
-                }
-                if exp_sum > 0.0 {
-                    for s in scores.iter_mut() {
-                        *s /= exp_sum;
-                    }
-                }
-
-                // Weighted sum of values
-                let o_offset = (seq * num_heads + head) * head_size;
-                for tok in 0..ctx_len {
-                    let block_idx = tok / BLOCK_SIZE;
-                    let block_offset = tok % BLOCK_SIZE;
-                    let physical_block = bt_data[seq * max_blocks_per_seq + block_idx] as usize;
-
-                    let weight = scores[tok];
-                    for d in 0..head_size {
-                        let v_idx = physical_block * vc_block_stride
-                            + kv_head * vc_head_stride
-                            + d * BLOCK_SIZE
-                            + block_offset;
-                        out_slice[o_offset + d] += weight * vc_data[v_idx];
-                    }
-                }
-            }
-        }
+        dispatch_cache_dtype!(key_cache.dtype(), "paged_attention", |T| {
+            // SAFETY: single-threaded engine loop; nothing writes the caches
+            // while this kernel runs (same contract as `cpu_slice_mut`).
+            let (kc, vc) = unsafe { (cpu_slice_ref::<T>(key_cache)?, cpu_slice_ref::<T>(value_cache)?) };
+            paged_attention_typed(&mut out_slice, &q_data, kc, vc, &bt_data, &cl_data, &geom)?;
+        });
 
         // SAFETY: Single-threaded engine loop, output is freshly allocated by caller.
         dispatch_cache_dtype!(output.dtype(), "paged_attention output", |T| {
@@ -353,15 +296,21 @@ impl KernelBackend for CpuBackend {
         };
         let mut out = vec![0f32; num_seqs * num_heads * head_size];
         {
-            let kc = cpu_slice::<u8>(key_cache)?;
-            let vc = cpu_slice::<u8>(value_cache)?;
-            let ks = cpu_slice::<f32>(q.k_scale)?;
-            let vs = cpu_slice::<f32>(q.v_scale)?;
+            // Borrowed in place: copying the planes made each call O(cache).
+            // SAFETY: single-threaded engine loop (same contract as `cpu_slice_mut`).
+            let (kc, vc, ks, vs) = unsafe {
+                (
+                    cpu_slice_ref::<u8>(key_cache)?,
+                    cpu_slice_ref::<u8>(value_cache)?,
+                    cpu_slice_ref::<f32>(q.k_scale)?,
+                    cpu_slice_ref::<f32>(q.v_scale)?,
+                )
+            };
             let ksm = smooth_host(q, "paged_attention_quant", g.h, g.d)?;
             if g.mode == KvQuantMode::K8V4 {
-                kv_quant_ref::paged_attention_k8v4(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom, ksm.as_deref());
+                kv_quant_ref::paged_attention_k8v4(&mut out, &qv, kc, vc, ks, vs, &bt, &cl, &geom, ksm.as_deref());
             } else {
-                kv_quant_ref::paged_attention_int8(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom, ksm.as_deref());
+                kv_quant_ref::paged_attention_int8(&mut out, &qv, kc, vc, ks, vs, &bt, &cl, &geom, ksm.as_deref());
             }
         }
         // SAFETY: output is freshly allocated by the caller (as in paged_attention).
@@ -406,15 +355,21 @@ impl KernelBackend for CpuBackend {
         let bt_stride = if block_table.rank() == 2 { block_table.dims()[1] } else { bt.len() };
         let total: usize = ctx_lens.iter().sum();
         let (k, v) = {
-            let kc = cpu_slice::<u8>(key_cache)?;
-            let vc = cpu_slice::<u8>(value_cache)?;
-            let ks = cpu_slice::<f32>(q.k_scale)?;
-            let vs = cpu_slice::<f32>(q.v_scale)?;
+            // Borrowed in place: copying the planes made each call O(cache).
+            // SAFETY: single-threaded engine loop (same contract as `cpu_slice_mut`).
+            let (kc, vc, ks, vs) = unsafe {
+                (
+                    cpu_slice_ref::<u8>(key_cache)?,
+                    cpu_slice_ref::<u8>(value_cache)?,
+                    cpu_slice_ref::<f32>(q.k_scale)?,
+                    cpu_slice_ref::<f32>(q.v_scale)?,
+                )
+            };
             let ksm = smooth_host(q, "gather_kv_quant", g.h, g.d)?;
             if g.mode == KvQuantMode::K8V4 {
-                kv_quant_ref::gather_k8v4(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
+                kv_quant_ref::gather_k8v4(kc, vc, ks, vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
             } else {
-                kv_quant_ref::gather_int8(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
+                kv_quant_ref::gather_int8(kc, vc, ks, vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b, ksm.as_deref())
             }
         };
         let dev = key_cache.device();
@@ -621,6 +576,118 @@ unsafe fn cpu_slice_mut<T: candle_core::WithDType>(tensor: &Tensor) -> Result<&m
         }
         _ => candle_core::bail!("expected CPU tensor"),
     }
+}
+
+/// Shared view of a contiguous CPU tensor's storage of element type `T`
+/// (from the layout's start offset), without copying.
+///
+/// # Safety
+/// Nothing may write the tensor through `cpu_slice_mut` while the slice is
+/// alive (single-threaded engine loop, as for `cpu_slice_mut`).
+unsafe fn cpu_slice_ref<'a, T: candle_core::WithDType>(tensor: &'a Tensor) -> Result<&'a [T]> {
+    if !tensor.is_contiguous() {
+        candle_core::bail!("expected a contiguous CPU tensor");
+    }
+    let (storage, layout) = tensor.storage_and_layout();
+    let offset = layout.start_offset();
+    match &*storage {
+        candle_core::Storage::Cpu(cpu_storage) => {
+            let data = cpu_storage.as_slice::<T>()?;
+            // The storage is owned by the tensor's Arc and outlives `tensor`.
+            Ok(std::slice::from_raw_parts(data.as_ptr().add(offset), tensor.elem_count()))
+        }
+        _ => candle_core::bail!("expected CPU tensor"),
+    }
+}
+
+/// Geometry of a float paged-attention decode call.
+struct DecodeGeom {
+    num_seqs: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_size: usize,
+    gqa_ratio: usize,
+    max_blocks_per_seq: usize,
+    /// Key packing factor (16 bytes / cache element size).
+    x: usize,
+    scale: f32,
+}
+
+/// Decode attention over a paged float cache of element type `T`, reading
+/// only the blocks named in the block tables (accumulates in F32).
+fn paged_attention_typed<T: candle_core::WithDType>(
+    out: &mut [f32],
+    q_data: &[f32],
+    kc: &[T],
+    vc: &[T],
+    bt: &[i32],
+    cl: &[i32],
+    g: &DecodeGeom,
+) -> Result<()> {
+    let (head_size, x) = (g.head_size, g.x);
+    let vc_head_stride = head_size * BLOCK_SIZE;
+    let vc_block_stride = g.num_kv_heads * vc_head_stride;
+    let kc_head_stride = (head_size / x) * BLOCK_SIZE * x;
+    let kc_block_stride = g.num_kv_heads * kc_head_stride;
+    let mut k_row = vec![0f32; head_size];
+    let mut scores = Vec::new();
+
+    for seq in 0..g.num_seqs {
+        let ctx_len = cl[seq] as usize;
+        if ctx_len == 0 {
+            continue;
+        }
+        let num_blocks_needed = ctx_len.div_ceil(BLOCK_SIZE);
+        if num_blocks_needed > g.max_blocks_per_seq {
+            candle_core::bail!("paged_attention: context {ctx_len} exceeds the block table ({} blocks)", g.max_blocks_per_seq);
+        }
+        let table = &bt[seq * g.max_blocks_per_seq..seq * g.max_blocks_per_seq + num_blocks_needed];
+        if let Some(&b) = table.iter().find(|&&b| b < 0 || (b as usize + 1) * kc_block_stride > kc.len()) {
+            candle_core::bail!("paged_attention: block {b} out of range");
+        }
+
+        for head in 0..g.num_heads {
+            let kv_head = head / g.gqa_ratio;
+            let q_offset = (seq * g.num_heads + head) * head_size;
+            let q_vec = &q_data[q_offset..q_offset + head_size];
+
+            scores.clear();
+            for tok in 0..ctx_len {
+                let physical_block = table[tok / BLOCK_SIZE] as usize;
+                let block_offset = tok % BLOCK_SIZE;
+                let base = physical_block * kc_block_stride + kv_head * kc_head_stride + block_offset * x;
+                for (d, k) in k_row.iter_mut().enumerate() {
+                    *k = kc[base + (d / x) * BLOCK_SIZE * x + d % x].to_f64() as f32;
+                }
+                let dot: f32 = q_vec.iter().zip(&k_row).map(|(a, b)| a * b).sum();
+                scores.push(dot * g.scale);
+            }
+
+            // Softmax
+            let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut exp_sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max_score).exp();
+                exp_sum += *s;
+            }
+            if exp_sum > 0.0 {
+                for s in scores.iter_mut() {
+                    *s /= exp_sum;
+                }
+            }
+
+            // Weighted sum of values
+            let o = &mut out[q_offset..q_offset + head_size];
+            for (tok, &weight) in scores.iter().enumerate() {
+                let physical_block = table[tok / BLOCK_SIZE] as usize;
+                let base = physical_block * vc_block_stride + kv_head * vc_head_stride + tok % BLOCK_SIZE;
+                for (d, od) in o.iter_mut().enumerate() {
+                    *od += weight * vc[base + d * BLOCK_SIZE].to_f64() as f32;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Scatter `[num_tokens, num_heads, head_size]` K/V (as F32) into a paged
@@ -857,6 +924,48 @@ mod tests {
             let kd = got_k.iter().zip(&want_k).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             assert!(kd < 1e-2, "{dt:?}: gathered K max|diff| {kd}");
         }
+    }
+
+    /// Regression (Bug E): decode attention must read only the blocks in the
+    /// block table, not copy/convert the whole cache per call. A RAM-sized
+    /// CPU cache (21k blocks x 24 layers for Qwen2.5-0.5B) made that ~5 s per
+    /// token. A 1-token context over a 512 MiB cache must cost the same as
+    /// over a 2-block cache: a full copy takes >100 ms even in release, the
+    /// fixed kernel well under a millisecond (best of 3, 50 ms bound).
+    #[test]
+    fn paged_attention_cost_is_independent_of_cache_size() {
+        let b = make_cpu_backend();
+        let dev = &Device::Cpu;
+        let (hkv, nh, d) = (2usize, 4usize, 64usize);
+        let k = Tensor::ones((1, hkv, d), DType::F32, dev).unwrap();
+        let v = (Tensor::ones((1, hkv, d), DType::F32, dev).unwrap() * 0.5).unwrap();
+        let q = Tensor::ones((1, nh, d), DType::F32, dev).unwrap();
+        let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: hkv, scale: 0.125, max_context_len: 1 };
+        let run = |blocks: usize| -> (Vec<f32>, std::time::Duration) {
+            // F32 zeros are calloc'd: the big cache costs no time until read.
+            let (kc, vc) = b.allocate_kv_caches(1, blocks, hkv, d, DType::F32, dev).unwrap();
+            let last = (blocks - 1) as i32;
+            let slot = Tensor::new(&[last * BLOCK_SIZE as i32], dev).unwrap();
+            b.reshape_and_cache(&k, &v, &kc[0], &vc[0], &slot).unwrap();
+            let bt = Tensor::new(&[[last]], dev).unwrap();
+            let cl = Tensor::new(&[1i32], dev).unwrap();
+            let out = Tensor::zeros((1, nh, d), DType::F32, dev).unwrap();
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                b.paged_attention(&out, &q, &kc[0], &vc[0], &bt, &cl, &cfg).unwrap();
+                best = best.min(t.elapsed());
+            }
+            (out.flatten_all().unwrap().to_vec1().unwrap(), best)
+        };
+        let (small, _) = run(2);
+        let (big, t_big) = run(32 * 1024);
+        assert_eq!(small, big, "attention output must not depend on unrelated blocks");
+        assert!(small.iter().all(|&o| (o - 0.5).abs() < 1e-6), "{small:?}");
+        assert!(
+            t_big < std::time::Duration::from_millis(50),
+            "paged_attention over a 32k-block cache took {t_big:?}: the kernel is O(cache), not O(context)"
+        );
     }
 
     #[test]
