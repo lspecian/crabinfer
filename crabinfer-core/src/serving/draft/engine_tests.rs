@@ -1028,6 +1028,7 @@ mod cuda_graph_tests {
         steps: usize,
         m: SpecMetricsSnapshot,
         verify_replays: u64,
+        padded_replays: u64,
         replays: u64,
         captured_before: u64,
         captured_after: u64,
@@ -1043,7 +1044,7 @@ mod cuda_graph_tests {
         cfg: ServingEngineConfig,
         prompts: &[Vec<u32>],
         params: &SamplingParams,
-        after_warmup: impl FnOnce(),
+        after_warmup: impl FnOnce(&mut ServingEngineInner),
     ) -> GpuRun {
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
         let graphs = !cfg.enforce_eager;
@@ -1051,7 +1052,7 @@ mod cuda_graph_tests {
         if graphs {
             eng.warmup_graphs_for_test();
         }
-        after_warmup();
+        after_warmup(&mut eng);
         let captured_before = h.cuda_graphs_captured();
         let (outs, steps) = drive(&mut eng, &h, prompts, params, |_| {});
         GpuRun {
@@ -1059,6 +1060,7 @@ mod cuda_graph_tests {
             steps,
             m: h.spec_metrics(),
             verify_replays: eng.verify_graph_replays_for_test(),
+            padded_replays: eng.verify_padded_replays_for_test(),
             replays: h.cuda_graph_replays(),
             captured_before,
             captured_after: h.cuda_graphs_captured(),
@@ -1084,7 +1086,7 @@ mod cuda_graph_tests {
         let prompts = ngram_prompts();
         let params = greedy(32);
         for dt in [DType::F32, DType::BF16] {
-            let off = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, dt), None, cfg_on(false, 32), &prompts, &params, || {});
+            let off = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, dt), None, cfg_on(false, 32), &prompts, &params, |_| {});
             let spec = run_on(
                 &dev,
                 &fx.dir,
@@ -1094,7 +1096,7 @@ mod cuda_graph_tests {
                 cfg_on(true, 32),
                 &prompts,
                 &params,
-                || {},
+                |_| {},
             );
             eprintln!(
                 "{dt:?}: verify_steps={} verify_replays={} replays={} offered={} accepted={}",
@@ -1108,7 +1110,35 @@ mod cuda_graph_tests {
             assert!(spec.m.verify_steps > 0, "{dt:?}: no verify step");
             assert!(spec.verify_replays > 0, "{dt:?}: verify never replayed a graph");
             assert!(spec.replays >= spec.verify_replays, "{dt:?}: replay counter not shared");
-            assert_eq!(spec.verify_replays, spec.m.verify_steps, "{dt:?}: every verify fits a warmed graph");
+            // A verify runs eager only on the step that lazily captures its
+            // exact size.
+            let lazy = spec.captured_after - spec.captured_before;
+            assert!(spec.m.verify_steps - spec.verify_replays <= lazy, "{dt:?}: eager verifies without a capture");
+            assert_eq!(spec.padded_replays, 0, "{dt:?}: exact sizes were capturable");
+
+            // Only power-of-two sizes capturable, one sequence at k = 2
+            // (R = 3): verify pads up to 4 through the scratch block, output
+            // unchanged.
+            let one = vec![repeated(&[10, 11, 12, 13], 24)];
+            let off1 = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, dt), None, cfg_on(false, 32), &one, &params, |_| {});
+            let pad = run_on(
+                &dev,
+                &fx.dir,
+                EOS_TOKEN_ID,
+                load_on(&fx.dir, &dev, dt),
+                Some(ngram_setup(2)),
+                cfg_on(true, 32),
+                &one,
+                &params,
+                |e| e.block_graph_sizes_for_test(&(1..=32).filter(|n: &usize| !n.is_power_of_two()).collect::<Vec<_>>()),
+            );
+            eprintln!(
+                "{dt:?} padded: verify_steps={} verify_replays={} padded={} accepted={}",
+                pad.m.verify_steps, pad.verify_replays, pad.padded_replays, pad.m.accepted(DraftKind::Ngram)
+            );
+            assert_eq!(pad.outs, off1.outs, "{dt:?}: padded verify output != spec-off eager");
+            assert!(pad.padded_replays > 0, "{dt:?}: no padded verify replay");
+            assert_eq!(pad.verify_replays, pad.m.verify_steps, "{dt:?}: every verify replays (exact or padded)");
         }
     }
 
@@ -1131,7 +1161,7 @@ mod cuda_graph_tests {
             cfg_on(true, 32),
             &ngram_prompts(),
             &greedy(32),
-            || base = c.total(),
+            |_| base = c.total(),
         );
         // A capture also calls forward once (recorded, not run): plain decode
         // lazily captures its exact batch size (3 here) during the run.
@@ -1151,7 +1181,7 @@ mod cuda_graph_tests {
         let fx = mimo(TinyMimoVariant::BigramIdentity);
         let prompts = vec![mimo_prompt(1, 12), mimo_prompt(2, 9)];
         let params = greedy(24);
-        let off = run_on(&dev, &fx.dir, tiny_mimo::EOS_TOKEN_ID, load_on(&fx.dir, &dev, DType::F32), None, cfg_on(false, 32), &prompts, &params, || {});
+        let off = run_on(&dev, &fx.dir, tiny_mimo::EOS_TOKEN_ID, load_on(&fx.dir, &dev, DType::F32), None, cfg_on(false, 32), &prompts, &params, |_| {});
         let spec = run_on(
             &dev,
             &fx.dir,
@@ -1161,7 +1191,7 @@ mod cuda_graph_tests {
             cfg_on(true, 32),
             &prompts,
             &params,
-            || {},
+            |_| {},
         );
         eprintln!("mtp cuda: {:?} verify_replays={}", spec.m, spec.verify_replays);
         assert_eq!(spec.outs, off.outs);
@@ -1183,7 +1213,7 @@ mod cuda_graph_tests {
             repeated(&[60, 61], 20),
         ];
         let params = greedy(24);
-        let off = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, DType::F32), None, cfg_on(false, 16), &prompts, &params, || {});
+        let off = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, DType::F32), None, cfg_on(false, 16), &prompts, &params, |_| {});
         let spec = run_on(
             &dev,
             &fx.dir,
@@ -1193,7 +1223,7 @@ mod cuda_graph_tests {
             cfg_on(true, 16),
             &prompts,
             &params,
-            || {},
+            |_| {},
         );
         let eager_verifies = spec.m.verify_steps - spec.verify_replays;
         eprintln!("rows>graphs: verify_steps={} replays={} eager={eager_verifies}", spec.m.verify_steps, spec.verify_replays);
@@ -1445,7 +1475,7 @@ mod cuda_graph_tests {
                 if r == 1 {
                     base = ms;
                 }
-                let gs = verify::graph_size_for_rows(r, &[1, 2, 4, 8, 16, 32]).unwrap();
+                let gs = engines[0].1.last_verify_graph_size_for_test();
                 eprintln!(
                     "{p:<4} {r}  {:>8.3}  {:>8.3}  {:>8.3}  {:>8.3}  {gs}",
                     ms[0],

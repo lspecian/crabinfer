@@ -792,6 +792,8 @@ impl EngineHandle {
             verify_rows_logged: false,
             verify_graph_replays: 0,
             capture_forwards: 0,
+            last_verify_graph_size: 0,
+            verify_padded_replays: 0,
             spec_timing: spec_on,
             backend,
             kv_blocks_used: kv_blocks_used.clone(),
@@ -1401,6 +1403,12 @@ pub(crate) struct ServingEngineInner {
     /// one-forward-per-step accounting with graphs on).
     #[allow(dead_code)]
     capture_forwards: u64,
+    /// Graph size the last graph-replayed verify used (R, or padded).
+    #[allow(dead_code)]
+    last_verify_graph_size: usize,
+    /// Verify replays that ran a larger graph with scratch padding rows.
+    #[allow(dead_code)]
+    verify_padded_replays: u64,
     /// Speculation is on: time target forwards with a device sync so the
     /// selector's decode/verify costs are wall times, not launch times.
     /// (The runtime is taken out of `spec_runtime` while a step runs, so
@@ -1810,6 +1818,34 @@ impl ServingEngineInner {
             - self.capture_forwards as usize
     }
 
+    /// Graph size of the last graph-replayed verify (tests).
+    #[cfg(test)]
+    pub(crate) fn last_verify_graph_size_for_test(&self) -> usize {
+        self.last_verify_graph_size
+    }
+
+    /// Verify replays that used scratch padding rows (tests).
+    #[cfg(test)]
+    pub(crate) fn verify_padded_replays_for_test(&self) -> u64 {
+        self.verify_padded_replays
+    }
+
+    /// Make graph sizes in `sizes` uncapturable (capture attempts used up),
+    /// so verify must pad up to a captured size (tests).
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn block_graph_sizes_for_test(&mut self, sizes: &[usize]) {
+        for &n in sizes {
+            if !self.cuda_graph_cache.has_graph(n) {
+                let b = self.cuda_graph_cache.allocate_buffers(n).unwrap();
+                self.cuda_graph_cache.insert_graph(n, b);
+            }
+            if let Some(g) = self.cuda_graph_cache.get_mut(n) {
+                g.graph_exec = None;
+                g.capture_failures = super::cuda_graphs::MAX_CAPTURE_ATTEMPTS;
+            }
+        }
+    }
+
     /// The reserved scratch block id for verify padding rows (tests).
     #[cfg(test)]
     pub(crate) fn graph_scratch_block_for_test(&self) -> Option<u32> {
@@ -2061,48 +2097,50 @@ impl ServingEngineInner {
 
     /// Verify forward through a captured decode graph (15-06).
     ///
-    /// The R expanded verify rows are independent decode rows, so the decode
-    /// graph of the smallest capture size >= R runs them, with the extra rows
-    /// pointed at the reserved scratch KV block (`verify::pad_rows`). Logits
-    /// rows `[0..R)` are the verify logits.
+    /// The R expanded verify rows are independent decode rows, so a decode
+    /// graph runs them: the exact-size graph when captured, else the
+    /// smallest captured size >= R with the extra rows pointed at the
+    /// reserved scratch KV block (`verify::pad_rows`). Logits rows `[0..R)`
+    /// are the verify logits.
     ///
     /// `Ok(None)` = run eager: no scratch block, R above the largest capture
     /// size (explicit fallback, logged once at debug), a block table wider
-    /// than the graph buffer, or no graph captured yet for that size (then
-    /// the caller's eager forward runs and the size is lazily captured here
-    /// first, as `run_step` does).
+    /// than the graph buffer, or the exact size not captured yet (then it is
+    /// lazily captured here first, as `run_step` does, and the caller's
+    /// eager forward runs this step).
     #[cfg(feature = "cuda")]
     fn verify_with_graph(&mut self, meta: &RowsMeta) -> CandleResult<Option<Tensor>> {
         let Some(scratch) = self.graph_scratch.as_ref().map(|(_, id)| *id) else { return Ok(None) };
         let rows = meta.num_rows();
-        let sizes = self.cuda_graph_cache.config().capture_batch_sizes();
-        let Some(size) = spec_draft::verify::graph_size_for_rows(rows, &sizes) else {
+        let max = self.cuda_graph_cache.config().max_capture_batch_size;
+        if rows == 0 || rows > max {
             if !self.verify_rows_logged {
                 self.verify_rows_logged = true;
-                tracing::debug!(
-                    "verify: {rows} rows exceed the largest graph capture size ({:?}); eager",
-                    sizes.iter().max()
-                );
+                tracing::debug!("verify: {rows} rows exceed the largest graph capture size ({max}); eager");
             }
-            return Ok(None);
-        };
-        let captured = self.cuda_graph_cache.get(size).is_some_and(|g| g.graph_exec.is_some());
-        if !captured {
-            let retry = self
-                .cuda_graph_cache
-                .get(size)
-                .map_or(true, |g| g.capture_failures < super::cuda_graphs::MAX_CAPTURE_ATTEMPTS);
-            if retry {
-                tracing::debug!("CUDA graph: lazy capture for batch_size={size} (verify)");
-                if let Err(e) = self.capture_graph_for_batch_size(size) {
-                    tracing::debug!("Lazy graph capture failed for batch_size={size}: {e}");
-                    self.note_capture_failure(size);
-                }
-                self.publish_graph_count();
-            }
-            // This step runs eager; the next verify of this size replays.
             return Ok(None);
         }
+        let captured = |c: &super::cuda_graphs::CudaGraphCache, n: usize| c.get(n).is_some_and(|g| g.graph_exec.is_some());
+        let can_retry = |c: &super::cuda_graphs::CudaGraphCache, n: usize| {
+            c.get(n).map_or(true, |g| g.graph_exec.is_none() && g.capture_failures < super::cuda_graphs::MAX_CAPTURE_ATTEMPTS)
+        };
+        // Prefer the exact-size graph: padding pays for the extra rows (on
+        // the 3060 a GGUF Q8 verify of R = 5 padded to 8 costs more than
+        // eager R = 5). Like run_step, capture the exact size lazily (this
+        // step then runs eager); pad to the smallest captured size >= R only
+        // while the exact size cannot be captured.
+        if !captured(&self.cuda_graph_cache, rows) && can_retry(&self.cuda_graph_cache, rows) {
+            tracing::debug!("CUDA graph: lazy capture for batch_size={rows} (verify)");
+            if let Err(e) = self.capture_graph_for_batch_size(rows) {
+                tracing::debug!("Lazy graph capture failed for batch_size={rows}: {e}");
+                self.note_capture_failure(rows);
+            }
+            self.publish_graph_count();
+            return Ok(None);
+        }
+        let sizes: Vec<usize> = (rows..=max).filter(|&n| captured(&self.cuda_graph_cache, n)).collect();
+        let Some(size) = spec_draft::verify::graph_size_for_rows(rows, &sizes) else { return Ok(None) };
+        self.last_verify_graph_size = size;
         let padded = spec_draft::verify::pad_rows(meta, size, scratch, self.scheduler.block_size());
         let batch = padded.upload(&self.device)?;
         let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
@@ -2132,6 +2170,9 @@ impl ServingEngineInner {
         );
         self.cuda_graph_replays.fetch_add(1, Ordering::Relaxed);
         self.verify_graph_replays += 1;
+        if size > rows {
+            self.verify_padded_replays += 1;
+        }
         Ok(Some(logits.narrow(0, 0, rows)?))
     }
 
