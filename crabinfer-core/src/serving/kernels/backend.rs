@@ -282,6 +282,31 @@ pub trait KernelBackend: Send + Sync {
     ) -> Result<Tensor> {
         rope_reference(x, positions, cos, sin, head_size, rope_dim, style)
     }
+
+    /// Gather each sequence's full cached context into contiguous tensors.
+    ///
+    /// Returns `(K, V)`, each `[sum(ctx_lens), num_kv_heads, head_size]` in
+    /// `out_dtype` (float), sequences concatenated in order. Token `t` of
+    /// sequence `s` is read from slot `block_table[s][t / block_size] *
+    /// block_size + t % block_size` (float caches, layouts as in
+    /// [`KernelBackend::allocate_kv_caches`]).
+    ///
+    /// - `block_table`: the `ForwardContext` block table `[num_seqs, max_blocks]` i32
+    /// - `ctx_lens`: host context length per sequence (tokens `[0, ctx_len)`)
+    #[allow(clippy::too_many_arguments)]
+    fn gather_kv(
+        &self,
+        _key_cache: &Tensor,
+        _value_cache: &Tensor,
+        _block_table: &Tensor,
+        _ctx_lens: &[usize],
+        _num_kv_heads: usize,
+        _head_size: usize,
+        _block_size: usize,
+        _out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        candle_core::bail!("gather_kv not supported on {} backend", self.name())
+    }
 }
 
 /// Feature pairing used by rotary position embeddings.

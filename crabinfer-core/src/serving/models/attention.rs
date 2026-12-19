@@ -7,10 +7,17 @@
 //! Dispatch is through the `KernelBackend` trait (Metal, CUDA, or CPU)
 //! carried on `ForwardContext::backend`.
 
-use candle_core::{Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 
 use super::ForwardContext;
 use crate::serving::kernels::backend::{PagedAttentionConfig, RopeStyle};
+
+/// Maximum query rows per SDPA score tile: peak score memory per sequence is
+/// `[num_heads, SDPA_QUERY_TILE, ctx_len]` instead of `[num_heads, q_len, ctx_len]`.
+pub(crate) const SDPA_QUERY_TILE: usize = 256;
+
+/// Number of `flash_attn_varlen` prefill calls (fresh and context-aware).
+pub static FA2_VARLEN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // ─── PagedAttentionLayer ──────────────────────────────────────────────────
 
@@ -97,6 +104,20 @@ impl PagedAttentionLayer {
         ctx: &ForwardContext,
         layer_idx: usize,
     ) -> Result<Tensor> {
+        self.forward_impl(query, key, value, ctx, layer_idx, true)
+    }
+
+    /// [`Self::forward`] with FlashAttention-2 optionally disabled (tests
+    /// compare the FA2 and tiled-SDPA prefill paths on the same inputs).
+    pub(crate) fn forward_impl(
+        &self,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        ctx: &ForwardContext,
+        layer_idx: usize,
+        allow_fa2: bool,
+    ) -> Result<Tensor> {
         let total_tokens = query.dims()[0];
 
         // Reshape to [total_tokens, num_heads, head_size]
@@ -147,9 +168,10 @@ impl PagedAttentionLayer {
             }
         } else {
             // Sequences whose context is longer than their new tokens (prefix
-            // cache hit or chunked prefill continuation) also attend to the
-            // earlier K/V, gathered from the paged cache.
-            self.prefill_attention(&q, &k, &v, key_cache, value_cache, ctx)
+            // cache hit, chunked prefill continuation, decode rows of a mixed
+            // batch) also attend to the earlier K/V, gathered from the paged
+            // cache (which already holds this step's K/V as well).
+            self.prefill_attention(&q, &k, &v, key_cache, value_cache, ctx, allow_fa2)
         }
     }
 
@@ -192,8 +214,15 @@ impl PagedAttentionLayer {
         output.reshape((num_seqs, self.num_heads * self.head_size))
     }
 
-    /// Prefill attention: dispatches to FlashAttention-2 (if available) or
-    /// falls back to standard SDPA per sequence.
+    /// Prefill attention (any batch that is not all-decode).
+    ///
+    /// - No sequence has cached context: attention over the fresh K/V, via
+    ///   FlashAttention-2 when built and supported, else tiled SDPA.
+    /// - Otherwise (context path): every sequence's full context
+    ///   `[0, seq_len)` is gathered from the paged cache with
+    ///   `KernelBackend::gather_kv`, then FA2 varlen with separate key lengths
+    ///   (bottom-right causal) or tiled SDPA with an offset causal mask.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_attention(
         &self,
         query: &Tensor,
@@ -202,153 +231,188 @@ impl PagedAttentionLayer {
         key_cache: &Tensor,
         value_cache: &Tensor,
         ctx: &ForwardContext,
+        allow_fa2: bool,
     ) -> Result<Tensor> {
+        let cached = has_cached_context(ctx);
         #[cfg(feature = "flash-attn")]
         {
-            // FlashAttention-2 via candle-flash-attn: IO-aware tiled attention,
-            // 2-4x faster than standard SDPA for long sequences.
-            // Supports GQA natively (num_heads_q must be divisible by num_heads_kv).
-            // Only works with f16/bf16 on CUDA sm_80+.
-            // Not used when a sequence has cached context (prefix hit): the
-            // varlen call here only sees the new tokens' K/V.
-            if !has_cached_context(ctx)
-                && matches!(query.device(), Device::Cuda(_))
-                && matches!(query.dtype(), candle_core::DType::F16 | candle_core::DType::BF16)
-            {
-                return self.flash_attn_prefill(query, key, value, ctx);
+            if allow_fa2 && self.fa2_supported(query, key_cache.dtype()) {
+                return if cached {
+                    let half = fa2_dtype(query.dtype(), key_cache.dtype());
+                    let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, half)?;
+                    let seqlens_k = cumsum(ctx.seq_lens);
+                    self.flash_attn_prefill(query, &k_ctx, &v_ctx, ctx.query_start_loc, &seqlens_k, ctx.seq_lens)
+                } else {
+                    let q_lens: Vec<usize> = ctx.query_start_loc.windows(2).map(|w| w[1] - w[0]).collect();
+                    self.flash_attn_prefill(query, key, value, ctx.query_start_loc, ctx.query_start_loc, &q_lens)
+                };
             }
         }
-        self.sdpa_prefill(query, key, value, key_cache, value_cache, ctx)
+        let _ = allow_fa2;
+        if cached {
+            let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, query.dtype())?;
+            self.sdpa_prefill(query, &k_ctx, &v_ctx, ctx, true)
+        } else {
+            self.sdpa_prefill(query, key, value, ctx, false)
+        }
+    }
+
+    /// Gather every sequence's context `[0, seq_lens[i])` from the paged
+    /// cache as `[sum(seq_lens), Hkv, D]` in `out_dtype`.
+    ///
+    /// Backends without a native `gather_kv` (Metal, test mocks) fall back to
+    /// the per-sequence candle gather shared with DeepSeek MLA.
+    fn gather_context(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        ctx: &ForwardContext,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let block_size = key_cache.dims()[3];
+        match ctx.backend.gather_kv(
+            key_cache,
+            value_cache,
+            ctx.block_table,
+            ctx.seq_lens,
+            self.num_kv_heads,
+            self.head_size,
+            block_size,
+            out_dtype,
+        ) {
+            Ok(kv) => Ok(kv),
+            Err(e) if e.to_string().contains("gather_kv not supported") => {
+                let mut ks = Vec::with_capacity(ctx.seq_lens.len());
+                let mut vs = Vec::with_capacity(ctx.seq_lens.len());
+                for (i, &n) in ctx.seq_lens.iter().enumerate() {
+                    if n == 0 {
+                        continue;
+                    }
+                    let (k, v) = gather_cached_kv(key_cache, value_cache, ctx.block_table, i, n)?;
+                    ks.push(k.to_dtype(out_dtype)?);
+                    vs.push(v.to_dtype(out_dtype)?);
+                }
+                Ok((Tensor::cat(&ks, 0)?, Tensor::cat(&vs, 0)?))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether FlashAttention-2 can run this prefill (CUDA, supported head size).
+    ///
+    /// F32 activations (GGUF) take FA2 through a half cast only over a
+    /// half-precision KV cache, whose K/V are half-rounded anyway; an all-F32
+    /// configuration stays on F32 SDPA so its precision is unchanged.
+    #[cfg(feature = "flash-attn")]
+    fn fa2_supported(&self, query: &Tensor, cache_dtype: DType) -> bool {
+        let dtype_ok = match query.dtype() {
+            DType::F16 | DType::BF16 => true,
+            DType::F32 => matches!(cache_dtype, DType::F16 | DType::BF16),
+            _ => false,
+        };
+        matches!(query.device(), Device::Cuda(_))
+            && self.head_size % 8 == 0
+            && (32..=256).contains(&self.head_size)
+            && dtype_ok
     }
 
     /// FlashAttention-2 prefill using variable-length batching.
     ///
-    /// Uses `flash_attn_varlen` which handles multiple sequences of different
-    /// lengths packed into a single tensor — perfect for continuous batching.
-    ///
-    /// Tensors are `[total_tokens, num_heads, head_size]` with cumulative
-    /// sequence lengths to demarcate boundaries.
+    /// `key`/`value` are `[total_k, Hkv, D]` packed per sequence with
+    /// cumulative offsets `cu_k`; queries `[total_q, H, D]` with `cu_q`.
+    /// When `cu_k != cu_q` (cached context), FA2's causal mask is aligned to
+    /// the bottom-right, so query `i` of a chunk starting at `start_pos` sees
+    /// keys `[0, start_pos + i]`. F32 activations (GGUF) are cast to a half
+    /// type for the kernel and the output is cast back. GQA is native.
     #[cfg(feature = "flash-attn")]
     fn flash_attn_prefill(
         &self,
         query: &Tensor,
         key: &Tensor,
         value: &Tensor,
-        ctx: &ForwardContext,
+        cu_q: &[usize],
+        cu_k: &[usize],
+        k_lens: &[usize],
     ) -> Result<Tensor> {
-        // Handle GQA: flash_attn_varlen supports it natively when
-        // num_heads_q % num_heads_kv == 0, so no need to repeat KV heads.
+        static FA2_ONCE: std::sync::Once = std::sync::Once::new();
+        FA2_ONCE.call_once(|| {
+            tracing::info!("FA2 varlen prefill active (context-aware, cu_seqlens_k)");
+        });
+        FA2_VARLEN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        // Build cumulative sequence lengths as u32 tensor on the same device.
-        // flash_attn_varlen expects seqlens_q and seqlens_k of shape [batch_size + 1].
-        let seqlens: Vec<u32> = ctx.query_start_loc.iter().map(|&x| x as u32).collect();
-        let seqlens_q = Tensor::new(&seqlens[..], query.device())?;
-        let seqlens_k = seqlens_q.clone();
+        let act_dtype = query.dtype();
+        let half = fa2_dtype(act_dtype, key.dtype());
+        let dev = query.device();
+        let to_u32 = |v: &[usize]| -> Vec<u32> { v.iter().map(|&x| x as u32).collect() };
+        let seqlens_q = Tensor::new(to_u32(cu_q).as_slice(), dev)?;
+        let seqlens_k = Tensor::new(to_u32(cu_k).as_slice(), dev)?;
+        let max_q = cu_q.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        let max_k = k_lens.iter().copied().max().unwrap_or(0);
 
-        let max_seqlen = ctx.query_start_loc
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .max()
-            .unwrap_or(0);
-
-        // q, k, v are [total_tokens, num_heads, head_size] — already in the right layout
-        // for flash_attn_varlen which expects [total_tokens, num_heads, head_size]
-        let q_contig = query.contiguous()?;
-        let k_contig = key.contiguous()?;
-        let v_contig = value.contiguous()?;
-
-        let attn_output = candle_flash_attn::flash_attn_varlen(
-            &q_contig,
-            &k_contig,
-            &v_contig,
-            &seqlens_q,
-            &seqlens_k,
-            max_seqlen,
-            max_seqlen,
-            self.scale,
-            true, // causal
+        let q = query.to_dtype(half)?.contiguous()?;
+        let k = key.to_dtype(half)?.contiguous()?;
+        let v = value.to_dtype(half)?.contiguous()?;
+        // candle-flash-attn launches on the legacy default stream
+        // (flash_api.cu: `cudaStream_t stream = 0`), while the serving device
+        // runs candle ops on its own stream (cuda_graphs::new_capturable_cuda_device),
+        // which does not order against it. Synchronize the context so the
+        // inputs are complete before the kernel and its output (and the
+        // inputs' lifetime) are settled before later ops on our stream.
+        let sync = || -> Result<()> {
+            if let Device::Cuda(d) = dev {
+                d.cuda_stream()
+                    .context()
+                    .synchronize()
+                    .map_err(|e| candle_core::Error::Msg(format!("FA2 context sync: {e}")))?;
+            }
+            Ok(())
+        };
+        sync()?;
+        let out = candle_flash_attn::flash_attn_varlen(
+            &q, &k, &v, &seqlens_q, &seqlens_k, max_q, max_k, self.scale, true,
         )?;
-
-        // Output is [total_tokens, num_heads, head_size]
-        // Reshape to [total_tokens, num_heads * head_size]
+        sync()?;
         let total_tokens = query.dims()[0];
-        attn_output.reshape((total_tokens, self.num_heads * self.head_size))
+        out.to_dtype(act_dtype)?
+            .reshape((total_tokens, self.num_heads * self.head_size))
     }
 
-    /// Standard SDPA prefill: per-sequence scaled dot-product attention.
+    /// SDPA prefill, per sequence, tiled over [`SDPA_QUERY_TILE`] query rows.
     ///
-    /// For each sequence, extracts its Q/K/V slice and computes causally-masked
-    /// attention. This handles GQA by repeating KV heads.
+    /// - `with_context == false`: `key`/`value` are the fresh tokens, packed
+    ///   like the queries (`query_start_loc`); every `start_pos` is 0.
+    /// - `with_context == true`: `key`/`value` are the gathered contexts
+    ///   `[sum(seq_lens), Hkv, D]`; sequence `i`'s queries sit at positions
+    ///   `[seq_lens[i] - q_len_i, seq_lens[i])`.
     fn sdpa_prefill(
         &self,
         query: &Tensor,
         key: &Tensor,
         value: &Tensor,
-        key_cache: &Tensor,
-        value_cache: &Tensor,
         ctx: &ForwardContext,
+        with_context: bool,
     ) -> Result<Tensor> {
         let num_seqs = ctx.query_start_loc.len() - 1;
         let mut outputs = Vec::with_capacity(num_seqs);
+        let mut k_off = 0usize;
 
         for seq_idx in 0..num_seqs {
             let start = ctx.query_start_loc[seq_idx];
-            let end = ctx.query_start_loc[seq_idx + 1];
-            let seq_len = end - start;
-
-            if seq_len == 0 {
+            let q_len = ctx.query_start_loc[seq_idx + 1] - start;
+            let kv_len = if with_context { ctx.seq_lens[seq_idx] } else { q_len };
+            let (k_start, start_pos) = if with_context {
+                (k_off, kv_len - q_len)
+            } else {
+                (start, 0)
+            };
+            k_off += kv_len;
+            if q_len == 0 {
                 continue;
             }
-
-            // Extract this sequence's Q, K, V: [seq_len, num_heads, head_size]
-            let q_seq = query.narrow(0, start, seq_len)?;
-            let mut k_seq = key.narrow(0, start, seq_len)?;
-            let mut v_seq = value.narrow(0, start, seq_len)?;
-
-            // Tokens already in the paged cache before this step (prefix cache
-            // hit / earlier prefill chunk). Their K/V are read back from the
-            // cache and prepended so the new queries attend to them.
-            let ctx_len = ctx.seq_lens.get(seq_idx).copied().unwrap_or(seq_len);
-            let num_cached = ctx_len.saturating_sub(seq_len);
-            if num_cached > 0 {
-                let (k_cached, v_cached) =
-                    gather_cached_kv(key_cache, value_cache, ctx.block_table, seq_idx, num_cached)?;
-                let k_cached = k_cached.to_dtype(k_seq.dtype())?;
-                let v_cached = v_cached.to_dtype(v_seq.dtype())?;
-                k_seq = Tensor::cat(&[&k_cached, &k_seq], 0)?;
-                v_seq = Tensor::cat(&[&v_cached, &v_seq], 0)?;
-            }
-
-            // Reshape to [1, num_heads, seq_len, head_size] for batched matmul
-            // Must call .contiguous() after transpose to satisfy GPU GEMM stride requirements
-            let q_seq = q_seq.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
-            let k_seq = k_seq.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
-            let v_seq = v_seq.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
-
-            // Handle GQA: repeat KV heads to match Q heads
-            let n_rep = self.num_heads / self.num_kv_heads;
-            let k_seq = repeat_kv(k_seq, n_rep)?;
-            let v_seq = repeat_kv(v_seq, n_rep)?;
-
-            // Scaled dot-product attention with causal mask
-            let attn_weights = (q_seq.matmul(&k_seq.t()?)? * (self.scale as f64))?;
-            let mask = if num_cached > 0 {
-                causal_mask_with_offset(seq_len, num_cached, query.device())?
-            } else {
-                causal_mask(seq_len, query.device())?
-            };
-            let attn_weights = masked_fill(&attn_weights, &mask)?;
-            let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
-            let attn_output = attn_weights.matmul(&v_seq)?;
-
-            // Reshape to [seq_len, num_heads * head_size]
-            let attn_output = attn_output
-                .squeeze(0)?
-                .transpose(0, 1)?
-                .contiguous()?
-                .reshape((seq_len, self.num_heads * self.head_size))?;
-
-            outputs.push(attn_output);
+            let q_seq = query.narrow(0, start, q_len)?;
+            let k_seq = key.narrow(0, k_start, kv_len)?;
+            let v_seq = value.narrow(0, k_start, kv_len)?;
+            outputs.push(self.sdpa_tiled(&q_seq, &k_seq, &v_seq, start_pos, SDPA_QUERY_TILE)?);
         }
 
         if outputs.len() == 1 {
@@ -357,6 +421,90 @@ impl PagedAttentionLayer {
             Tensor::cat(&outputs, 0)
         }
     }
+
+    /// Causal SDPA for one sequence, tiled over query rows.
+    ///
+    /// - `q`: `[q_len, H, D]` at absolute positions `[start_pos, start_pos + q_len)`
+    /// - `k`, `v`: `[start_pos + q_len, Hkv, D]` (the whole visible context)
+    ///
+    /// Tile rows `[r0, r1)` see keys `[0, start_pos + r1)` with key `j` masked
+    /// iff `j > start_pos + i`. Returns `[q_len, H * D]`.
+    pub(crate) fn sdpa_tiled(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        start_pos: usize,
+        tile: usize,
+    ) -> Result<Tensor> {
+        let q_len = q.dims()[0];
+        let n_rep = self.num_heads / self.num_kv_heads;
+        // [1, H, kv_len, D]; contiguous after transpose for GPU GEMM strides.
+        let k = repeat_kv(k.transpose(0, 1)?.unsqueeze(0)?.contiguous()?, n_rep)?;
+        let v = repeat_kv(v.transpose(0, 1)?.unsqueeze(0)?.contiguous()?, n_rep)?;
+        let tile = tile.max(1);
+        let mut outs = Vec::with_capacity(q_len.div_ceil(tile));
+        let mut r0 = 0;
+        while r0 < q_len {
+            let r1 = (r0 + tile).min(q_len);
+            let t = r1 - r0;
+            let kv_n = start_pos + r1;
+            let q_t = q.narrow(0, r0, t)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+            let (k_t, v_t) = if kv_n == k.dims()[2] {
+                (k.clone(), v.clone())
+            } else {
+                (k.narrow(2, 0, kv_n)?.contiguous()?, v.narrow(2, 0, kv_n)?.contiguous()?)
+            };
+            let w = (q_t.matmul(&k_t.t()?)? * (self.scale as f64))?;
+            let mask = causal_mask_device(t, start_pos + r0, q.device())?;
+            let w = masked_fill(&w, &mask)?;
+            let w = candle_nn::ops::softmax_last_dim(&w)?;
+            let o = w.matmul(&v_t)?;
+            outs.push(
+                o.squeeze(0)?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .reshape((t, self.num_heads * self.head_size))?,
+            );
+            r0 = r1;
+        }
+        if outs.len() == 1 {
+            Ok(outs.into_iter().next().unwrap())
+        } else {
+            Tensor::cat(&outs, 0)
+        }
+    }
+}
+
+/// Half-precision dtype for FlashAttention-2: BF16 if the activations or the
+/// cache are BF16, else F16.
+#[cfg(feature = "flash-attn")]
+fn fa2_dtype(act: DType, cache: DType) -> DType {
+    if act == DType::BF16 || cache == DType::BF16 {
+        DType::BF16
+    } else {
+        DType::F16
+    }
+}
+
+/// `[0, l0, l0+l1, ...]` (length `lens.len() + 1`).
+#[cfg(feature = "flash-attn")]
+fn cumsum(lens: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(lens.len() + 1);
+    out.push(0);
+    for &l in lens {
+        out.push(out.last().unwrap() + l);
+    }
+    out
+}
+
+/// Device-built equivalent of [`causal_mask_with_offset`]: `[t, offset + t]`
+/// u8, 1 where key `j > offset + i` (no host-built mask upload per tile).
+fn causal_mask_device(t: usize, offset: usize, device: &Device) -> Result<Tensor> {
+    let kv = offset + t;
+    let cols = Tensor::arange(0u32, kv as u32, device)?.reshape((1, kv))?;
+    let rows = Tensor::arange(offset as u32, kv as u32, device)?.reshape((t, 1))?;
+    cols.broadcast_gt(&rows)
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -404,6 +552,7 @@ fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
 ///
 /// Returns a `[seq_len, seq_len]` u8 tensor where positions that should be
 /// masked (future tokens) are 1 and visible positions are 0.
+#[cfg_attr(not(test), allow(dead_code))]
 fn causal_mask(seq_len: usize, device: &Device) -> Result<Tensor> {
     let mask: Vec<u8> = (0..seq_len)
         .flat_map(|i| (0..seq_len).map(move |j| u8::from(j > i)))
@@ -425,7 +574,6 @@ pub(crate) fn causal_mask_with_offset(seq_len: usize, offset: usize, device: &De
 
 /// Whether any sequence in the batch has K/V in the paged cache from before
 /// this step (context length longer than its new tokens).
-#[cfg_attr(not(feature = "flash-attn"), allow(dead_code))]
 fn has_cached_context(ctx: &ForwardContext) -> bool {
     ctx.query_start_loc
         .windows(2)
@@ -700,5 +848,165 @@ mod tests {
         for (a, b) in want.iter().flatten().zip(got.iter().flatten()) {
             assert!((a - b).abs() < 1e-5, "mismatch {a} vs {b}");
         }
+    }
+
+    // ─── Context-aware prefill (13-01) ──────────────────────────────────
+
+    #[test]
+    fn causal_mask_device_matches_causal_mask_with_offset() {
+        for (t, off) in [(1, 0), (4, 0), (3, 5), (7, 17)] {
+            let a: Vec<Vec<u8>> = causal_mask_device(t, off, &Device::Cpu).unwrap().to_vec2().unwrap();
+            let b: Vec<Vec<u8>> = causal_mask_with_offset(t, off, &Device::Cpu).unwrap().to_vec2().unwrap();
+            assert_eq!(a, b, "t={t} off={off}");
+        }
+    }
+
+    /// Tiling over 256 query rows equals the untiled result, for a context
+    /// chunk (q 600 over ctx 900) and a fresh prompt (q 700, start_pos 0);
+    /// tile boundaries at 256 and 512.
+    #[test]
+    fn context_prefill_tiled_sdpa_matches_untiled() {
+        let dev = Device::Cpu;
+        let (nh, nkv, hs) = (4, 2, 16);
+        let (cos, sin) = precompute_rope(hs, 10000.0, 16, &dev).unwrap();
+        let layer = PagedAttentionLayer::with_rope(nh, nkv, hs, cos, sin, RopeStyle::Neox);
+        for (q_len, ctx_len) in [(600usize, 900usize), (700, 700)] {
+            let q = det_tensor(q_len * nh * hs, (q_len, nh * hs), 11).reshape((q_len, nh, hs)).unwrap();
+            let k = det_tensor(ctx_len * nkv * hs, (ctx_len, nkv * hs), 12).reshape((ctx_len, nkv, hs)).unwrap();
+            let v = det_tensor(ctx_len * nkv * hs, (ctx_len, nkv * hs), 13).reshape((ctx_len, nkv, hs)).unwrap();
+            let start = ctx_len - q_len;
+            let tiled = layer.sdpa_tiled(&q, &k, &v, start, SDPA_QUERY_TILE).unwrap();
+            let untiled = layer.sdpa_tiled(&q, &k, &v, start, q_len).unwrap();
+            assert_eq!(tiled.dims(), &[q_len, nh * hs]);
+            let d: f32 = (tiled - untiled).unwrap().abs().unwrap().flatten_all().unwrap()
+                .max(0).unwrap().to_scalar().unwrap();
+            assert!(d <= 1e-5, "q_len {q_len} ctx {ctx_len}: tiled vs untiled max diff {d}");
+        }
+    }
+
+    /// The backend gather (used by PagedAttentionLayer) and 11-05's
+    /// `gather_cached_kv` (used by DeepSeek MLA) read identical K/V.
+    #[test]
+    fn gather_kv_matches_gather_cached_kv() {
+        use crate::serving::engine_loop::allocate_kv_caches;
+        use crate::serving::kernels::{CpuBackend, KernelBackend, BLOCK_SIZE};
+        let dev = Device::Cpu;
+        let (nkv, hs) = (2, 16);
+        let kv = allocate_kv_caches(1, 8, nkv, hs, BLOCK_SIZE, DType::F32, &dev).unwrap();
+        let (kc, vc) = &kv[0];
+        let backend = CpuBackend::new();
+        let tables: [[i32; 3]; 2] = [[5, 2, 7], [1, 6, 3]];
+        let lens = [40usize, 19];
+        for (s, &n) in lens.iter().enumerate() {
+            let k = det_tensor(n * nkv * hs, (n, nkv * hs), 20 + s as u64).reshape((n, nkv, hs)).unwrap();
+            let v = det_tensor(n * nkv * hs, (n, nkv * hs), 30 + s as u64).reshape((n, nkv, hs)).unwrap();
+            let slots: Vec<i32> = (0..n)
+                .map(|t| tables[s][t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32)
+                .collect();
+            backend.reshape_and_cache(&k, &v, kc, vc, &Tensor::new(slots.as_slice(), &dev).unwrap()).unwrap();
+        }
+        let flat: Vec<i32> = tables.iter().flatten().copied().collect();
+        let bt = Tensor::from_vec(flat, (2, 3), &dev).unwrap();
+        let (gk, gv) = backend.gather_kv(kc, vc, &bt, &lens, nkv, hs, BLOCK_SIZE, DType::F32).unwrap();
+        let mut off = 0;
+        for (s, &n) in lens.iter().enumerate() {
+            let (k, v) = gather_cached_kv(kc, vc, &bt, s, n).unwrap();
+            let a: Vec<f32> = gk.narrow(0, off, n).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let b: Vec<f32> = k.flatten_all().unwrap().to_vec1().unwrap();
+            assert_eq!(a, b, "K seq {s}");
+            let a: Vec<f32> = gv.narrow(0, off, n).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let b: Vec<f32> = v.flatten_all().unwrap().to_vec1().unwrap();
+            assert_eq!(a, b, "V seq {s}");
+            off += n;
+        }
+    }
+
+    /// One mixed step (a decode row over a 37-token context, a fresh 20-token
+    /// prompt, and a 30-token chunk after a 16-token prefix) equals each
+    /// sequence's rows from a single full prefill.
+    #[test]
+    fn context_prefill_mixed_batch_matches_full_prefill_cpu() {
+        use crate::serving::engine_loop::allocate_kv_caches;
+        use crate::serving::kernels::{CpuBackend, BLOCK_SIZE};
+        let dev = Device::Cpu;
+        let (nh, nkv, hs) = (4, 2, 16);
+        let (cos, sin) = precompute_rope(hs, 10000.0, 128, &dev).unwrap();
+        let layer = PagedAttentionLayer::with_rope(nh, nkv, hs, cos, sin, RopeStyle::Neox);
+        // (start_pos, num_new, blocks)
+        let seqs: [(usize, usize, [i32; 3]); 3] = [(37, 1, [3, 8, 1]), (0, 20, [6, 2, 0]), (16, 30, [4, 7, 5])];
+        let data: Vec<(Tensor, Tensor, Tensor)> = seqs
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, n, _))| {
+                let t = s + n;
+                let i = i as u64 * 10;
+                (
+                    det_tensor(t * nh * hs, (t, nh * hs), 100 + i),
+                    det_tensor(t * nkv * hs, (t, nkv * hs), 101 + i),
+                    det_tensor(t * nkv * hs, (t, nkv * hs), 102 + i),
+                )
+            })
+            .collect();
+
+        // Reference: each sequence alone, full prefill from position 0.
+        let mut want = Vec::new();
+        for (&(s, n, blocks), (q, k, v)) in seqs.iter().zip(&data) {
+            let kv = allocate_kv_caches(1, 10, nkv, hs, BLOCK_SIZE, DType::F32, &dev).unwrap();
+            let full = run_prefill(&layer, q, k, v, 0, s + n, &blocks, &kv);
+            want.push(full.narrow(0, s, n).unwrap());
+        }
+        let want = Tensor::cat(&want, 0).unwrap();
+
+        // Batched: write each prefix, then one step with all three.
+        let kv = allocate_kv_caches(1, 10, nkv, hs, BLOCK_SIZE, DType::F32, &dev).unwrap();
+        for (&(s, _, blocks), (q, k, v)) in seqs.iter().zip(&data) {
+            if s > 0 {
+                let _ = run_prefill(&layer, q, k, v, 0, s, &blocks, &kv);
+            }
+        }
+        let (mut qs, mut ks, mut vs, mut pos, mut slots, mut qsl, mut seq_lens, mut bt) =
+            (vec![], vec![], vec![], vec![], vec![], vec![0usize], vec![], vec![]);
+        for (&(s, n, blocks), (q, k, v)) in seqs.iter().zip(&data) {
+            qs.push(q.narrow(0, s, n).unwrap());
+            ks.push(k.narrow(0, s, n).unwrap());
+            vs.push(v.narrow(0, s, n).unwrap());
+            for p in s..s + n {
+                pos.push(p as i64);
+                slots.push(blocks[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32);
+            }
+            qsl.push(qsl.last().unwrap() + n);
+            seq_lens.push(s + n);
+            bt.extend(blocks);
+        }
+        let positions = Tensor::new(pos.as_slice(), &dev).unwrap();
+        let slot_mapping = Tensor::new(slots.as_slice(), &dev).unwrap();
+        let block_table = Tensor::from_vec(bt, (3, 3), &dev).unwrap();
+        let cl: Vec<i32> = seq_lens.iter().map(|&x| x as i32).collect();
+        let context_lens = Tensor::new(cl.as_slice(), &dev).unwrap();
+        let backend = CpuBackend::new();
+        let ctx = ForwardContext {
+            positions: &positions,
+            block_table: &block_table,
+            slot_mapping: &slot_mapping,
+            context_lens: &context_lens,
+            query_start_loc: &qsl,
+            seq_lens: &seq_lens,
+            kv_caches: &kv,
+            max_context_len: *seq_lens.iter().max().unwrap(),
+            is_all_decode: false,
+            backend: &backend,
+        };
+        let got = layer
+            .forward(
+                &Tensor::cat(&qs, 0).unwrap(),
+                &Tensor::cat(&ks, 0).unwrap(),
+                &Tensor::cat(&vs, 0).unwrap(),
+                &ctx,
+                0,
+            )
+            .unwrap();
+        let d: f32 = (got - want).unwrap().abs().unwrap().flatten_all().unwrap()
+            .max(0).unwrap().to_scalar().unwrap();
+        assert!(d < 1e-5, "mixed batch vs per-sequence full prefill: max diff {d}");
     }
 }
