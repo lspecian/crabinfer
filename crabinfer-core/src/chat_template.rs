@@ -9,15 +9,15 @@ use crate::provider::ChatMessage;
 /// using the appropriate template for the model architecture.
 pub fn apply_chat_template(architecture: &str, messages: &[ChatMessage]) -> String {
     match architecture.to_lowercase().as_str() {
-        "qwen2" | "qwen3" => chatml_template(messages),
+        "qwen2" | "qwen3" | "chatml" => chatml_template(messages),
         "phi3" => phi3_template(messages),
-        "llama" => llama3_template(messages),
+        "llama" | "llama3" => llama3_template(messages),
         "gemma3" | "gemma2" | "gemma" => gemma_template(messages),
         _ => fallback_template(messages),
     }
 }
 
-/// ChatML format (Qwen2, Qwen3)
+/// ChatML format (Qwen2, Qwen3, SmolLM2 and other `<|im_start|>` models)
 /// <|im_start|>role\ncontent<|im_end|>\n
 fn chatml_template(messages: &[ChatMessage]) -> String {
     let mut prompt = String::new();
@@ -114,6 +114,12 @@ mod tests {
         assert!(result.contains("<|im_start|>system\nYou are helpful.<|im_end|>"));
         assert!(result.contains("<|im_start|>user\nHello<|im_end|>"));
         assert!(result.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn test_chatml_and_llama3_aliases() {
+        assert_eq!(apply_chat_template("chatml", &sample_messages()), apply_chat_template("qwen2", &sample_messages()));
+        assert_eq!(apply_chat_template("llama3", &sample_messages()), apply_chat_template("llama", &sample_messages()));
     }
 
     #[test]

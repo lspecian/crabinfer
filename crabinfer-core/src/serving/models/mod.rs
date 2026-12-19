@@ -207,6 +207,32 @@ pub trait ModelRunner: Send + Sync {
         Ok((self.forward(input_ids, ctx)?, None))
     }
 
+    /// Forward that computes logits only for `logits_rows` (ascending indices
+    /// into the flat `[total_tokens]` batch). Returns `[logits_rows.len(), V]`,
+    /// row-for-row identical to selecting those rows from
+    /// [`ModelRunner::forward`].
+    ///
+    /// Prefill samples one row per sequence, so restricting the final norm +
+    /// lm_head to the sampled rows avoids a `[total_tokens, V]` F32 logits
+    /// tensor. The default runs the full forward and selects (correct, no
+    /// saving); models override it to select before the final norm.
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
+        select_rows(&self.forward(input_ids, ctx)?, logits_rows)
+    }
+
+    /// [`ModelRunner::forward_with_hidden`] with logits only for
+    /// `logits_rows`; the hidden state stays `[total_tokens, H]` (MTP needs
+    /// every row).
+    fn forward_with_hidden_rows(
+        &self,
+        input_ids: &Tensor,
+        ctx: &ForwardContext,
+        logits_rows: &[usize],
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (logits, hidden) = self.forward_with_hidden(input_ids, ctx)?;
+        Ok((select_rows(&logits, logits_rows)?, hidden))
+    }
+
     /// Number of multi-token-prediction (nextn) layers the model carries.
     fn num_mtp_layers(&self) -> usize {
         0
@@ -247,6 +273,38 @@ pub trait ModelRunner: Send + Sync {
         Err(candle_core::Error::Msg("model has no MTP layers".into()))
     }
 }
+
+/// Rows `rows` (ascending) of `x` along dim 0. Returns `x` itself when `rows`
+/// is every row (pure decode: no copy), else a fresh tensor (index_select).
+///
+/// Never a `narrow` view: the CUDA fused RMSNorm / norm+linear kernels take
+/// the raw storage and ignore the layout start offset, so a view of the last
+/// row would be normalized as row 0.
+pub fn select_rows(x: &Tensor, rows: &[usize]) -> Result<Tensor> {
+    let all = rows.len() == x.dim(0)? && rows.iter().enumerate().all(|(i, &r)| i == r);
+    if all {
+        return Ok(x.clone());
+    }
+    let idx: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
+    x.index_select(&Tensor::new(idx.as_slice(), x.device())?, 0)
+}
+
+/// The last row of each `query_start_loc` segment: the rows a plain engine
+/// step samples (one per scheduled sequence).
+pub fn last_token_rows(query_start_loc: &[usize]) -> Vec<usize> {
+    query_start_loc.windows(2).map(|w| w[1].max(w[0] + 1) - 1).collect()
+}
+
+/// `select_rows(x, rows)` when `rows` is set, else `x`.
+pub(crate) fn maybe_select_rows(x: Tensor, rows: Option<&[usize]>) -> Result<Tensor> {
+    match rows {
+        Some(r) => select_rows(&x, r),
+        None => Ok(x),
+    }
+}
+
+#[cfg(test)]
+mod logits_rows_tests;
 
 // ─── Architecture registry ───────────────────────────────────────────────
 

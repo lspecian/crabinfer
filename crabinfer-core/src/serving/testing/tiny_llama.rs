@@ -1077,6 +1077,69 @@ mod chunked_tests {
         out
     }
 
+    /// Greedy tokens and the last-step logits of `text` on the CPU engine
+    /// with F32 activations over a `kv` cache.
+    fn engine_cpu_kv(text: &str, kv: crate::serving::quantization::KVCacheDType) -> Result<Vec<u32>> {
+        let dev = Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32)?;
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
+        let handle = EngineHandle::start(
+            model,
+            tok,
+            EOS_TOKEN_ID,
+            dev,
+            ServingEngineConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: 16, // chunked: exercises the context gather too
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: false,
+                enforce_eager: true,
+                serving_dtype: crate::serving::quantization::ServingDType::F32,
+                kv_cache_dtype: kv,
+                ..ServingEngineConfig::default()
+            },
+        )?;
+        let params = crate::serving::sequence::SamplingParams { temperature: 0.0, max_tokens: 12, ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let out = rt.block_on(async {
+            let mut rx = handle.submit(prompt, params).unwrap();
+            let mut v = Vec::new();
+            while let Some(t) = rx.recv().await {
+                if t.finish_reason == Some(crate::serving::sequence::FinishReason::Error) {
+                    return Err(candle_core::Error::Msg("engine step failed (see log)".into()));
+                }
+                v.push(t.token_id);
+                if t.finish_reason.is_some() {
+                    break;
+                }
+            }
+            Ok(v)
+        });
+        handle.shutdown();
+        out
+    }
+
+    /// Regression: the CPU backend only handled F32 caches, so F32
+    /// activations over an fp16/bf16 KV cache (cast at the attention
+    /// boundary, as on CUDA) failed in reshape_and_cache / paged_attention.
+    #[test]
+    fn cpu_half_kv_cache_with_f32_activations() {
+        use crate::serving::quantization::KVCacheDType;
+        let want = engine_cpu_kv(B_TEXT, KVCacheDType::Auto).unwrap();
+        assert_eq!(want.len(), 12);
+        for kv in [KVCacheDType::F16, KVCacheDType::BF16] {
+            let got = engine_cpu_kv(B_TEXT, kv).unwrap_or_else(|e| panic!("{kv:?} KV on CPU: {e}"));
+            assert_eq!(got.len(), 12, "{kv:?}");
+            // Half-precision K/V: allow late divergence on near-ties only.
+            let agree = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+            assert!(agree >= 4, "{kv:?}: {got:?} vs f32 {want:?}");
+        }
+    }
+
     /// A decoding sequence co-scheduled with a chunked prefill (budget 16,
     /// B spans several steps) produces the same tokens as when run alone,
     /// and so does B.

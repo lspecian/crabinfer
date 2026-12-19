@@ -510,6 +510,11 @@ impl ModelRunner for SafetensorsLlamaModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
+        let all: Vec<usize> = (0..input_ids.dim(0)?).collect();
+        self.forward_rows(input_ids, ctx, &all)
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
         let mut hidden_states = crate::serving::models::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
@@ -518,6 +523,8 @@ impl ModelRunner for SafetensorsLlamaModel {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
         }
 
+        // Final norm + lm_head only for the rows that are sampled (per-row ops).
+        let hidden_states = crate::serving::models::select_rows(&hidden_states, logits_rows)?;
         let hidden_states = self.norm.forward_fused(&hidden_states, ctx.backend)?;
         self.lm_head.forward(&hidden_states)
     }
@@ -721,7 +728,7 @@ impl ModelRunner for SafetensorsQwenModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        Ok(self.forward_body(input_ids, ctx)?.0)
+        Ok(self.forward_body(input_ids, ctx, None)?.0)
     }
 
     fn forward_with_hidden(
@@ -729,7 +736,21 @@ impl ModelRunner for SafetensorsQwenModel {
         input_ids: &Tensor,
         ctx: &ForwardContext,
     ) -> Result<(Tensor, Option<Tensor>)> {
-        let (logits, hidden) = self.forward_body(input_ids, ctx)?;
+        let (logits, hidden) = self.forward_body(input_ids, ctx, None)?;
+        Ok((logits, Some(hidden)))
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
+        Ok(self.forward_body(input_ids, ctx, Some(logits_rows))?.0)
+    }
+
+    fn forward_with_hidden_rows(
+        &self,
+        input_ids: &Tensor,
+        ctx: &ForwardContext,
+        logits_rows: &[usize],
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (logits, hidden) = self.forward_body(input_ids, ctx, Some(logits_rows))?;
         Ok((logits, Some(hidden)))
     }
 
@@ -823,8 +844,10 @@ impl ModelRunner for SafetensorsQwenModel {
 }
 
 impl SafetensorsQwenModel {
-    /// Shared forward body: `(logits, pre-final-norm hidden)`.
-    fn forward_body(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<(Tensor, Tensor)> {
+    /// Shared forward body: `(logits, pre-final-norm hidden)`. With
+    /// `logits_rows`, the final norm + lm_head run only on those rows; the
+    /// hidden state is always every row (MTP consumes all of them).
+    fn forward_body(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: Option<&[usize]>) -> Result<(Tensor, Tensor)> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
         let mut hidden_states = crate::serving::models::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
@@ -833,7 +856,8 @@ impl SafetensorsQwenModel {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
         }
 
-        let normed = self.norm.forward_fused(&hidden_states, ctx.backend)?;
+        let rows = crate::serving::models::maybe_select_rows(hidden_states.clone(), logits_rows)?;
+        let normed = self.norm.forward_fused(&rows, ctx.backend)?;
         let logits = self.lm_head.forward(&normed)?;
         Ok((logits, hidden_states))
     }
