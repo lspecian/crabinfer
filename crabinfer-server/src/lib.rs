@@ -260,6 +260,22 @@ fn load_legacy_engine(
     Ok((Some(Arc::new(engine)), None, model_info, model_id, None))
 }
 
+/// Map an HF `model_type` to our chat template architecture name.
+fn chat_template_arch(model_type: &str) -> &'static str {
+    match model_type {
+        "qwen2" | "qwen2_5" => "qwen2",
+        "qwen3" | "qwen3_5" => "qwen2", // Qwen3 uses ChatML like Qwen2
+        "qwen2_moe" | "qwen3_moe" => "qwen2", // Qwen MoE: ChatML
+        "phi3" | "phi" => "phi3",
+        "gemma" | "gemma2" | "gemma3" => "gemma3",
+        "mistral" => "mistral",
+        // Encoder-only models don't use chat templates but need a
+        // valid architecture name (not "llama") to avoid confusion.
+        "bert" | "nomic_bert" => "bert",
+        _ => "llama",
+    }
+}
+
 /// Load the GGUF model directly and create the PagedAttention serving engine.
 ///
 /// When `config.workers > 1`, multiple engine workers are created sharing the
@@ -391,18 +407,7 @@ fn load_serving_engine(
                     .get("model_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("llama");
-                // Map HF model_type to our chat template architecture names
-                match model_type {
-                    "qwen2" | "qwen2_5" => "qwen2".to_string(),
-                    "qwen3" | "qwen3_5" => "qwen2".to_string(), // Qwen3 uses ChatML like Qwen2
-                    "phi3" | "phi" => "phi3".to_string(),
-                    "gemma" | "gemma2" | "gemma3" => "gemma3".to_string(),
-                    "mistral" => "mistral".to_string(),
-                    // Encoder-only models don't use chat templates but need a
-                    // valid architecture name (not "llama") to avoid confusion.
-                    "bert" | "nomic_bert" => "bert".to_string(),
-                    _ => "llama".to_string(),
-                }
+                chat_template_arch(model_type).to_string()
             } else {
                 "llama".to_string()
             }
@@ -486,10 +491,10 @@ fn load_serving_engine(
                 .unwrap_or_default();
             let arch_probe: crabinfer_core::serving::safetensors_loader::HfArchitectureProbe =
                 serde_json::from_str(&config_text).unwrap_or_default();
-            let architecture = crabinfer_core::serving::safetensors_loader::ModelArchitecture::detect(
+            let architecture = crabinfer_core::serving::safetensors_loader::ModelArchitecture::detect_checked(
                 &arch_probe.architectures,
                 arch_probe.model_type.as_deref(),
-            );
+            )?;
             if architecture.is_embedding_only() {
                 tracing::info!(
                     "Detected embedding-only model ({:?}) — skipping PagedAttention engine",
@@ -1027,6 +1032,15 @@ async fn shutdown_signal(state: Arc<AppState>) {
 mod tests {
     use crabinfer_core::serving::hub_download::is_hf_repo_id;
     use crabinfer_core::serving::worker_pool::RoutingPolicy;
+
+    #[test]
+    fn chat_template_for_moe_model_types() {
+        assert_eq!(super::chat_template_arch("qwen2_moe"), "qwen2");
+        assert_eq!(super::chat_template_arch("qwen3_moe"), "qwen2");
+        assert_eq!(super::chat_template_arch("olmoe"), "llama");
+        assert_eq!(super::chat_template_arch("qwen2"), "qwen2");
+        assert_eq!(super::chat_template_arch("something_else"), "llama");
+    }
 
     /// Verify is_hf_repo_id returns true for HF repo IDs, triggering the download branch.
     #[test]
