@@ -66,6 +66,8 @@ pub struct CrabInferConfig {
     pub tensor_parallel_size: Option<usize>,
     pub pipeline_parallel_stages: Option<usize>,
     pub normalize_agent_headers: Option<bool>,
+    /// Per-request generation timeout in seconds (0 = none; default 120).
+    pub request_timeout_secs: Option<u64>,
     /// Expert offload (Phase 14): routed experts in host RAM.
     pub expert_offload: Option<bool>,
     pub n_cpu_moe: Option<usize>,
@@ -131,6 +133,8 @@ pub struct CliOverrides {
     pub tensor_parallel_size: Option<usize>,
     pub pipeline_parallel_stages: Option<usize>,
     pub normalize_agent_headers: Option<bool>,
+    /// `--request-timeout-secs N` (0 = no timeout).
+    pub request_timeout_secs: Option<u64>,
     /// `--expert-offload` (Some(true) when passed).
     pub expert_offload: Option<bool>,
     /// `--n-cpu-moe`.
@@ -205,6 +209,7 @@ impl CrabInferConfig {
         merge!(tensor_parallel_size);
         merge!(pipeline_parallel_stages);
         merge!(normalize_agent_headers);
+        merge!(request_timeout_secs);
         merge!(expert_offload);
         merge!(n_cpu_moe);
         merge!(expert_cache_slots);
@@ -260,6 +265,7 @@ impl CrabInferConfig {
             tensor_parallel_size: self.tensor_parallel_size.unwrap_or(1),
             pipeline_parallel_stages: self.pipeline_parallel_stages.unwrap_or(1),
             normalize_agent_headers: self.normalize_agent_headers.unwrap_or(true),
+            request_timeout_secs: self.request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
             expert_offload: self.expert_offload.unwrap_or(false),
             n_cpu_moe: self.n_cpu_moe.unwrap_or(0),
             expert_cache_slots: self.expert_cache_slots,
@@ -328,8 +334,16 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_SPEC` -- speculation mode: auto|off|ngram|mtp|model (default auto)
 /// - `CRABINFER_SPEC_DWELL` -- advanced: auto-selector dwell in steps (default 8)
 /// - `CRABINFER_MTP_DEPTH` -- MTP draft tokens per step (default 1)
+/// - `CRABINFER_REQUEST_TIMEOUT_SECS` -- per-request generation timeout (0 = none, default 120)
 pub fn apply_env_overrides(config: &mut ServerConfig) {
     use std::env;
+
+    if let Ok(v) = env::var("CRABINFER_REQUEST_TIMEOUT_SECS") {
+        match v.trim().parse() {
+            Ok(n) => config.request_timeout_secs = n,
+            Err(_) => tracing::warn!("CRABINFER_REQUEST_TIMEOUT_SECS={v:?} is not a whole number of seconds; ignored"),
+        }
+    }
 
     if let Ok(v) = env::var("CRABINFER_NORMALIZE_AGENT_HEADERS") {
         match v.trim().to_ascii_lowercase().as_str() {
@@ -484,6 +498,9 @@ pub fn resolve_kv_flags(kv: Option<&str>, kv_cache_dtype: Option<&str>) -> Resul
 pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) {
     if let Some(v) = overrides.normalize_agent_headers {
         config.normalize_agent_headers = v;
+    }
+    if let Some(v) = overrides.request_timeout_secs {
+        config.request_timeout_secs = v;
     }
     if let Some(ref v) = overrides.model {
         config.model_path = v.clone();
@@ -684,6 +701,9 @@ pub fn parse_expert_cache_mib(s: &str) -> Result<ExpertCacheMib, String> {
 
 /// Default `--expert-profile-save-secs` (periodic expert profile save; 0 = off).
 pub const DEFAULT_PROFILE_SAVE_SECS: u64 = 300;
+
+/// Default `--request-timeout-secs` (per-request generation timeout).
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// Context window used under `--expert-offload` when `--max-model-len` is unset.
 pub const OFFLOAD_DEFAULT_MAX_MODEL_LEN: usize = 8192;
@@ -1019,6 +1039,29 @@ routing_policy = "cache-aware"
         std::env::remove_var("CRABINFER_NORMALIZE_AGENT_HEADERS");
         assert!(!c.normalize_agent_headers);
         assert!(CrabInferConfig::default().to_server_config().normalize_agent_headers);
+    }
+
+    /// `request_timeout_secs`: default 120, TOML < env < CLI, 0 = no timeout.
+    #[test]
+    fn test_request_timeout_secs_toml_env_cli_and_default() {
+        assert_eq!(ServerConfig::default().request_timeout_secs, 120);
+        assert_eq!(CrabInferConfig::default().to_server_config().request_timeout_secs, 120);
+
+        let cfg: CrabInferConfig = toml::from_str("request_timeout_secs = 300").unwrap();
+        let mut sc = cfg.to_server_config();
+        assert_eq!(sc.request_timeout_secs, 300);
+
+        std::env::set_var("CRABINFER_REQUEST_TIMEOUT_SECS", "0");
+        apply_env_overrides(&mut sc);
+        std::env::remove_var("CRABINFER_REQUEST_TIMEOUT_SECS");
+        assert_eq!(sc.request_timeout_secs, 0, "env overrides TOML; 0 = no timeout");
+
+        apply_cli_overrides(&mut sc, &CliOverrides { request_timeout_secs: Some(15), ..Default::default() });
+        assert_eq!(sc.request_timeout_secs, 15, "CLI overrides env");
+
+        let mut merged = CrabInferConfig { request_timeout_secs: Some(1), ..Default::default() };
+        merged.merge_cli_overrides(&CliOverrides { request_timeout_secs: Some(9), ..Default::default() });
+        assert_eq!(merged.to_server_config().request_timeout_secs, 9);
     }
 
     #[test]

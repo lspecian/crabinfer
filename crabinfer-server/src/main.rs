@@ -163,6 +163,12 @@ struct Cli {
     #[arg(long)]
     no_normalize_agent_headers: bool,
 
+    /// Per-request generation timeout in seconds (default 120; 0 = no
+    /// timeout). A request still generating at the deadline is cancelled in
+    /// the engine and answered with HTTP 504 (streams end with an error event)
+    #[arg(long, value_name = "SECS")]
+    request_timeout_secs: Option<u64>,
+
     /// Expert offload: keep the routed experts of a MoE model in host RAM and
     /// cache some in VRAM; misses run on the CPU. Requires --serving and a
     /// symmetric GPTQ MoE checkpoint (safetensors). Runs single-worker:
@@ -293,6 +299,7 @@ async fn main() {
         tensor_parallel_size: cli.tensor_parallel_size,
         pipeline_parallel_stages: cli.pipeline_parallel_stages,
         normalize_agent_headers: if cli.no_normalize_agent_headers { Some(false) } else { None },
+        request_timeout_secs: cli.request_timeout_secs,
         expert_offload: if cli.expert_offload { Some(true) } else { None },
         n_cpu_moe: cli.n_cpu_moe,
         expert_cache_slots: cli.expert_cache_slots,

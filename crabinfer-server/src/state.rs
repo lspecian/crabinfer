@@ -31,6 +31,9 @@ pub struct AppState {
     pub normalize_agent_headers: bool,
     /// Expert offload state (`--expert-offload`), exposed via /metrics.
     pub offload: Option<OffloadState>,
+    /// Per-request generation timeout (`--request-timeout-secs`); `None` =
+    /// no timeout.
+    pub request_timeout: Option<std::time::Duration>,
 }
 
 impl AppState {
