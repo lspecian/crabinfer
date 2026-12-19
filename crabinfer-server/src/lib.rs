@@ -984,10 +984,15 @@ fn load_serving_engine(
             profile_loaded: profile_info.as_ref().is_some_and(|p| p.loaded),
             profile_rejected: profile_info.as_ref().map_or(0, |p| p.rejected),
         });
+        let (max_num_batched_tokens, chunk_note) = config::offload_batched_tokens(config.max_num_batched_tokens);
+        if let Some(n) = chunk_note {
+            tracing::info!("{n}");
+        }
         offload_config_storage = ServerConfig {
             workers: limits.workers,
             max_num_seqs: limits.max_num_seqs,
             max_model_len: Some(limits.max_model_len),
+            max_num_batched_tokens,
             ..config.clone()
         };
         &offload_config_storage
@@ -1334,6 +1339,7 @@ fn load_serving_engine(
                 bytes_per_block,
                 budget_reserve: reserve as u64,
                 weights_vram_bytes,
+                attn_heads: (kv_model_config.num_heads, kv_model_config.num_kv_heads, kv_model_config.head_size),
             },
         )?;
     }
@@ -1397,6 +1403,8 @@ struct CacheSizingInputs {
     /// `MemoryBudget.activation_reserve`.
     budget_reserve: u64,
     weights_vram_bytes: u64,
+    /// `(num_heads, num_kv_heads, head_size)` for the SDPA prefill peak.
+    attn_heads: (usize, usize, usize),
 }
 
 /// Size and fill the VRAM expert cache after everything else is allocated
@@ -1433,6 +1441,12 @@ fn size_expert_cache(
         spec.shape.inter,
         spec.shape.hidden,
     );
+    // A prefill chunk's SDPA at the full context (tiled K/V repeat + score
+    // copies) is live at a different time than the MoE intermediates, so the
+    // estimate is the larger of the two (14-09: 2K-4K prompts OOMed on 6 GB).
+    let (nh, nkv, hd) = k.attn_heads;
+    let sdpa = crabinfer_core::serving::models::attention::sdpa_prefill_peak_bytes(nh, nkv, hd, o.max_model_len) as u64;
+    let estimate = estimate.max(sdpa);
     let (activations, act_warn) = eb::offload_activation_reserve(k.budget_reserve, estimate);
     if let Some(w) = act_warn {
         tracing::warn!("{w}");

@@ -16,6 +16,36 @@ use crate::serving::kernels::backend::{KvQuantLayer, PagedAttentionConfig, RopeS
 /// `[num_heads, SDPA_QUERY_TILE, ctx_len]` instead of `[num_heads, q_len, ctx_len]`.
 pub(crate) const SDPA_QUERY_TILE: usize = 256;
 
+/// Byte cap for one `[num_heads, tile, ctx_len]` F32 score tile. Long contexts
+/// shrink the tile height toward [`SDPA_MIN_QUERY_TILE`] so the transient
+/// scores (matmul, scale, mask, softmax copies) stay bounded. Under
+/// `--expert-offload` the expert cache fills VRAM to the floor, and fixed
+/// 256-row tiles at a 4K context (~0.5 GiB of score copies for 32 heads)
+/// OOMed a 2K-4K prompt on a 6 GB GPU (14-09).
+pub(crate) const SDPA_TILE_SCORE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Smallest tile height [`sdpa_tile_rows`] returns (above cuBLAS's M <= 16 kernel switch).
+pub(crate) const SDPA_MIN_QUERY_TILE: usize = 32;
+
+/// Query rows per SDPA tile for `num_heads` heads over `kv_len` keys:
+/// [`SDPA_QUERY_TILE`] while a tile's F32 scores fit [`SDPA_TILE_SCORE_BYTES`],
+/// else fewer rows, never below [`SDPA_MIN_QUERY_TILE`]. Per-row results do
+/// not depend on the tile height for tiles of more than 16 rows.
+pub fn sdpa_tile_rows(num_heads: usize, kv_len: usize) -> usize {
+    let per_row = num_heads.max(1) * kv_len.max(1) * 4;
+    (SDPA_TILE_SCORE_BYTES / per_row).clamp(SDPA_MIN_QUERY_TILE, SDPA_QUERY_TILE)
+}
+
+/// Peak transient bytes of one SDPA prefill call over `kv_len` keys: the
+/// gathered and transposed K/V (`num_kv_heads`), the K/V repeated to
+/// `num_heads` heads (all F32) and four score-tile copies (QK^T, scale,
+/// mask, softmax) at [`sdpa_tile_rows`] height.
+pub fn sdpa_prefill_peak_bytes(num_heads: usize, num_kv_heads: usize, head_dim: usize, kv_len: usize) -> usize {
+    let kv = 2 * kv_len * (2 * num_kv_heads + num_heads) * head_dim * 4;
+    let tile = sdpa_tile_rows(num_heads, kv_len);
+    kv + 4 * num_heads * tile * kv_len * 4
+}
+
 /// Number of `flash_attn_varlen` prefill calls (fresh and context-aware).
 pub static FA2_VARLEN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -483,7 +513,7 @@ impl PagedAttentionLayer {
             .reshape((total_tokens, self.num_heads * self.head_size))
     }
 
-    /// SDPA prefill, per sequence, tiled over [`SDPA_QUERY_TILE`] query rows.
+    /// SDPA prefill, per sequence, tiled over [`sdpa_tile_rows`] query rows.
     ///
     /// - `with_context == false`: `key`/`value` are the fresh tokens, packed
     ///   like the queries (`query_start_loc`); every `start_pos` is 0.
@@ -518,7 +548,8 @@ impl PagedAttentionLayer {
             let q_seq = query.narrow(0, start, q_len)?;
             let k_seq = key.narrow(0, k_start, kv_len)?;
             let v_seq = value.narrow(0, k_start, kv_len)?;
-            outputs.push(self.sdpa_tiled(&q_seq, &k_seq, &v_seq, start_pos, SDPA_QUERY_TILE)?);
+            let tile = sdpa_tile_rows(self.num_heads, kv_len);
+            outputs.push(self.sdpa_tiled(&q_seq, &k_seq, &v_seq, start_pos, tile)?);
         }
 
         if outputs.len() == 1 {
@@ -563,15 +594,23 @@ impl PagedAttentionLayer {
             let t = r1 - r0;
             let kv_n = start_pos + r1;
             let q_t = q.narrow(0, r0, t)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+            // A narrowed view, not a copy: the GEMM reads rows of stride D with
+            // a head stride of kv_len * D (same values, same M/N/K). Copying
+            // per tile allocated a growing [H, kv_n, D] pair on every tile, which
+            // the stream-ordered pool could not reuse within the layer (14-09:
+            // VRAM grew ~100 MiB per 1K context on a 6 GB offload run).
             let (k_t, v_t) = if kv_n == k.dims()[2] {
                 (k.clone(), v.clone())
             } else {
-                (k.narrow(2, 0, kv_n)?.contiguous()?, v.narrow(2, 0, kv_n)?.contiguous()?)
+                (k.narrow(2, 0, kv_n)?, v.narrow(2, 0, kv_n)?)
             };
-            let w = (q_t.matmul(&k_t.t()?)? * (self.scale as f64))?;
-            let mask = causal_mask_device(t, start_pos + r0, q.device())?;
-            let w = masked_fill(&w, &mask)?;
-            let w = candle_nn::ops::softmax_last_dim(&w)?;
+            // Scoped so the scaled and masked score copies drop before P @ V.
+            let w = {
+                let w = (q_t.matmul(&k_t.t()?)? * (self.scale as f64))?;
+                let mask = causal_mask_device(t, start_pos + r0, q.device())?;
+                let w = masked_fill(&w, &mask)?;
+                candle_nn::ops::softmax_last_dim(&w)?
+            };
             let o = w.matmul(&v_t)?;
             outs.push(
                 o.squeeze(0)?
@@ -995,6 +1034,43 @@ mod tests {
             let d: f32 = (tiled - untiled).unwrap().abs().unwrap().flatten_all().unwrap()
                 .max(0).unwrap().to_scalar().unwrap();
             assert!(d <= 1e-5, "q_len {q_len} ctx {ctx_len}: tiled vs untiled max diff {d}");
+        }
+    }
+
+    /// Long contexts shrink the SDPA tile so one F32 score tile stays within
+    /// SDPA_TILE_SCORE_BYTES; short ones keep 256 rows; never below 32.
+    #[test]
+    fn sdpa_tile_rows_bounds_score_tile() {
+        assert_eq!(sdpa_tile_rows(32, 1024), SDPA_QUERY_TILE);
+        assert_eq!(sdpa_tile_rows(32, 2048), 128);
+        assert_eq!(sdpa_tile_rows(32, 4096), 64);
+        assert_eq!(sdpa_tile_rows(32, 8192), 32);
+        assert_eq!(sdpa_tile_rows(32, 1 << 20), SDPA_MIN_QUERY_TILE);
+        for ctx in [512usize, 3000, 8192, 32768] {
+            let t = sdpa_tile_rows(32, ctx);
+            assert!(t == SDPA_MIN_QUERY_TILE || 32 * t * ctx * 4 <= SDPA_TILE_SCORE_BYTES, "ctx {ctx}");
+        }
+        // Qwen3-30B-A3B at 8K: 2 x 8192 x (2x4 + 32) x 128 x 4 + 4 x 32 MiB
+        assert_eq!(sdpa_prefill_peak_bytes(32, 4, 128, 8192), 335_544_320 + 134_217_728);
+    }
+
+    /// Tiles of 32/64/128 rows (the long-context heights) equal the untiled result.
+    #[test]
+    fn small_tile_sdpa_matches_untiled() {
+        let dev = Device::Cpu;
+        let (nh, nkv, hs) = (4, 2, 16);
+        let (cos, sin) = precompute_rope(hs, 10000.0, 16, &dev).unwrap();
+        let layer = PagedAttentionLayer::with_rope(nh, nkv, hs, cos, sin, RopeStyle::Neox);
+        let (q_len, ctx_len) = (300usize, 500usize);
+        let q = det_tensor(q_len * nh * hs, (q_len, nh * hs), 21).reshape((q_len, nh, hs)).unwrap();
+        let k = det_tensor(ctx_len * nkv * hs, (ctx_len, nkv * hs), 22).reshape((ctx_len, nkv, hs)).unwrap();
+        let v = det_tensor(ctx_len * nkv * hs, (ctx_len, nkv * hs), 23).reshape((ctx_len, nkv, hs)).unwrap();
+        let untiled = layer.sdpa_tiled(&q, &k, &v, ctx_len - q_len, q_len).unwrap();
+        for tile in [32usize, 64, 128] {
+            let tiled = layer.sdpa_tiled(&q, &k, &v, ctx_len - q_len, tile).unwrap();
+            let d: f32 = (tiled - &untiled).unwrap().abs().unwrap().flatten_all().unwrap()
+                .max(0).unwrap().to_scalar().unwrap();
+            assert!(d <= 1e-5, "tile {tile}: max diff {d}");
         }
     }
 
