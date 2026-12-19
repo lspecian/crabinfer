@@ -37,13 +37,21 @@ struct Cli {
     #[arg(long)]
     serving: bool,
 
-    /// Path to a draft model GGUF for speculative decoding (requires --serving)
+    /// Path to a draft model (GGUF file or HF safetensors directory) for speculative decoding (requires --serving)
     #[arg(long)]
     draft_model: Option<String>,
 
     /// Number of draft tokens per speculative step
     #[arg(long)]
     num_draft_tokens: Option<u32>,
+
+    /// Speculation mode: auto|off|ngram|mtp|model (default: model with
+    /// --draft-model, else off). ngram/mtp speculate greedy requests only;
+    /// the model source also speculates sampled requests with
+    /// temperature-only scaling (top_p/top_k/penalties are ignored on that
+    /// path, as in v1.0)
+    #[arg(long)]
+    spec: Option<String>,
 
     /// Disable CUDA graphs and use eager execution (for debugging)
     #[arg(long)]
@@ -160,6 +168,7 @@ async fn main() {
         serving: if cli.serving { Some(true) } else { None },
         draft_model: cli.draft_model,
         num_draft_tokens: cli.num_draft_tokens,
+        spec: cli.spec,
         enforce_eager: if cli.enforce_eager { Some(true) } else { None },
         gpu_memory_utilization: cli.gpu_memory_utilization,
         max_num_seqs: cli.max_num_seqs,
