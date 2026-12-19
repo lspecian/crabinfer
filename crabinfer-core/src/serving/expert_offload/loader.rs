@@ -374,12 +374,25 @@ pub fn load_non_expert_tensors(
     st: &MmapedSafetensors,
     device: &Device,
 ) -> Result<HashMap<String, Tensor>> {
+    load_non_expert_tensors_with(st, device, &[])
+}
+
+/// Like [`load_non_expert_tensors`], but the tensors named in `host_names`
+/// stay on the CPU in their on-disk dtype (14-07: host `embed_tokens`), so
+/// they never touch the device, not even transiently.
+pub fn load_non_expert_tensors_with(
+    st: &MmapedSafetensors,
+    device: &Device,
+    host_names: &[&str],
+) -> Result<HashMap<String, Tensor>> {
     let mut out = HashMap::new();
     for (name, _view) in st.tensors() {
         if is_routed_expert_name(&name) || parse_expert_tensor_name(&name).is_some() {
             continue;
         }
-        let t = if device.is_cuda() {
+        let t = if host_names.contains(&name.as_str()) {
+            st.load(&name, &Device::Cpu)?
+        } else if device.is_cuda() {
             match st.load(&name, device) {
                 Ok(t) => t,
                 Err(e) => {

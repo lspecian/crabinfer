@@ -722,6 +722,30 @@ mod tests {
         assert!(reference.expert_store().is_none());
     }
 
+    /// 14-07 VRAM diet: the host embedding gather is exact, so host and device
+    /// embed variants give bit-identical logits; lm_head is half under offload.
+    #[test]
+    fn host_embed_cpu() {
+        let (d, info) = fixture(OffloadFixture::Default);
+        let ids = random_ids(0x0E3B_ED01, 32, VOCAB);
+        let host = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: true, ..cfg(4) });
+        let dev = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: false, ..cfg(4) });
+        let a = teacher_forced(host.as_ref(), &Device::Cpu, &ids);
+        let b = teacher_forced(dev.as_ref(), &Device::Cpu, &ids);
+        assert_eq!(a, b, "host gather must equal the device gather exactly");
+        let (dh, dd) = (host.expert_store().unwrap(), dev.expert_store().unwrap());
+        let (dh, dd) = (dh.diet().unwrap().clone(), dd.diet().unwrap().clone());
+        let p = &info.params;
+        assert!(dh.embed_host_bytes >= (VOCAB * p.hidden * 2) as u64, "{dh:?}");
+        assert_eq!(dd.embed_host_bytes, 0);
+        assert_eq!(dh.lm_head_dtype, "F16");
+        assert_eq!(dh.lm_head_bytes * 2, dh.lm_head_f32_bytes, "half lm_head");
+        assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::BF16), DType::BF16);
+        assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::F32), DType::F16);
+        // The embeddings endpoint still works off the host table.
+        assert!(host.embedding_table().is_some_and(|t| t.device().is_cpu()));
+    }
+
     #[test]
     fn offload_parity_cpu() {
         let (d, _) = fixture(OffloadFixture::Default);

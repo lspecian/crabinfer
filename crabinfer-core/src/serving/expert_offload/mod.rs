@@ -153,6 +153,15 @@ pub struct OffloadConfig {
     pub prefill_tau_override: Option<usize>,
     /// `--dump-routing PATH`: JSONL routing trace (one record per step and MoE layer).
     pub dump_routing: Option<std::path::PathBuf>,
+    /// Keep `embed_tokens` on the host and gather there (14-07 VRAM diet):
+    /// only the `[T, H]` activations go to the device.
+    pub host_embed: bool,
+    /// Max tokens per forward (`--max-num-batched-tokens`), used to bound the
+    /// pinned staging charged to the host-RAM accountant.
+    pub staging_tokens: usize,
+    /// Arena chunks in pin order (hottest first, from the expert profile).
+    /// `None` = ascending chunk order.
+    pub pin_chunk_order: Option<Vec<usize>>,
 }
 
 impl Default for OffloadConfig {
@@ -168,6 +177,9 @@ impl Default for OffloadConfig {
             ring_slots: ring::DEFAULT_RING_SLOTS,
             prefill_tau_override: None,
             dump_routing: None,
+            host_embed: true,
+            staging_tokens: 2048,
+            pin_chunk_order: None,
         }
     }
 }
@@ -390,6 +402,12 @@ pub struct OffloadReport {
 /// drops before the arena.
 pub struct ExpertStore {
     pub spec: loader::OffloadExpertSpec,
+    /// `OffloadConfig::host_embed`.
+    host_embed: bool,
+    /// What the loader's VRAM diet saved (set once at load).
+    diet: std::sync::OnceLock<VramDiet>,
+    /// Host-RAM reservation for the pinned staging bound (CUDA).
+    staging_reservation: std::sync::Mutex<Option<crate::serving::host_ram::HostRamReservation>>,
     cache: std::sync::RwLock<cache::VramExpertCache>,
     /// CUDA: pinned staging, events and the transient ring (reads the arena, so
     /// it drops before it). Lock order: `cache` before `gpu`.
@@ -429,6 +447,27 @@ impl std::fmt::Debug for ExpertStore {
     }
 }
 
+/// What the 14-07 VRAM diet kept off the device (bytes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VramDiet {
+    /// Embedding table kept on the host (0 = on the device).
+    pub embed_host_bytes: u64,
+    /// lm_head device bytes and dtype.
+    pub lm_head_bytes: u64,
+    pub lm_head_dtype: String,
+    /// lm_head bytes an F32 lm_head would have taken.
+    pub lm_head_f32_bytes: u64,
+    /// GPTQ attention projections on the device (Marlin layout, after the release).
+    pub attention_bytes: u64,
+    /// Raw GPTQ qweight bytes released after the Marlin reformat.
+    pub raw_qweight_released: u64,
+    /// Measured device free-memory change across Marlin activation + release
+    /// (positive = freed; CUDA only).
+    pub marlin_vram_delta: Option<i64>,
+    /// Pinned staging bound charged to the host-RAM accountant.
+    pub staging_reserved: u64,
+}
+
 /// Default fill order: expert ids ascending.
 pub fn ascending_fill_order(num_experts: usize) -> impl Fn(usize) -> Vec<u32> {
     move |_layer| (0..num_experts as u32).collect()
@@ -465,6 +504,9 @@ impl ExpertStore {
         #[cfg(feature = "cuda")]
         let gpu = std::sync::Mutex::new(offloaded::GpuState::new(device, spec.shape, spec.num_experts, 0)?);
         Ok(Self {
+            host_embed: cfg.host_embed,
+            diet: std::sync::OnceLock::new(),
+            staging_reservation: std::sync::Mutex::new(None),
             stats: OffloadStats::new(n, spec.num_experts),
             step: std::sync::Mutex::new(stats::StepBuffer::new(n)),
             requests: stats::RequestStats::default(),
@@ -484,6 +526,24 @@ impl ExpertStore {
             device: device.clone(),
             arena,
         })
+    }
+
+    /// `OffloadConfig::host_embed` (the model keeps `embed_tokens` on the host).
+    pub fn host_embed(&self) -> bool {
+        self.host_embed
+    }
+
+    /// The loader's VRAM diet report (None before the model is built).
+    pub fn diet(&self) -> Option<&VramDiet> {
+        self.diet.get()
+    }
+
+    pub(crate) fn set_diet(&self, d: VramDiet) {
+        let _ = self.diet.set(d);
+    }
+
+    pub(crate) fn hold_staging_reservation(&self, r: crate::serving::host_ram::HostRamReservation) {
+        *self.staging_reservation.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
     }
 
     /// Drain the last forward's per-token counts (once per engine step; counts

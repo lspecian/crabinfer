@@ -295,6 +295,18 @@ pub struct SafetensorsQwenMoeModel {
     moe_stats: Arc<MoeStats>,
     /// Expert offload (Phase 14): shared by every clone.
     expert_store: Option<Arc<ExpertStore>>,
+    /// 14-07 VRAM diet: `embed_table` lives on the host (on-disk dtype); the
+    /// gather runs on the CPU and only the `[T, H]` rows go to the device.
+    host_embed: bool,
+}
+
+/// lm_head dtype under expert offload (14-07): the serving half dtype, never
+/// F32 (DTYPE-04 keeps F32 only on the non-offload paths).
+pub(crate) fn offload_lm_head_dtype(serving: DType) -> DType {
+    match serving {
+        DType::F16 | DType::BF16 => serving,
+        _ => DType::F16,
+    }
 }
 
 fn rms(weights: &HashMap<String, Tensor>, name: &str, device: &Device, eps: f64) -> Result<RmsNorm> {
@@ -390,10 +402,36 @@ impl SafetensorsQwenMoeModel {
             max_seq_len,
         };
 
-        // Embeddings, final norm and lm_head stay FP32 (DTYPE-04).
-        let embed_table = load_tensor_fp32(weights, "model.embed_tokens.weight", device)?;
+        // Embeddings, final norm and lm_head stay FP32 (DTYPE-04). Under
+        // expert offload (14-07) the embedding table stays on the host and the
+        // lm_head is kept in half precision.
+        let host_embed = expert_store.as_ref().is_some_and(|s| s.host_embed());
+        let embed_name = "model.embed_tokens.weight";
+        let embed_table = if host_embed {
+            let t = weights
+                .get(embed_name)
+                .ok_or_else(|| candle_core::Error::Msg(format!("missing weight: {embed_name}")))?
+                .to_device(&Device::Cpu)?;
+            match t.dtype() {
+                DType::F32 | DType::F16 | DType::BF16 => t,
+                _ => t.to_dtype(DType::F32)?,
+            }
+        } else {
+            load_tensor_fp32(weights, embed_name, device)?
+        };
+        let lm_dtype = if expert_store.is_some() { offload_lm_head_dtype(dtype) } else { DType::F32 };
         let lm_head = if weights.contains_key("lm_head.weight") && !cfg.tie_word_embeddings {
-            load_linear(weights, "lm_head.weight", device, QuantizationMethod::None, DType::F32)?
+            load_linear(weights, "lm_head.weight", device, QuantizationMethod::None, lm_dtype)?
+        } else if expert_store.is_some() {
+            // Tied: the lm_head needs its own device copy (half) when the
+            // table is on the host; a device table is reused as before.
+            let w = if host_embed { embed_table.to_device(device)? } else { embed_table.clone() };
+            let w = if w.dtype() == lm_dtype || matches!((w.dtype(), lm_dtype), (DType::F16 | DType::BF16, DType::F16 | DType::BF16)) {
+                w
+            } else {
+                w.to_dtype(lm_dtype)?
+            };
+            MaybeQuantizedLinear::from_qmatmul(candle_core::quantized::QMatMul::Tensor(w), QuantizationMethod::None, device)?
         } else {
             let qmm = candle_core::quantized::QMatMul::Tensor(embed_table.clone());
             MaybeQuantizedLinear::from_qmatmul(qmm, QuantizationMethod::None, device)?
@@ -559,7 +597,7 @@ impl SafetensorsQwenMoeModel {
                 )));
             }
         }
-        Ok(Self { variant, embed_table, layers, norm, lm_head, config, moe_stats, expert_store })
+        Ok(Self { variant, embed_table, layers, norm, lm_head, config, moe_stats, expert_store, host_embed })
     }
 
     pub fn variant(&self) -> QwenMoeVariant {
@@ -588,7 +626,71 @@ impl SafetensorsQwenMoeModel {
             config: self.config.clone(),
             moe_stats,
             expert_store: self.expert_store.clone(),
+            host_embed: self.host_embed,
         }
+    }
+
+    /// True when the embedding table lives on the host (offload VRAM diet).
+    pub fn host_embed(&self) -> bool {
+        self.host_embed
+    }
+
+    /// The embedding table (device, or host under the offload diet).
+    pub fn embed_table(&self) -> &Tensor {
+        &self.embed_table
+    }
+
+    /// lm_head dense weight dtype and bytes (None for quantized lm_heads).
+    pub fn lm_head_info(&self) -> Option<(DType, usize)> {
+        match &self.lm_head {
+            MaybeQuantizedLinear::QMatMul(candle_core::quantized::QMatMul::Tensor(w)) => {
+                Some((w.dtype(), w.elem_count() * w.dtype().size_in_bytes()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Every GPTQ linear of the model (attention, dense MLP, router, shared
+    /// expert, lm_head), with `true` for the attention projections.
+    fn gptq_layers_mut(&mut self) -> Vec<(bool, &mut crate::serving::quantization::GptqLinear)> {
+        let mut all: Vec<(bool, &mut MaybeQuantizedLinear)> = Vec::new();
+        for layer in self.layers.iter_mut() {
+            let QwenMoeLayer { q, k, v, o, mlp, .. } = layer;
+            all.extend([(true, q), (true, k), (true, v), (true, o)]);
+            match mlp {
+                QwenMlp::Dense(m) => all.extend([(false, &mut m.gate), (false, &mut m.down), (false, &mut m.up)]),
+                QwenMlp::Moe(b) => {
+                    let (router, shared) = b.router_and_shared_mut();
+                    all.push((false, router));
+                    if let Some(sh) = shared {
+                        all.extend([(false, &mut sh.mlp.gate), (false, &mut sh.mlp.down), (false, &mut sh.mlp.up)]);
+                    }
+                }
+            }
+        }
+        all.push((false, &mut self.lm_head));
+        all.into_iter()
+            .filter_map(|(a, l)| match l {
+                MaybeQuantizedLinear::Gptq(g) => Some((a, g)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Device bytes of the GPTQ attention projections (q/k/v/o).
+    pub fn attention_device_bytes(&mut self) -> usize {
+        self.gptq_layers_mut().into_iter().filter(|(a, _)| *a).map(|(_, g)| g.device_bytes()).sum()
+    }
+
+    /// Expert offload VRAM diet (14-07): drop the raw GPTQ `qweight` of every
+    /// layer that has a Marlin copy (the forward then only uses Marlin).
+    /// Returns the device bytes released.
+    pub(crate) fn release_raw_gptq(&mut self) -> Result<usize> {
+        let mut n = 0;
+        for (_, g) in self.gptq_layers_mut() {
+            n += g.release_raw_qweight()?;
+        }
+        Ok(n)
     }
 
     /// Marlin for attention, dense-MLP, shared-expert and router GPTQ/AWQ
@@ -671,18 +773,33 @@ impl ModelRunner for SafetensorsQwenMoeModel {
     fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.q.compute_dtype());
-        let mut h = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
+        let mut h = if self.host_embed {
+            // Host gather (exact), then the [T, H] rows go to the device in the
+            // dtype the device table would have had (F32, DTYPE-04).
+            let ids = input_ids.to_device(&Device::Cpu)?;
+            let rows = self.embed_table.index_select(&ids, 0)?.to_dtype(act_dtype.unwrap_or(DType::F32))?;
+            rows.to_device(input_ids.device())?
+        } else {
+            super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?
+        };
         for (i, layer) in self.layers.iter().enumerate() {
             h = layer.forward(&h, ctx, i)?;
         }
         // Final norm + lm_head only for the rows that are sampled (per-row ops).
         let h = super::select_rows(&h, logits_rows)?;
         let h = self.norm.forward_fused(&h, ctx.backend)?;
-        self.lm_head.forward(&h)
+        let logits = self.lm_head.forward(&h)?;
+        // Half lm_head under offload: logits leave in F32 like the F32 lm_head.
+        if logits.dtype() != DType::F32 && self.expert_store.is_some() {
+            logits.to_dtype(DType::F32)
+        } else {
+            Ok(logits)
+        }
     }
 
     fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        self.embed_table.index_select(input_ids, 0)?.mean(0)
+        let ids = input_ids.to_device(self.embed_table.device())?;
+        self.embed_table.index_select(&ids, 0)?.mean(0)
     }
 
     fn embedding_table(&self) -> Option<&Tensor> {

@@ -68,6 +68,9 @@ pub struct CrabInferConfig {
     pub expert_pin_gib: Option<f64>,
     pub expert_cpu_threads: Option<usize>,
     pub dump_routing: Option<std::path::PathBuf>,
+    /// `expert_cache_mib = "auto"` or an integer MiB.
+    pub expert_cache_mib: Option<ExpertCacheMib>,
+    pub vram_reserve_mib: Option<u64>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -124,6 +127,10 @@ pub struct CliOverrides {
     pub expert_cpu_threads: Option<usize>,
     /// `--dump-routing PATH`.
     pub dump_routing: Option<std::path::PathBuf>,
+    /// `--expert-cache-mib auto|N`.
+    pub expert_cache_mib: Option<ExpertCacheMib>,
+    /// `--vram-reserve-mib N`.
+    pub vram_reserve_mib: Option<u64>,
 }
 
 impl CrabInferConfig {
@@ -176,6 +183,8 @@ impl CrabInferConfig {
         merge!(expert_pin_gib);
         merge!(expert_cpu_threads);
         merge!(dump_routing);
+        merge!(expert_cache_mib);
+        merge!(vram_reserve_mib);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -222,6 +231,8 @@ impl CrabInferConfig {
             expert_pin_gib: self.expert_pin_gib,
             expert_cpu_threads: self.expert_cpu_threads,
             dump_routing: self.dump_routing.clone(),
+            expert_cache_mib: self.expert_cache_mib.unwrap_or_default(),
+            vram_reserve_mib: self.vram_reserve_mib.unwrap_or(0),
         }
     }
 }
@@ -538,12 +549,67 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     if overrides.dump_routing.is_some() {
         config.dump_routing = overrides.dump_routing.clone();
     }
+    if let Some(v) = overrides.expert_cache_mib {
+        config.expert_cache_mib = v;
+    }
+    if let Some(v) = overrides.vram_reserve_mib {
+        config.vram_reserve_mib = v;
+    }
 }
 
 // ─── Expert offload (Phase 14) ────────────────────────────────────────────
 
 /// Default `--offload-max-batch`: hit rates collapse above batch 4 (Pitfall 5).
 pub const DEFAULT_OFFLOAD_MAX_BATCH: usize = 4;
+
+/// `--expert-cache-mib auto|N`: VRAM expert cache budget under offload.
+/// `Auto` sizes the cache last from free VRAM (OFFL-03); `Mib(n)` caps it at
+/// `n` MiB (never above what `Auto` would allow on CUDA).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "CacheMibRaw")]
+pub enum ExpertCacheMib {
+    #[default]
+    Auto,
+    Mib(u64),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CacheMibRaw {
+    N(u64),
+    S(String),
+}
+
+impl TryFrom<CacheMibRaw> for ExpertCacheMib {
+    type Error = String;
+    fn try_from(r: CacheMibRaw) -> Result<Self, String> {
+        match r {
+            CacheMibRaw::N(n) => Ok(ExpertCacheMib::Mib(n)),
+            CacheMibRaw::S(s) => parse_expert_cache_mib(&s),
+        }
+    }
+}
+
+impl ExpertCacheMib {
+    /// Explicit MiB, or None for auto.
+    pub fn explicit(self) -> Option<u64> {
+        match self {
+            ExpertCacheMib::Auto => None,
+            ExpertCacheMib::Mib(n) => Some(n),
+        }
+    }
+}
+
+/// Parse `--expert-cache-mib`: `auto` or a non-negative integer.
+pub fn parse_expert_cache_mib(s: &str) -> Result<ExpertCacheMib, String> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return Ok(ExpertCacheMib::Auto);
+    }
+    t.parse::<u64>()
+        .map(ExpertCacheMib::Mib)
+        .map_err(|_| format!("--expert-cache-mib expects 'auto' or a MiB count, got {s:?}"))
+}
 
 /// Context window used under `--expert-offload` when `--max-model-len` is unset.
 pub const OFFLOAD_DEFAULT_MAX_MODEL_LEN: usize = 8192;
@@ -558,6 +624,7 @@ pub fn offload_config(config: &ServerConfig) -> Option<crabinfer_core::serving::
         cpu_threads: config.expert_cpu_threads,
         pin_gib: config.expert_pin_gib,
         dump_routing: config.dump_routing.clone(),
+        staging_tokens: config.max_num_batched_tokens.max(1),
         ..Default::default()
     })
 }
@@ -1054,6 +1121,27 @@ routing_policy = "cache-aware"
         cfg.merge_cli_overrides(&CliOverrides { n_cpu_moe: Some(1), expert_cache_slots: Some(8), ..Default::default() });
         let merged = cfg.to_server_config();
         assert_eq!((merged.n_cpu_moe, merged.expert_cache_slots, merged.offload_max_batch), (1, Some(8), 2));
+    }
+
+    #[test]
+    fn offload_cache_mib_parse() {
+        assert_eq!(parse_expert_cache_mib("auto").unwrap(), ExpertCacheMib::Auto);
+        assert_eq!(parse_expert_cache_mib("AUTO").unwrap(), ExpertCacheMib::Auto);
+        assert_eq!(parse_expert_cache_mib("100").unwrap(), ExpertCacheMib::Mib(100));
+        assert!(parse_expert_cache_mib("-1").is_err() && parse_expert_cache_mib("lots").is_err());
+        let sc = CrabInferConfig::default().to_server_config();
+        assert_eq!((sc.expert_cache_mib, sc.vram_reserve_mib), (ExpertCacheMib::Auto, 0));
+        let t: CrabInferConfig = toml::from_str("expert_cache_mib = 64\nvram_reserve_mib = 128\n").unwrap();
+        assert_eq!(t.to_server_config().expert_cache_mib, ExpertCacheMib::Mib(64));
+        assert_eq!(t.to_server_config().vram_reserve_mib, 128);
+        let t: CrabInferConfig = toml::from_str("expert_cache_mib = \"auto\"\n").unwrap();
+        assert_eq!(t.expert_cache_mib, Some(ExpertCacheMib::Auto));
+        let mut sc = CrabInferConfig::default().to_server_config();
+        apply_cli_overrides(
+            &mut sc,
+            &CliOverrides { expert_cache_mib: Some(ExpertCacheMib::Mib(1)), vram_reserve_mib: Some(7), ..Default::default() },
+        );
+        assert_eq!((sc.expert_cache_mib, sc.vram_reserve_mib), (ExpertCacheMib::Mib(1), 7));
     }
 
     #[test]

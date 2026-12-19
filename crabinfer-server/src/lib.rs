@@ -110,6 +110,11 @@ pub struct ServerConfig {
     pub expert_cpu_threads: Option<usize>,
     /// `--dump-routing PATH`: JSONL routing trace under expert offload (14-06).
     pub dump_routing: Option<std::path::PathBuf>,
+    /// `--expert-cache-mib auto|N` (default auto): VRAM expert cache budget,
+    /// sized last from free VRAM. `--expert-cache-slots` overrides it.
+    pub expert_cache_mib: config::ExpertCacheMib,
+    /// `--vram-reserve-mib N` (default 0): added to the 256 MiB free-VRAM floor.
+    pub vram_reserve_mib: u64,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -230,6 +235,26 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         model_info.quantization
     );
 
+    let metrics = state::ServerMetrics::new();
+    // Expert offload: re-check free VRAM on the first request (Pitfall 10).
+    if let (Some(o), true) = (offload.as_ref(), cfg!(feature = "cuda")) {
+        let device = o.store.device().clone();
+        let floor = o.vram_floor;
+        metrics.set_first_request_hook(Box::new(move || {
+            if let Some(f) = crabinfer_core::serving::gpu_memory::device_free_bytes(&device) {
+                if (f as u64) < floor {
+                    tracing::warn!(
+                        "expert offload: free VRAM {:.1} MiB at the first request is below the {:.1} MiB floor",
+                        f as f64 / (1u64 << 20) as f64,
+                        floor as f64 / (1u64 << 20) as f64
+                    );
+                } else {
+                    tracing::info!("expert offload: free VRAM {:.1} MiB at the first request", f as f64 / (1u64 << 20) as f64);
+                }
+            }
+        }));
+    }
+
     Ok(Arc::new(AppState {
         engine,
         inference_lock: tokio::sync::Mutex::new(()),
@@ -237,7 +262,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         model_info,
         model_id,
         created_at,
-        metrics: state::ServerMetrics::new(),
+        metrics,
         chat_template: config.chat_template.clone(),
         kv_budget,
         normalize_agent_headers: config.normalize_agent_headers,
@@ -288,6 +313,8 @@ impl Default for ServerConfig {
             expert_pin_gib: None,
             expert_cpu_threads: None,
             dump_routing: None,
+            expert_cache_mib: config::ExpertCacheMib::Auto,
+            vram_reserve_mib: 0,
         }
     }
 }
@@ -783,6 +810,9 @@ fn load_serving_engine(
             workers: limits.workers,
             max_batch: limits.max_num_seqs,
             max_model_len: limits.max_model_len,
+            cache_budget_bytes: 0,
+            vram_floor: 0,
+            budget_table: String::new(),
         });
         offload_config_storage = ServerConfig {
             workers: limits.workers,
@@ -1056,6 +1086,7 @@ fn load_serving_engine(
         _ => None,
     };
 
+    let sizing_device = device.clone();
     let handle = EngineHandle::start_with_spec(
         model,
         tokenizer,
@@ -1119,7 +1150,164 @@ fn load_serving_engine(
         if pool.num_workers() == 1 { "" } else { "s" },
     );
 
+    // ── Expert offload: size the VRAM expert cache LAST (OFFL-03) ──
+    // Weights, KV (capped above) and the ring are allocated now; activations
+    // are reserved explicitly.
+    if let Some(ref mut o) = offload_state {
+        size_expert_cache(
+            config,
+            o,
+            &sizing_device,
+            &CacheSizingInputs {
+                kv_blocks: num_workers * target_blocks,
+                bytes_per_block,
+                budget_reserve: reserve as u64,
+                weights_vram_bytes,
+            },
+        )?;
+    }
+
     Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state))
+}
+
+/// What [`size_expert_cache`] needs from the KV budget block.
+struct CacheSizingInputs {
+    kv_blocks: usize,
+    bytes_per_block: usize,
+    /// `MemoryBudget.activation_reserve`.
+    budget_reserve: u64,
+    weights_vram_bytes: u64,
+}
+
+/// Size and fill the VRAM expert cache after everything else is allocated
+/// (OFFL-03, Pattern 3): `budget = free - floor - reserve - activations - margin`,
+/// slots assigned by the global ranking (capped at E per layer, 0 for CPU-only
+/// layers), filled hottest first; re-check free VRAM and shrink the
+/// lowest-ranked slots while it is below the floor. Logs the budget table.
+/// `--expert-cache-slots` keeps the loader's static per-layer plan.
+fn size_expert_cache(
+    config: &ServerConfig,
+    o: &mut state::OffloadState,
+    device: &candle_core::Device,
+    k: &CacheSizingInputs,
+) -> Result<(), String> {
+    use crabinfer_core::serving::expert_offload::budget::{self as eb, MIB};
+    use crabinfer_core::serving::expert_offload::cache::VramExpertCache;
+    use crabinfer_core::serving::expert_offload::LayerPlacement;
+    use crabinfer_core::serving::gpu_memory::device_free_bytes;
+
+    let store = std::sync::Arc::clone(&o.store);
+    let spec = &store.spec;
+    let n_layers = spec.moe_layers.len();
+    let n_exp = spec.num_experts;
+    let per_slot = VramExpertCache::bytes_for(&spec.shape, 1) as u64;
+    let caps: Vec<usize> = (0..n_layers)
+        .map(|l| if store.placement(l) == LayerPlacement::CpuOnly { 0 } else { n_exp })
+        .collect();
+    let cap_total: usize = caps.iter().sum();
+    let reserve = config.vram_reserve_mib.saturating_mul(MIB);
+    let floor = eb::DEFAULT_VRAM_FLOOR + reserve;
+    let estimate = eb::prefill_activation_estimate(
+        config.max_num_batched_tokens,
+        spec.top_k,
+        spec.shape.inter,
+        spec.shape.hidden,
+    );
+    let (activations, act_warn) = eb::offload_activation_reserve(k.budget_reserve, estimate);
+    if let Some(w) = act_warn {
+        tracing::warn!("{w}");
+    }
+    let ranking = eb::default_ranking(n_layers, n_exp);
+    let ring_bytes = store.ring_report().1 as u64;
+    let free = |d: &candle_core::Device| device_free_bytes(d).map(|f| f as u64);
+
+    let budget_bytes;
+    if let Some(s) = config.expert_cache_slots {
+        if config.expert_cache_mib != config::ExpertCacheMib::Auto {
+            tracing::warn!("--expert-cache-slots {s} and --expert-cache-mib both set; --expert-cache-slots wins");
+        }
+        // Static per-layer plan from the loader.
+        budget_bytes = store.report().cache_bytes;
+    } else {
+        let free0 = free(device);
+        let planned = eb::plan_vram_cache(
+            free0,
+            eb::DEFAULT_VRAM_FLOOR,
+            reserve,
+            activations,
+            eb::MARGIN,
+            per_slot,
+            config.expert_cache_mib.explicit(),
+        );
+        for w in &planned.warnings {
+            if free0.is_none() && config.expert_cache_mib == config::ExpertCacheMib::Auto {
+                tracing::info!("expert cache: {w} (CPU device: pass --expert-cache-mib N or --expert-cache-slots N)");
+            } else {
+                tracing::warn!("expert cache: {w}");
+            }
+        }
+        budget_bytes = planned.budget_bytes;
+        let mut slots = planned.slots.min(cap_total);
+        for attempt in 0..4 {
+            let per_layer = eb::assign_slots_by_rank(&ranking, slots, &caps);
+            let lens: Vec<usize> = per_layer.iter().map(Vec::len).collect();
+            store
+                .configure_cache(&lens, &|l| per_layer[l].clone())
+                .map_err(|e| format!("expert cache fill: {e}"))?;
+            let Some(after) = free(device) else { break };
+            let need = floor + activations;
+            if after >= need || slots == 0 {
+                break;
+            }
+            let shrunk = eb::shrink_plan(slots, per_slot, need - after);
+            tracing::warn!(
+                "expert cache: free VRAM {:.1} MiB after the fill is below floor + activations {:.1} MiB; shrinking {slots} -> {shrunk} slots (attempt {})",
+                after as f64 / MIB as f64,
+                need as f64 / MIB as f64,
+                attempt + 1
+            );
+            slots = shrunk;
+        }
+    }
+
+    let report = store.report();
+    let free_after = free(device);
+    let diet = store.diet().cloned().unwrap_or_default();
+    let ring_now = store.ring_report().1 as u64;
+    let table = eb::format_budget_table(&eb::BudgetTable {
+        total_vram: crabinfer_core::serving::gpu_memory::query_gpu_memory_info().map_or(0, |i| i.total_bytes as u64),
+        max_model_len: o.max_model_len,
+        max_batch: o.max_batch,
+        non_expert_weights: k.weights_vram_bytes.saturating_sub(ring_bytes),
+        attention: diet.attention_bytes,
+        embed_host: diet.embed_host_bytes,
+        lm_head: diet.lm_head_bytes,
+        kv_blocks: k.kv_blocks,
+        bytes_per_block: k.bytes_per_block,
+        activations,
+        ring: ring_now,
+        floor,
+        reserve,
+        margin: eb::MARGIN,
+        budget_bytes,
+        cache_slots: report.cache_slots.iter().sum(),
+        cache_bytes: report.cache_bytes,
+        free_after,
+    });
+    tracing::info!("{table}");
+    if let Some(f) = free_after {
+        if f < floor {
+            tracing::warn!(
+                "expert offload: free VRAM {:.1} MiB after the cache fill is below the {:.1} MiB floor",
+                f as f64 / MIB as f64,
+                floor as f64 / MIB as f64
+            );
+        }
+    }
+    o.cache_budget_bytes = budget_bytes;
+    o.vram_floor = floor;
+    o.budget_table = table;
+    Ok(())
 }
 
 /// KV cache layout and budget split chosen at startup.
@@ -1171,7 +1359,16 @@ pub fn kv_blocks_for(
     let budget = budget
         .clone()
         .with_kv_bytes_override(config.kv_cache_memory_bytes.map(|b| b as usize));
-    let split = budget.split(bytes_per_block, config.workers.max(1), draft_frac);
+    // Expert offload (OFFL-03): KV is capped at max_batch full-length sequences
+    // so the expert cache, sized last, gets the rest of VRAM.
+    let cap = config.expert_offload.then(|| {
+        crabinfer_core::serving::gpu_memory::offload_kv_blocks(
+            config.max_num_seqs,
+            config.max_model_len.unwrap_or(model_config.max_seq_len),
+            config.block_size,
+        )
+    });
+    let split = budget.split_capped(bytes_per_block, config.workers.max(1), draft_frac, cap);
     let kv_mode = kv_mode_label(&spec);
     if split.floor_override {
         return Err(kv_floor_error(config, &split, bytes_per_block, &kv_mode, draft_frac));

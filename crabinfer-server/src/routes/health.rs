@@ -252,6 +252,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
             o.max_model_len,
         ));
         out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
+        out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
     }
 
     // Tokens per second (computed gauge)
@@ -454,6 +455,19 @@ pub fn offload_metrics_text_v2(
     out
 }
 
+/// Prometheus text for the 14-07 size-last budget: the bytes the VRAM budget
+/// allowed the expert cache and the free-VRAM floor.
+pub fn offload_budget_metrics_text(budget_bytes: u64, floor: u64) -> String {
+    format!(
+        "# HELP crabinfer_expert_cache_budget_bytes VRAM the size-last budget allowed the expert cache (before the per-layer cap).\n\
+         # TYPE crabinfer_expert_cache_budget_bytes gauge\n\
+         crabinfer_expert_cache_budget_bytes {budget_bytes}\n\
+         # HELP crabinfer_expert_vram_floor_bytes Free VRAM kept after the expert cache fill (256 MiB + --vram-reserve-mib).\n\
+         # TYPE crabinfer_expert_vram_floor_bytes gauge\n\
+         crabinfer_expert_vram_floor_bytes {floor}\n"
+    )
+}
+
 #[cfg(test)]
 mod offload_metrics_tests {
     use super::offload_metrics_text;
@@ -486,6 +500,13 @@ mod offload_metrics_tests {
             assert!(t.contains(&format!("# TYPE {name} {ty}\n")), "{name} TYPE\n{t}");
             assert!(t.contains(&format!("\n{name} {v}\n")), "{name} = {v}\n{t}");
         }
+    }
+
+    #[test]
+    fn offload_budget_metrics_shape() {
+        let t = super::offload_budget_metrics_text(123, 256 << 20);
+        assert!(t.contains("# TYPE crabinfer_expert_cache_budget_bytes gauge\ncrabinfer_expert_cache_budget_bytes 123\n"));
+        assert!(t.contains("crabinfer_expert_vram_floor_bytes 268435456\n"));
     }
 
     #[test]
