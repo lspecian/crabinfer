@@ -572,7 +572,7 @@ impl SafetensorsLlamaModel {
     /// and calls `reformat_for_marlin()` to convert weights to Marlin tile layout.
     ///
     /// Returns the number of layers successfully reformatted.
-    /// `park_qweight` (`--weights-via-host`): see [`park_qweight_on_host`].
+    /// `park_qweight` (`--weights-via-host`): see [`reformat_marlin`].
     fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>, park_qweight: bool) -> Result<usize> {
         let mut marlin_count = 0;
 
@@ -581,16 +581,14 @@ impl SafetensorsLlamaModel {
             match linear {
                 MaybeQuantizedLinear::Gptq(ref mut gptq) => {
                     gptq.backend = Some(Arc::clone(backend));
-                    if gptq.reformat_for_marlin(backend.as_ref())? {
+                    if reformat_marlin(gptq, backend, park_qweight)? {
                         marlin_count += 1;
-                        park_qweight_on_host(gptq, park_qweight)?;
                     }
                 }
                 MaybeQuantizedLinear::Awq(ref mut awq) => {
                     awq.inner_mut().backend = Some(Arc::clone(backend));
-                    if awq.inner_mut().reformat_for_marlin(backend.as_ref())? {
+                    if reformat_marlin(awq.inner_mut(), backend, park_qweight)? {
                         marlin_count += 1;
-                        park_qweight_on_host(awq.inner_mut(), park_qweight)?;
                     }
                 }
                 _ => {}
@@ -856,7 +854,7 @@ impl SafetensorsQwenModel {
     }
 
     /// Activate Marlin fused kernel for all GPTQ/AWQ layers.
-    /// `park_qweight` (`--weights-via-host`): see [`park_qweight_on_host`].
+    /// `park_qweight` (`--weights-via-host`): see [`reformat_marlin`].
     fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>, park_qweight: bool) -> Result<usize> {
         let mut marlin_count = 0;
 
@@ -864,16 +862,14 @@ impl SafetensorsQwenModel {
             match linear {
                 MaybeQuantizedLinear::Gptq(ref mut gptq) => {
                     gptq.backend = Some(Arc::clone(backend));
-                    if gptq.reformat_for_marlin(backend.as_ref())? {
+                    if reformat_marlin(gptq, backend, park_qweight)? {
                         marlin_count += 1;
-                        park_qweight_on_host(gptq, park_qweight)?;
                     }
                 }
                 MaybeQuantizedLinear::Awq(ref mut awq) => {
                     awq.inner_mut().backend = Some(Arc::clone(backend));
-                    if awq.inner_mut().reformat_for_marlin(backend.as_ref())? {
+                    if reformat_marlin(awq.inner_mut(), backend, park_qweight)? {
                         marlin_count += 1;
-                        park_qweight_on_host(awq.inner_mut(), park_qweight)?;
                     }
                 }
                 _ => {}
@@ -1172,16 +1168,21 @@ pub(crate) fn load_proj_auto(
     load_linear(weights, &format!("{prefix}.weight"), device, quantization, dtype)
 }
 
-/// After a successful Marlin repack, move the original packed `qweight` to
-/// the host when `park` (`--weights-via-host`, 15-07). The Marlin forward reads
-/// only `qweight_marlin`/`scales`/`qzeros`, so the device copy is dead weight
-/// (half the INT4 VRAM: ~3.2 GB on a 7B). The host copy keeps the shape for
-/// `memory_bytes` and the naive dequant fallback. Default loads keep both.
-fn park_qweight_on_host(g: &mut super::quantization::GptqLinear, park: bool) -> Result<()> {
-    if park && !g.qweight.device().is_cpu() {
-        g.qweight = g.qweight.to_device(&Device::Cpu)?;
+/// Marlin repack of one GPTQ/AWQ layer. With `park` (`--weights-via-host`,
+/// 15-07) the original packed `qweight` moves to the host before the tile is
+/// uploaded (see `GptqLinear::reformat_for_marlin_parked`): the device copy is
+/// dead weight once Marlin is active (half the INT4 VRAM on a 7B). Default
+/// loads keep both copies, as before.
+fn reformat_marlin(
+    g: &mut super::quantization::GptqLinear,
+    backend: &Arc<dyn KernelBackend>,
+    park: bool,
+) -> Result<bool> {
+    if park {
+        g.reformat_for_marlin_parked(backend.as_ref())
+    } else {
+        g.reformat_for_marlin(backend.as_ref())
     }
-    Ok(())
 }
 
 /// Per-prefix GPTQ/FP detection inside one checkpoint (15-07): `{prefix}.qweight`
@@ -1531,6 +1532,17 @@ fn load_model_inner(
             }
         }
         tracing::info!("GPTQ v1 checkpoint: normalized zero points (+1) for {fixed} layers");
+    }
+
+    // ── Host-staged packed INT4 (15-07): reinterpret torch-int32 qweight/qzeros
+    // as U32 on the host, so `load_gptq_linear` uploads each once instead of
+    // I32 upload + device->host->device round trip per tensor. ──
+    if options.weights_via_host {
+        for (name, t) in weights.iter_mut() {
+            if t.dtype() == DType::I32 && (name.ends_with(".qweight") || name.ends_with(".qzeros")) {
+                *t = packed_to_u32(t.clone())?;
+            }
+        }
     }
 
     // ── Dispatch to architecture-specific loader ──
