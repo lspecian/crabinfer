@@ -10,6 +10,7 @@ pub mod cache;
 pub mod cpu_kernel;
 pub mod cpu_pool;
 pub mod loader;
+pub mod offloaded;
 
 pub mod repack;
 
@@ -327,6 +328,11 @@ impl OffloadStats {
         )
     }
 
+    /// Routed assignments of every MoE layer (`[L][E]`).
+    pub fn clone_counts(&self) -> Vec<Vec<u64>> {
+        (0..self.layer_hits.len()).map(|l| self.assignments(l)).collect()
+    }
+
     /// Routed assignments per expert of one MoE layer (`[E]`).
     pub fn assignments(&self, moe_layer: usize) -> Vec<u64> {
         use std::sync::atomic::Ordering::Relaxed;
@@ -493,7 +499,8 @@ impl ExpertStore {
     pub fn report(&self) -> OffloadReport {
         let c = self.cache.read().unwrap_or_else(|e| e.into_inner());
         OffloadReport {
-            arena_bytes: self.arena.total_bytes() as u64,
+            // Layout bytes (experts + chunk alignment): what the RAM reservation holds.
+            arena_bytes: self.arena.layout().total_bytes() as u64,
             pinned_bytes: self.arena.pinned_bytes(),
             cache_bytes: c.total_bytes() as u64,
             cache_slots: (0..c.num_layers()).map(|l| c.capacity(l)).collect(),

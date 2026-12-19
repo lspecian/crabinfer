@@ -1218,6 +1218,38 @@ pub fn load_model_from_safetensors_with_moe_choice(
     serving_dtype: DType,
     moe_choice: Option<super::models::moe::ExecutorChoice>,
 ) -> Result<Box<dyn ModelRunner>> {
+    load_model_inner(model_dir, device, quantization, kernel_backend, serving_dtype, moe_choice, &LoadOptions::default())
+}
+
+/// Load options beyond the classic arguments.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Expert offload (Phase 14): routed experts of a sym-GPTQ MoE checkpoint go
+    /// to the host arena instead of the device. `None` = the normal load.
+    pub offload: Option<super::expert_offload::OffloadConfig>,
+}
+
+/// [`load_model_from_safetensors_with_backend`] with [`LoadOptions`].
+pub fn load_model_from_safetensors_with_options(
+    model_dir: &Path,
+    device: &Device,
+    quantization: QuantizationMethod,
+    kernel_backend: Option<Arc<dyn KernelBackend>>,
+    serving_dtype: DType,
+    options: &LoadOptions,
+) -> Result<Box<dyn ModelRunner>> {
+    load_model_inner(model_dir, device, quantization, kernel_backend, serving_dtype, None, options)
+}
+
+fn load_model_inner(
+    model_dir: &Path,
+    device: &Device,
+    quantization: QuantizationMethod,
+    kernel_backend: Option<Arc<dyn KernelBackend>>,
+    serving_dtype: DType,
+    moe_choice: Option<super::models::moe::ExecutorChoice>,
+    options: &LoadOptions,
+) -> Result<Box<dyn ModelRunner>> {
     // ── Read config.json ──
     let config_path = model_dir.join("config.json");
     let config_text = std::fs::read_to_string(&config_path).map_err(|e| {
@@ -1312,6 +1344,23 @@ pub fn load_model_from_safetensors_with_moe_choice(
     }
 
     tracing::info!("Loading {} safetensors file(s)...", st_files.len());
+
+    // ── Expert offload branch (Phase 14): chosen from config.json alone, before any
+    // tensor is read; the all-tensors loop below never runs for it. ──
+    if let Some(off) = options.offload.as_ref() {
+        return load_offloaded_moe(OffloadLoad {
+            model_dir,
+            device,
+            config_text: &config_text,
+            architecture,
+            quantization: effective_quantization,
+            group_size: quant_group_size,
+            weight_dtype,
+            kernel_backend,
+            st_files: &st_files,
+            cfg: off,
+        });
+    }
 
     // Use candle's MmapedSafetensors for efficient memory-mapped loading
     // SAFETY: memory-mapped files remain valid for the duration of model use
@@ -1880,6 +1929,158 @@ pub fn load_model_from_safetensors_with_moe_choice(
         }
     }
 
+    Ok(Box::new(model))
+}
+
+// ─── Expert offload load branch (Phase 14, plan 14-04) ─────────────────────
+
+/// Inputs of [`load_offloaded_moe`], resolved by the common loader prelude.
+struct OffloadLoad<'a> {
+    model_dir: &'a Path,
+    device: &'a Device,
+    config_text: &'a str,
+    architecture: ModelArchitecture,
+    quantization: QuantizationMethod,
+    group_size: usize,
+    weight_dtype: DType,
+    kernel_backend: Option<Arc<dyn KernelBackend>>,
+    st_files: &'a [std::path::PathBuf],
+    cfg: &'a super::expert_offload::OffloadConfig,
+}
+
+/// `sym` from `quantize_config.json`, else `config.json`'s `quantization_config`.
+fn gptq_sym_flag(model_dir: &Path) -> Option<bool> {
+    let read = |name: &str| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(model_dir.join(name)).ok()?).ok()
+    };
+    if let Some(v) = read("quantize_config.json").and_then(|q| q.get("sym").and_then(|s| s.as_bool())) {
+        return Some(v);
+    }
+    read("config.json")?.get("quantization_config")?.get("sym")?.as_bool()
+}
+
+/// The offload load: non-expert tensors to the device (as the normal path loads
+/// them), routed experts streamed straight into the host arena (never a Tensor,
+/// never the weights map), then the Qwen-MoE builder with an `ExpertStore`.
+fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
+    use super::expert_offload::arena::{HostExpertArena, PinOptions};
+    use super::expert_offload::repack::ZeroConvention;
+    use super::expert_offload::{ascending_fill_order, budget, loader, slots_plan, ExpertStore};
+    use super::models::qwen_moe::{QwenMoeConfig, QwenMoeVariant, SafetensorsQwenMoeModel};
+    use crate::serving::host_ram::{HostRamAccountant, HostRamConsumer};
+
+    let fail = |m: String| -> Result<Box<dyn ModelRunner>> { Err(candle_core::Error::Msg(format!("expert offload: {m}"))) };
+    match a.architecture {
+        ModelArchitecture::Qwen2Moe | ModelArchitecture::Qwen3Moe | ModelArchitecture::Olmoe => {}
+        other if other.is_moe() => {
+            return fail(format!("{other:?} is not supported yet (v1.1 offloads Qwen2-MoE, Qwen3-MoE and OLMoE)"))
+        }
+        other => return fail(format!("{other:?} is not a MoE architecture; there are no routed experts to offload")),
+    }
+    if a.quantization != QuantizationMethod::Gptq {
+        return fail(format!(
+            "needs a symmetric 4-bit GPTQ checkpoint, got quantization {}",
+            a.quantization
+        ));
+    }
+    if gptq_sym_flag(a.model_dir) == Some(false) {
+        return fail("asymmetric GPTQ (sym: false) is not supported; v1.1 repacks symmetric GPTQ experts to Q4_0".into());
+    }
+    let t0 = std::time::Instant::now();
+    let cfg_json: serde_json::Value = serde_json::from_str(a.config_text)
+        .map_err(|e| candle_core::Error::Msg(format!("expert offload: config.json: {e}")))?;
+    let spec = loader::OffloadExpertSpec::from_config(&cfg_json, a.group_size, ZeroConvention::from_model_dir(a.model_dir))?;
+    let (n_moe, n_exp) = (spec.moe_layers.len(), spec.num_experts);
+
+    // SAFETY: memory-mapped files remain valid while `st` lives (through streaming).
+    let st = if a.st_files.len() == 1 {
+        unsafe { candle_core::safetensors::MmapedSafetensors::new(&a.st_files[0])? }
+    } else {
+        unsafe { candle_core::safetensors::MmapedSafetensors::multi(a.st_files)? }
+    };
+    tracing::info!(
+        "expert offload: {} routed-expert bytes on disk stay off the device",
+        loader::routed_expert_bytes_on_disk(&st)
+    );
+    let mut weights = loader::load_non_expert_tensors(&st, a.device)?;
+    #[cfg(test)]
+    record_loaded_devices(&weights);
+    // GPTQ v1 zeros: normalize the non-expert map only (the repack handles experts).
+    if gptq_zeros_are_offset(a.model_dir) {
+        let mut fixed = 0usize;
+        for (name, t) in weights.iter_mut() {
+            if name.ends_with(".qzeros") {
+                *t = gptq_zeros_add_one(t)?;
+                fixed += 1;
+            }
+        }
+        tracing::info!("GPTQ v1 checkpoint: normalized zero points (+1) for {fixed} non-expert layers");
+    }
+
+    // Arena: budget -> reserve -> allocate -> stream -> commit -> pin.
+    let layout = spec.arena_layout(a.cfg.max_chunk_bytes);
+    let (info, floor) = match &a.cfg.host_ram {
+        Some(acct) => (acct.info(), acct.free_floor()),
+        None => (budget::read_host_ram_info(), HostRamAccountant::global().free_floor()),
+    };
+    let b = budget::plan_arena(layout.total_bytes() as u64, &info, a.cfg.pin_cap_bytes(), floor)
+        .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?;
+    budget::log_budget(&b, &info);
+    let reservation = match &a.cfg.host_ram {
+        Some(acct) => acct
+            .try_reserve_with(HostRamConsumer::ExpertArena, b.arena_bytes, &info)
+            .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?,
+        None => HostRamAccountant::global()
+            .try_reserve("expert-arena", b.arena_bytes, &info)
+            .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?,
+    };
+    let mut arena = HostExpertArena::allocate(layout)?;
+    arena.attach_reservation(reservation);
+    let streamed = loader::stream_experts_into_arena(&st, a.st_files, &spec, &mut arena)?;
+    drop(st);
+    if let Some(r) = arena.reservation_mut() {
+        r.commit();
+    }
+    let pin = arena.pin(a.device, b.pin_bytes, None, &PinOptions::default());
+    tracing::info!(
+        "expert offload: {} experts ({:.2} GiB Q4_0) streamed in {} ms; pinned {:.2} GiB",
+        streamed.experts,
+        streamed.bytes_written as f64 / (1u64 << 30) as f64,
+        streamed.elapsed_ms,
+        pin.pinned_bytes as f64 / (1u64 << 30) as f64,
+    );
+    let store = Arc::new(ExpertStore::new(spec, arena, pin, a.device, a.cfg)?);
+    let placement: Vec<_> = (0..n_moe).map(|l| store.placement(l)).collect();
+    store.configure_cache(&slots_plan(a.cfg, &placement, n_exp), &ascending_fill_order(n_exp))?;
+
+    let qcfg: QwenMoeConfig = serde_json::from_str(a.config_text)
+        .map_err(|e| candle_core::Error::Msg(format!("Failed to parse {:?} config: {e}", a.architecture)))?;
+    let variant = QwenMoeVariant::from_architecture(a.architecture)?;
+    let mut model = SafetensorsQwenMoeModel::from_safetensors_offloaded(
+        variant,
+        &qcfg,
+        &weights,
+        a.device,
+        a.quantization,
+        a.weight_dtype,
+        Arc::clone(&store),
+    )?;
+    drop(weights);
+    if a.device.is_cuda() {
+        if let Some(ref backend) = a.kernel_backend {
+            let marlin_count = model.activate_marlin(backend)?;
+            if marlin_count > 0 {
+                tracing::info!("Activated Marlin fused kernel for {marlin_count} quantized layers");
+            }
+        }
+    }
+    tracing::info!(
+        "expert offload: model ready in {:.1} s (embed_tokens {:?}, lm_head F32 per DTYPE-04; {} MoE layers, placement {:?})",
+        t0.elapsed().as_secs_f64(),
+        model.embedding_table().map(|t| t.dtype()),
+        n_moe,
+        placement,
+    );
     Ok(Box::new(model))
 }
 

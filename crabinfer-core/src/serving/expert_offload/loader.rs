@@ -689,6 +689,8 @@ mod tests {
     #[test]
     fn cuda_vram_non_expert_only() {
         use crate::serving::gpu_memory::query_gpu_memory_info;
+        // Device-wide VRAM deltas: no other in-process GPU test may allocate meanwhile.
+        let _gpu = crate::serving::testing::gpu_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let mut m = HashMap::new();
         // Experts: 4 layers x 8 experts x (hidden 2048, inter 768) GPTQ ~ 77 MB.
