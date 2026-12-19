@@ -433,3 +433,233 @@ fn guided_fsm_truncated_at_stop() {
         assert!(ScriptStats::get(&st.proposals) > 0 && m.verify_steps > 0);
     }
 }
+
+// ─── Task 2: randomized, staggered, stop-mid-accept, prefix/preempt ──────
+
+/// Deterministic xorshift for prompt generation.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03 | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const TEXT: &[u8] = b"abcdefghijklmnopqrstuvwxyz ";
+
+/// A random lowercase-text prompt of `lo..=hi` characters (char tokenizer:
+/// one token per character).
+fn text_prompt(fx: &Fx, rng: &mut Rng, lo: usize, hi: usize) -> Vec<u32> {
+    let n = lo + rng.below((hi - lo + 1) as u64) as usize;
+    let s: String = (0..n).map(|_| TEXT[rng.below(TEXT.len() as u64) as usize] as char).collect();
+    let p = fx.encode(&s);
+    assert!(!p.is_empty());
+    p
+}
+
+/// `period` repeated to `len` tokens (n-gram friendly).
+fn repeated(period: &[u32], len: usize) -> Vec<u32> {
+    period.iter().copied().cycle().take(len).collect()
+}
+
+fn add(a: &mut SpecMetricsSnapshot, b: SpecMetricsSnapshot) {
+    *a = a.clone() + b;
+}
+
+/// HARD (DRAFT-04): 50 seeds x k = 1..=5, batch of 3 (2 free text + 1
+/// regex-guided), scripted drafts = oracle corrupted at a random index
+/// (p 0.25 exact, p 0.1 all wrong): every token id == spec-off, invariants
+/// every step, one target forward per engine step.
+#[test]
+fn equivalence_randomized() {
+    let fx = Fx::llama();
+    let mut total = SpecMetricsSnapshot::default();
+    let (mut exact, mut all_wrong, mut one_wrong) = (0, 0, 0);
+    for seed in 0..50u64 {
+        let mut rng = Rng::new(seed);
+        let reqs = vec![
+            req(text_prompt(&fx, &mut rng, 3, 30), greedy(24)),
+            req(text_prompt(&fx, &mut rng, 3, 30), greedy(24)),
+            req(text_prompt(&fx, &mut rng, 3, 30), guided(24, RE)),
+        ];
+        let want = reference(&fx, &reqs, engine_cfg(64, 256));
+        for k in 1..=5usize {
+            let (r, m, st) =
+                scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), seed * 31 + k as u64, ScriptMode::Randomized, k);
+            assert_eq!(r.out, want, "seed {seed} k {k}");
+            assert_eq!(ScriptStats::get(&st.unmatched), 0, "seed {seed} k {k}: spec left the oracle");
+            assert!(m.verify_steps > 0, "seed {seed} k {k}");
+            exact += ScriptStats::get(&st.exact);
+            all_wrong += ScriptStats::get(&st.all_wrong);
+            one_wrong += ScriptStats::get(&st.one_wrong);
+            add(&mut total, m);
+        }
+    }
+    let (off, acc) = (total.offered(DraftKind::Model), total.accepted(DraftKind::Model));
+    assert!(exact > 0 && all_wrong > 0 && one_wrong > 0, "{exact} {all_wrong} {one_wrong}");
+    assert!(acc > 0 && acc < off, "mixed accept/reject expected: {acc}/{off}");
+    assert_eq!(total.skipped(SkipReason::GuidedUnsupported), 0);
+}
+
+/// HARD: staggered arrivals with chunked prefill (budget 32, prompts 40-90
+/// tokens): request 2 arrives after request 1 decoded 5 tokens, request 3
+/// after 10. Chunked prefill of later requests is co-scheduled with the
+/// decode of earlier ones; output == spec-off with the same schedule.
+#[test]
+fn equivalence_staggered_arrivals() {
+    let fx = Fx::llama();
+    let budget = 32;
+    for seed in 0..6u64 {
+        let mut rng = Rng::new(100 + seed);
+        let reqs = vec![
+            req(text_prompt(&fx, &mut rng, 40, 90), greedy(30)),
+            Req { after: Some((0, 5)), ..req(text_prompt(&fx, &mut rng, 40, 90), greedy(30)) },
+            Req { after: Some((0, 10)), ..req(text_prompt(&fx, &mut rng, 40, 90), guided(30, RE)) },
+        ];
+        let want = reference(&fx, &reqs, engine_cfg(64, budget));
+        for k in [1usize, 3, 5] {
+            let (r, m, _) = scripted_run(&fx, &reqs, &want, engine_cfg(64, budget), seed * 7 + k as u64, ScriptMode::Randomized, k);
+            assert_eq!(r.out, want, "seed {seed} k {k}");
+            assert!(r.mixed_steps > 0, "seed {seed} k {k}: no chunked prefill co-scheduled with decode");
+            assert!(m.verify_steps > 0 && m.accepted(DraftKind::Model) > 0, "seed {seed} k {k}: {m:?}");
+        }
+        // Real n-gram source on the same schedule.
+        let (mut eng, h, fwd) = fx.spec_real(engine_cfg(64, budget), SpecMode::Fixed(DraftKind::Ngram), 4, 1);
+        let r = run(&mut eng, &h, &reqs);
+        assert_eq!(r.out, want, "seed {seed} ngram");
+        assert_eq!(fwd.load(Ordering::SeqCst), r.steps);
+    }
+}
+
+/// Real MtpDraft (depth 1..=3) and NgramDraft (k 1..=5) on tiny MiMo
+/// AttnNoisy (attention depends on the KV): 10 seeds, == spec-off, MTP
+/// pending invariant (MtpDraft::debug_check) every step.
+#[test]
+fn equivalence_randomized_mtp_noisy() {
+    let fx = Fx::mimo(TinyMimoVariant::AttnNoisy);
+    let mut mtp_steps = 0;
+    let mut ngram_acc = 0;
+    for seed in 0..10u64 {
+        let mut rng = Rng::new(200 + seed);
+        let rep = repeated(&text_prompt(&fx, &mut rng, 3, 6), 24);
+        let reqs = vec![
+            req(text_prompt(&fx, &mut rng, 5, 40), greedy(24)),
+            req(rep, greedy(24)),
+            req(text_prompt(&fx, &mut rng, 5, 40), guided(24, RE)),
+        ];
+        let want = reference(&fx, &reqs, engine_cfg(64, 256));
+        let depth = 1 + (seed % 3) as usize;
+        let (mut eng, h, fwd) = fx.spec_real(engine_cfg(64, 256), SpecMode::Fixed(DraftKind::Mtp), depth, depth);
+        let r = run(&mut eng, &h, &reqs);
+        assert_eq!(r.out, want, "seed {seed} mtp depth {depth}");
+        assert_eq!(fwd.load(Ordering::SeqCst), r.steps, "seed {seed} mtp");
+        let m = h.spec_metrics();
+        assert!(m.mtp_enabled && m.verify_steps > 0, "seed {seed}: {m:?}");
+        mtp_steps += m.verify_steps;
+
+        let k = 1 + (seed % 5) as usize;
+        let (mut eng, h, fwd) = fx.spec_real(engine_cfg(64, 256), SpecMode::Fixed(DraftKind::Ngram), k, 1);
+        let r = run(&mut eng, &h, &reqs);
+        assert_eq!(r.out, want, "seed {seed} ngram k {k}");
+        assert_eq!(fwd.load(Ordering::SeqCst), r.steps, "seed {seed} ngram");
+        ngram_acc += h.spec_metrics().accepted(DraftKind::Ngram);
+    }
+    assert!(mtp_steps > 0 && ngram_acc > 0, "{mtp_steps} {ngram_acc}");
+}
+
+/// A stop token inside an accepted run commits through the stop with the
+/// same finish_reason and token count as spec-off; max_tokens reached inside
+/// an accepted run truncates identically; EOS inside a run (guided, DFA final)
+/// too.
+#[test]
+fn equivalence_stop_mid_accept() {
+    let fx = Fx::llama();
+    let prompt = fx.encode("the quick brown fox");
+    let free = reference(&fx, &[req(prompt.clone(), greedy(24))], engine_cfg(64, 256)).tokens.remove(0);
+    let i = (4..free.len()).find(|&i| !free[..i].contains(&free[i])).expect("a fresh token to stop on");
+    let mut sp = greedy(24);
+    sp.stop_token_ids = vec![free[i]];
+    let cases: Vec<(&str, Vec<Req>)> = vec![
+        ("stop", vec![req(prompt.clone(), sp)]),
+        ("max_tokens", vec![req(prompt.clone(), greedy(7))]),
+        ("eos", vec![req(prompt.clone(), guided(20, "[a-c]{2}x[0-9]"))]),
+    ];
+    for (name, reqs) in cases {
+        let want = reference(&fx, &reqs, engine_cfg(64, 256));
+        match name {
+            "stop" => {
+                assert_eq!(want.finish[0], Some(FinishReason::Stop));
+                assert_eq!(want.tokens[0].len(), i + 1);
+            }
+            "max_tokens" => assert_eq!((want.finish[0], want.tokens[0].len()), (Some(FinishReason::MaxTokens), 7)),
+            _ => assert!(want.finish[0].is_some_and(|f| f != FinishReason::MaxTokens), "{want:?}"),
+        }
+        for k in 1..=5usize {
+            for mode in [ScriptMode::Exact, ScriptMode::Randomized] {
+                let (r, m, _) = scripted_run(&fx, &reqs, &want, engine_cfg(64, 256), k as u64, mode, k);
+                assert_eq!(r.out, want, "{name} k {k} {mode:?}");
+                if mode == ScriptMode::Exact && k == 5 {
+                    // The stop/max lands inside one fully-accepted run.
+                    assert!(m.verify_steps > 0 && m.accepted(DraftKind::Model) > 0, "{name}: {m:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Prefix hit + spec + recompute preemption: two requests share a 3-block
+/// (48-token) prefix in a tiny pool. Output == spec-off, the second request
+/// still gets prefix-hit tokens with spec on (Pitfall 10: registration runs
+/// in the spec path), the scripted source sees the preemption (on_remove),
+/// and real n-gram (lazy history rebuild) / MTP (pending cleared + rebuilt)
+/// sources stay consistent (debug_check every step).
+#[test]
+fn equivalence_prefix_preempt() {
+    let fx = Fx::llama();
+    let mut rng = Rng::new(300);
+    let shared: Vec<u32> = (0..48).map(|_| 3 + rng.below(30) as u32).collect();
+    let a = [shared.clone(), vec![40, 41, 42, 43, 44]].concat();
+    let b = [shared.clone(), vec![50, 51, 52, 53, 54]].concat();
+    let reqs = vec![req(a, greedy(40)), Req { after: Some((0, 1)), ..req(b, greedy(40)) }];
+    let mut cfg = engine_cfg(8, 256);
+    cfg.enable_prefix_cache = true;
+    let (mut eng, h) = fx.off(cfg.clone());
+    let want = run(&mut eng, &h, &reqs).out;
+    assert!(h.prefix_cache_hit_tokens() >= 48, "fixture: B must hit the shared prefix");
+
+    for k in [2usize, 4] {
+        let (src, st) = fx.scripted(oracles(&reqs, &want), 9 + k as u64, ScriptMode::Randomized, k);
+        let (mut eng, h, fwd) = fx.spec(cfg.clone(), vec![Box::new(src)], DraftKind::Model, k);
+        let r = run(&mut eng, &h, &reqs);
+        assert_eq!(r.out, want, "scripted k {k}");
+        assert_eq!(fwd.load(Ordering::SeqCst), r.steps);
+        assert!(h.prefix_cache_hit_tokens() >= 48, "k {k}: spec path must keep prefix hits");
+        assert!(ScriptStats::get(&st.removes) > reqs.len(), "k {k}: no preemption ({} removes)", ScriptStats::get(&st.removes));
+        assert!(h.spec_metrics().verify_steps > 0);
+    }
+    let (mut eng, h, _) = fx.spec_real(cfg.clone(), SpecMode::Fixed(DraftKind::Ngram), 4, 1);
+    let r = run(&mut eng, &h, &reqs);
+    assert_eq!(r.out, want, "ngram");
+    assert!(h.prefix_cache_hit_tokens() >= 48);
+
+    // MTP on tiny MiMo AttnNoisy, same shape.
+    let mx = Fx::mimo(TinyMimoVariant::AttnNoisy);
+    let (mut eng, h) = mx.off(cfg.clone());
+    let want = run(&mut eng, &h, &reqs).out;
+    let (mut eng, h, _) = mx.spec_real(cfg.clone(), SpecMode::Fixed(DraftKind::Mtp), 1, 1);
+    let r = run(&mut eng, &h, &reqs);
+    assert_eq!(r.out, want, "mtp");
+    assert!(h.prefix_cache_hit_tokens() >= 48);
+    assert!(h.spec_metrics().verify_steps > 0);
+}
