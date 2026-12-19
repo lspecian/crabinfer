@@ -23,7 +23,9 @@ mod cuda {
     use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
     use candle_core::{DType, Device, Module, Tensor};
 
-    use crate::serving::kernels::detect_backend;
+    use crate::serving::engine_loop::allocate_kv_caches;
+    use crate::serving::kernels::{detect_backend, KernelBackend, BLOCK_SIZE};
+    use crate::serving::models::{ForwardContext, ModelRunner};
     use crate::serving::quantization::QuantizationMethod;
     use crate::serving::testing::qwen2_real::greedy_serving;
 
@@ -83,7 +85,7 @@ mod cuda {
         p.exists().then_some(p)
     }
 
-    fn load(path: &std::path::Path, dev: &Device) -> Box<dyn crate::serving::models::ModelRunner> {
+    fn load(path: &std::path::Path, dev: &Device) -> Box<dyn ModelRunner> {
         let mut f = std::fs::File::open(path).unwrap();
         let ct = candle_core::quantized::gguf_file::Content::read(&mut f).unwrap();
         crate::serving::models::load_model_from_gguf(ct, &mut f, dev, QuantizationMethod::None).unwrap()
@@ -117,6 +119,107 @@ mod cuda {
         for (i, r) in runs.iter().enumerate().skip(1) {
             assert_eq!(r.0, runs[0].0, "load {i} tokens differ from load 0");
             assert_eq!(r.1, runs[0].1, "load {i} logits differ from load 0");
+        }
+    }
+
+    fn prefill_last_logits(
+        model: &dyn ModelRunner,
+        backend: &dyn KernelBackend,
+        dev: &Device,
+        kv_dtype: DType,
+        ids: &[u32],
+        chunks: &[usize],
+    ) -> Vec<f32> {
+        let cfg = model.config().clone();
+        let nb = ids.len().div_ceil(BLOCK_SIZE) + 1;
+        let kv = allocate_kv_caches(cfg.num_layers, nb, cfg.num_kv_heads, cfg.head_size, BLOCK_SIZE, kv_dtype, dev).unwrap();
+        let blocks: Vec<i32> = (0..nb as i32).collect();
+        let block_table = Tensor::new(blocks.as_slice(), dev).unwrap().reshape((1, nb)).unwrap();
+        let mut start = 0usize;
+        let mut last = Vec::new();
+        for &n in chunks {
+            let chunk = &ids[start..start + n];
+            let ids_t: Vec<i64> = chunk.iter().map(|&x| x as i64).collect();
+            let pos: Vec<i64> = (start..start + n).map(|p| p as i64).collect();
+            let slots: Vec<i32> = (start..start + n).map(|p| p as i32).collect();
+            let ids_t = Tensor::new(ids_t.as_slice(), dev).unwrap();
+            let positions = Tensor::new(pos.as_slice(), dev).unwrap();
+            let slot_mapping = Tensor::new(slots.as_slice(), dev).unwrap();
+            let context_lens = Tensor::new(&[(start + n) as i32], dev).unwrap();
+            let ctx = ForwardContext {
+                positions: &positions,
+                block_table: &block_table,
+                slot_mapping: &slot_mapping,
+                context_lens: &context_lens,
+                query_start_loc: &[0, n],
+                seq_lens: &[start + n],
+                kv_caches: &kv,
+                max_context_len: start + n,
+                is_all_decode: n == 1 && start > 0,
+                backend,
+            };
+            let logits = model.forward(&ids_t, &ctx).unwrap();
+            last = logits.get(n - 1).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+            start += n;
+        }
+        assert_eq!(start, ids.len());
+        last
+    }
+
+    fn log_softmax_at(v: &[f32], i: usize) -> f64 {
+        let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let s: f64 = v.iter().map(|&x| ((x as f64) - m).exp()).sum();
+        v[i] as f64 - m - s.ln()
+    }
+
+    fn prompt_ids(gguf: &std::path::Path, n: usize) -> Vec<u32> {
+        let tok = tokenizers::Tokenizer::from_file(
+            gguf.with_file_name("tokenizer.json"),
+        )
+        .unwrap();
+        let colors = ["red", "green", "blue", "amber", "violet", "silver", "orange", "teal"];
+        let mut text = String::from("Here is an inventory list.\n");
+        for i in 0..2000 {
+            text += &format!("Record {i}: the box with label {} is {}.\n", i * 7 % 101, colors[i % 8]);
+        }
+        let ids = tok.encode(text, false).unwrap().get_ids().to_vec();
+        ids[..n].to_vec()
+    }
+
+    /// Issue A (13-01 deferred): a final prefill chunk / prefix-hit suffix of
+    /// 2..=16 tokens gives slightly different logits than single-shot
+    /// prefill; 17+ tokens are bit-exact. Diagnosed as kernel dispatch, not a
+    /// bug: cuBLAS SGEMM selects a different kernel for M <= 16 in the
+    /// attention QK^T / PV matmuls (and candle's Q8_0 matmul uses mmvq for
+    /// M <= 8), which changes the summation order at the ulp level; the q8_1
+    /// activation re-quantization in every GGUF matmul then amplifies that to
+    /// a max |dlogit| of ~0.2-0.5 on SmolLM2 (1.5K-7.6K context), the same
+    /// size as a 1-token decode step through the paged kernel. Padding both
+    /// to the large-M kernels makes 2..=16 bit-exact. This test pins the
+    /// invariant (>= 17 exact) and bounds the drift.
+    #[test]
+    #[ignore = "needs SmolLM2-360M-Instruct-Q8_0.gguf (CRABINFER_SMOLLM2_GGUF) and a CUDA GPU"]
+    fn smollm2_final_chunk_size_drift_is_bounded() {
+        let Some(path) = smollm2_path() else {
+            eprintln!("SmolLM2 GGUF not found; skipping");
+            return;
+        };
+        let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else { return };
+        let backend = detect_backend(Some(&dev));
+        let model = load(&path, &dev);
+        let l = 1500;
+        let ids = prompt_ids(&path, l);
+        let reference = prefill_last_logits(model.as_ref(), backend.as_ref(), &dev, DType::F32, &ids, &[l]);
+        for s in [2usize, 5, 8, 9, 12, 16, 17, 32, 55, 256] {
+            let got = prefill_last_logits(model.as_ref(), backend.as_ref(), &dev, DType::F32, &ids, &[l - s, s]);
+            let d = got.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            eprintln!("last chunk {s:3}: max |dlogit| = {d:.3e}");
+            assert!(got.iter().all(|v| v.is_finite()));
+            if s >= 17 {
+                assert_eq!(d, 0.0, "last chunk {s}: large-M kernels must be bit-exact with single shot");
+            } else {
+                assert!(d < 1.5, "last chunk {s}: drift {d} beyond kernel-dispatch noise");
+            }
         }
     }
 }
