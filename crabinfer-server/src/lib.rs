@@ -4,6 +4,7 @@ pub mod prompt_normalize;
 pub mod error;
 pub mod routes;
 pub mod state;
+pub mod system_prefix;
 pub mod types;
 
 use crate::state::AppState;
@@ -528,6 +529,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
             .then(|| std::time::Duration::from_secs(config.request_timeout_secs)),
         host_ram,
         host_kv,
+        system_prefix: system_prefix::SystemPrefixCache::new(config.auto_pin_prefix),
     }))
 }
 

@@ -134,6 +134,9 @@ async fn serving_messages(
         .encode(&prompt)
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
     let input_tokens = prompt_tokens.len() as u32;
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, &messages, &prompt_tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
 
     let max_tokens = req.max_tokens as usize;
     let temperature = req.temperature.unwrap_or(0.7);
@@ -149,6 +152,7 @@ async fn serving_messages(
         max_tokens,
         lora_adapter,
         cache_salt: req.cache_salt.clone(),
+        pin_prefix_tokens,
         ..SamplingParams::default()
     };
 
@@ -407,6 +411,9 @@ async fn serving_messages_stream(
         .encode(&prompt)
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
     let input_tokens = prompt_tokens.len() as u32;
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, &messages, &prompt_tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
 
     let max_tokens = req.max_tokens as usize;
     let temperature = req.temperature.unwrap_or(0.7);
@@ -422,6 +429,7 @@ async fn serving_messages_stream(
         max_tokens,
         lora_adapter,
         cache_salt: req.cache_salt.clone(),
+        pin_prefix_tokens,
         ..SamplingParams::default()
     };
 

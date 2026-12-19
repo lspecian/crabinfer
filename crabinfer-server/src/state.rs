@@ -40,6 +40,8 @@ pub struct AppState {
     pub host_ram: Arc<crabinfer_core::serving::host_ram::HostRamAccountant>,
     /// Host KV tier sizing at startup (serving engine only).
     pub host_kv: Option<HostKvReport>,
+    /// Memoized system-prefix tokenization for the HKV-04 pin hint (16-06).
+    pub system_prefix: crate::system_prefix::SystemPrefixCache,
 }
 
 /// Host KV tier sizing decided at startup (16-05), exposed via /metrics.
