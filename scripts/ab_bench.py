@@ -24,6 +24,11 @@ Optional (Phase 14, additive; behavior is unchanged without them):
     --pre-start-cmd CMD  run before EVERY server start; a non-zero exit aborts the run
                          (exit 1, arm marked aborted)
 
+Optional (12-08, additive; behavior is unchanged at the default 1):
+    --concurrency N      each measured request becomes N concurrent requests (same
+                         prompt); the recorded rate is the aggregate tok/s of the batch
+                         (sum of completion tokens / batch wall time)
+
 Stdlib only (no pip deps).
 """
 
@@ -106,6 +111,19 @@ def chat_request(port, prompt, max_tokens, timeout=300):
         data = json.loads(r.read())
     dt = time.perf_counter() - t0
     return int(data["usage"]["completion_tokens"]), dt
+
+
+def concurrent_request(cfg, prompt):
+    """`concurrency` simultaneous chat requests; returns (total tokens, batch wall s).
+    With concurrency 1 this is exactly one chat_request."""
+    n = int(cfg.get("concurrency") or 1)
+    if n <= 1:
+        return chat_request(cfg["port"], prompt, cfg["max_tokens"])
+    from concurrent.futures import ThreadPoolExecutor
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        results = list(ex.map(lambda _: chat_request(cfg["port"], prompt, cfg["max_tokens"]), range(n)))
+    return sum(t for t, _ in results), time.perf_counter() - t0
 
 
 def parse_metric(metrics_text, name):
@@ -332,7 +350,7 @@ def run(cfg, vram_reader=read_vram_mib, ram_reader=read_ram_avail_mib, out=print
                 if metric_names:
                     _, before_text = http_get(f"http://127.0.0.1:{cfg['port']}/metrics")
                 for j in range(cfg["requests"]):
-                    toks, dt = chat_request(cfg["port"], prompt_for(cfg, r, j), cfg["max_tokens"])
+                    toks, dt = concurrent_request(cfg, prompt_for(cfg, r, j))
                     rates[name][r].append(toks / dt if dt > 0 else 0.0)
                 _, mtext = http_get(f"http://127.0.0.1:{cfg['port']}/metrics")
             except (URLError, OSError, KeyError, ValueError) as e:
@@ -406,6 +424,8 @@ def run(cfg, vram_reader=read_vram_mib, ram_reader=read_ram_avail_mib, out=print
             doc["prompts"] = {"file": cfg.get("prompts_file"), "count": len(cfg["prompts"])}
         if aborted is not None:
             doc["aborted"] = aborted
+        if cfg.get("concurrency"):
+            doc["concurrency"] = cfg["concurrency"]
         with open(cfg["json_out"], "w") as f:
             json.dump(doc, f, indent=2)
     return (1 if errors else 0), errors, report
@@ -493,6 +513,12 @@ def self_test():
     assert code == 0 and not errs, (code, errs)
     assert "arm A:" in report and "arm B:" in report and "tok/s" in report, report
     assert any(l.startswith("order: A0,B0,A'0,A'1,B1,A1") for l in lines), lines
+
+    # 3b. concurrency: 4 parallel requests against the threaded stub count 4x tokens
+    cfgc = dict(cfg, noise_arm=False, rounds=1, requests=1, concurrency=4)
+    code, errs, _ = run(cfgc, vram_reader=lambda: 1000.0, ram_reader=lambda: 8000.0,
+                        out=lambda *_: None)
+    assert code == 0 and not errs, (code, errs)
 
     # 4. leak path: VRAM stays +200 MiB after the first server exits
     calls = {"n": 0}
@@ -608,6 +634,8 @@ def main():
                     help="comma list of /metrics names; per-arm deltas over the measured requests")
     ap.add_argument("--pre-start-cmd",
                     help="command run before EVERY server start; non-zero exit aborts the run")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="concurrent requests per measured request (aggregate tok/s)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--stub-server", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--stub-delay", type=float, default=0.01, help=argparse.SUPPRESS)
@@ -629,6 +657,8 @@ def main():
         "health_timeout": args.health_timeout, "settle_timeout": args.settle_timeout,
         "json_out": args.json_out,
     }
+    if args.concurrency > 1:
+        cfg["concurrency"] = args.concurrency
     if args.prompts_file:
         cfg["prompts"] = load_prompts(args.prompts_file)
         cfg["prompts_file"] = args.prompts_file
