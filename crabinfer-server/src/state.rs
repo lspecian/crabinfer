@@ -27,6 +27,8 @@ pub struct AppState {
     pub chat_template: Option<String>,
     /// KV budget computed at startup (serving engine only).
     pub kv_budget: Option<KvBudgetReport>,
+    /// Strip volatile agent billing header lines from system prompts.
+    pub normalize_agent_headers: bool,
 }
 
 /// KV memory budget computed at startup, exposed via /metrics.
@@ -132,6 +134,8 @@ pub struct ServerMetrics {
     pub prompt_tokens: AtomicU64,
     /// Currently running requests.
     pub requests_running: AtomicU64,
+    /// Requests whose system prompt was rewritten by prompt normalization.
+    pub prompt_normalized_total: AtomicU64,
 
     /// End-to-end request latency (seconds).
     pub request_latency: Histogram,
@@ -151,6 +155,7 @@ impl ServerMetrics {
             tokens_generated: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             requests_running: AtomicU64::new(0),
+            prompt_normalized_total: AtomicU64::new(0),
             request_latency: Histogram::new(LATENCY_BUCKETS),
             ttft: Histogram::new(LATENCY_BUCKETS),
             itl: Histogram::new(ITL_BUCKETS),

@@ -12,6 +12,34 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
 
+/// Build the templated chat messages for a request: normalized system prompt
+/// (billing-header lines stripped when enabled) followed by the flattened
+/// conversation. Shared by the streaming and non-streaming paths.
+fn build_messages(req: &MessagesRequest, state: &AppState) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(req.messages.len() + 1);
+    if let Some(ref system) = req.system {
+        let (text, changed) =
+            crate::prompt_normalize::normalize_system(system, state.normalize_agent_headers);
+        if changed {
+            state
+                .metrics
+                .prompt_normalized_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(text) = text {
+            messages.push(ChatMessage {
+                role: "system".to_string(),
+                content: Some(text.into()),
+                tool_call_id: None,
+                tool_calls: None,
+                name: None,
+            });
+        }
+    }
+    messages.extend(req.messages.iter().map(AnthropicMessage::to_chat_message));
+    messages
+}
+
 /// POST /v1/messages
 pub async fn messages(
     State(state): State<Arc<AppState>>,
@@ -23,18 +51,7 @@ pub async fn messages(
         return Ok(messages_stream(state, req).await?.into_response());
     }
 
-    // Prepend system message if provided
-    let mut messages = Vec::new();
-    if let Some(ref system) = req.system {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: Some(system.clone().into()),
-            tool_call_id: None,
-            tool_calls: None,
-            name: None,
-        });
-    }
-    messages.extend(req.messages.iter().cloned());
+    let messages = build_messages(&req, &state);
 
     // ── Serving engine path (continuous batching) ──
     if let Some(ref engine) = state.serving_engine {
@@ -193,18 +210,7 @@ async fn messages_stream(
     Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
     ServerError,
 > {
-    // Prepend system message if provided
-    let mut messages = Vec::new();
-    if let Some(ref system) = req.system {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: Some(system.clone().into()),
-            tool_call_id: None,
-            tool_calls: None,
-            name: None,
-        });
-    }
-    messages.extend(req.messages.iter().cloned());
+    let messages = build_messages(&req, &state);
 
     // ── Serving engine path ──
     if let Some(ref engine) = state.serving_engine {

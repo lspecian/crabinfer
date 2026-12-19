@@ -73,6 +73,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let tokens_generated = m.tokens_generated.load(Ordering::Relaxed);
     let prompt_tokens = m.prompt_tokens.load(Ordering::Relaxed);
     let requests_running = m.requests_running.load(Ordering::Relaxed);
+    let prompt_normalized = m.prompt_normalized_total.load(Ordering::Relaxed);
 
     let mut out = format!(
         "# HELP crabinfer_requests_total Total inference requests received.\n\
@@ -92,7 +93,10 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
          crabinfer_prompt_tokens {prompt_tokens}\n\
          # HELP crabinfer_requests_running Number of currently running requests.\n\
          # TYPE crabinfer_requests_running gauge\n\
-         crabinfer_requests_running {requests_running}\n"
+         crabinfer_requests_running {requests_running}\n\
+         # HELP crabinfer_prompt_normalized_total Requests whose system prompt was rewritten by normalization.\n\
+         # TYPE crabinfer_prompt_normalized_total counter\n\
+         crabinfer_prompt_normalized_total {prompt_normalized}\n"
     );
 
     out.push_str(&pinned_gauge_text());
