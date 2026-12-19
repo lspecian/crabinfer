@@ -109,6 +109,11 @@ impl BertEmbeddingRunner {
 }
 
 impl ModelRunner for BertEmbeddingRunner {
+    /// Encoder-only: no paged KV cache.
+    fn supports_quantized_kv(&self) -> bool {
+        false
+    }
+
     fn forward(&self, _input_ids: &Tensor, _ctx: &ForwardContext) -> Result<Tensor> {
         Err(candle_core::Error::Msg(
             "BertEmbeddingRunner is encoder-only; use embed() instead".to_string(),
@@ -621,6 +626,11 @@ impl NomicBertRunner {
 }
 
 impl ModelRunner for NomicBertRunner {
+    /// Encoder-only: no paged KV cache.
+    fn supports_quantized_kv(&self) -> bool {
+        false
+    }
+
     fn forward(&self, _input_ids: &Tensor, _ctx: &ForwardContext) -> Result<Tensor> {
         Err(candle_core::Error::Msg(
             "NomicBertRunner is encoder-only; use embed() instead".to_string(),

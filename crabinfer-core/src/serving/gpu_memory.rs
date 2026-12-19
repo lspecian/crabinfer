@@ -41,6 +41,9 @@ pub fn kv_cache_block_bytes(
 }
 
 /// Like [`kv_cache_block_bytes`] but with an explicit `block_size` (tokens per block).
+///
+/// Data planes only (no scale planes). Callers sizing quantized KV caches
+/// (`--kv int8|k8v4`) must use `KvCacheSpec::bytes_per_block` instead.
 pub fn kv_block_bytes(model_config: &ModelConfig, dtype_bytes: usize, block_size: usize) -> usize {
     let per_block_per_layer =
         2 * model_config.num_kv_heads * model_config.head_size * block_size * dtype_bytes;
@@ -257,6 +260,26 @@ pub fn profile_gpu_memory(
     kv_dtype_bytes: usize,
     weight_dtype_bytes: usize,
 ) -> GpuMemoryProfile {
+    profile_gpu_memory_for_block_bytes(
+        model_config,
+        device,
+        gpu_memory_utilization,
+        max_num_batched_tokens,
+        kv_cache_block_bytes(model_config, kv_dtype_bytes),
+        weight_dtype_bytes,
+    )
+}
+
+/// Like [`profile_gpu_memory`] but with an explicit per-block byte size
+/// (`KvCacheSpec::bytes_per_block`, which includes quantized-KV scale planes).
+pub fn profile_gpu_memory_for_block_bytes(
+    model_config: &ModelConfig,
+    device: &candle_core::Device,
+    gpu_memory_utilization: f64,
+    max_num_batched_tokens: usize,
+    bytes_per_block: usize,
+    weight_dtype_bytes: usize,
+) -> GpuMemoryProfile {
     let total_memory = query_device_memory(device);
     let weights_memory = estimate_weights_memory(model_config, weight_dtype_bytes);
     let activation_memory = estimate_activation_memory(model_config, max_num_batched_tokens);
@@ -264,7 +287,6 @@ pub fn profile_gpu_memory(
     let usable_memory = (total_memory as f64 * gpu_memory_utilization) as usize;
     let available_for_kv_cache = usable_memory.saturating_sub(weights_memory + activation_memory);
 
-    let bytes_per_block = kv_cache_block_bytes(model_config, kv_dtype_bytes);
     let num_blocks = if bytes_per_block > 0 {
         available_for_kv_cache / bytes_per_block
     } else {

@@ -44,17 +44,40 @@ impl BlockHash {
         prev_hash: Option<BlockHash>,
         salt: Option<&str>,
     ) -> Self {
+        Self::from_tokens_keyed(tokens, prev_hash, salt, 0)
+    }
+
+    /// Salt- and KV-mode-aware block hash (FNV-1a).
+    ///
+    /// Like [`from_tokens_salted`](Self::from_tokens_salted), plus the 8 LE
+    /// bytes of `kv_tag` mixed in right after the salt on the first block of a
+    /// chain (`prev_hash == None`). `kv_tag == 0` (float KV caches) mixes
+    /// nothing, so those hashes are bit-identical to `from_tokens_salted`.
+    /// Quantized caches pass `KvCacheSpec::hash_tag()` so prefix-cache
+    /// entries of different KV layouts never alias.
+    pub fn from_tokens_keyed(
+        tokens: &[u32],
+        prev_hash: Option<BlockHash>,
+        salt: Option<&str>,
+        kv_tag: u64,
+    ) -> Self {
         let mut h: u64 = match prev_hash {
             Some(BlockHash(prev)) => prev,
             None => 0xcbf29ce484222325, // FNV offset basis
         };
 
-        // Mix salt bytes into hash state before tokens (only for the first
-        // block in a chain, i.e., when prev_hash is None). When prev_hash is
-        // Some, the salt was already mixed into the chain's first block.
+        // Mix salt bytes (then the KV tag) into hash state before tokens, only
+        // for the first block in a chain (prev_hash None). Later blocks inherit
+        // both through the chain.
         if prev_hash.is_none() {
             if let Some(s) = salt {
                 for &byte in s.as_bytes() {
+                    h ^= byte as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            if kv_tag != 0 {
+                for byte in kv_tag.to_le_bytes() {
                     h ^= byte as u64;
                     h = h.wrapping_mul(0x100000001b3);
                 }
@@ -526,5 +549,59 @@ mod tests {
         block.block_hash = Some(BlockHash(42));
         assert!(!block.is_allocated());
         assert!(block.is_cached());
+    }
+
+    // ── KV-mode tag (plan 13-02) ──
+
+    use crate::serving::quantization::{KV_TAG_INT8_V1, KV_TAG_K8V4_V1};
+
+    #[test]
+    fn kv_tag_changes_hash() {
+        let t = [1u32, 2, 3, 4];
+        let none = BlockHash::from_tokens_keyed(&t, None, None, 0);
+        let i8 = BlockHash::from_tokens_keyed(&t, None, None, KV_TAG_INT8_V1);
+        let k8 = BlockHash::from_tokens_keyed(&t, None, None, KV_TAG_K8V4_V1);
+        assert_ne!(none, i8);
+        assert_ne!(none, k8);
+        assert_ne!(i8, k8);
+        let salted = BlockHash::from_tokens_keyed(&t, None, Some("a"), KV_TAG_INT8_V1);
+        assert_ne!(salted, i8);
+    }
+
+    #[test]
+    fn kv_tag_zero_is_legacy() {
+        let t = [7u32, 8, 9];
+        let prev = Some(BlockHash(0x1234_5678));
+        for p in [None, prev] {
+            for salt in [None, Some("tenant")] {
+                assert_eq!(
+                    BlockHash::from_tokens_keyed(&t, p, salt, 0),
+                    BlockHash::from_tokens_salted(&t, p, salt)
+                );
+            }
+        }
+        // Pinned legacy value: FNV-1a over [7, 8, 9], no salt.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for x in t {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(BlockHash::from_tokens(&t, None), BlockHash(h));
+    }
+
+    #[test]
+    fn kv_tag_chains() {
+        let (a, b) = ([1u32, 2], [3u32, 4]);
+        let h0 = BlockHash::from_tokens_keyed(&a, None, None, 0);
+        let h0q = BlockHash::from_tokens_keyed(&a, None, None, KV_TAG_INT8_V1);
+        // Tag ignored once prev_hash is Some: second block depends only on the chain.
+        assert_eq!(
+            BlockHash::from_tokens_keyed(&b, Some(h0q), None, KV_TAG_INT8_V1),
+            BlockHash::from_tokens_keyed(&b, Some(h0q), None, 0)
+        );
+        assert_ne!(
+            BlockHash::from_tokens_keyed(&b, Some(h0q), None, KV_TAG_INT8_V1),
+            BlockHash::from_tokens_keyed(&b, Some(h0), None, 0)
+        );
     }
 }

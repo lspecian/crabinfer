@@ -41,6 +41,19 @@ pub struct WorkerPool {
     routing_policy: RoutingPolicy,
     /// Token block size used when computing prefix block hashes for cache-aware routing.
     block_size: usize,
+    /// KV-mode block-hash tag shared by all workers (`EngineHandle::kv_hash_tag`).
+    kv_hash_tag: u64,
+}
+
+/// The KV-mode hash tag the workers' schedulers use. All workers share one
+/// engine config, so the tags must agree.
+fn workers_kv_hash_tag(workers: &[EngineHandle]) -> u64 {
+    let tag = workers[0].kv_hash_tag();
+    debug_assert!(
+        workers.iter().all(|w| w.kv_hash_tag() == tag),
+        "WorkerPool workers disagree on the KV-mode hash tag"
+    );
+    tag
 }
 
 impl WorkerPool {
@@ -52,11 +65,13 @@ impl WorkerPool {
     /// Panics if `workers` is empty.
     pub fn new(workers: Vec<EngineHandle>) -> Self {
         assert!(!workers.is_empty(), "WorkerPool requires at least one worker");
+        let kv_hash_tag = workers_kv_hash_tag(&workers);
         Self {
             workers,
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: super::block::DEFAULT_BLOCK_SIZE,
+            kv_hash_tag,
         }
     }
 
@@ -75,11 +90,13 @@ impl WorkerPool {
     ) -> Self {
         assert!(!workers.is_empty(), "WorkerPool requires at least one worker");
         assert!(block_size > 0, "block_size must be > 0");
+        let kv_hash_tag = workers_kv_hash_tag(&workers);
         Self {
             workers,
             next_worker: AtomicUsize::new(0),
             routing_policy: policy,
             block_size,
+            kv_hash_tag,
         }
     }
 
@@ -98,11 +115,14 @@ impl WorkerPool {
     /// disjoint hash domains and cannot match each other's cached prefix blocks.
     /// When `salt` is `None`, behavior is identical to the pre-PCCH-02 unsalted
     /// implementation for full backward compatibility.
+    ///
+    /// The workers' KV-mode tag is mixed in the same way the schedulers do, so
+    /// routing hashes equal registered hashes under quantized KV.
     fn compute_prompt_hashes(&self, prompt_tokens: &[u32], salt: Option<&str>) -> Vec<BlockHash> {
         let mut hashes = Vec::new();
         let mut prev_hash = None;
         for chunk in prompt_tokens.chunks(self.block_size) {
-            let h = BlockHash::from_tokens_salted(chunk, prev_hash, salt);
+            let h = BlockHash::from_tokens_keyed(chunk, prev_hash, salt, self.kv_hash_tag);
             hashes.push(h);
             prev_hash = Some(h);
         }
@@ -356,6 +376,7 @@ impl Clone for WorkerPool {
             next_worker: AtomicUsize::new(self.next_worker.load(Ordering::Relaxed)),
             routing_policy: self.routing_policy,
             block_size: self.block_size,
+            kv_hash_tag: self.kv_hash_tag,
         }
     }
 }
@@ -403,6 +424,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 16,
+            kv_hash_tag: 0,
         };
         let hashes = pool.compute_prompt_hashes(&[], None);
         assert!(hashes.is_empty());
@@ -416,6 +438,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 16,
+            kv_hash_tag: 0,
         };
         let tokens: Vec<u32> = (0..8).collect();
         let hashes = pool.compute_prompt_hashes(&tokens, None);
@@ -433,6 +456,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 4,
+            kv_hash_tag: 0,
         };
         let tokens: Vec<u32> = (0..12).collect();
         let hashes = pool.compute_prompt_hashes(&tokens, None);
@@ -519,6 +543,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 16,
+            kv_hash_tag: 0,
         };
         let tokens: Vec<u32> = (0..32).collect();
 
@@ -551,5 +576,53 @@ mod tests {
             prev = Some(h);
         }
         assert_eq!(unsalted_via_new, expected);
+    }
+
+    // --- KV-mode tag (plan 13-02) ---
+
+    #[test]
+    fn kv_tag_matches_scheduler() {
+        use crate::serving::kv_cache::KVCacheConfig;
+        use crate::serving::quantization::KV_TAG_INT8_V1;
+        use crate::serving::scheduler::{Scheduler, SchedulerConfig};
+
+        let prompt: Vec<u32> = (100u32..148).collect(); // 3 full blocks
+        for (tag, salt) in [(KV_TAG_INT8_V1, Some("tenant")), (KV_TAG_INT8_V1, None), (0, None)] {
+            let pool = WorkerPool {
+                workers: vec![],
+                next_worker: AtomicUsize::new(0),
+                routing_policy: RoutingPolicy::CacheAware,
+                block_size: 16,
+                kv_hash_tag: tag,
+            };
+            let routed = pool.compute_prompt_hashes(&prompt, salt);
+
+            let mut sched = Scheduler::new(SchedulerConfig {
+                max_num_batched_tokens: 256,
+                max_num_seqs: 4,
+                kv_cache: KVCacheConfig {
+                    block_size: 16,
+                    num_blocks: 16,
+                    num_kv_heads: 2,
+                    head_size: 64,
+                    num_layers: 2,
+                    enable_prefix_cache: true,
+                    dtype_bytes: 2,
+                },
+                watermark_low: 0.80,
+                watermark_high: 0.95,
+            });
+            sched.set_kv_hash_tag(tag);
+            let mut params = SamplingParams::default();
+            params.cache_salt = salt.map(str::to_string);
+            let id = sched.add_request(prompt.clone(), params);
+            let out = sched.schedule();
+            let n = out.scheduled.iter().find(|s| s.seq_id == id).unwrap().num_tokens;
+            sched.update_after_step(id, n);
+            sched.register_completed_blocks(id);
+            let registered = &sched.get_sequence(id).unwrap().block_hashes;
+            assert_eq!(registered.len(), 3);
+            assert_eq!(&routed, registered, "tag {tag:#x} salt {salt:?}");
+        }
     }
 }
