@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "doc": "docs/validation/kv-quality.md (Thresholds (frozen))",
+  "reference": "fp16",
+  "noise_floor_mode": "bf16",
+  "nf_multiplier": 3,
+  "modes": {
+    "int8": {
+      "ppl_rel_delta": {"limit": 0.005, "nf_mult": 3, "hard_max": 0.01},
+      "top1_agreement": {"limit": 0.98, "nf_mult": 3, "hard_min": 0.97},
+      "mean_kl": {"limit": 0.01, "nf_mult": 3, "hard_max": 0.02}
+    },
+    "k8v4": {
+      "strict": {
+        "ppl_rel_delta": {"limit": 0.03, "nf_mult": 3},
+        "top1_agreement": {"limit": 0.95},
+        "mean_kl": {"limit": 0.03, "nf_mult": 3}
+      },
+      "relaxed": {
+        "ppl_rel_delta": {"limit": 0.05},
+        "top1_agreement": {"limit": 0.92},
+        "mean_kl": {"limit": 0.05}
+      }
+    }
+  },
+  "self_test_modes": {"fp16": "int8", "bf16": "int8"},
+  "chunked_gated_modes": ["fp16", "int8", "k8v4"],
+  "formula": {
+    "ppl_rel_delta": "abs(delta) <= min(hard_max, max(limit, nf_mult * NF_ppl)); NF_ppl = abs(ppl_bf16/ppl_fp16 - 1)",
+    "top1_agreement": "agreement >= max(hard_min, min(limit, 1 - nf_mult * NF_disagree)); NF_disagree = 1 - top1_agreement(bf16)",
+    "mean_kl": "kl <= min(hard_max, max(limit, nf_mult * NF_kl)); NF_kl = mean_kl(bf16)",
+    "missing_nf_mult": "threshold is the plain limit",
+    "missing_hard": "no cap"
+  },
+  "needle": {
+    "min_fp16_pass_per_cell": 6,
+    "cases_per_cell": 9,
+    "depths_pct": [10, 50, 90],
+    "seeds": [1, 2, 3],
+    "lengths": {"8k": 7800, "16k": 15800},
+    "max_tokens": 16,
+    "rule": "in every informative cell, the mode passes every case fp16 passes; no informative cell -> FAIL"
+  },
+  "chunked_identical_prefix": {"fp16": 32, "int8": 32, "k8v4": 16},
+  "chunked_tokens": 64,
+  "chunked_small_batch": 512,
+  "scored_from": 1024,
+  "chunk": 512,
+  "decode_tail": 256,
+  "n": [8192, 16384],
+  "validity": {"prompt": "The capital of France is", "expect": "Paris", "n": 2048, "max_ppl": 40},
+  "verdicts": {
+    "PASS": 0,
+    "FAIL": 1,
+    "PASS_8K_ONLY": 2,
+    "PASS_RELAXED": 4
+  }
+}
