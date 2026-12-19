@@ -522,12 +522,19 @@ impl ModelRunner for SafetensorsQwenMoeModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
+        let all: Vec<usize> = (0..input_ids.dim(0)?).collect();
+        self.forward_rows(input_ids, ctx, &all)
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.q.compute_dtype());
         let mut h = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
         for (i, layer) in self.layers.iter().enumerate() {
             h = layer.forward(&h, ctx, i)?;
         }
+        // Final norm + lm_head only for the rows that are sampled (per-row ops).
+        let h = super::select_rows(&h, logits_rows)?;
         let h = self.norm.forward_fused(&h, ctx.backend)?;
         self.lm_head.forward(&h)
     }

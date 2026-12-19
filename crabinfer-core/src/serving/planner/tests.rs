@@ -102,7 +102,7 @@ fn dense_small_fits() {
     let blocks = 32768usize.div_ceil(16);
     let want = CUDA_CTX_OVERHEAD_BYTES
         + m.weight_bytes_total
-        + activation_reserve(&m.kv_cfg, req.max_num_batched_tokens, req.workers) as u64
+        + activation_reserve(&m.kv_cfg, req.max_num_batched_tokens, req.max_num_seqs, req.workers) as u64
         + (blocks * spec.bytes_per_block()) as u64;
     assert_eq!(row.vram_need, want);
     assert_eq!(row.headroom_vram, usable_vram(&hw6(), &req) as i64 - want as i64);
@@ -114,9 +114,11 @@ fn dense_small_fits() {
 
 #[test]
 fn kv_modes_ordered() {
-    // 8 GiB: the 7B GPTQ weights + the 152K-vocab logits reserve leave ~1 GB for KV.
+    // ~6.9 GiB: the 7B GPTQ weights + activation reserve leave ~1 GB for KV.
+    // (Was 8 GiB while the reserve sized logits for all 2048 batched tokens,
+    // ~1.15 GiB more than the 64 sampled rows it sizes now.)
     let m = dense_7b_gptq();
-    let rows = plan(&m, &HardwareInfo::fixed(8192, 30720), &PlanRequest::default(), &NoOffload);
+    let rows = plan(&m, &HardwareInfo::fixed(7040, 30720), &PlanRequest::default(), &NoOffload);
     let (fp, i8, k84) = (best_ctx(&rows, KVCacheDType::Auto), best_ctx(&rows, KVCacheDType::Int8), best_ctx(&rows, KVCacheDType::K8V4));
     assert!(fp > 0, "fp16/bf16 fits at some context");
     assert!(i8 as f64 >= 1.8 * fp as f64, "int8 {i8} vs float {fp}");

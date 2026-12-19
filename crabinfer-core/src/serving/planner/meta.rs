@@ -577,7 +577,7 @@ mod tests {
             let b = KvCacheSpec::new(kv, DType::BF16, &cfg, model.num_kv_layers(), 16).map(|s| s.bytes_per_block());
             assert_eq!(a, b, "{what}: {kv:?}");
         }
-        assert_eq!(activation_reserve(&m.kv_cfg, 2048, 1), activation_reserve(&cfg, 2048, 1), "{what}: activation reserve");
+        assert_eq!(activation_reserve(&m.kv_cfg, 2048, 64, 1), activation_reserve(&cfg, 2048, 64, 1), "{what}: activation reserve");
         assert_eq!(m.max_position, model.config().max_seq_len, "{what}: max_position");
     }
 

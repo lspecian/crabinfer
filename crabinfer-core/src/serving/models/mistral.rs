@@ -320,6 +320,11 @@ impl ModelRunner for SafetensorsMistralModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
+        let all: Vec<usize> = (0..input_ids.dim(0)?).collect();
+        self.forward_rows(input_ids, ctx, &all)
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
         let mut hidden_states = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
@@ -329,6 +334,8 @@ impl ModelRunner for SafetensorsMistralModel {
         }
 
         // Final norm + output projection: fused on CUDA, sequential on CPU/Metal.
+        // Final norm + lm_head only for the rows that are sampled (per-row ops).
+        let hidden_states = super::select_rows(&hidden_states, logits_rows)?;
         self.norm.forward_linear_fused(&hidden_states, &self.lm_head, ctx.backend)
     }
 

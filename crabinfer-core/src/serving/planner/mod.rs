@@ -159,7 +159,7 @@ fn weight_vram(m: &ModelMeta, wq: WeightQuant) -> u64 {
 pub fn vram_need(m: &ModelMeta, req: &PlanRequest, weights: u64, kv: &KvCacheSpec, blocks: usize) -> u64 {
     CUDA_CTX_OVERHEAD_BYTES
         + weights
-        + activation_reserve(&m.kv_cfg, req.max_num_batched_tokens, req.workers) as u64
+        + activation_reserve(&m.kv_cfg, req.max_num_batched_tokens, req.max_num_seqs, req.workers) as u64
         + (blocks * kv.bytes_per_block()) as u64
         + req.reserve_mib * MIB
 }

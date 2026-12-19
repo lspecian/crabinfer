@@ -666,6 +666,7 @@ fn load_serving_engine(
     let reserve = crabinfer_core::serving::gpu_memory::activation_reserve(
         &kv_model_config,
         config.max_num_batched_tokens,
+        config.max_num_seqs,
         num_workers,
     );
     let budget = crabinfer_core::serving::gpu_memory::MemoryBudget::from_device(

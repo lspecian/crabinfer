@@ -2365,16 +2365,29 @@ impl ServingEngineInner {
     /// `self.poisoned` for this step.
     fn forward_target(&mut self, batch: &BatchInput, owners: RowOwners<'_>) -> CandleResult<Tensor> {
         self.poisoned.clear();
+        // Plain steps sample only each segment's last row: lm_head runs for
+        // those rows alone ([num_seqs, V], not [total_tokens, V]). Verify rows
+        // (Slots) are all read, so they keep the full logits.
+        let rows = match owners {
+            RowOwners::Segments(_) => Some(super::models::last_token_rows(&batch.query_start_loc)),
+            RowOwners::Slots { .. } => None,
+        };
         let result = {
             let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
-            if self.capture_hidden {
-                // MTP: pre-final-norm hidden for the draft catch-up.
-                self.model.forward_with_hidden(&batch.input_ids, &ctx).map(|(logits, hidden)| {
-                    self.last_hidden = hidden;
-                    logits
-                })
-            } else {
-                self.model.forward(&batch.input_ids, &ctx)
+            match (self.capture_hidden, rows.as_deref()) {
+                // MTP: pre-final-norm hidden (every row) for the draft catch-up.
+                (true, r) => {
+                    let out = match r {
+                        Some(r) => self.model.forward_with_hidden_rows(&batch.input_ids, &ctx, r),
+                        None => self.model.forward_with_hidden(&batch.input_ids, &ctx),
+                    };
+                    out.map(|(logits, hidden)| {
+                        self.last_hidden = hidden;
+                        logits
+                    })
+                }
+                (false, Some(r)) => self.model.forward_rows(&batch.input_ids, &ctx, r),
+                (false, None) => self.model.forward(&batch.input_ids, &ctx),
             }
         };
         match result {
@@ -2467,11 +2480,15 @@ impl ServingEngineInner {
         output: &SchedulerOutput,
         logits: &Tensor,
     ) -> CandleResult<()> {
-        // logits: [total_tokens, vocab_size]
+        // logits: [total_tokens, V] (graph replay) or one row per scheduled
+        // sequence ([num_seqs, V], forward_target's last-row lm_head).
+        let total_tokens: usize = output.scheduled.iter().map(|s| s.num_tokens).sum();
+        let per_seq_rows = logits.dim(0)? != total_tokens;
         let mut offset = 0;
 
-        for sched in &output.scheduled {
+        for (seg, sched) in output.scheduled.iter().enumerate() {
             let seq_end = offset + sched.num_tokens;
+            let sample_row = if per_seq_rows { seg } else { seq_end - 1 };
 
             // MOE-06: rows of this sequence went non-finite in the forward.
             // Fail it loudly; never sample, advance or register its blocks.
@@ -2497,7 +2514,7 @@ impl ServingEngineInner {
 
             // Extract logits for the last token of this sequence and sample
             // with the request's full semantics (guided mask, logprobs).
-            let last_logits = logits.narrow(0, seq_end - 1, 1)?.squeeze(0)?;
+            let last_logits = logits.narrow(0, sample_row, 1)?.squeeze(0)?;
             let row = row_to_host(&last_logits)?;
             // Host backstop: the row is on the host for sampling anyway.
             if !row_is_finite(&row) {

@@ -62,14 +62,26 @@ pub const MIN_DRAFT_BLOCKS: usize = 4;
 pub const MAX_BLOCKS_PER_WORKER: usize = 65536;
 
 /// Activation reserve for `workers` engines: per-worker activation estimate
-/// plus [`WORKSPACE_SLACK_BYTES`].
+/// plus [`WORKSPACE_SLACK_BYTES`]. Logits are sized for
+/// [`max_logits_rows`]`(max_num_batched_tokens, max_num_seqs)` rows.
 pub fn activation_reserve(
     model_config: &ModelConfig,
     max_num_batched_tokens: usize,
+    max_num_seqs: usize,
     workers: usize,
 ) -> usize {
-    estimate_activation_memory(model_config, max_num_batched_tokens) * workers.max(1)
+    let rows = max_logits_rows(max_num_batched_tokens, max_num_seqs);
+    estimate_activation_memory(model_config, max_num_batched_tokens, rows) * workers.max(1)
         + WORKSPACE_SLACK_BYTES
+}
+
+/// Most logits rows one engine step materializes. Plain steps (prefill
+/// included) run lm_head only for each scheduled sequence's last row; a
+/// speculative verify step reads `sum(k_i + 1)` rows, capped at
+/// `max(max_verify_rows, num_seqs)`. Never more than the token budget.
+pub fn max_logits_rows(max_num_batched_tokens: usize, max_num_seqs: usize) -> usize {
+    let verify_rows = crate::serving::draft::SpecConfig::default().max_verify_rows;
+    max_num_seqs.max(verify_rows).min(max_num_batched_tokens).max(1)
 }
 
 /// Memory budget for KV cache, measured after weights are loaded.
@@ -239,6 +251,7 @@ fn estimate_weights_memory(model_config: &ModelConfig, weight_dtype_bytes: usize
 fn estimate_activation_memory(
     model_config: &ModelConfig,
     max_num_batched_tokens: usize,
+    logits_rows: usize,
 ) -> usize {
     let dtype_bytes = 4; // F32 activations
 
@@ -251,8 +264,8 @@ fn estimate_activation_memory(
     // Attention QKV + output (per layer, but only one layer active at a time)
     let attn = max_num_batched_tokens * model_config.hidden_size * 4 * dtype_bytes;
 
-    // Logits output
-    let logits = max_num_batched_tokens * model_config.vocab_size * dtype_bytes;
+    // Logits output: only the sampled rows (see `max_logits_rows`), F32.
+    let logits = logits_rows.min(max_num_batched_tokens) * model_config.vocab_size * dtype_bytes;
 
     // Only one layer's activations are live at a time, plus embeddings + logits
     embed + mlp.max(attn) + logits
@@ -297,7 +310,9 @@ pub fn profile_gpu_memory_for_block_bytes(
 ) -> GpuMemoryProfile {
     let total_memory = query_device_memory(device);
     let weights_memory = estimate_weights_memory(model_config, weight_dtype_bytes);
-    let activation_memory = estimate_activation_memory(model_config, max_num_batched_tokens);
+    // Legacy engine-side profile (no max_num_seqs here): keep the
+    // conservative full-batch logits bound.
+    let activation_memory = estimate_activation_memory(model_config, max_num_batched_tokens, max_num_batched_tokens);
 
     let usable_memory = (total_memory as f64 * gpu_memory_utilization) as usize;
     let available_for_kv_cache = usable_memory.saturating_sub(weights_memory + activation_memory);
@@ -497,10 +512,44 @@ mod tests {
     #[test]
     fn test_estimate_activation_memory() {
         let config = test_model_config();
-        let mem = estimate_activation_memory(&config, 2048);
+        let mem = estimate_activation_memory(&config, 2048, 2048);
         // Should be a few hundred MB to a few GB
         assert!(mem > 100_000_000, "activation memory too low: {mem}");
         assert!(mem < 5_000_000_000, "activation memory too high: {mem}");
+    }
+
+    /// Regression: the reserve assumed `[max_num_batched_tokens, V]` F32
+    /// logits; lm_head now runs for the sampled rows only.
+    #[test]
+    fn activation_reserve_sizes_logits_for_sampled_rows() {
+        // Qwen2.5-0.5B: the 7.7K-token single-shot prefill case.
+        let qwen = ModelConfig {
+            hidden_size: 896,
+            intermediate_size: 4864,
+            num_heads: 14,
+            num_kv_heads: 2,
+            num_layers: 24,
+            head_size: 64,
+            vocab_size: 151_936,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e6,
+            rope_dim: 64,
+            max_seq_len: 32768,
+        };
+        let (mbt, seqs) = (8192usize, 64usize);
+        assert_eq!(max_logits_rows(mbt, seqs), 64);
+        assert_eq!(max_logits_rows(mbt, 4), 32, "verify rows (max_verify_rows) still fit");
+        assert_eq!(max_logits_rows(16, 64), 16, "never above the token budget");
+        let old = estimate_activation_memory(&qwen, mbt, mbt) + WORKSPACE_SLACK_BYTES;
+        let new = activation_reserve(&qwen, mbt, seqs, 1);
+        let saved = old - new;
+        assert_eq!(saved, (mbt - 64) * qwen.vocab_size * 4);
+        assert!(saved > 4_900_000_000, "saved {saved}");
+        // Workers scale the per-worker estimate, not the slack.
+        assert_eq!(activation_reserve(&qwen, mbt, seqs, 2) - new, new - WORKSPACE_SLACK_BYTES);
+        // Server defaults (2048 tokens, 64 seqs).
+        let d_old = estimate_activation_memory(&qwen, 2048, 2048) + WORKSPACE_SLACK_BYTES;
+        assert_eq!(d_old - activation_reserve(&qwen, 2048, 64, 1), (2048 - 64) * qwen.vocab_size * 4);
     }
 
     #[test]
