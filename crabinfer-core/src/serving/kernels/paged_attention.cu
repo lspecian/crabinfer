@@ -476,9 +476,13 @@ extern "C" __global__ void fused_silu_mul_bf16(
 // Applies rotary positional embeddings in-place on Q or K tensors
 // with layout [total_tokens, num_heads, head_size].
 //
-// The standard RoPE formula for pairs (x[2i], x[2i+1]):
-//   y[2i]   = x[2i]   * cos[pos, i] - x[2i+1] * sin[pos, i]
-//   y[2i+1] = x[2i+1] * cos[pos, i] + x[2i]   * sin[pos, i]
+// Rotates pair i (0..rope_dim/2) of each head by angle (pos * inv_freq[i]):
+//   y[a] = x[a] * cos[pos, i] - x[b] * sin[pos, i]
+//   y[b] = x[b] * cos[pos, i] + x[a] * sin[pos, i]
+// where the pair (a, b) depends on the RoPE style:
+//   neox != 0 (GPT-NeoX / HF rotate_half): a = i,  b = i + rope_dim/2
+//   neox == 0 (GPT-J / interleaved):        a = 2i, b = 2i + 1
+// Features at index >= rope_dim are left untouched (partial rotary).
 //
 // This avoids the transpose→unsqueeze→contiguous→rope→squeeze→transpose
 // overhead of the unfused candle_nn::rotary_emb::rope path.
@@ -496,7 +500,8 @@ __global__ void fused_rope_kernel(
     const float* __restrict__ sin_table,   // [max_seq_len, rope_dim/2]
     int num_heads,
     int head_size,
-    int rope_dim                           // typically == head_size, but can be smaller
+    int rope_dim,                          // typically == head_size, but can be smaller
+    int neox                               // 1 = NeoX rotate_half pairing, 0 = interleaved
 ) {
     const int pair_idx = blockIdx.x * blockDim.x + threadIdx.x;  // which pair within head (0..rope_dim/2)
     const int head_idx = blockIdx.y;                               // which head
@@ -511,10 +516,9 @@ __global__ void fused_rope_kernel(
     const float c = cos_table[pos * half_rope + pair_idx];
     const float s = sin_table[pos * half_rope + pair_idx];
 
-    // Index into x: [token_idx, head_idx, 2*pair_idx] and [token_idx, head_idx, 2*pair_idx+1]
     const int base = token_idx * (num_heads * head_size) + head_idx * head_size;
-    const int idx0 = base + 2 * pair_idx;
-    const int idx1 = base + 2 * pair_idx + 1;
+    const int idx0 = base + (neox ? pair_idx : 2 * pair_idx);
+    const int idx1 = base + (neox ? pair_idx + half_rope : 2 * pair_idx + 1);
 
     const float x0 = (float)x[idx0];
     const float x1 = (float)x[idx1];
@@ -526,25 +530,25 @@ __global__ void fused_rope_kernel(
 extern "C" __global__ void fused_rope_f32(
     float* x, const unsigned int* positions,
     const float* cos_table, const float* sin_table,
-    int num_heads, int head_size, int rope_dim
+    int num_heads, int head_size, int rope_dim, int neox
 ) {
-    fused_rope_kernel<float>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim);
+    fused_rope_kernel<float>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim, neox);
 }
 
 extern "C" __global__ void fused_rope_f16(
     __half* x, const unsigned int* positions,
     const float* cos_table, const float* sin_table,
-    int num_heads, int head_size, int rope_dim
+    int num_heads, int head_size, int rope_dim, int neox
 ) {
-    fused_rope_kernel<__half>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim);
+    fused_rope_kernel<__half>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim, neox);
 }
 
 extern "C" __global__ void fused_rope_bf16(
     __nv_bfloat16* x, const unsigned int* positions,
     const float* cos_table, const float* sin_table,
-    int num_heads, int head_size, int rope_dim
+    int num_heads, int head_size, int rope_dim, int neox
 ) {
-    fused_rope_kernel<__nv_bfloat16>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim);
+    fused_rope_kernel<__nv_bfloat16>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim, neox);
 }
 
 // ─── Fused RMSNorm Kernel ────────────────────────────────────────────────

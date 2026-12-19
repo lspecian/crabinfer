@@ -22,7 +22,7 @@ pub mod metal_backend;
 pub mod cuda_backend;
 
 // Re-exports
-pub use backend::{KernelBackend, PagedAttentionConfig};
+pub use backend::{KernelBackend, PagedAttentionConfig, RopeStyle};
 pub use cpu_backend::CpuBackend;
 
 #[cfg(feature = "metal")]

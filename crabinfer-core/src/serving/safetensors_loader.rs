@@ -23,7 +23,7 @@ use candle_nn::Module;
 use super::models::{ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
 use super::models::attention::{precompute_rope, PagedAttentionLayer};
 use super::models::ForwardContext;
-use super::kernels::backend::KernelBackend;
+use super::kernels::backend::{KernelBackend, RopeStyle};
 use super::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 
 // ─── HuggingFace config.json ─────────────────────────────────────────────
@@ -801,6 +801,76 @@ fn load_raw_tensor(
         .to_device(device)
 }
 
+/// True when the checkpoint stores GPTQ zero points in the v1 "zero - 1" convention.
+///
+/// Reads `checkpoint_format` from `quantize_config.json` (or the embedded
+/// `quantization_config` in `config.json`); `gptq_v2` stores true zeros, everything
+/// else (including absent) is v1.
+pub(crate) fn gptq_zeros_are_offset(model_dir: &Path) -> bool {
+    let read = |p: std::path::PathBuf| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+    };
+    let fmt = read(model_dir.join("quantize_config.json"))
+        .and_then(|v| v.get("checkpoint_format").and_then(|f| f.as_str().map(String::from)))
+        .or_else(|| {
+            read(model_dir.join("config.json")).and_then(|v| {
+                v.get("quantization_config")?
+                    .get("checkpoint_format")?
+                    .as_str()
+                    .map(String::from)
+            })
+        });
+    !matches!(fmt.as_deref(), Some("gptq_v2"))
+}
+
+/// Add 1 to every packed 4-bit zero point (eight nibbles per 32-bit word).
+///
+/// v1 stored zeros are in 0..=14 so no nibble can carry into its neighbour.
+pub(crate) fn gptq_zeros_add_one(qzeros: &Tensor) -> Result<Tensor> {
+    let dev = qzeros.device().clone();
+    let shape = qzeros.dims().to_vec();
+    let flat = qzeros.to_device(&Device::Cpu)?.flatten_all()?;
+    let (vals, was_i32): (Vec<u32>, bool) = match flat.dtype() {
+        DType::U32 => (flat.to_vec1::<u32>()?, false),
+        DType::I32 => (flat.to_vec1::<i32>()?.into_iter().map(|v| v as u32).collect(), true),
+        other => {
+            return Err(candle_core::Error::Msg(format!(
+                "qzeros: expected U32 or I32, got {other:?}"
+            )))
+        }
+    };
+    let vals: Vec<u32> = vals.into_iter().map(|v| v.wrapping_add(0x1111_1111)).collect();
+    let out = if was_i32 {
+        let v: Vec<i32> = vals.into_iter().map(|v| v as i32).collect();
+        Tensor::from_vec(v, shape, &Device::Cpu)?
+    } else {
+        Tensor::from_vec(vals, shape, &Device::Cpu)?
+    };
+    out.to_device(&dev)
+}
+
+/// Reinterpret an I32 packed-INT4 tensor as U32 (same bit pattern).
+///
+/// HF GPTQ/AWQ checkpoints store qweight/qzeros as torch int32; the reformat and
+/// CUDA kernels require U32. U32 input is returned unchanged.
+pub(crate) fn packed_to_u32(t: Tensor) -> Result<Tensor> {
+    match t.dtype() {
+        DType::I32 => {
+            let dev = t.device().clone();
+            let shape = t.dims().to_vec();
+            let v: Vec<u32> = t
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<i32>()?
+                .into_iter()
+                .map(|x| x as u32)
+                .collect();
+            Tensor::from_vec(v, shape, &Device::Cpu)?.to_device(&dev)
+        }
+        _ => Ok(t),
+    }
+}
+
 /// Load a GPTQ quantized linear layer from HuggingFace safetensors format.
 ///
 /// Maps the HF tensor naming convention:
@@ -817,8 +887,8 @@ fn load_gptq_linear(
 ) -> Result<MaybeQuantizedLinear> {
     use super::quantization::GptqLinear;
 
-    let qweight = load_raw_tensor(weights, &format!("{prefix}.qweight"), device)?;
-    let qzeros = load_raw_tensor(weights, &format!("{prefix}.qzeros"), device)?;
+    let qweight = packed_to_u32(load_raw_tensor(weights, &format!("{prefix}.qweight"), device)?)?;
+    let qzeros = packed_to_u32(load_raw_tensor(weights, &format!("{prefix}.qzeros"), device)?)?;
     let scales = load_raw_tensor(weights, &format!("{prefix}.scales"), device)?;
     let bias = if weights.contains_key(&format!("{prefix}.bias")) {
         Some(load_raw_tensor(weights, &format!("{prefix}.bias"), device)?)
@@ -842,8 +912,8 @@ fn load_awq_linear(
 ) -> Result<MaybeQuantizedLinear> {
     use super::quantization::AwqLinear;
 
-    let qweight = load_raw_tensor(weights, &format!("{prefix}.qweight"), device)?;
-    let qzeros = load_raw_tensor(weights, &format!("{prefix}.qzeros"), device)?;
+    let qweight = packed_to_u32(load_raw_tensor(weights, &format!("{prefix}.qweight"), device)?)?;
+    let qzeros = packed_to_u32(load_raw_tensor(weights, &format!("{prefix}.qzeros"), device)?)?;
     let scales = load_raw_tensor(weights, &format!("{prefix}.scales"), device)?;
     let bias = if weights.contains_key(&format!("{prefix}.bias")) {
         Some(load_raw_tensor(weights, &format!("{prefix}.bias"), device)?)
@@ -999,6 +1069,21 @@ pub fn load_model_from_safetensors_with_backend(
     }
 
     tracing::info!("Loaded {} tensors from safetensors", weights.len());
+
+    // ── GPTQ v1 zero-point convention ──
+    // AutoGPTQ / GPTQModel "gptq" (v1) checkpoints store `zero - 1` in qzeros; the
+    // dequant kernels here (CPU, CUDA, Marlin repack) use `(w - zero) * scale` with
+    // the true zero. Normalize once at load so every backend sees true zeros.
+    if effective_quantization == QuantizationMethod::Gptq && gptq_zeros_are_offset(model_dir) {
+        let mut fixed = 0usize;
+        for (name, t) in weights.iter_mut() {
+            if name.ends_with(".qzeros") {
+                *t = gptq_zeros_add_one(t)?;
+                fixed += 1;
+            }
+        }
+        tracing::info!("GPTQ v1 checkpoint: normalized zero points (+1) for {fixed} layers");
+    }
 
     // ── Detect model architecture ──
     let arch_probe: HfArchitectureProbe = serde_json::from_str(&config_text).map_err(|e| {
@@ -1244,6 +1329,7 @@ pub fn load_model_from_safetensors_with_backend(
                     head_size,
                     rope_cos.clone(),
                     rope_sin.clone(),
+                    RopeStyle::Neox,
                 );
 
                 layers.push(SafetensorsQwenLayer {
@@ -1401,6 +1487,7 @@ pub fn load_model_from_safetensors_with_backend(
             head_size,
             rope_cos.clone(),
             rope_sin.clone(),
+            RopeStyle::Neox,
         );
 
         layers.push(SafetensorsLlamaLayer {
@@ -1471,6 +1558,28 @@ pub fn is_safetensors_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gptq_zeros_add_one_packed() {
+        let t = Tensor::from_vec(vec![0x7777_7777u32 as i32, 0x0123_4567u32 as i32], (1, 2), &Device::Cpu).unwrap();
+        let o = gptq_zeros_add_one(&t).unwrap();
+        let v: Vec<i32> = o.flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(v[0] as u32, 0x8888_8888);
+        assert_eq!(v[1] as u32, 0x1234_5678);
+    }
+
+    #[test]
+    fn test_gptq_zeros_offset_detection() {
+        let dir = std::env::temp_dir().join(format!("crabinfer_gptq_fmt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(gptq_zeros_are_offset(&dir)); // default: v1
+        std::fs::write(dir.join("quantize_config.json"), r#"{"bits":4,"group_size":128,"checkpoint_format":"gptq_v2"}"#).unwrap();
+        assert!(!gptq_zeros_are_offset(&dir));
+        std::fs::write(dir.join("quantize_config.json"), r#"{"bits":4,"group_size":128,"checkpoint_format":"gptq"}"#).unwrap();
+        assert!(gptq_zeros_are_offset(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 
     // ── GPTQ/AWQ config parsing tests ────────────────────────────────────
 

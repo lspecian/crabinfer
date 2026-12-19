@@ -482,7 +482,7 @@ mod tests {
             rope_dim, 10000.0, 128, &Device::Cpu,
         ).unwrap();
 
-        let result = b.fused_rope(&x, &positions, &cos, &sin, num_heads, head_size, rope_dim).unwrap();
+        let result = b.fused_rope(&x, &positions, &cos, &sin, num_heads, head_size, rope_dim, crate::serving::kernels::RopeStyle::Neox).unwrap();
         assert_eq!(result.dims(), &[total_tokens, num_heads, head_size]);
     }
 
@@ -501,7 +501,7 @@ mod tests {
             rope_dim, 10000.0, 128, &Device::Cpu,
         ).unwrap();
 
-        let result = b.fused_rope(&x, &positions, &cos, &sin, num_heads, head_size, rope_dim).unwrap();
+        let result = b.fused_rope(&x, &positions, &cos, &sin, num_heads, head_size, rope_dim, crate::serving::kernels::RopeStyle::Neox).unwrap();
         let result_data: Vec<f32> = result.flatten_all().unwrap().to_vec1().unwrap();
         let x_data: Vec<f32> = x.flatten_all().unwrap().to_vec1().unwrap();
 
@@ -569,7 +569,7 @@ mod tests {
             rope_dim, 10000.0, 128, &Device::Cpu,
         ).unwrap();
 
-        let result = b.fused_rope(&x, &positions, &cos, &sin, num_heads, head_size, rope_dim).unwrap();
+        let result = b.fused_rope(&x, &positions, &cos, &sin, num_heads, head_size, rope_dim, crate::serving::kernels::RopeStyle::Neox).unwrap();
         let data: Vec<f32> = result.flatten_all().unwrap().to_vec1().unwrap();
 
         // Token at position 0 and position 10 should produce different outputs

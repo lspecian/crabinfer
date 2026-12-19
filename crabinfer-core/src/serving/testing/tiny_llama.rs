@@ -251,7 +251,16 @@ mod cuda_tests {
                     diff < 0.05 * scale,
                     "{dtype:?}/{kv_dtype:?} {name}: max|diff|={diff} vs scale {scale}"
                 );
-                assert_eq!(argmax(got), argmax(want), "{dtype:?}/{kv_dtype:?} {name}: argmax differs");
+                // Random weights give near-tied logits; demand the same argmax only
+                // when the reference top-1 is separated by more than the numeric
+                // error, otherwise the pick must be within that error of the top.
+                let g = argmax(got);
+                let w0 = want[argmax(want)];
+                assert!(
+                    want[g] >= w0 - 2.0 * diff,
+                    "{dtype:?}/{kv_dtype:?} {name}: argmax {g} (ref logit {}) not within 2*{diff} of ref top {w0}",
+                    want[g]
+                );
             }
         }
     }

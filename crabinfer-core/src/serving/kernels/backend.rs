@@ -243,6 +243,8 @@ pub trait KernelBackend: Send + Sync {
     ///
     /// Applies rotary embeddings directly to `[total_tokens, num_heads, head_size]`
     /// tensors without the transpose/unsqueeze/contiguous overhead of the unfused path.
+    /// Only the first `rope_dim` features of each head are rotated (partial rotary);
+    /// the rest pass through unchanged.
     ///
     /// # Arguments
     /// - `x`: `[total_tokens, num_heads, head_size]` — Q or K tensor (modified in-place)
@@ -250,9 +252,11 @@ pub trait KernelBackend: Send + Sync {
     /// - `cos`: `[max_seq_len, rope_dim/2]` f32 — precomputed cosine table
     /// - `sin`: `[max_seq_len, rope_dim/2]` f32 — precomputed sine table
     /// - `rope_dim`: rotary embedding dimension (typically == head_size)
+    /// - `style`: how features are paired for rotation (see [`RopeStyle`])
     ///
     /// # Returns
     /// `[total_tokens, num_heads, head_size]` (may be the same allocation or a new tensor)
+    #[allow(clippy::too_many_arguments)]
     fn fused_rope(
         &self,
         x: &Tensor,
@@ -260,15 +264,78 @@ pub trait KernelBackend: Send + Sync {
         cos: &Tensor,
         sin: &Tensor,
         _num_heads: usize,
-        _head_size: usize,
-        _rope_dim: usize,
+        head_size: usize,
+        rope_dim: usize,
+        style: RopeStyle,
     ) -> Result<Tensor> {
-        // Default: unfused path using candle's rotary_emb::rope
-        let cos_gathered = cos.index_select(positions, 0)?;
-        let sin_gathered = sin.index_select(positions, 0)?;
-        let x = x.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
-        let result = candle_nn::rotary_emb::rope(&x, &cos_gathered, &sin_gathered)?;
-        result.squeeze(0)?.transpose(0, 1)?.contiguous()
+        rope_reference(x, positions, cos, sin, head_size, rope_dim, style)
+    }
+}
+
+/// Feature pairing used by rotary position embeddings.
+///
+/// The two conventions rotate different pairs of features, so a checkpoint
+/// only works with the style its q/k projections were trained (or permuted) for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RopeStyle {
+    /// GPT-NeoX / HF `rotate_half`: rotates `(x[i], x[i + rope_dim/2])`.
+    /// Used by HF safetensors Llama, Mistral, Qwen2/3, Phi-3, and by llama.cpp
+    /// GGUF architectures with `LLAMA_ROPE_TYPE_NEOX` (qwen2, qwen3, phi3, ...).
+    #[default]
+    Neox,
+    /// GPT-J / Meta original: rotates adjacent pairs `(x[2i], x[2i+1])`.
+    /// Used by GGUF `llama` (llama.cpp permutes q/k at conversion) and by
+    /// DeepSeek-V2/V3 MLA rope heads.
+    Interleaved,
+}
+
+impl RopeStyle {
+    /// RoPE style for a GGUF `general.architecture`, following llama.cpp's
+    /// `llama_model_rope_type` (NEOX vs NORM).
+    pub fn for_gguf_arch(arch: &str) -> Self {
+        let a = arch.to_ascii_lowercase();
+        const NEOX: &[&str] = &[
+            "qwen", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "phi2", "phi3", "phimoe",
+            "gemma", "gemma2", "gemma3", "starcoder2", "stablelm", "gptneox", "falcon",
+            "olmo2", "olmoe", "openelm", "bert", "nomic-bert", "exaone", "minicpm3",
+            "codeshell", "orion", "plamo", "nemotron", "bitnet",
+        ];
+        if NEOX.contains(&a.as_str()) {
+            Self::Neox
+        } else {
+            Self::Interleaved
+        }
+    }
+}
+
+/// Unfused RoPE using candle's `rope` (NeoX) / `rope_i` (interleaved).
+///
+/// Reference implementation shared by CPU/Metal and the CUDA kernel tests.
+pub fn rope_reference(
+    x: &Tensor,
+    positions: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    head_size: usize,
+    rope_dim: usize,
+    style: RopeStyle,
+) -> Result<Tensor> {
+    let dtype = x.dtype();
+    let cos_g = cos.index_select(positions, 0)?.to_dtype(dtype)?;
+    let sin_g = sin.index_select(positions, 0)?.to_dtype(dtype)?;
+    let partial = rope_dim < head_size;
+    let rot = if partial { x.narrow(2, 0, rope_dim)? } else { x.clone() };
+    let rot = rot.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+    let rot = match style {
+        RopeStyle::Neox => candle_nn::rotary_emb::rope(&rot, &cos_g, &sin_g)?,
+        RopeStyle::Interleaved => candle_nn::rotary_emb::rope_i(&rot, &cos_g, &sin_g)?,
+    };
+    let rot = rot.squeeze(0)?.transpose(0, 1)?;
+    if partial {
+        let pass = x.narrow(2, rope_dim, head_size - rope_dim)?;
+        Tensor::cat(&[&rot, &pass], 2)?.contiguous()
+    } else {
+        rot.contiguous()
     }
 }
 
@@ -355,5 +422,46 @@ mod tests {
         for (i, v) in data.iter().enumerate() {
             assert!(v.is_finite(), "non-finite at index {i}: {v}");
         }
+    }
+
+    // RoPE styles
+
+    #[test]
+    fn test_rope_style_for_gguf_arch() {
+        assert_eq!(RopeStyle::for_gguf_arch("llama"), RopeStyle::Interleaved);
+        assert_eq!(RopeStyle::for_gguf_arch("deepseek2"), RopeStyle::Interleaved);
+        for a in ["qwen2", "Qwen2", "qwen3", "qwen2moe", "qwen3moe", "phi3", "gemma2", "olmoe"] {
+            assert_eq!(RopeStyle::for_gguf_arch(a), RopeStyle::Neox, "{a}");
+        }
+    }
+
+    /// Hand-computed rotation by 90 degrees (cos=0, sin=1) pins down which
+    /// features each style pairs: NeoX (i, i+d/2), interleaved (2i, 2i+1).
+    #[test]
+    fn test_rope_reference_pairing() {
+        let dev = &Device::Cpu;
+        let x = Tensor::new(&[[[1f32, 2., 3., 4.]]], dev).unwrap(); // [1 token, 1 head, 4]
+        let pos = Tensor::new(&[0u32], dev).unwrap();
+        let cos = Tensor::zeros((1, 2), DType::F32, dev).unwrap();
+        let sin = Tensor::ones((1, 2), DType::F32, dev).unwrap();
+        let run = |style| -> Vec<f32> {
+            rope_reference(&x, &pos, &cos, &sin, 4, 4, style).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+        };
+        // NeoX: (x0,x2) -> (-x2, x0), (x1,x3) -> (-x3, x1)
+        assert_eq!(run(RopeStyle::Neox), vec![-3., -4., 1., 2.]);
+        // Interleaved: (x0,x1) -> (-x1, x0), (x2,x3) -> (-x3, x2)
+        assert_eq!(run(RopeStyle::Interleaved), vec![-2., 1., -4., 3.]);
+    }
+
+    #[test]
+    fn test_rope_reference_partial_rotary_passthrough() {
+        let dev = &Device::Cpu;
+        let x = Tensor::new(&[[[1f32, 2., 3., 4., 5., 6.]]], dev).unwrap();
+        let pos = Tensor::new(&[0u32], dev).unwrap();
+        let cos = Tensor::zeros((1, 2), DType::F32, dev).unwrap();
+        let sin = Tensor::ones((1, 2), DType::F32, dev).unwrap();
+        let out: Vec<f32> = rope_reference(&x, &pos, &cos, &sin, 6, 4, RopeStyle::Neox)
+            .unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(out, vec![-3., -4., 1., 2., 5., 6.]);
     }
 }

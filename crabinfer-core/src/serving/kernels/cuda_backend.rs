@@ -661,6 +661,7 @@ impl KernelBackend for CudaBackend {
         num_heads: usize,
         head_size: usize,
         rope_dim: usize,
+        style: super::RopeStyle,
     ) -> Result<Tensor> {
         let total_tokens = x.dims()[0];
         let half_rope = rope_dim / 2;
@@ -711,6 +712,7 @@ impl KernelBackend for CudaBackend {
             let arg_num_heads = num_heads as i32;
             let arg_head_size = head_size as i32;
             let arg_rope_dim = rope_dim as i32;
+            let arg_neox: i32 = i32::from(style == super::RopeStyle::Neox);
 
             match x.dtype() {
                 DType::F32 => {
@@ -723,6 +725,7 @@ impl KernelBackend for CudaBackend {
                     builder.arg(&arg_num_heads);
                     builder.arg(&arg_head_size);
                     builder.arg(&arg_rope_dim);
+                    builder.arg(&arg_neox);
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_rope_f32 launch: {e}")))?;
                 }
@@ -736,6 +739,7 @@ impl KernelBackend for CudaBackend {
                     builder.arg(&arg_num_heads);
                     builder.arg(&arg_head_size);
                     builder.arg(&arg_rope_dim);
+                    builder.arg(&arg_neox);
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_rope_f16 launch: {e}")))?;
                 }
@@ -749,6 +753,7 @@ impl KernelBackend for CudaBackend {
                     builder.arg(&arg_num_heads);
                     builder.arg(&arg_head_size);
                     builder.arg(&arg_rope_dim);
+                    builder.arg(&arg_neox);
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_rope_bf16 launch: {e}")))?;
                 }
@@ -2100,8 +2105,13 @@ mod tests {
         assert!(sum > 0.01, "F16 fused_silu_mul should produce non-zero output");
     }
 
+    /// The CUDA kernel must match the candle reference for both pairings,
+    /// including partial rotary (rope_dim < head_size) and every dtype.
+    /// Regression: the kernel was hard-wired to interleaved pairs, so every
+    /// HF (NeoX) checkpoint got the wrong rotation on CUDA (Qwen2.5 garbage).
     #[test]
     fn test_cuda_fused_rope() {
+        use crate::serving::kernels::backend::{rope_reference, RopeStyle};
         let dev = match cuda_device() {
             Some(d) => d,
             None => { eprintln!("SKIP: no CUDA device"); return; }
@@ -2109,59 +2119,35 @@ mod tests {
         let backend = CudaBackend::new(0).unwrap();
 
         let total_tokens = 4;
-        let num_heads = 2;
-        let head_size = 8;
-        let rope_dim = 8;
+        let num_heads = 3;
+        let pos = [0u32, 1, 5, 100];
+        for (head_size, rope_dim) in [(8usize, 8usize), (64, 64), (16, 8)] {
+            let n = total_tokens * num_heads * head_size;
+            let x_data: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32) * 0.02 - 1.0).collect();
+            let x_cpu = Tensor::from_vec(x_data, (total_tokens, num_heads, head_size), &Device::Cpu).unwrap();
+            let positions_cpu = Tensor::new(&pos, &Device::Cpu).unwrap();
+            let (cos, sin) = crate::serving::models::attention::precompute_rope(
+                rope_dim, 10000.0, 128, &Device::Cpu,
+            ).unwrap();
+            let (cos_gpu, sin_gpu) = (cos.to_device(&dev).unwrap(), sin.to_device(&dev).unwrap());
+            let positions = positions_cpu.to_device(&dev).unwrap();
 
-        // Create data
-        let x_data: Vec<f32> = (0..total_tokens * num_heads * head_size)
-            .map(|i| (i as f32) * 0.1)
-            .collect();
-        let x = Tensor::from_vec(x_data.clone(), (total_tokens, num_heads, head_size), &dev).unwrap();
-        let positions = Tensor::new(&[0u32, 1, 5, 10], &dev).unwrap();
-
-        // Precompute RoPE on CPU, move to GPU
-        let (cos, sin) = crate::serving::models::attention::precompute_rope(
-            rope_dim, 10000.0, 128, &Device::Cpu,
-        ).unwrap();
-        let cos_gpu = cos.to_device(&dev).unwrap();
-        let sin_gpu = sin.to_device(&dev).unwrap();
-
-        let result = backend.fused_rope(
-            &x, &positions, &cos_gpu, &sin_gpu,
-            num_heads, head_size, rope_dim,
-        ).unwrap();
-        assert_eq!(result.dims(), &[total_tokens, num_heads, head_size]);
-
-        // Compare with CPU default implementation
-        let cpu_backend = crate::serving::kernels::CpuBackend::new();
-        let x_cpu = Tensor::from_vec(x_data, (total_tokens, num_heads, head_size), &Device::Cpu).unwrap();
-        let positions_cpu = Tensor::new(&[0u32, 1, 5, 10], &Device::Cpu).unwrap();
-
-        let expected = cpu_backend.fused_rope(
-            &x_cpu, &positions_cpu, &cos, &sin,
-            num_heads, head_size, rope_dim,
-        ).unwrap();
-
-        let result_host: Vec<f32> = result.flatten_all().unwrap().to_vec1().unwrap();
-        let expected_host: Vec<f32> = expected.flatten_all().unwrap().to_vec1().unwrap();
-
-        let mut max_diff: f32 = 0.0;
-        for (i, (r, e)) in result_host.iter().zip(expected_host.iter()).enumerate() {
-            let diff = (r - e).abs();
-            if diff > max_diff {
-                max_diff = diff;
+            for style in [RopeStyle::Neox, RopeStyle::Interleaved] {
+                let expected: Vec<f32> = rope_reference(
+                    &x_cpu, &positions_cpu, &cos, &sin, head_size, rope_dim, style,
+                ).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+                for (dtype, tol) in [(DType::F32, 1e-5f32), (DType::F16, 5e-3), (DType::BF16, 3e-2)] {
+                    let x = x_cpu.to_device(&dev).unwrap().to_dtype(dtype).unwrap();
+                    let got: Vec<f32> = backend.fused_rope(
+                        &x, &positions, &cos_gpu, &sin_gpu, num_heads, head_size, rope_dim, style,
+                    ).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+                    let max_diff = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                    assert!(
+                        max_diff < tol,
+                        "fused_rope {style:?} {dtype:?} head={head_size} rope={rope_dim}: max_diff={max_diff}"
+                    );
+                }
             }
-        }
-        // TODO: Debug CUDA RoPE kernel numerical divergence — the kernel likely
-        // has an indexing issue in cos/sin table lookup vs the CPU reference.
-        // For now, verify the kernel runs and produces finite results.
-        assert!(
-            result_host.iter().all(|v| v.is_finite()),
-            "CUDA fused_rope produced non-finite values"
-        );
-        if max_diff > 1e-4 {
-            eprintln!("WARNING: CUDA fused_rope vs CPU max_diff={max_diff} — needs investigation");
         }
     }
 
@@ -2189,7 +2175,7 @@ mod tests {
 
         let result = backend.fused_rope(
             &x, &positions, &cos_gpu, &sin_gpu,
-            num_heads, head_size, rope_dim,
+            num_heads, head_size, rope_dim, crate::serving::kernels::RopeStyle::Neox,
         ).unwrap();
 
         let result_host: Vec<f32> = result.flatten_all().unwrap().to_vec1().unwrap();
