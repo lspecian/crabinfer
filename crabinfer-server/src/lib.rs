@@ -22,11 +22,15 @@ pub struct ServerConfig {
     pub advertise: bool,
     /// Use the new PagedAttention serving engine instead of the legacy engine.
     pub serving: bool,
-    /// Path to a draft model GGUF for speculative decoding (optional).
-    /// Only used when `serving` is true.
+    /// Path to a draft model (GGUF file or HF safetensors directory) for
+    /// speculative decoding (optional). Only used when `serving` is true.
     pub draft_model_path: Option<String>,
     /// Number of draft tokens per speculative step (default: 4).
     pub num_draft_tokens: u32,
+    /// Speculation mode: `auto|off|ngram|mtp|model`. `None` resolves to
+    /// `model` when `draft_model_path` is set and `off` otherwise
+    /// (see [`ServerConfig::resolve_spec_mode`]).
+    pub spec: Option<String>,
     /// Disable CUDA graphs and use eager execution (for debugging).
     pub enforce_eager: bool,
     /// Fraction of GPU memory to use for KV cache (0.0-1.0, default 0.90).
@@ -205,6 +209,7 @@ impl Default for ServerConfig {
             serving: false,
             draft_model_path: None,
             num_draft_tokens: 4,
+            spec: None,
             enforce_eager: false,
             gpu_memory_utilization: 0.90,
             max_num_seqs: 64,
@@ -227,6 +232,38 @@ impl Default for ServerConfig {
             normalize_agent_headers: true,
         }
     }
+}
+
+impl ServerConfig {
+    /// Resolve `--spec` to a [`SpecMode`](crabinfer_core::serving::draft::SpecMode).
+    ///
+    /// Default (no `--spec`): `model` when a draft model is configured,
+    /// `off` otherwise. An invalid value errors listing
+    /// `off, auto, ngram, mtp, model`.
+    pub fn resolve_spec_mode(&self) -> Result<crabinfer_core::serving::draft::SpecMode, String> {
+        use crabinfer_core::serving::draft::{DraftKind, SpecMode};
+        match self.spec.as_deref() {
+            Some(s) => s.parse::<SpecMode>(),
+            None if self.draft_model_path.is_some() => Ok(SpecMode::Fixed(DraftKind::Model)),
+            None => Ok(SpecMode::Off),
+        }
+    }
+}
+
+/// Number of draft KV blocks that fit in the draft share of the budget.
+///
+/// The budget split hands out `split_draft_blocks` in units of the TARGET's
+/// `target_bytes_per_block`; the draft cache is sized from the DRAFT config
+/// in the float serving dtype (`draft_bytes_per_block`).
+pub fn draft_kv_blocks(
+    split_draft_blocks: usize,
+    target_bytes_per_block: usize,
+    draft_bytes_per_block: usize,
+) -> usize {
+    if draft_bytes_per_block == 0 {
+        return 0;
+    }
+    split_draft_blocks * target_bytes_per_block / draft_bytes_per_block
 }
 
 /// Load the legacy single-request engine.
@@ -258,6 +295,22 @@ fn load_legacy_engine(
     let model_id = model_info.model_name.clone();
 
     Ok((Some(Arc::new(engine)), None, model_info, model_id, None))
+}
+
+/// Map an HF `model_type` to our chat template architecture name.
+fn chat_template_arch(model_type: &str) -> &'static str {
+    match model_type {
+        "qwen2" | "qwen2_5" => "qwen2",
+        "qwen3" | "qwen3_5" => "qwen2", // Qwen3 uses ChatML like Qwen2
+        "qwen2_moe" | "qwen3_moe" => "qwen2", // Qwen MoE: ChatML
+        "phi3" | "phi" => "phi3",
+        "gemma" | "gemma2" | "gemma3" => "gemma3",
+        "mistral" => "mistral",
+        // Encoder-only models don't use chat templates but need a
+        // valid architecture name (not "llama") to avoid confusion.
+        "bert" | "nomic_bert" => "bert",
+        _ => "llama",
+    }
 }
 
 /// Load the GGUF model directly and create the PagedAttention serving engine.
@@ -391,18 +444,7 @@ fn load_serving_engine(
                     .get("model_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("llama");
-                // Map HF model_type to our chat template architecture names
-                match model_type {
-                    "qwen2" | "qwen2_5" => "qwen2".to_string(),
-                    "qwen3" | "qwen3_5" => "qwen2".to_string(), // Qwen3 uses ChatML like Qwen2
-                    "phi3" | "phi" => "phi3".to_string(),
-                    "gemma" | "gemma2" | "gemma3" => "gemma3".to_string(),
-                    "mistral" => "mistral".to_string(),
-                    // Encoder-only models don't use chat templates but need a
-                    // valid architecture name (not "llama") to avoid confusion.
-                    "bert" | "nomic_bert" => "bert".to_string(),
-                    _ => "llama".to_string(),
-                }
+                chat_template_arch(model_type).to_string()
             } else {
                 "llama".to_string()
             }
@@ -486,10 +528,10 @@ fn load_serving_engine(
                 .unwrap_or_default();
             let arch_probe: crabinfer_core::serving::safetensors_loader::HfArchitectureProbe =
                 serde_json::from_str(&config_text).unwrap_or_default();
-            let architecture = crabinfer_core::serving::safetensors_loader::ModelArchitecture::detect(
+            let architecture = crabinfer_core::serving::safetensors_loader::ModelArchitecture::detect_checked(
                 &arch_probe.architectures,
                 arch_probe.model_type.as_deref(),
-            );
+            )?;
             if architecture.is_embedding_only() {
                 tracing::info!(
                     "Detected embedding-only model ({:?}) — skipping PagedAttention engine",
@@ -505,6 +547,11 @@ fn load_serving_engine(
 
     let model_config = model.config().clone();
     tracing::info!("EOS token ID: {eos_token_id}");
+
+    // ── Speculation mode + draft model (loaded before the KV budget is
+    // measured so the draft weights count as used memory) ──
+    let spec_mode = config.resolve_spec_mode().map_err(|e| format!("Invalid --spec: {e}"))?;
+    let draft_model = load_draft_model(config, spec_mode, &model_config, &device, quantization, resolved_serving_dtype)?;
 
     // ── Calculate KV cache budget from measured memory (after weights loaded) ──
     // CUDA: total VRAM x --gpu-memory-utilization minus VRAM already used minus an
@@ -532,10 +579,24 @@ fn load_serving_engine(
     let split = budget.split(
         bytes_per_block,
         num_workers,
-        config.draft_model_path.is_some().then_some(0.15),
+        draft_model.is_some().then_some(0.15),
     );
     let target_blocks = split.blocks_per_worker;
-    let draft_info = split.draft_blocks;
+    // Draft KV: the split's draft share is in TARGET block units; re-size it
+    // with the DRAFT model's config in the float serving dtype (the draft
+    // cache never uses a quantized KV mode, and always uses kernels::BLOCK_SIZE).
+    let draft_float_kv_bytes = resolved_serving_dtype.size_in_bytes();
+    let draft_bytes_per_block = draft_model.as_ref().map(|d| {
+        crabinfer_core::serving::gpu_memory::kv_block_bytes(
+            d.config(),
+            draft_float_kv_bytes,
+            crabinfer_core::serving::kernels::BLOCK_SIZE,
+        )
+    });
+    let draft_info = match (split.draft_blocks, draft_bytes_per_block) {
+        (Some(b), Some(dbpb)) => Some(draft_kv_blocks(b, bytes_per_block, dbpb)),
+        _ => None,
+    };
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     tracing::info!(
         "KV budget: total={:.2}GB fraction={:.2} used_now={:.2}GB reserve={:.2}GB kv={:.2}GB workers={} blocks_per_worker={} bytes_per_block={} kv_dtype={:?}",
@@ -555,7 +616,7 @@ fn load_serving_engine(
         );
     } else {
         let allocated = num_workers * target_blocks * bytes_per_block
-            + draft_info.unwrap_or(0) * bytes_per_block;
+            + draft_info.unwrap_or(0) * draft_bytes_per_block.unwrap_or(0);
         debug_assert!(allocated <= split.kv_bytes);
         if allocated > split.kv_bytes {
             tracing::warn!("KV allocation {allocated} exceeds budget {}", split.kv_bytes);
@@ -654,72 +715,60 @@ fn load_serving_engine(
     let extra_tokenizer = if num_workers > 1 { Some(tokenizer.clone()) } else { None };
     let extra_device = if num_workers > 1 { Some(device.clone()) } else { None };
 
-    // ── Load draft model for speculative decoding (if configured) ──
-    let handle = if let (Some(draft_path), Some(draft_blocks)) =
-        (&config.draft_model_path, draft_info)
-    {
-        use crabinfer_core::serving::speculative::{SpeculativeConfig, SpeculativeState};
-
-        let draft_model_path = std::path::Path::new(draft_path);
-        tracing::info!("Loading draft model for speculative decoding: {}", draft_path);
-
-        let mut draft_file = std::fs::File::open(draft_model_path)
-            .map_err(|e| format!("Failed to open draft model file: {e}"))?;
-        let draft_ct = gguf_file::Content::read(&mut draft_file)
-            .map_err(|e| format!("Failed to read draft GGUF content: {e}"))?;
-
-        let draft_model = load_model_from_gguf(draft_ct, &mut draft_file, &device, quantization)
-            .map_err(|e| format!("Failed to load draft model: {e}"))?;
-
-        tracing::info!(
-            "Draft model loaded: {} layers, {} KV heads, {} head_size",
-            draft_model.config().num_layers,
-            draft_model.config().num_kv_heads,
-            draft_model.config().head_size,
-        );
-
-        let k = config.num_draft_tokens.max(1) as usize;
-        let spec_config = SpeculativeConfig {
-            num_draft_tokens: k,
-            adaptive: true,
-            min_draft_tokens: 1,
-            max_draft_tokens: 8,
-            shared_kv_cache: false,
-        };
-
-        let speculative = SpeculativeState::new(
-            draft_model,
-            &device,
-            draft_blocks,
-            spec_config,
-        )
-        .map_err(|e| format!("Failed to create speculative state: {e}"))?;
-
-        tracing::info!(
-            "Speculative decoding: K={}, draft KV blocks={}",
-            k,
-            draft_blocks,
-        );
-
-        EngineHandle::start_with_draft(
-            model,
-            tokenizer,
-            eos_token_id,
-            device,
-            engine_config.clone(),
-            speculative,
-        )
-        .map_err(|e| format!("Failed to start serving engine with speculative: {e}"))?
-    } else {
-        EngineHandle::start(
-            model,
-            tokenizer,
-            eos_token_id,
-            device,
-            engine_config.clone(),
-        )
-        .map_err(|e| format!("Failed to start serving engine: {e}"))?
+    // ── Speculative drafting setup ──
+    // Every worker gets a SpecRuntime with the resolved mode; only worker 0
+    // gets the draft model (the Model source). 15-03 adds ngram/MTP sources.
+    use crabinfer_core::serving::draft::SpecConfig;
+    use crabinfer_core::serving::engine_loop::SpecSetup;
+    let spec_config = SpecConfig {
+        mode: spec_mode,
+        num_draft_tokens: config.num_draft_tokens.max(1) as usize,
+        max_num_batched_tokens: config.max_num_batched_tokens,
+        ..SpecConfig::default()
     };
+    tracing::info!("Speculation: mode={:?} k={}", spec_config.mode, spec_config.num_draft_tokens);
+
+    let draft_state = match (draft_model, draft_info) {
+        (Some(draft_model), Some(draft_blocks)) => {
+            use crabinfer_core::serving::speculative::{SpeculativeConfig, SpeculativeState};
+            let k = spec_config.num_draft_tokens;
+            let legacy_cfg = SpeculativeConfig {
+                num_draft_tokens: k,
+                adaptive: false,
+                min_draft_tokens: 1,
+                max_draft_tokens: 8,
+                shared_kv_cache: false,
+            };
+            // Draft KV in the float serving dtype (never a quantized KV mode).
+            let speculative = SpeculativeState::new(
+                draft_model,
+                &device,
+                draft_blocks,
+                legacy_cfg,
+                resolved_serving_dtype,
+            )
+            .map_err(|e| format!("Failed to create speculative state: {e}"))?;
+            tracing::info!(
+                "Draft model: K={}, draft KV blocks={} ({:.2}GB, {:?})",
+                k,
+                draft_blocks,
+                (draft_blocks * draft_bytes_per_block.unwrap_or(0)) as f64 / GB,
+                resolved_serving_dtype,
+            );
+            Some(speculative)
+        }
+        _ => None,
+    };
+
+    let handle = EngineHandle::start_with_spec(
+        model,
+        tokenizer,
+        eos_token_id,
+        device,
+        engine_config.clone(),
+        SpecSetup { config: spec_config.clone(), draft: draft_state },
+    )
+    .map_err(|e| format!("Failed to start serving engine: {e}"))?;
 
     // ── Wrap in WorkerPool ──
     // For num_workers == 1, this is a thin wrapper with no overhead.
@@ -750,12 +799,13 @@ fn load_serving_engine(
                 ..engine_config.clone()
             };
 
-            let worker_handle = EngineHandle::start(
+            let worker_handle = EngineHandle::start_with_spec(
                 cloned_model,
                 tok.clone(),
                 eos_token_id,
                 dev.clone(),
                 worker_config,
+                SpecSetup { config: spec_config.clone(), draft: None },
             )
             .map_err(|e| format!("Failed to start worker {worker_idx}: {e}"))?;
 
@@ -774,6 +824,72 @@ fn load_serving_engine(
     );
 
     Ok((None, Some(pool), model_info, model_id, Some(kv_report)))
+}
+
+/// Load the draft model for the `model` speculation source.
+///
+/// Returns `None` when the resolved mode never uses a draft model (a
+/// configured `--draft-model` is then ignored with a warning). Accepts a GGUF
+/// file or an HF safetensors directory; the draft must share the target's
+/// vocabulary size.
+fn load_draft_model(
+    config: &ServerConfig,
+    spec_mode: crabinfer_core::serving::draft::SpecMode,
+    target_config: &crabinfer_core::serving::models::ModelConfig,
+    device: &candle_core::Device,
+    quantization: crabinfer_core::serving::quantization::QuantizationMethod,
+    serving_dtype: candle_core::DType,
+) -> Result<Option<Box<dyn crabinfer_core::serving::models::ModelRunner>>, Box<dyn std::error::Error>> {
+    use crabinfer_core::serving::draft::{DraftKind, SpecMode};
+    use crabinfer_core::serving::quantization::QuantizationMethod;
+
+    let uses_model = matches!(spec_mode, SpecMode::Auto | SpecMode::Fixed(DraftKind::Model));
+    let Some(draft_path) = config.draft_model_path.as_deref() else {
+        if spec_mode == SpecMode::Fixed(DraftKind::Model) {
+            return Err("--spec model requires --draft-model".into());
+        }
+        return Ok(None);
+    };
+    if !uses_model {
+        tracing::warn!("--draft-model {draft_path} ignored: --spec {spec_mode:?} does not use a draft model");
+        return Ok(None);
+    }
+
+    let path = std::path::Path::new(draft_path);
+    tracing::info!("Loading draft model for speculative decoding: {}", draft_path);
+    let draft = if crabinfer_core::serving::safetensors_loader::is_safetensors_dir(path) {
+        crabinfer_core::serving::safetensors_loader::load_model_from_safetensors(
+            path,
+            device,
+            QuantizationMethod::None,
+            serving_dtype,
+        )
+        .map_err(|e| format!("Failed to load draft model: {e}"))?
+    } else {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("Failed to open draft model file: {e}"))?;
+        let ct = candle_core::quantized::gguf_file::Content::read(&mut file)
+            .map_err(|e| format!("Failed to read draft GGUF content: {e}"))?;
+        crabinfer_core::serving::models::load_model_from_gguf(ct, &mut file, device, quantization)
+            .map_err(|e| format!("Failed to load draft model: {e}"))?
+    };
+
+    let dc = draft.config();
+    if dc.vocab_size != target_config.vocab_size {
+        return Err(format!(
+            "draft model vocab size {} does not match target vocab size {}: \
+             speculative decoding needs a draft with the same tokenizer",
+            dc.vocab_size, target_config.vocab_size
+        )
+        .into());
+    }
+    tracing::info!(
+        "Draft model loaded: {} layers, {} KV heads, {} head_size",
+        dc.num_layers,
+        dc.num_kv_heads,
+        dc.head_size,
+    );
+    Ok(Some(draft))
 }
 
 /// Parse a routing policy string into a [`crabinfer_core::serving::worker_pool::RoutingPolicy`].
@@ -1021,6 +1137,15 @@ mod tests {
     use crabinfer_core::serving::hub_download::is_hf_repo_id;
     use crabinfer_core::serving::worker_pool::RoutingPolicy;
 
+    #[test]
+    fn chat_template_for_moe_model_types() {
+        assert_eq!(super::chat_template_arch("qwen2_moe"), "qwen2");
+        assert_eq!(super::chat_template_arch("qwen3_moe"), "qwen2");
+        assert_eq!(super::chat_template_arch("olmoe"), "llama");
+        assert_eq!(super::chat_template_arch("qwen2"), "qwen2");
+        assert_eq!(super::chat_template_arch("something_else"), "llama");
+    }
+
     /// Verify is_hf_repo_id returns true for HF repo IDs, triggering the download branch.
     #[test]
     fn test_hf_repo_id_triggers_download_branch() {
@@ -1051,5 +1176,37 @@ mod tests {
             super::parse_routing_policy(Some("garbage")),
             RoutingPolicy::RoundRobin
         );
+    }
+
+    /// Draft KV is re-sized from the DRAFT config in float bytes: the target's
+    /// share (in target blocks) converted to draft blocks.
+    #[test]
+    fn draft_kv_blocks_uses_draft_config() {
+        use crabinfer_core::serving::gpu_memory::kv_block_bytes;
+        use crabinfer_core::serving::models::ModelConfig;
+        let cfg = |layers, kv_heads, head| ModelConfig {
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_heads: 4,
+            num_kv_heads: kv_heads,
+            num_layers: layers,
+            head_size: head,
+            vocab_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_dim: head,
+            max_seq_len: 1024,
+        };
+        let target = cfg(32, 8, 128);
+        let draft = cfg(4, 2, 64);
+        // Target uses a 1-byte quantized KV; the draft stays in 2-byte float.
+        let target_bpb = kv_block_bytes(&target, 1, 16);
+        let draft_bpb = kv_block_bytes(&draft, 2, 16);
+        let split_draft_blocks = 100;
+        let got = super::draft_kv_blocks(split_draft_blocks, target_bpb, draft_bpb);
+        assert_eq!(got, (split_draft_blocks * target_bpb) / draft_bpb);
+        assert_ne!(got, split_draft_blocks);
+        assert!(got * draft_bpb <= split_draft_blocks * target_bpb);
+        assert_eq!(super::draft_kv_blocks(5, target_bpb, 0), 0);
     }
 }

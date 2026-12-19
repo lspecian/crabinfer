@@ -213,78 +213,159 @@ pub enum ModelArchitecture {
     Qwen2,
     /// Qwen3 and Qwen3.5 — Llama-compatible with QKV biases, QK normalization, and optional sliding window.
     Qwen3,
+    /// Qwen1.5-MoE / Qwen2-MoE: qkv bias, gated shared expert, softmax top-k router.
+    Qwen2Moe,
+    /// Qwen3-MoE (e.g. Qwen3-30B-A3B): per-head QK norm, no bias, no shared expert.
+    Qwen3Moe,
+    /// OLMoE: full-width QK norm, no bias, no shared expert.
+    Olmoe,
     /// Standard BERT encoder (BertModel, RoBERTa, gte-small, etc.)
     Bert,
     /// NomicBert encoder (nomic-embed-text-v1.5) — custom RoPE+SwiGLU architecture.
     NomicBert,
 }
 
+/// What one [`ArchRule`] looks at. Arch patterns are matched against the
+/// lowercased `architectures` entries, model-type patterns against the
+/// lowercased `model_type`.
+#[derive(Debug, Clone, Copy)]
+enum ArchMatch {
+    ArchContains(&'static str),
+    ArchEquals(&'static str),
+    ModelTypeEquals(&'static str),
+    ModelTypeContains(&'static str),
+}
+
+/// Outcome of a matching rule.
+#[derive(Debug, Clone, Copy)]
+enum Detected {
+    Arch(ModelArchitecture),
+    /// Recognized but unsupported: fail the load with this reason.
+    Reject(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArchRule {
+    on: ArchMatch,
+    then: Detected,
+}
+
+const fn rule(on: ArchMatch, then: Detected) -> ArchRule {
+    ArchRule { on, then }
+}
+
+const DELTANET: &str = "unsupported architecture (DeltaNet hybrid: linear-attention layers are not implemented)";
+
+/// Ordered architecture rules; the first match wins. The table runs over every
+/// `architectures` entry first (most reliable), then over `model_type`.
+/// Specific rules (rejections, MoE variants) must come before the broad
+/// `qwen2` / `qwen3` substring rules.
+const ARCH_RULES: &[ArchRule] = {
+    use ArchMatch::*;
+    use Detected::{Arch, Reject};
+    use ModelArchitecture as M;
+    &[
+        // ── Rejections (DeltaNet hybrids would otherwise load as dense Qwen3) ──
+        // `Qwen3_5MoeForCausalLM`.to_lowercase() == "qwen3_5moeforcausallm".
+        rule(ArchContains("qwen3_5moe"), Reject(DELTANET)),
+        rule(ArchContains("qwen3next"), Reject(DELTANET)),
+        rule(ModelTypeContains("qwen3_5_moe"), Reject(DELTANET)), // + qwen3_5_moe_text
+        rule(ModelTypeEquals("qwen3_next"), Reject(DELTANET)),
+        // ── MoE variants (before the dense qwen2/qwen3 substring rules) ──
+        rule(ArchContains("qwen3moe"), Arch(M::Qwen3Moe)),
+        rule(ArchContains("qwen2moe"), Arch(M::Qwen2Moe)),
+        rule(ArchContains("olmoe"), Arch(M::Olmoe)),
+        rule(ModelTypeEquals("qwen3_moe"), Arch(M::Qwen3Moe)),
+        rule(ModelTypeEquals("qwen2_moe"), Arch(M::Qwen2Moe)),
+        rule(ModelTypeEquals("olmoe"), Arch(M::Olmoe)),
+        // MiMo (MiMoForCausalLM / "mimo") is Qwen2 + MTP layers (Phase 15-02);
+        // the Qwen2 loader builds the MTP layers.
+        rule(ArchContains("mimo"), Arch(M::Qwen2)),
+        rule(ModelTypeEquals("mimo"), Arch(M::Qwen2)),
+        // ── Existing rules, original order ──
+        // NomicBert before Bert (more specific).
+        rule(ArchContains("nomicbert"), Arch(M::NomicBert)),
+        rule(ArchEquals("bertmodel"), Arch(M::Bert)),
+        rule(ArchEquals("robertamodel"), Arch(M::Bert)),
+        // Qwen3/3.5 before Qwen2 ("qwen3" doesn't contain "qwen2", kept for clarity).
+        rule(ArchContains("qwen3"), Arch(M::Qwen3)),
+        rule(ArchContains("qwen2"), Arch(M::Qwen2)),
+        rule(ArchContains("phi3"), Arch(M::Phi3)),
+        rule(ArchContains("phifor"), Arch(M::Phi3)),
+        rule(ArchContains("deepseekv2"), Arch(M::DeepSeekV2)),
+        rule(ArchContains("deepseekv3"), Arch(M::DeepSeekV2)),
+        rule(ArchContains("mistral"), Arch(M::Mistral)),
+        rule(ModelTypeEquals("nomic_bert"), Arch(M::NomicBert)),
+        rule(ModelTypeEquals("nomicbert"), Arch(M::NomicBert)),
+        rule(ModelTypeEquals("bert"), Arch(M::Bert)),
+        rule(ModelTypeEquals("roberta"), Arch(M::Bert)),
+        rule(ModelTypeEquals("qwen3"), Arch(M::Qwen3)),
+        rule(ModelTypeEquals("qwen3_5"), Arch(M::Qwen3)),
+        rule(ModelTypeEquals("qwen3.5"), Arch(M::Qwen3)),
+        rule(ModelTypeEquals("qwen2"), Arch(M::Qwen2)),
+        rule(ModelTypeEquals("qwen2_5"), Arch(M::Qwen2)),
+        rule(ModelTypeEquals("qwen2.5"), Arch(M::Qwen2)),
+        rule(ModelTypeContains("phi3"), Arch(M::Phi3)),
+        rule(ModelTypeEquals("phi"), Arch(M::Phi3)),
+        rule(ModelTypeContains("deepseek"), Arch(M::DeepSeekV2)),
+        rule(ModelTypeContains("mistral"), Arch(M::Mistral)),
+    ]
+};
+
 impl ModelArchitecture {
-    /// Detect architecture from config.json fields.
+    /// Detect architecture from config.json fields; unsupported (rejected)
+    /// architectures fall back to Llama. Loaders must use [`Self::detect_checked`].
     pub fn detect(architectures: &[String], model_type: Option<&str>) -> Self {
-        // Check architectures array first (most reliable)
+        Self::detect_checked(architectures, model_type).unwrap_or(Self::Llama)
+    }
+
+    /// Detect architecture via [`ARCH_RULES`]. Recognized-but-unsupported
+    /// architectures are an error; anything unmatched defaults to Llama
+    /// (Llama, Yi, Gemma, CodeLlama, ...).
+    pub fn detect_checked(architectures: &[String], model_type: Option<&str>) -> Result<Self> {
+        let decide = |name: &str, then: Detected| match then {
+            Detected::Arch(a) => Ok(a),
+            Detected::Reject(reason) => Err(candle_core::Error::Msg(format!(
+                "unsupported architecture {name}: {reason}"
+            ))),
+        };
         for arch in architectures {
-            let arch_lower = arch.to_lowercase();
-            // NomicBert must be checked BEFORE Bert (more specific)
-            if arch_lower.contains("nomicbert") {
-                return Self::NomicBert;
-            }
-            if arch_lower == "bertmodel" || arch_lower == "robertamodel" {
-                return Self::Bert;
-            }
-            // Qwen3/3.5 must be checked before Qwen2 (since "qwen3" doesn't contain "qwen2")
-            if arch_lower.contains("qwen3") {
-                return Self::Qwen3;
-            }
-            if arch_lower.contains("qwen2") {
-                return Self::Qwen2;
-            }
-            if arch_lower.contains("phi3") || arch_lower.contains("phifor") {
-                return Self::Phi3;
-            }
-            if arch_lower.contains("deepseekv2") || arch_lower.contains("deepseekv3") {
-                return Self::DeepSeekV2;
-            }
-            if arch_lower.contains("mistral") {
-                return Self::Mistral;
+            let lower = arch.to_lowercase();
+            for r in ARCH_RULES {
+                let hit = match r.on {
+                    ArchMatch::ArchContains(p) => lower.contains(p),
+                    ArchMatch::ArchEquals(p) => lower == p,
+                    _ => false,
+                };
+                if hit {
+                    return decide(arch, r.then);
+                }
             }
         }
-
-        // Fall back to model_type
         if let Some(mt) = model_type {
-            let mt_lower = mt.to_lowercase();
-            // NomicBert before Bert (more specific)
-            if mt_lower == "nomic_bert" || mt_lower == "nomicbert" {
-                return Self::NomicBert;
-            }
-            if mt_lower == "bert" || mt_lower == "roberta" {
-                return Self::Bert;
-            }
-            // Qwen3/3.5 before Qwen2
-            if mt_lower == "qwen3" || mt_lower == "qwen3_5" || mt_lower == "qwen3.5" {
-                return Self::Qwen3;
-            }
-            if mt_lower == "qwen2" || mt_lower == "qwen2_5" || mt_lower == "qwen2.5" {
-                return Self::Qwen2;
-            }
-            if mt_lower.contains("phi3") || mt_lower == "phi" {
-                return Self::Phi3;
-            }
-            if mt_lower.contains("deepseek") {
-                return Self::DeepSeekV2;
-            }
-            if mt_lower.contains("mistral") {
-                return Self::Mistral;
+            let lower = mt.to_lowercase();
+            for r in ARCH_RULES {
+                let hit = match r.on {
+                    ArchMatch::ModelTypeEquals(p) => lower == p,
+                    ArchMatch::ModelTypeContains(p) => lower.contains(p),
+                    _ => false,
+                };
+                if hit {
+                    return decide(mt, r.then);
+                }
             }
         }
-
-        // Default to Llama (handles Llama, Yi, Gemma, CodeLlama, etc.)
-        Self::Llama
+        Ok(Self::Llama)
     }
 
     /// Returns true for encoder-only embedding models that don't use paged KV cache.
     pub fn is_embedding_only(&self) -> bool {
         matches!(self, Self::Bert | Self::NomicBert)
+    }
+
+    /// Mixture-of-experts architectures (experts stay CPU-resident at load on CUDA).
+    pub fn is_moe(&self) -> bool {
+        matches!(self, Self::DeepSeekV2 | Self::Qwen2Moe | Self::Qwen3Moe | Self::Olmoe)
     }
 }
 
@@ -321,6 +402,12 @@ struct HfConfig {
     /// Whether QK normalization is used (Qwen3 = true, applies per-head RMSNorm to Q and K).
     #[serde(default)]
     qk_norm: Option<bool>,
+    /// Number of MTP ("nextn") layers (MiMo, DeepSeek-V3). 0 when absent.
+    #[serde(default)]
+    num_nextn_predict_layers: usize,
+    /// Per-layer attention kind (Qwen3.5/3.6 hybrids list "linear_attention").
+    #[serde(default)]
+    layer_types: Option<Vec<String>>,
 }
 
 fn default_rms_norm_eps() -> f64 {
@@ -624,6 +711,8 @@ pub struct SafetensorsQwenModel {
     norm: RmsNorm,
     lm_head: MaybeQuantizedLinear,
     config: ModelConfig,
+    /// MTP layers (MiMo); KV at cache layer `num_layers + i`.
+    mtp_layers: Vec<super::models::mtp::MtpLayer>,
 }
 
 impl ModelRunner for SafetensorsQwenModel {
@@ -632,16 +721,68 @@ impl ModelRunner for SafetensorsQwenModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
-        let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
-        let mut hidden_states = crate::serving::models::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
+        Ok(self.forward_body(input_ids, ctx)?.0)
+    }
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
+    fn forward_with_hidden(
+        &self,
+        input_ids: &Tensor,
+        ctx: &ForwardContext,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (logits, hidden) = self.forward_body(input_ids, ctx)?;
+        Ok((logits, Some(hidden)))
+    }
+
+    fn num_mtp_layers(&self) -> usize {
+        self.mtp_layers.len()
+    }
+
+    fn num_kv_layers(&self) -> usize {
+        self.num_layers() + self.mtp_layers.len()
+    }
+
+    fn mtp_forward(
+        &self,
+        hidden: &Tensor,
+        next_ids: &Tensor,
+        ctx: &ForwardContext,
+        mtp_idx: usize,
+        logits_rows: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        let layer = self.mtp_layers.get(mtp_idx).ok_or_else(|| {
+            candle_core::Error::Msg(format!(
+                "MTP layer {mtp_idx} requested but the model has {} MTP layers",
+                self.mtp_layers.len()
+            ))
+        })?;
+        let layer_idx = self.config.num_layers + mtp_idx;
+        if ctx.kv_caches.len() <= layer_idx {
+            candle_core::bail!(
+                "MTP layer {mtp_idx} writes KV cache layer {layer_idx}, but only {} cache layers \
+                 were allocated (allocate num_kv_layers() = {})",
+                ctx.kv_caches.len(),
+                self.num_kv_layers()
+            );
         }
-
-        let hidden_states = self.norm.forward_fused(&hidden_states, ctx.backend)?;
-        self.lm_head.forward(&hidden_states)
+        let act_dtype = layer.compute_dtype();
+        let emb = crate::serving::models::embed_tokens(&self.embed_table, next_ids, act_dtype, ctx.backend)?;
+        let hidden = if hidden.dtype() != emb.dtype() { hidden.to_dtype(emb.dtype())? } else { hidden.clone() };
+        // vLLM zeroes the token embedding for rows at position 0.
+        let zero_mask = ctx
+            .positions
+            .ne(&ctx.positions.zeros_like()?)?
+            .to_dtype(emb.dtype())?
+            .unsqueeze(1)?;
+        let out = layer.forward(&hidden, &emb, &zero_mask, ctx, layer_idx)?;
+        let logits = if logits_rows.is_empty() {
+            Tensor::zeros((0, self.config.vocab_size), DType::F32, out.device())?
+        } else {
+            let idx: Vec<u32> = logits_rows.iter().map(|&r| r as u32).collect();
+            let idx = Tensor::new(idx.as_slice(), out.device())?;
+            // MTP's own final_layernorm already ran; shared lm_head, NOT model.norm.
+            self.lm_head.forward(&out.index_select(&idx, 0)?)?
+        };
+        Ok((logits, out))
     }
 
     fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
@@ -660,6 +801,7 @@ impl ModelRunner for SafetensorsQwenModel {
             norm: self.norm.clone(),
             lm_head: self.lm_head.clone(),
             config: self.config.clone(),
+            mtp_layers: self.mtp_layers.clone(),
         })
     }
 
@@ -681,6 +823,21 @@ impl ModelRunner for SafetensorsQwenModel {
 }
 
 impl SafetensorsQwenModel {
+    /// Shared forward body: `(logits, pre-final-norm hidden)`.
+    fn forward_body(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<(Tensor, Tensor)> {
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
+        let mut hidden_states = crate::serving::models::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
+        }
+
+        let normed = self.norm.forward_fused(&hidden_states, ctx.backend)?;
+        let logits = self.lm_head.forward(&normed)?;
+        Ok((logits, hidden_states))
+    }
+
     /// Activate Marlin fused kernel for all GPTQ/AWQ layers.
     fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>) -> Result<usize> {
         let mut marlin_count = 0;
@@ -934,6 +1091,67 @@ fn load_awq_linear(
     Ok(MaybeQuantizedLinear::Awq(layer))
 }
 
+/// Load `{prefix}` as packed GPTQ/AWQ when `{prefix}.qweight` exists, else as
+/// the dense `{prefix}.weight` (with `quantization` applied at load, as
+/// `load_linear` does).
+///
+/// Handles per-module quantization in MoE checkpoints (quantized routers in some
+/// GPTQ exports, dense routers in others). The group size is inferred from the
+/// tensor shapes (`in_features / num_groups`), so callers need no config.
+/// `quantization == Awq` selects AWQ for packed tensors; anything else GPTQ.
+pub(crate) fn load_proj_auto(
+    weights: &HashMap<String, Tensor>,
+    prefix: &str,
+    device: &Device,
+    quantization: QuantizationMethod,
+    dtype: DType,
+) -> Result<MaybeQuantizedLinear> {
+    let qweight_name = format!("{prefix}.qweight");
+    if let Some(qweight) = weights.get(&qweight_name) {
+        let scales = weights.get(&format!("{prefix}.scales")).ok_or_else(|| {
+            candle_core::Error::Msg(format!("missing weight: {prefix}.scales"))
+        })?;
+        let in_features = qweight.dims().first().copied().unwrap_or(0) * 8;
+        let num_groups = scales.dims().first().copied().unwrap_or(0);
+        if num_groups == 0 || in_features % num_groups != 0 {
+            return Err(candle_core::Error::Msg(format!(
+                "{prefix}: cannot infer group size (in_features {in_features}, {num_groups} groups)"
+            )));
+        }
+        let group_size = in_features / num_groups;
+        return match quantization {
+            QuantizationMethod::Awq => load_awq_linear(weights, prefix, group_size, device),
+            _ => load_gptq_linear(weights, prefix, group_size, device),
+        };
+    }
+    load_linear(weights, &format!("{prefix}.weight"), device, quantization, dtype)
+}
+
+/// Routed-expert weight of a MoE checkpoint (`model.layers.{i}.mlp.experts.{e}.*`).
+/// Shared experts (`mlp.shared_expert(s).*`) and routers (`mlp.gate.*`) do not match.
+pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
+    name.contains(".mlp.experts.")
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOADED_DEVICES: std::cell::RefCell<Vec<(String, Device)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_loaded_devices(weights: &HashMap<String, Tensor>) {
+    let v = weights.iter().map(|(n, t)| (n.clone(), t.device().clone())).collect();
+    LOADED_DEVICES.with(|d| *d.borrow_mut() = v);
+}
+
+/// Test hook: `(name, device)` of every weights-map entry of the most recent
+/// load on this thread, as loaded (before any model constructor ran).
+#[cfg(test)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn last_loaded_weight_devices() -> Vec<(String, Device)> {
+    LOADED_DEVICES.with(|d| d.borrow().clone())
+}
+
 /// Load a model from a directory containing safetensors files and config.json.
 ///
 /// The directory should contain:
@@ -961,6 +1179,20 @@ pub fn load_model_from_safetensors_with_backend(
     kernel_backend: Option<Arc<dyn KernelBackend>>,
     serving_dtype: DType,
 ) -> Result<Box<dyn ModelRunner>> {
+    load_model_from_safetensors_with_moe_choice(model_dir, device, quantization, kernel_backend, serving_dtype, None)
+}
+
+/// [`load_model_from_safetensors_with_backend`] with an explicit MoE executor
+/// choice for Qwen-MoE/OLMoE (`None` = `CRABINFER_MOE_EXECUTOR`, unset = Auto).
+/// Tests use it to force an executor without touching the process env.
+pub fn load_model_from_safetensors_with_moe_choice(
+    model_dir: &Path,
+    device: &Device,
+    quantization: QuantizationMethod,
+    kernel_backend: Option<Arc<dyn KernelBackend>>,
+    serving_dtype: DType,
+    moe_choice: Option<super::models::moe::ExecutorChoice>,
+) -> Result<Box<dyn ModelRunner>> {
     // ── Read config.json ──
     let config_path = model_dir.join("config.json");
     let config_text = std::fs::read_to_string(&config_path).map_err(|e| {
@@ -969,6 +1201,17 @@ pub fn load_model_from_safetensors_with_backend(
             config_path.display()
         ))
     })?;
+    // ── Detect model architecture (before any tensor is loaded: rejections fail
+    // fast, and MoE expert residency below depends on it) ──
+    let arch_probe: HfArchitectureProbe = serde_json::from_str(&config_text).map_err(|e| {
+        candle_core::Error::Msg(format!("Failed to parse config.json architectures: {e}"))
+    })?;
+    let architecture = ModelArchitecture::detect_checked(
+        &arch_probe.architectures,
+        arch_probe.model_type.as_deref(),
+    )?;
+    tracing::info!("Detected model architecture: {:?}", architecture);
+
     let hf_config: HfConfig = serde_json::from_str(&config_text).map_err(|e| {
         candle_core::Error::Msg(format!("Failed to parse config.json: {e}"))
     })?;
@@ -1056,9 +1299,17 @@ pub fn load_model_from_safetensors_with_backend(
     // Load tensors into a HashMap. When the target device is CUDA, load I32/I16
     // tensors directly to GPU (candle fork now has const_set_i32/i16 kernels from
     // Plan 01). Non-CUDA builds or other dtypes load to CPU first.
+    //
+    // MoE on CUDA: routed expert tensors (`*.mlp.experts.*`) stay on the CPU,
+    // whatever the quantization. The executor uploads them exactly once (stacked
+    // or per expert) and this map is dropped after construction, so per-expert
+    // GPU copies here would coexist with the executor's copy (~2x expert VRAM).
+    let experts_on_cpu = device.is_cuda() && architecture.is_moe();
     let mut weights: HashMap<String, Tensor> = HashMap::new();
     for (name, _view) in tensors.tensors() {
-        let tensor = if device.is_cuda() {
+        let tensor = if experts_on_cpu && is_routed_expert_tensor(&name) {
+            tensors.load(&name, &Device::Cpu)?
+        } else if device.is_cuda() {
             // Direct GPU loading — no CPU roundtrip (requires I32/I16 CUDA kernels from Plan 01)
             match tensors.load(&name, device) {
                 Ok(t) => t,
@@ -1078,6 +1329,8 @@ pub fn load_model_from_safetensors_with_backend(
     }
 
     tracing::info!("Loaded {} tensors from safetensors", weights.len());
+    #[cfg(test)]
+    record_loaded_devices(&weights);
 
     // ── GPTQ v1 zero-point convention ──
     // AutoGPTQ / GPTQModel "gptq" (v1) checkpoints store `zero - 1` in qzeros; the
@@ -1093,16 +1346,6 @@ pub fn load_model_from_safetensors_with_backend(
         }
         tracing::info!("GPTQ v1 checkpoint: normalized zero points (+1) for {fixed} layers");
     }
-
-    // ── Detect model architecture ──
-    let arch_probe: HfArchitectureProbe = serde_json::from_str(&config_text).map_err(|e| {
-        candle_core::Error::Msg(format!("Failed to parse config.json architectures: {e}"))
-    })?;
-    let architecture = ModelArchitecture::detect(
-        &arch_probe.architectures,
-        arch_probe.model_type.as_deref(),
-    );
-    tracing::info!("Detected model architecture: {:?}", architecture);
 
     // ── Dispatch to architecture-specific loader ──
     match architecture {
@@ -1199,7 +1442,41 @@ pub fn load_model_from_safetensors_with_backend(
 
             return Ok(Box::new(model));
         }
+        ModelArchitecture::Qwen2Moe | ModelArchitecture::Qwen3Moe | ModelArchitecture::Olmoe => {
+            use super::models::qwen_moe::{QwenMoeConfig, QwenMoeVariant, SafetensorsQwenMoeModel};
+            let cfg: QwenMoeConfig = serde_json::from_str(&config_text).map_err(|e| {
+                candle_core::Error::Msg(format!("Failed to parse {architecture:?} config: {e}"))
+            })?;
+            let variant = QwenMoeVariant::from_architecture(architecture)?;
+            let mut model = match moe_choice {
+                Some(choice) => SafetensorsQwenMoeModel::from_safetensors_with_choice(
+                    variant, &cfg, &weights, device, effective_quantization, weight_dtype, choice,
+                )?,
+                None => SafetensorsQwenMoeModel::from_safetensors(
+                    variant, &cfg, &weights, device, effective_quantization, weight_dtype,
+                )?,
+            };
+            if device.is_cuda() {
+                if let Some(ref backend) = kernel_backend {
+                    let marlin_count = model.activate_marlin(backend)?;
+                    if marlin_count > 0 {
+                        tracing::info!("Activated Marlin fused kernel for {marlin_count} quantized layers");
+                    }
+                }
+            }
+            return Ok(Box::new(model));
+        }
         ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3 => {
+            if hf_config
+                .layer_types
+                .as_ref()
+                .map_or(false, |t| t.iter().any(|l| l == "linear_attention"))
+            {
+                candle_core::bail!(
+                    "unsupported architecture: hybrid linear_attention (Qwen3.5/3.6 Gated DeltaNet) \
+                     is not supported"
+                );
+            }
             let is_qwen3 = architecture == ModelArchitecture::Qwen3;
             let variant_name = if is_qwen3 { "Qwen3" } else { "Qwen2" };
             let has_qk_norm = is_qwen3 || hf_config.qk_norm.unwrap_or(false);
@@ -1372,12 +1649,48 @@ pub fn load_model_from_safetensors_with_backend(
                 has_biases, has_norms, effective_quantization,
             );
 
+            // MTP layers (MiMo). Missing tensors with num_nextn_predict_layers > 0
+            // only warn: base checkpoints without MTP stay loadable.
+            let mut mtp_layers = Vec::new();
+            for i in 0..hf_config.num_nextn_predict_layers {
+                let prefix = format!("model.mtp_layers.{i}");
+                if !super::models::mtp::MtpLayer::present(&weights, &prefix) {
+                    tracing::warn!(
+                        "config declares num_nextn_predict_layers={} but {prefix}.input_proj.weight \
+                         is missing; loading without MTP",
+                        hf_config.num_nextn_predict_layers
+                    );
+                    mtp_layers.clear();
+                    break;
+                }
+                // Per-prefix GPTQ detection: MTP linears are FP in GPTQ MiMo checkpoints.
+                let mtp_proj = |p: &str| -> Result<MaybeQuantizedLinear> {
+                    if weights.contains_key(&format!("{p}.qweight")) {
+                        load_proj(&weights, p)
+                    } else {
+                        load_linear(&weights, &format!("{p}.weight"), device, QuantizationMethod::None, serving_dtype)
+                    }
+                };
+                mtp_layers.push(super::models::mtp::MtpLayer::load(
+                    &weights,
+                    &prefix,
+                    &model_config,
+                    (&rope_cos, &rope_sin),
+                    device,
+                    &mtp_proj,
+                )?);
+            }
+            if !mtp_layers.is_empty() {
+                tracing::info!("Loaded {} MTP layer(s)", mtp_layers.len());
+            }
+
             let mut model = SafetensorsQwenModel {
                 embed_table,
                 layers,
                 norm,
                 lm_head,
                 config: model_config,
+                mtp_layers,
             };
 
             // Activate Marlin fused kernels for GPTQ/AWQ layers on CUDA
@@ -1972,6 +2285,71 @@ mod tests {
 
     // ── Qwen HfConfig parsing tests ─────────────────────────────────────
 
+    fn archs(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn detect_qwen2_moe() {
+        let a = ModelArchitecture::detect_checked(&archs(&["Qwen2MoeForCausalLM"]), Some("qwen2_moe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Qwen2Moe);
+        assert_eq!(ModelArchitecture::detect(&[], Some("qwen2_moe")), ModelArchitecture::Qwen2Moe);
+        assert!(a.is_moe() && !a.is_embedding_only());
+    }
+
+    #[test]
+    fn detect_qwen3_moe() {
+        let a = ModelArchitecture::detect_checked(&archs(&["Qwen3MoeForCausalLM"]), Some("qwen3_moe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Qwen3Moe);
+        assert_eq!(ModelArchitecture::detect(&[], Some("qwen3_moe")), ModelArchitecture::Qwen3Moe);
+    }
+
+    #[test]
+    fn detect_olmoe() {
+        let a = ModelArchitecture::detect_checked(&archs(&["OlmoeForCausalLM"]), Some("olmoe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Olmoe);
+        assert_eq!(ModelArchitecture::detect(&[], Some("olmoe")), ModelArchitecture::Olmoe);
+        // Dense OLMo is not OLMoE.
+        assert_eq!(ModelArchitecture::detect(&archs(&["OlmoForCausalLM"]), Some("olmo")), ModelArchitecture::Llama);
+    }
+
+    #[test]
+    fn reject_qwen3_5_moe() {
+        for (a, mt) in [
+            (archs(&["Qwen3_5MoeForCausalLM"]), Some("qwen3_5_moe")),
+            (archs(&["Qwen3_5MoeForConditionalGeneration"]), Some("qwen3_5_moe")),
+            (Vec::new(), Some("qwen3_5_moe")),
+            (Vec::new(), Some("qwen3_5_moe_text")),
+        ] {
+            let e = ModelArchitecture::detect_checked(&a, mt).unwrap_err().to_string();
+            assert!(e.contains("unsupported") && e.contains("DeltaNet"), "{a:?} {mt:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn reject_qwen3_next() {
+        for (a, mt) in [(archs(&["Qwen3NextForCausalLM"]), Some("qwen3_next")), (Vec::new(), Some("qwen3_next"))] {
+            let e = ModelArchitecture::detect_checked(&a, mt).unwrap_err().to_string();
+            assert!(e.contains("unsupported"), "{a:?} {mt:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn arch_entry_wins_over_model_type() {
+        // Precedence: architectures array first, model_type second.
+        let a = ModelArchitecture::detect_checked(&archs(&["Qwen2ForCausalLM"]), Some("qwen3_moe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Qwen2);
+    }
+
+    #[test]
+    fn routed_expert_tensor_names() {
+        assert!(is_routed_expert_tensor("model.layers.0.mlp.experts.3.gate_proj.weight"));
+        assert!(is_routed_expert_tensor("model.layers.0.mlp.experts.3.down_proj.qweight"));
+        assert!(!is_routed_expert_tensor("model.layers.0.mlp.shared_expert.gate_proj.weight"));
+        assert!(!is_routed_expert_tensor("model.layers.0.mlp.shared_experts.up_proj.weight"));
+        assert!(!is_routed_expert_tensor("model.layers.0.mlp.gate.weight"));
+    }
+
     #[test]
     fn test_hf_config_qwen2_fields() {
         let json = r#"{
@@ -2084,5 +2462,119 @@ mod tests {
         // Request F16, but tensor is BF16 → cross-cast skipped, stays BF16
         let result = load_tensor(&weights, "proj.weight", &Device::Cpu, DType::F16).unwrap();
         assert_eq!(result.dtype(), DType::BF16);
+    }
+
+    // ── MiMo / MTP (Phase 15-02) ─────────────────────────────────────────
+
+    #[test]
+    fn test_detect_architecture_mimo() {
+        assert_eq!(
+            ModelArchitecture::detect(&["MiMoForCausalLM".to_string()], Some("mimo")),
+            ModelArchitecture::Qwen2
+        );
+        assert_eq!(ModelArchitecture::detect(&[], Some("mimo")), ModelArchitecture::Qwen2);
+    }
+
+    #[test]
+    fn test_hf_config_mtp_fields_default() {
+        let json = r#"{"hidden_size": 64, "intermediate_size": 128, "num_attention_heads": 4,
+                       "num_hidden_layers": 2, "vocab_size": 128}"#;
+        let config: HfConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.num_nextn_predict_layers, 0);
+        assert!(config.layer_types.is_none());
+    }
+
+    mod mtp_loading {
+        use super::super::*;
+        use crate::serving::testing::tiny_mimo::{self, rows_ctx, write_tiny_mimo, write_tiny_mimo_custom, TinyMimoVariant};
+        use crate::serving::kernels::detect_backend;
+
+        fn load(dir: &Path) -> Result<Box<dyn ModelRunner>> {
+            load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32)
+        }
+
+        #[test]
+        fn mtp_layer_loads_with_l_plus_1_kv_layers() {
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_mimo(d.path(), TinyMimoVariant::AttnNoisy).unwrap();
+            let m = load(d.path()).unwrap();
+            assert_eq!(m.num_layers(), tiny_mimo::NUM_LAYERS);
+            assert_eq!(m.num_mtp_layers(), 1);
+            assert_eq!(m.num_kv_layers(), tiny_mimo::NUM_LAYERS + 1);
+            // Survives clone_model.
+            assert_eq!(m.clone_model().num_mtp_layers(), 1);
+        }
+
+        #[test]
+        fn mtp_absent_qwen2_unchanged() {
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_mimo_custom(
+                d.path(),
+                TinyMimoVariant::AttnNoisy,
+                false,
+                serde_json::json!({"architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2",
+                                   "num_nextn_predict_layers": null}),
+            )
+            .unwrap();
+            let m = load(d.path()).unwrap();
+            assert_eq!(m.num_mtp_layers(), 0);
+            assert_eq!(m.num_kv_layers(), m.num_layers());
+
+            let dev = Device::Cpu;
+            let backend = detect_backend(Some(&dev));
+            let prompt: Vec<u32> = (10..18).collect();
+            let kv = tiny_mimo::kv_caches(tiny_mimo::NUM_LAYERS, DType::F32, &dev).unwrap();
+            let b = rows_ctx(&prompt, 0, &dev).unwrap();
+            let logits = m.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+            let kv2 = tiny_mimo::kv_caches(tiny_mimo::NUM_LAYERS, DType::F32, &dev).unwrap();
+            let (l2, hidden) = m.forward_with_hidden(&b.input_ids, &b.forward_context(&kv2, backend.as_ref())).unwrap();
+            let hidden = hidden.expect("Qwen model returns hidden");
+            assert_eq!(hidden.dims(), &[prompt.len(), tiny_mimo::HIDDEN]);
+            let a: Vec<Vec<f32>> = logits.to_vec2().unwrap();
+            let c: Vec<Vec<f32>> = l2.to_vec2().unwrap();
+            assert_eq!(a, c, "forward_with_hidden logits must equal forward exactly");
+
+            // hidden is PRE-final-norm: norm(hidden) @ lm_head^T reproduces the logits.
+            let w = candle_core::safetensors::load(d.path().join("model.safetensors"), &dev).unwrap();
+            let normed = candle_nn::ops::rms_norm(&hidden, &w["model.norm.weight"], tiny_mimo::RMS_EPS as f32).unwrap();
+            let re = normed.matmul(&w["lm_head.weight"].t().unwrap()).unwrap();
+            let diff = (re - &logits).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+            assert!(diff < 1e-4, "norm(hidden) through lm_head differs by {diff}");
+        }
+
+        #[test]
+        fn mtp_declared_but_missing_tensors_warns() {
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_mimo_custom(d.path(), TinyMimoVariant::AttnNoisy, false, serde_json::json!({})).unwrap();
+            let m = load(d.path()).unwrap();
+            assert_eq!(m.num_mtp_layers(), 0);
+            assert_eq!(m.num_kv_layers(), m.num_layers());
+        }
+
+        #[test]
+        fn mtp_qwen3_5_hybrid_refused() {
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_mimo_custom(
+                d.path(),
+                TinyMimoVariant::AttnNoisy,
+                false,
+                serde_json::json!({"architectures": ["Qwen3_5ForCausalLM"], "model_type": "qwen3_5",
+                                   "layer_types": ["linear_attention", "full_attention"]}),
+            )
+            .unwrap();
+            let err = load(d.path()).err().expect("hybrid must be refused").to_string();
+            assert!(err.contains("unsupported") && err.contains("linear_attention"), "{err}");
+
+            // qwen3_5 without layer_types still loads (as Qwen3).
+            let d2 = tempfile::tempdir().unwrap();
+            write_tiny_mimo_custom(
+                d2.path(),
+                TinyMimoVariant::AttnNoisy,
+                false,
+                serde_json::json!({"architectures": ["Qwen3_5ForCausalLM"], "model_type": "qwen3_5"}),
+            )
+            .unwrap();
+            assert!(load(d2.path()).is_ok());
+        }
     }
 }

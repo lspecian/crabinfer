@@ -201,6 +201,9 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
              crabinfer_guided_cache_evictions {}\n",
             gc.hits, gc.misses, gc.size, gc.evictions,
         ));
+
+        // Speculative drafting counters (Phase 15), summed across workers.
+        out.push_str(&spec_metrics_text(&engine.spec_metrics()));
     }
 
     // Tokens per second (computed gauge)
@@ -219,6 +222,95 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     }
 
     out
+}
+
+/// Prometheus text for the speculative drafting counters.
+///
+/// Per-source families carry `{source="ngram|mtp|model"}`, skips carry
+/// `{reason=..}`, and source switches carry `{to="none|ngram|mtp|model"}`.
+/// Every label value is always emitted (zeros allowed). No per-request labels.
+pub(crate) fn spec_metrics_text(
+    m: &crabinfer_core::serving::draft::SpecMetricsSnapshot,
+) -> String {
+    use crabinfer_core::serving::draft::{DraftKind, SkipReason};
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let secs = |nanos: u64| nanos as f64 / 1e9;
+
+    let per_source: [(&str, &str, &str, fn(&crabinfer_core::serving::draft::SpecMetricsSnapshot, DraftKind) -> String); 5] = [
+        ("crabinfer_spec_drafts_total", "counter", "Draft proposals made, by source.", |m, k| m.drafts(k).to_string()),
+        ("crabinfer_spec_draft_tokens_offered_total", "counter", "Draft tokens offered for verification, by source.", |m, k| m.offered(k).to_string()),
+        ("crabinfer_spec_draft_tokens_accepted_total", "counter", "Draft tokens accepted by the target, by source.", |m, k| m.accepted(k).to_string()),
+        ("crabinfer_spec_emitted_tokens_total", "counter", "Tokens committed by verify steps (accepted + final), by source.", |m, k| m.emitted(k).to_string()),
+        ("crabinfer_spec_draft_seconds_total", "counter", "Time spent drafting, by source.", |m, k| format!("{:.6}", m.draft_nanos(k) as f64 / 1e9)),
+    ];
+    for (name, ty, help, get) in per_source {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {ty}");
+        for k in DraftKind::SOURCES {
+            let _ = writeln!(out, "{name}{{source=\"{}\"}} {}", k.label(), get(m, k));
+        }
+    }
+
+    let _ = write!(
+        out,
+        "# HELP crabinfer_spec_verify_steps_total Speculative verify steps (one target forward each).\n\
+         # TYPE crabinfer_spec_verify_steps_total counter\n\
+         crabinfer_spec_verify_steps_total {}\n\
+         # HELP crabinfer_spec_verify_seconds_total Time spent in verify forwards.\n\
+         # TYPE crabinfer_spec_verify_seconds_total counter\n\
+         crabinfer_spec_verify_seconds_total {:.6}\n",
+        m.verify_steps,
+        secs(m.verify_nanos),
+    );
+
+    let _ = writeln!(out, "# HELP crabinfer_spec_skipped_total Sequences not speculated in a step, by reason.");
+    let _ = writeln!(out, "# TYPE crabinfer_spec_skipped_total counter");
+    for r in SkipReason::ALL {
+        let _ = writeln!(out, "crabinfer_spec_skipped_total{{reason=\"{}\"}} {}", r.label(), m.skipped(r));
+    }
+
+    let _ = writeln!(out, "# HELP crabinfer_spec_source_switches_total Draft source switches, by destination source.");
+    let _ = writeln!(out, "# TYPE crabinfer_spec_source_switches_total counter");
+    for k in DraftKind::ALL {
+        let _ = writeln!(out, "crabinfer_spec_source_switches_total{{to=\"{}\"}} {}", k.label(), m.switches_to(k));
+    }
+
+    let _ = write!(
+        out,
+        "# HELP crabinfer_spec_mtp_enabled 1 if an MTP draft source is active on any worker.\n\
+         # TYPE crabinfer_spec_mtp_enabled gauge\n\
+         crabinfer_spec_mtp_enabled {}\n",
+        m.mtp_enabled as u8,
+    );
+    out
+}
+
+#[cfg(test)]
+mod spec_metrics_tests {
+    use super::spec_metrics_text;
+    use crabinfer_core::serving::draft::SpecMetricsSnapshot;
+
+    #[test]
+    fn spec_metrics_text_shape_and_values() {
+        let mut m = SpecMetricsSnapshot::default();
+        m.offered[2] = 10;
+        m.accepted[2] = 9;
+        m.draft_nanos[2] = 1_500_000_000;
+        m.verify_steps = 4;
+        m.skipped[3] = 2;
+        let t = spec_metrics_text(&m);
+        assert!(t.contains("# TYPE crabinfer_spec_draft_tokens_offered_total counter"));
+        assert!(t.contains("crabinfer_spec_draft_tokens_offered_total{source=\"model\"} 10\n"));
+        assert!(t.contains("crabinfer_spec_draft_tokens_accepted_total{source=\"model\"} 9\n"));
+        assert!(t.contains("crabinfer_spec_draft_tokens_accepted_total{source=\"ngram\"} 0\n"));
+        assert!(t.contains("crabinfer_spec_draft_seconds_total{source=\"model\"} 1.500000\n"));
+        assert!(t.contains("crabinfer_spec_verify_steps_total 4\n"));
+        assert!(t.contains("crabinfer_spec_skipped_total{reason=\"lookahead_alloc\"} 2\n"));
+        assert!(t.contains("crabinfer_spec_source_switches_total{to=\"none\"} 0\n"));
+        assert!(t.contains("crabinfer_spec_mtp_enabled 0\n"));
+    }
 }
 
 #[cfg(test)]
