@@ -4,8 +4,9 @@
 //! Backings:
 //! - `Heap`: CPU (and non-CUDA devices). Pages are written so they are resident.
 //! - `Pinned`: CUDA. `mmap(MAP_NORESERVE)` + `cuMemHostRegister_v2`, counted in
-//!   `PinnedAccountant::global()`. NOT `cuMemAllocHost`/`alloc_pinned`: those are
-//!   write-combined (slow CPU reads) and not charged to the cgroup.
+//!   `PinnedAccountant::global()`. Not the driver's host-allocation API or cudarc's
+//!   pinned allocator: those are write-combined (slow CPU reads) and not charged to
+//!   the cgroup.
 //! - `Pageable`: CUDA fallback when registration fails (correct, slower copies).
 //!
 //! Drop on CUDA binds the context, synchronizes the SERVING stream (not the whole
