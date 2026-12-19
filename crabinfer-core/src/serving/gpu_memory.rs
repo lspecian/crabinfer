@@ -41,6 +41,9 @@ pub fn kv_cache_block_bytes(
 }
 
 /// Like [`kv_cache_block_bytes`] but with an explicit `block_size` (tokens per block).
+///
+/// Data planes only (no scale planes). Callers sizing quantized KV caches
+/// (`--kv int8|k8v4`) must use `KvCacheSpec::bytes_per_block` instead.
 pub fn kv_block_bytes(model_config: &ModelConfig, dtype_bytes: usize, block_size: usize) -> usize {
     let per_block_per_layer =
         2 * model_config.num_kv_heads * model_config.head_size * block_size * dtype_bytes;
