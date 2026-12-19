@@ -1099,15 +1099,20 @@ impl ServingEngineInner {
             };
 
             if let Err(e) = step_result {
-                tracing::error!("Forward pass failed: {e}");
-                // Cancel all sequences in this batch and notify clients
+                tracing::error!(
+                    "Forward pass failed: {e} — failing {} sequence(s) in this batch",
+                    output.scheduled.len()
+                );
+                // Fail all sequences in this batch and notify clients with an
+                // explicit error (not a normal stop) so the API layer can
+                // surface it instead of returning an empty completion.
                 for sched in &output.scheduled {
                     self.scheduler
                         .finish_sequence(sched.seq_id, FinishReason::Cancelled);
                     if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
                         let _ = rs.sender.try_send(GeneratedToken {
                             token_id: 0,
-                            finish_reason: Some(FinishReason::Cancelled),
+                            finish_reason: Some(FinishReason::Error),
                             logprob: None,
                             top_logprobs: None,
                         });

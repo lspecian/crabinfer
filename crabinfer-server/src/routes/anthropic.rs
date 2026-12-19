@@ -142,6 +142,10 @@ async fn serving_messages(
     let mut stop_reason = "end_turn".to_string();
 
     while let Some(tok) = rx.recv().await {
+        if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+            state.metrics.inc_error();
+            return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+        }
         generated_ids.push(tok.token_id);
         if let Some(reason) = tok.finish_reason {
             stop_reason = finish_reason_to_anthropic(reason).to_string();
@@ -453,7 +457,13 @@ async fn serving_messages_stream(
         let mut stop_reason = "end_turn".to_string();
 
         while let Some(tok) = rx.recv().await {
-            let text = engine.decode(&[tok.token_id]).unwrap_or_default();
+            // An engine error carries a sentinel token, not output.
+            let text = if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                tracing::error!("streaming request failed: model forward pass error");
+                String::new()
+            } else {
+                engine.decode(&[tok.token_id]).unwrap_or_default()
+            };
             output_tokens += 1;
 
             let is_done = tok.finish_reason.is_some();
@@ -540,6 +550,7 @@ fn finish_reason_to_anthropic(
         FinishReason::ToolCalls => "tool_use",
         FinishReason::Cancelled => "end_turn",
         FinishReason::Preempted => "end_turn",
+        FinishReason::Error => "error",
     }
 }
 

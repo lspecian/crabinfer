@@ -204,6 +204,11 @@ async fn serving_chat_completions(
                         top_logprobs: top,
                     });
                 }
+                if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                    state.metrics.inc_error();
+                    state.metrics.dec_running();
+                    return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+                }
                 generated_ids.push(tok.token_id);
                 if let Some(reason) = tok.finish_reason {
                     finish_reason_str = finish_reason_to_openai(reason).to_string();
@@ -544,7 +549,13 @@ async fn serving_chat_completions_stream(
                         state.metrics.itl.observe(now_inst.duration_since(last_token_time).as_secs_f64());
                     }
                     last_token_time = now_inst;
-                    let text = engine.decode(&[tok.token_id]).unwrap_or_default();
+                    // An engine error carries a sentinel token, not output.
+                    let text = if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                        tracing::error!("streaming request failed: model forward pass error");
+                        String::new()
+                    } else {
+                        engine.decode(&[tok.token_id]).unwrap_or_default()
+                    };
                     let is_done = tok.finish_reason.is_some();
                     if let Some(reason) = tok.finish_reason {
                         finish_reason_str = Some(finish_reason_to_openai(reason).to_string());
@@ -741,6 +752,11 @@ pub async fn completions(
                     state.metrics.ttft.observe(request_start.elapsed().as_secs_f64());
                     ttft_recorded = true;
                 }
+                if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                    state.metrics.inc_error();
+                    state.metrics.dec_running();
+                    return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+                }
                 generated_ids.push(tok.token_id);
                 if let Some(reason) = tok.finish_reason {
                     finish_reason_str = finish_reason_to_openai(reason).to_string();
@@ -796,6 +812,7 @@ pub fn finish_reason_to_openai(reason: crabinfer_core::serving::sequence::Finish
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Cancelled => "stop",
         FinishReason::Preempted => "stop",
+        FinishReason::Error => "error",
     }
 }
 

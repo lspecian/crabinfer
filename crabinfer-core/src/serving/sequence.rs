@@ -40,6 +40,9 @@ pub enum FinishReason {
     Cancelled,
     /// Preempted by the scheduler due to memory pressure.
     Preempted,
+    /// The engine failed to run the forward pass for this sequence (e.g. a
+    /// CUDA/kernel error). The accompanying token is a sentinel, not output.
+    Error,
 }
 
 /// Sampling parameters for token generation.
