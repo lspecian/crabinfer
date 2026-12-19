@@ -31,14 +31,13 @@ use crate::serving::models::ForwardContext;
 /// Only when [`WMMA_PREFILL`] is on.
 pub const PREFILL_MIN_TOKENS: usize = 8;
 
-/// The fork's WMMA GGUF prefill kernel (`moe_gemm_gguf_prefill_kernel`,
-/// candle-kernels/src/moe/moe_wmma_gguf.cu) has no `__syncthreads()` between the
-/// WMMA loop of K step `k` and the shared A-tile load of step `k + 1`, so a fast
-/// warp overwrites `A_sh` while a slow one still reads it (14-06: ring prefill
-/// logits differ run to run by up to 2.3 on the Large fixture, even with a
-/// device sync after every GEMM). Until the fork adds the barrier, every
-/// offloaded GEMM uses the race-free MMVQ path (any T; misses skipped the same way).
-pub const WMMA_PREFILL: bool = false;
+/// Use the fork's WMMA GGUF prefill kernel (`moe_gemm_gguf_prefill_kernel`,
+/// candle-kernels/src/moe/moe_wmma_gguf.cu) for GPU hit GEMMs above
+/// [`PREFILL_MIN_TOKENS`]. 14-06 found a shared-memory race in that kernel (no
+/// `__syncthreads()` between the WMMA loop of K step `k` and the A-tile load of
+/// step `k + 1`; ring prefill logits differed run to run by up to 2.3). The fork
+/// now has the barrier, so this is on; set it to false to force the MMVQ path.
+pub const WMMA_PREFILL: bool = true;
 
 fn err(m: impl Into<String>) -> candle_core::Error {
     candle_core::Error::Msg(m.into())
