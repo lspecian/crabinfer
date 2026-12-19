@@ -1066,10 +1066,19 @@ fn load_gptq_linear(
     Ok(MaybeQuantizedLinear::Gptq(layer))
 }
 
+/// AutoAWQ GEMM checkpoints pack `qweight` along the output dim (`[K, N/8]`),
+/// GPTQ along the input dim (`[K/8, N]`); `scales` is `[G, N]` in both.
+fn is_awq_gemm_layout(qweight: &Tensor, scales: &Tensor) -> bool {
+    matches!((qweight.dims(), scales.dims()), ([_, qn], [_, n]) if qn * 8 == *n)
+}
+
 /// Load an AWQ quantized linear layer from HuggingFace safetensors format.
 ///
-/// Uses the same weight layout as GPTQ — the difference is only in how the model
-/// was calibrated offline.
+/// AutoAWQ (GEMM) checkpoints are converted to the GPTQ packing at load
+/// (`awq_to_gptq_layout`: transposed packing axis and AWQ nibble order); the
+/// dequant formula is then the same `(w - zero) * scale` with true zeros.
+/// Tensors already in the GPTQ layout (`AwqLinear::from_float` round trips)
+/// are taken as is.
 fn load_awq_linear(
     weights: &HashMap<String, Tensor>,
     prefix: &str,
@@ -1081,6 +1090,17 @@ fn load_awq_linear(
     let qweight = packed_to_u32(load_raw_tensor(weights, &format!("{prefix}.qweight"), device)?)?;
     let qzeros = packed_to_u32(load_raw_tensor(weights, &format!("{prefix}.qzeros"), device)?)?;
     let scales = load_raw_tensor(weights, &format!("{prefix}.scales"), device)?;
+    let (qweight, qzeros) = if is_awq_gemm_layout(&qweight, &scales) {
+        super::quantization::awq_to_gptq_layout(&qweight, &qzeros)?
+    } else if qweight.dims().get(1) == scales.dims().get(1) {
+        (qweight, qzeros)
+    } else {
+        return Err(candle_core::Error::Msg(format!(
+            "{prefix}: AWQ qweight {:?} / scales {:?} match neither the AutoAWQ GEMM nor the GPTQ layout",
+            qweight.dims(),
+            scales.dims()
+        )));
+    };
     let bias = if weights.contains_key(&format!("{prefix}.bias")) {
         Some(load_raw_tensor(weights, &format!("{prefix}.bias"), device)?)
     } else {
@@ -1111,7 +1131,12 @@ pub(crate) fn load_proj_auto(
         let scales = weights.get(&format!("{prefix}.scales")).ok_or_else(|| {
             candle_core::Error::Msg(format!("missing weight: {prefix}.scales"))
         })?;
-        let in_features = qweight.dims().first().copied().unwrap_or(0) * 8;
+        let rows = qweight.dims().first().copied().unwrap_or(0);
+        let in_features = if quantization == QuantizationMethod::Awq && is_awq_gemm_layout(qweight, scales) {
+            rows // AutoAWQ GEMM: [K, N/8]
+        } else {
+            rows * 8
+        };
         let num_groups = scales.dims().first().copied().unwrap_or(0);
         if num_groups == 0 || in_features % num_groups != 0 {
             return Err(candle_core::Error::Msg(format!(
