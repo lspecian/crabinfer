@@ -59,7 +59,8 @@ pub fn build_expanded_rows(
 
 /// The verify forward: exactly ONE target forward over all expanded rows
 /// (`is_all_decode: true`, R = sum(k_i + 1)), through the engine's single
-/// `spec_target_forward` call site (MERGE(12-06): the 12-06 wrapper).
+/// `spec_target_forward` call site (the engine routes it through 12-06's
+/// `forward_target`: MoE stats + poisoned rows).
 pub(crate) fn run_verify(eng: &mut dyn SpecEngineCx, meta: &RowsMeta) -> Result<Tensor> {
     debug_assert!(meta.is_all_decode);
     eng.spec_target_forward(meta)

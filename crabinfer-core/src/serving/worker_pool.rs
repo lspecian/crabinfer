@@ -239,6 +239,20 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.cuda_graph_replays()).sum()
     }
 
+    /// MoE step counters across workers: counters are summed, the
+    /// distinct-experts gauges take the max over workers.
+    pub fn moe_metrics(&self) -> super::engine_loop::MoeMetricsSnapshot {
+        self.workers
+            .iter()
+            .map(|w| w.moe_metrics())
+            .fold(Default::default(), |a, b| a.merge(b))
+    }
+
+    /// Per-worker MoE counters, in worker order.
+    pub fn worker_moe_metrics(&self) -> Vec<super::engine_loop::MoeMetricsSnapshot> {
+        self.workers.iter().map(|w| w.moe_metrics()).collect()
+    }
+
     /// Aggregate KV cache usage ratio (0.0 = empty, 1.0 = full).
     pub fn kv_cache_usage(&self) -> f64 {
         let total = self.kv_blocks_total();
