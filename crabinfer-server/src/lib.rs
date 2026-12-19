@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Configuration for starting the inference server.
+#[derive(Clone)]
 pub struct ServerConfig {
     pub model_path: String,
     pub host: String,
@@ -92,6 +93,21 @@ pub struct ServerConfig {
     /// Strip volatile agent billing header lines from system prompts so
     /// identical agent prompts share a KV prefix (default: true).
     pub normalize_agent_headers: bool,
+    /// Expert offload (`--expert-offload`): keep the routed experts of a
+    /// symmetric GPTQ MoE checkpoint in host RAM (Q4_0 arena) with a VRAM slot
+    /// cache; misses run on the CPU. Serving engine only; runs single-worker.
+    pub expert_offload: bool,
+    /// `--n-cpu-moe N`: the first N MoE layers get no VRAM slots (all CPU).
+    pub n_cpu_moe: usize,
+    /// `--expert-cache-slots N`: VRAM slots per cached MoE layer. None = 0 slots
+    /// (every expert on the CPU) until 14-07 sizes the cache from free VRAM.
+    pub expert_cache_slots: Option<usize>,
+    /// `--offload-max-batch N` (default 4): max concurrent sequences under offload.
+    pub offload_max_batch: usize,
+    /// `--expert-pin-gib G`: cap on pinned arena GiB (0 = all pageable). None = auto.
+    pub expert_pin_gib: Option<f64>,
+    /// `--expert-cpu-threads N`: CPU expert pool workers. None = physical cores - 1.
+    pub expert_cpu_threads: Option<usize>,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -193,7 +209,10 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         .unwrap_or_default()
         .as_secs();
 
-    let (engine, serving_engine, model_info, model_id, kv_budget) = if config.serving {
+    if config.expert_offload && !config.serving {
+        return Err("--expert-offload requires --serving (the PagedAttention serving engine)".into());
+    }
+    let (engine, serving_engine, model_info, model_id, kv_budget, offload) = if config.serving {
         load_serving_engine(config)?
     } else {
         load_legacy_engine(config)?
@@ -217,6 +236,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         chat_template: config.chat_template.clone(),
         kv_budget,
         normalize_agent_headers: config.normalize_agent_headers,
+        offload,
     }))
 }
 
@@ -256,6 +276,12 @@ impl Default for ServerConfig {
             tensor_parallel_size: 1,
             pipeline_parallel_stages: 1,
             normalize_agent_headers: true,
+            expert_offload: false,
+            n_cpu_moe: 0,
+            expert_cache_slots: None,
+            offload_max_batch: config::DEFAULT_OFFLOAD_MAX_BATCH,
+            expert_pin_gib: None,
+            expert_cpu_threads: None,
         }
     }
 }
@@ -302,6 +328,7 @@ fn load_legacy_engine(
         ModelInfo,
         String,
         Option<state::KvBudgetReport>,
+        Option<state::OffloadState>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -320,7 +347,7 @@ fn load_legacy_engine(
     let model_info = engine.model_info()?;
     let model_id = model_info.model_name.clone();
 
-    Ok((Some(Arc::new(engine)), None, model_info, model_id, None))
+    Ok((Some(Arc::new(engine)), None, model_info, model_id, None, None))
 }
 
 /// Map an HF `model_type` to our chat template architecture name.
@@ -353,6 +380,7 @@ fn load_serving_engine(
         ModelInfo,
         String,
         Option<state::KvBudgetReport>,
+        Option<state::OffloadState>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -447,10 +475,36 @@ fn load_serving_engine(
             } else {
                 None
             };
-        let model = crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_backend(
-            model_path, &device, quantization, marlin_backend, resolved_serving_dtype,
-        )
-        .map_err(|e| format!("Failed to load safetensors model: {e}"))?;
+        let model = if let Some(offload_cfg) = config::offload_config(config) {
+            // Expert offload (Phase 14): routed experts go to the host arena.
+            if config.expert_cache_slots.is_none() {
+                tracing::warn!(
+                    "--expert-cache-slots unset under --expert-offload: 0 VRAM slots per layer, every routed expert runs on the CPU"
+                );
+            }
+            tracing::info!(
+                "Expert offload: n_cpu_moe={} cache_slots_per_layer={:?} max_batch={} cpu_threads={:?} pin_gib={:?}",
+                offload_cfg.n_cpu_moe,
+                offload_cfg.cache_slots_per_layer,
+                offload_cfg.max_batch,
+                offload_cfg.cpu_threads,
+                offload_cfg.pin_gib,
+            );
+            crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_options(
+                model_path,
+                &device,
+                quantization,
+                marlin_backend,
+                resolved_serving_dtype,
+                &crabinfer_core::serving::safetensors_loader::LoadOptions { offload: Some(offload_cfg) },
+            )
+            .map_err(|e| format!("Failed to load safetensors model with --expert-offload: {e}"))?
+        } else {
+            crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_backend(
+                model_path, &device, quantization, marlin_backend, resolved_serving_dtype,
+            )
+            .map_err(|e| format!("Failed to load safetensors model: {e}"))?
+        };
 
         let model_config = model.config();
         // Use the HF repo ID as model name if we downloaded from Hub,
@@ -516,6 +570,13 @@ fn load_serving_engine(
         (model, model_info, model_name, tokenizer, eos)
     } else {
         // ── GGUF path ──
+        if config.expert_offload {
+            return Err(format!(
+                "--expert-offload needs a HuggingFace safetensors directory with a symmetric GPTQ MoE checkpoint; GGUF ({}) is not supported",
+                model_path.display()
+            )
+            .into());
+        }
         let mut file = std::fs::File::open(model_path)
             .map_err(|e| format!("Failed to open model file: {e}"))?;
         let ct = gguf_file::Content::read(&mut file)
@@ -569,7 +630,7 @@ fn load_serving_engine(
                 let handle = EngineHandle::new_embedding_only(model, tokenizer);
                 let pool = WorkerPool::new(vec![handle]);
                 tracing::info!("Embedding-only serving engine started");
-                return Ok((None, Some(pool), model_info, model_id, None));
+                return Ok((None, Some(pool), model_info, model_id, None, None));
             }
         }
     }
@@ -585,6 +646,52 @@ fn load_serving_engine(
 
     let model_config = model.config().clone();
     tracing::info!("EOS token ID: {eos_token_id}");
+
+    // ── Expert offload: single worker, batch cap, KV-friendly context ──
+    // Applied before the KV budget so every downstream use (budget split,
+    // worker loop, scheduler, engine max_model_len) sees the clamped values.
+    let offload_config_storage;
+    let mut offload_state = None;
+    let config = if config.expert_offload {
+        let store = model
+            .expert_store()
+            .ok_or("--expert-offload: model has no routed experts to offload")?;
+        let limits = config::apply_offload_limits(
+            config.workers,
+            config.max_num_seqs,
+            config.offload_max_batch,
+            config.max_model_len,
+            model_config.max_seq_len,
+        );
+        for w in &limits.warnings {
+            tracing::warn!("{w}");
+        }
+        let r = store.report();
+        tracing::info!(
+            "Expert offload: arena {:.1} MiB ({:.1} MiB pinned), cache {:.1} MiB, workers={} max_num_seqs={} max_model_len={}",
+            r.arena_bytes as f64 / (1u64 << 20) as f64,
+            r.pinned_bytes as f64 / (1u64 << 20) as f64,
+            r.cache_bytes as f64 / (1u64 << 20) as f64,
+            limits.workers,
+            limits.max_num_seqs,
+            limits.max_model_len,
+        );
+        offload_state = Some(state::OffloadState {
+            store,
+            workers: limits.workers,
+            max_batch: limits.max_num_seqs,
+            max_model_len: limits.max_model_len,
+        });
+        offload_config_storage = ServerConfig {
+            workers: limits.workers,
+            max_num_seqs: limits.max_num_seqs,
+            max_model_len: Some(limits.max_model_len),
+            ..config.clone()
+        };
+        &offload_config_storage
+    } else {
+        config
+    };
 
     // ── Speculation mode + draft model (loaded before the KV budget is
     // measured so the draft weights count as used memory) ──
@@ -898,7 +1005,7 @@ fn load_serving_engine(
         if pool.num_workers() == 1 { "" } else { "s" },
     );
 
-    Ok((None, Some(pool), model_info, model_id, Some(kv_report)))
+    Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state))
 }
 
 /// KV cache layout and budget split chosen at startup.

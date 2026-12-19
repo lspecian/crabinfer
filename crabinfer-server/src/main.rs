@@ -146,6 +146,34 @@ struct Cli {
     /// Disable stripping of volatile agent billing header lines from system prompts
     #[arg(long)]
     no_normalize_agent_headers: bool,
+
+    /// Expert offload: keep the routed experts of a MoE model in host RAM and
+    /// cache some in VRAM; misses run on the CPU. Requires --serving and a
+    /// symmetric GPTQ MoE checkpoint (safetensors). Runs single-worker:
+    /// --workers is forced to 1 and --max-num-seqs is capped at --offload-max-batch
+    #[arg(long)]
+    expert_offload: bool,
+
+    /// Expert offload: the first N MoE layers get no VRAM expert slots (all CPU)
+    #[arg(long, value_name = "N")]
+    n_cpu_moe: Option<usize>,
+
+    /// Expert offload: VRAM expert slots per cached MoE layer (capped at the
+    /// expert count; unset = 0, every expert on the CPU)
+    #[arg(long, value_name = "N")]
+    expert_cache_slots: Option<usize>,
+
+    /// Expert offload: max concurrent sequences (default 4; --max-num-seqs above it is clamped)
+    #[arg(long, value_name = "N")]
+    offload_max_batch: Option<usize>,
+
+    /// Expert offload: cap on pinned (page-locked) arena GiB; 0 keeps the arena pageable
+    #[arg(long, value_name = "GIB")]
+    expert_pin_gib: Option<f64>,
+
+    /// Expert offload: CPU expert pool threads (default: physical cores minus one)
+    #[arg(long, value_name = "N")]
+    expert_cpu_threads: Option<usize>,
 }
 
 #[tokio::main]
@@ -212,6 +240,12 @@ async fn main() {
         tensor_parallel_size: cli.tensor_parallel_size,
         pipeline_parallel_stages: cli.pipeline_parallel_stages,
         normalize_agent_headers: if cli.no_normalize_agent_headers { Some(false) } else { None },
+        expert_offload: if cli.expert_offload { Some(true) } else { None },
+        n_cpu_moe: cli.n_cpu_moe,
+        expert_cache_slots: cli.expert_cache_slots,
+        offload_max_batch: cli.offload_max_batch,
+        expert_pin_gib: cli.expert_pin_gib,
+        expert_cpu_threads: cli.expert_cpu_threads,
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

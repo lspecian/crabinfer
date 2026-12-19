@@ -60,6 +60,13 @@ pub struct CrabInferConfig {
     pub tensor_parallel_size: Option<usize>,
     pub pipeline_parallel_stages: Option<usize>,
     pub normalize_agent_headers: Option<bool>,
+    /// Expert offload (Phase 14): routed experts in host RAM.
+    pub expert_offload: Option<bool>,
+    pub n_cpu_moe: Option<usize>,
+    pub expert_cache_slots: Option<usize>,
+    pub offload_max_batch: Option<usize>,
+    pub expert_pin_gib: Option<f64>,
+    pub expert_cpu_threads: Option<usize>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -102,6 +109,18 @@ pub struct CliOverrides {
     pub tensor_parallel_size: Option<usize>,
     pub pipeline_parallel_stages: Option<usize>,
     pub normalize_agent_headers: Option<bool>,
+    /// `--expert-offload` (Some(true) when passed).
+    pub expert_offload: Option<bool>,
+    /// `--n-cpu-moe`.
+    pub n_cpu_moe: Option<usize>,
+    /// `--expert-cache-slots`.
+    pub expert_cache_slots: Option<usize>,
+    /// `--offload-max-batch`.
+    pub offload_max_batch: Option<usize>,
+    /// `--expert-pin-gib`.
+    pub expert_pin_gib: Option<f64>,
+    /// `--expert-cpu-threads`.
+    pub expert_cpu_threads: Option<usize>,
 }
 
 impl CrabInferConfig {
@@ -147,6 +166,12 @@ impl CrabInferConfig {
         merge!(tensor_parallel_size);
         merge!(pipeline_parallel_stages);
         merge!(normalize_agent_headers);
+        merge!(expert_offload);
+        merge!(n_cpu_moe);
+        merge!(expert_cache_slots);
+        merge!(offload_max_batch);
+        merge!(expert_pin_gib);
+        merge!(expert_cpu_threads);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -186,6 +211,12 @@ impl CrabInferConfig {
             tensor_parallel_size: self.tensor_parallel_size.unwrap_or(1),
             pipeline_parallel_stages: self.pipeline_parallel_stages.unwrap_or(1),
             normalize_agent_headers: self.normalize_agent_headers.unwrap_or(true),
+            expert_offload: self.expert_offload.unwrap_or(false),
+            n_cpu_moe: self.n_cpu_moe.unwrap_or(0),
+            expert_cache_slots: self.expert_cache_slots,
+            offload_max_batch: self.offload_max_batch.unwrap_or(DEFAULT_OFFLOAD_MAX_BATCH),
+            expert_pin_gib: self.expert_pin_gib,
+            expert_cpu_threads: self.expert_cpu_threads,
         }
     }
 }
@@ -481,6 +512,94 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     if let Some(v) = overrides.pipeline_parallel_stages {
         config.pipeline_parallel_stages = v;
     }
+    if let Some(v) = overrides.expert_offload {
+        config.expert_offload = v;
+    }
+    if let Some(v) = overrides.n_cpu_moe {
+        config.n_cpu_moe = v;
+    }
+    if overrides.expert_cache_slots.is_some() {
+        config.expert_cache_slots = overrides.expert_cache_slots;
+    }
+    if let Some(v) = overrides.offload_max_batch {
+        config.offload_max_batch = v;
+    }
+    if overrides.expert_pin_gib.is_some() {
+        config.expert_pin_gib = overrides.expert_pin_gib;
+    }
+    if overrides.expert_cpu_threads.is_some() {
+        config.expert_cpu_threads = overrides.expert_cpu_threads;
+    }
+}
+
+// ─── Expert offload (Phase 14) ────────────────────────────────────────────
+
+/// Default `--offload-max-batch`: hit rates collapse above batch 4 (Pitfall 5).
+pub const DEFAULT_OFFLOAD_MAX_BATCH: usize = 4;
+
+/// Context window used under `--expert-offload` when `--max-model-len` is unset.
+pub const OFFLOAD_DEFAULT_MAX_MODEL_LEN: usize = 8192;
+
+/// The [`OffloadConfig`](crabinfer_core::serving::expert_offload::OffloadConfig)
+/// for `config`, or `None` when `--expert-offload` is off.
+pub fn offload_config(config: &ServerConfig) -> Option<crabinfer_core::serving::expert_offload::OffloadConfig> {
+    config.expert_offload.then(|| crabinfer_core::serving::expert_offload::OffloadConfig {
+        n_cpu_moe: config.n_cpu_moe,
+        cache_slots_per_layer: config.expert_cache_slots,
+        max_batch: config.offload_max_batch.max(1),
+        cpu_threads: config.expert_cpu_threads,
+        pin_gib: config.expert_pin_gib,
+        ..Default::default()
+    })
+}
+
+/// Effective serving limits under expert offload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffloadLimits {
+    pub workers: usize,
+    pub max_num_seqs: usize,
+    pub max_model_len: usize,
+    /// One startup WARN per adjustment.
+    pub warnings: Vec<String>,
+}
+
+/// Offload runs single-worker (one arena, one CPU pool) with at most `cap`
+/// concurrent sequences. An unset `max_model_len` becomes
+/// [`OFFLOAD_DEFAULT_MAX_MODEL_LEN`] (capped at the model's `native` context) so
+/// the KV cache does not take the expert cache's VRAM. Pure.
+pub fn apply_offload_limits(
+    workers: usize,
+    max_num_seqs: usize,
+    cap: usize,
+    max_model_len: Option<usize>,
+    native: usize,
+) -> OffloadLimits {
+    let cap = cap.max(1);
+    let mut warnings = Vec::new();
+    if workers > 1 {
+        warnings.push(format!(
+            "--workers {workers} forced to 1 under --expert-offload (one host arena and one CPU expert pool)"
+        ));
+    }
+    let eff_seqs = if max_num_seqs > cap {
+        warnings.push(format!(
+            "--max-num-seqs {max_num_seqs} clamped to --offload-max-batch {cap} under --expert-offload (expert cache hit rates collapse at larger batches)"
+        ));
+        cap
+    } else {
+        max_num_seqs.max(1)
+    };
+    let eff_len = match max_model_len {
+        Some(n) => n,
+        None => {
+            let n = OFFLOAD_DEFAULT_MAX_MODEL_LEN.min(native.max(1));
+            warnings.push(format!(
+                "--max-model-len unset under --expert-offload; defaulting to {n} so KV does not take the expert cache's VRAM"
+            ));
+            n
+        }
+    };
+    OffloadLimits { workers: 1, max_num_seqs: eff_seqs, max_model_len: eff_len, warnings }
 }
 
 #[cfg(test)]
@@ -868,5 +987,96 @@ routing_policy = "cache-aware"
         std::env::remove_var("CRABINFER_KV_CACHE_MEMORY_BYTES");
         assert_eq!(sc.kv_cache_dtype, "int8");
         assert_eq!(sc.kv_cache_memory_bytes, Some(8192));
+    }
+
+    #[test]
+    fn offload_flags_parse() {
+        // Defaults: offload off, max_batch 4, no OffloadConfig.
+        let sc = CrabInferConfig::default().to_server_config();
+        assert!(!sc.expert_offload);
+        assert_eq!(sc.offload_max_batch, 4);
+        assert_eq!(sc.n_cpu_moe, 0);
+        assert!(sc.expert_cache_slots.is_none() && sc.expert_pin_gib.is_none() && sc.expert_cpu_threads.is_none());
+        assert!(offload_config(&sc).is_none());
+        let d = ServerConfig::default();
+        assert!(!d.expert_offload);
+        assert_eq!(d.offload_max_batch, 4);
+
+        // CLI flags land in ServerConfig and the OffloadConfig.
+        let overrides = CliOverrides {
+            expert_offload: Some(true),
+            n_cpu_moe: Some(2),
+            expert_cache_slots: Some(6),
+            offload_max_batch: Some(2),
+            expert_pin_gib: Some(0.0),
+            expert_cpu_threads: Some(3),
+            ..Default::default()
+        };
+        let mut sc = ServerConfig::default();
+        apply_cli_overrides(&mut sc, &overrides);
+        assert!(sc.expert_offload);
+        assert_eq!(sc.n_cpu_moe, 2);
+        assert_eq!(sc.expert_cache_slots, Some(6));
+        assert_eq!(sc.offload_max_batch, 2);
+        assert_eq!(sc.expert_pin_gib, Some(0.0));
+        assert_eq!(sc.expert_cpu_threads, Some(3));
+        let oc = offload_config(&sc).expect("offload on");
+        assert_eq!(oc.n_cpu_moe, 2);
+        assert_eq!(oc.cache_slots_per_layer, Some(6));
+        assert_eq!(oc.max_batch, 2);
+        assert_eq!(oc.cpu_threads, Some(3));
+        assert_eq!(oc.pin_gib, Some(0.0));
+        assert_eq!(oc.pin_cap_bytes(), Some(0));
+        assert!(oc.host_ram.is_none());
+        let def = crabinfer_core::serving::expert_offload::OffloadConfig::default();
+        assert_eq!(oc.max_chunk_bytes, def.max_chunk_bytes);
+
+        // A TOML key behaves like its flag, and merge! lets the CLI win.
+        let mut cfg: CrabInferConfig = toml::from_str(
+            "expert_offload = true\nn_cpu_moe = 2\nexpert_cache_slots = 6\noffload_max_batch = 2\nexpert_pin_gib = 0.0\nexpert_cpu_threads = 3\n",
+        )
+        .unwrap();
+        let from_toml = cfg.to_server_config();
+        let a = offload_config(&from_toml).unwrap();
+        assert_eq!(
+            (a.n_cpu_moe, a.cache_slots_per_layer, a.max_batch, a.cpu_threads, a.pin_gib),
+            (oc.n_cpu_moe, oc.cache_slots_per_layer, oc.max_batch, oc.cpu_threads, oc.pin_gib)
+        );
+        cfg.merge_cli_overrides(&CliOverrides { n_cpu_moe: Some(1), expert_cache_slots: Some(8), ..Default::default() });
+        let merged = cfg.to_server_config();
+        assert_eq!((merged.n_cpu_moe, merged.expert_cache_slots, merged.offload_max_batch), (1, Some(8), 2));
+    }
+
+    #[test]
+    fn offload_clamp_pure() {
+        let l = apply_offload_limits(2, 64, 4, Some(4096), 32768);
+        assert_eq!((l.workers, l.max_num_seqs, l.max_model_len), (1, 4, 4096));
+        assert_eq!(l.warnings.len(), 2, "{:?}", l.warnings);
+        assert!(l.warnings[0].contains("--workers 2"), "{:?}", l.warnings);
+        assert!(l.warnings[1].contains("--max-num-seqs 64") && l.warnings[1].contains("4"), "{:?}", l.warnings);
+        let l = apply_offload_limits(1, 3, 4, Some(4096), 32768);
+        assert_eq!((l.workers, l.max_num_seqs, l.max_model_len), (1, 3, 4096));
+        assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+        // cap 0 is treated as 1.
+        assert_eq!(apply_offload_limits(1, 8, 0, Some(64), 128).max_num_seqs, 1);
+    }
+
+    #[test]
+    fn offload_max_model_len_default() {
+        let l = apply_offload_limits(1, 4, 4, None, 40960);
+        assert_eq!(l.max_model_len, 8192);
+        assert_eq!(l.warnings.len(), 1);
+        assert_eq!(
+            l.warnings[0],
+            "--max-model-len unset under --expert-offload; defaulting to 8192 so KV does not take the expert cache's VRAM"
+        );
+        // Explicit value is kept with no warning.
+        let l = apply_offload_limits(1, 4, 4, Some(16384), 40960);
+        assert_eq!(l.max_model_len, 16384);
+        assert!(l.warnings.is_empty());
+        // A model with a shorter native context is not pushed past its RoPE tables.
+        let l = apply_offload_limits(1, 4, 4, None, 1024);
+        assert_eq!(l.max_model_len, 1024);
+        assert_eq!(l.warnings.len(), 1);
     }
 }
