@@ -264,6 +264,13 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.prefix_cache_hit_tokens()).sum()
     }
 
+    /// Speculative decoding counters summed across workers. Only worker 0
+    /// is started with a draft model (the server loads one draft), so the
+    /// other workers contribute zeros unless they are given their own sources.
+    pub fn spec_metrics(&self) -> super::draft::SpecMetricsSnapshot {
+        self.workers.iter().map(|w| w.spec_metrics()).sum()
+    }
+
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         let sum: f64 = self.workers.iter().map(|w| w.prefix_cache_hit_rate()).sum();
         sum / self.workers.len() as f64

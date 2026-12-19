@@ -687,11 +687,18 @@ fn load_serving_engine(
             shared_kv_cache: false,
         };
 
+        // Draft KV in the float serving dtype (never a quantized KV mode).
+        let draft_kv_dtype = crabinfer_core::serving::quantization::resolve_serving_dtype(
+            engine_config.serving_dtype,
+            &device,
+        )
+        .unwrap_or(candle_core::DType::F32);
         let speculative = SpeculativeState::new(
             draft_model,
             &device,
             draft_blocks,
             spec_config,
+            draft_kv_dtype,
         )
         .map_err(|e| format!("Failed to create speculative state: {e}"))?;
 

@@ -29,7 +29,11 @@ use super::kv_cache::KVCacheConfig;
 use super::models::{ForwardContext, GraphCapture, ModelRunner};
 use super::scheduler::{Scheduler, SchedulerConfig, SchedulerOutput};
 use super::sequence::{FinishReason, SamplingParams, SeqId};
-use super::speculative::{self, SpeculativeState};
+use super::draft::{
+    self as spec_draft, DraftCx, DraftKind, DraftSource, ObservedSeq, RowsMeta, SpecConfig, SpecMetrics,
+    SpecMetricsSnapshot, SpecMode, SpecRuntime, StepObservation,
+};
+use super::speculative::SpeculativeState;
 use super::tokenizer_cache::CachedTokenizer;
 
 // ─── Public types ────────────────────────────────────────────────────────
@@ -228,6 +232,15 @@ pub struct EngineHandle {
     /// The `Arc<Mutex<...>>` allows sharing the model reference across cloned handles
     /// while serializing access (encoder inference is stateful).
     embedding_model: Option<Arc<Mutex<Box<dyn ModelRunner>>>>,
+    /// Speculative decoding counters (updated by the engine loop).
+    spec_metrics: Arc<SpecMetrics>,
+}
+
+/// Speculative decoding setup for [`EngineHandle::start_with_spec`].
+pub struct SpecSetup {
+    pub config: SpecConfig,
+    /// Separate draft model (the `Model` source), if any.
+    pub draft: Option<SpeculativeState>,
 }
 
 /// Single source of truth for whether CUDA graphs run: `--enforce-eager` or a
@@ -272,6 +285,7 @@ impl Clone for EngineHandle {
             guided_cache_evictions: self.guided_cache_evictions.clone(),
             guided_cache_size: self.guided_cache_size.clone(),
             embedding_model: self.embedding_model.clone(),
+            spec_metrics: self.spec_metrics.clone(),
         }
     }
 }
@@ -292,6 +306,8 @@ impl EngineHandle {
     }
 
     /// Start the serving engine with speculative decoding (draft model).
+    /// Thin wrapper over [`start_with_spec`](Self::start_with_spec) with
+    /// `SpecMode::Fixed(Model)` and k = `num_draft_tokens`.
     pub fn start_with_draft(
         model: Box<dyn ModelRunner>,
         tokenizer: Tokenizer,
@@ -300,14 +316,36 @@ impl EngineHandle {
         config: ServingEngineConfig,
         speculative: SpeculativeState,
     ) -> CandleResult<Self> {
-        Self::start_inner(
+        let spec_config = SpecConfig {
+            mode: SpecMode::Fixed(DraftKind::Model),
+            num_draft_tokens: speculative.config.num_draft_tokens.max(1),
+            ..SpecConfig::default()
+        };
+        Self::start_with_spec(
             model,
             tokenizer,
             eos_token_id,
             device,
             config,
-            Some(speculative),
+            SpecSetup { config: spec_config, draft: Some(speculative) },
         )
+    }
+
+    /// Start the serving engine with a speculative drafting setup.
+    pub fn start_with_spec(
+        model: Box<dyn ModelRunner>,
+        tokenizer: Tokenizer,
+        eos_token_id: u32,
+        device: Device,
+        config: ServingEngineConfig,
+        spec: SpecSetup,
+    ) -> CandleResult<Self> {
+        Self::start_inner(model, tokenizer, eos_token_id, device, config, Some(spec))
+    }
+
+    /// Speculative decoding counters for this engine.
+    pub fn spec_metrics(&self) -> SpecMetricsSnapshot {
+        self.spec_metrics.snapshot()
     }
 
     fn start_inner(
@@ -316,8 +354,28 @@ impl EngineHandle {
         eos_token_id: u32,
         device: Device,
         config: ServingEngineConfig,
-        speculative: Option<SpeculativeState>,
+        spec: Option<SpecSetup>,
     ) -> CandleResult<Self> {
+        let (mut engine, handle) = Self::build_engine(model, tokenizer, eos_token_id, device, config, spec)?;
+        std::thread::Builder::new()
+            .name("crabinfer-engine".into())
+            .spawn(move || engine.run())
+            .map_err(|e| {
+                candle_core::Error::Msg(format!("failed to spawn engine thread: {e}"))
+            })?;
+        Ok(handle)
+    }
+
+    /// Build the engine state and its handle without starting the thread
+    /// (tests drive the returned engine with `step_once`).
+    pub(crate) fn build_engine(
+        model: Box<dyn ModelRunner>,
+        tokenizer: Tokenizer,
+        eos_token_id: u32,
+        device: Device,
+        config: ServingEngineConfig,
+        spec: Option<SpecSetup>,
+    ) -> CandleResult<(ServingEngineInner, Self)> {
         // Extract the embedding table before the model is moved into the
         // engine thread. Tensor clone is O(1) via Arc<Storage>.
         let embed_table = model.embedding_table().cloned();
@@ -450,9 +508,19 @@ impl EngineHandle {
         let guided_cache_evictions = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guided_cache_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-        if speculative.is_some() {
-            tracing::info!("Speculative decoding enabled");
-        }
+        // Speculative drafting runtime (draft model -> ModelDraft source).
+        let spec_metrics = Arc::new(SpecMetrics::new());
+        let spec_runtime = spec.map(|s| {
+            let mut cfg = s.config;
+            cfg.max_num_batched_tokens = config.max_num_batched_tokens;
+            let sources: Vec<Box<dyn DraftSource>> = s
+                .draft
+                .into_iter()
+                .map(|d| Box::new(spec_draft::model_draft::ModelDraft::new(d)) as Box<dyn DraftSource>)
+                .collect();
+            tracing::info!("Speculative drafting: mode {:?}, k={}", cfg.mode, cfg.num_draft_tokens);
+            SpecRuntime::new(cfg, sources, spec_metrics.clone())
+        });
 
         // Detect kernel backend (CUDA > Metal > CPU), sharing the model's device context
         let backend = super::kernels::detect_backend(Some(&device));
@@ -533,8 +601,7 @@ impl EngineHandle {
             }
         };
 
-        // Spawn engine loop in a dedicated thread
-        let mut engine = ServingEngineInner {
+        let engine = ServingEngineInner {
             scheduler,
             model,
             kv_caches,
@@ -543,7 +610,8 @@ impl EngineHandle {
             token_senders: HashMap::new(),
             request_rx,
             shutdown: shutdown.clone(),
-            speculative,
+            spec_runtime,
+            last_forward: (0, 0),
             backend,
             kv_blocks_used: kv_blocks_used.clone(),
             num_waiting: num_waiting.clone(),
@@ -565,14 +633,7 @@ impl EngineHandle {
             guided_cache_size: guided_cache_size.clone(),
         };
 
-        std::thread::Builder::new()
-            .name("crabinfer-engine".into())
-            .spawn(move || engine.run())
-            .map_err(|e| {
-                candle_core::Error::Msg(format!("failed to spawn engine thread: {e}"))
-            })?;
-
-        Ok(Self {
+        let handle = Self {
             request_tx,
             tokenizer: Arc::new(CachedTokenizer::new(tokenizer, 2048)),
             eos_token_id,
@@ -596,7 +657,9 @@ impl EngineHandle {
             guided_cache_evictions,
             guided_cache_size,
             embedding_model: None,
-        })
+            spec_metrics,
+        };
+        Ok((engine, handle))
     }
 
     /// Create a lightweight handle for an encoder-only embedding model.
@@ -645,6 +708,7 @@ impl EngineHandle {
             guided_cache_evictions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             guided_cache_size: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             embedding_model: Some(Arc::new(Mutex::new(model))),
+            spec_metrics: Arc::new(SpecMetrics::new()),
         }
     }
 
@@ -965,30 +1029,33 @@ struct EngineRequest {
 }
 
 /// Batched input tensors for a single forward pass.
-struct BatchInput {
+pub(crate) struct BatchInput {
     /// Token IDs for all sequences concatenated. `[total_tokens]` u32.
-    input_ids: Tensor,
+    pub(crate) input_ids: Tensor,
     /// Per-token positions. `[total_tokens]` u32.
-    positions: Tensor,
+    pub(crate) positions: Tensor,
     /// Slot mapping for KV cache writes. `[total_tokens]` u32.
-    slot_mapping: Tensor,
+    pub(crate) slot_mapping: Tensor,
     /// Block table. `[num_seqs, max_blocks_per_seq]` u32.
-    block_table: Tensor,
+    pub(crate) block_table: Tensor,
     /// Context length per sequence. `[num_seqs]` u32.
-    context_lens: Tensor,
+    pub(crate) context_lens: Tensor,
     /// CSR offsets into the flat token tensor. Length = num_seqs + 1.
-    query_start_loc: Vec<usize>,
+    pub(crate) query_start_loc: Vec<usize>,
     /// Total context length per sequence.
-    seq_lens: Vec<usize>,
+    pub(crate) seq_lens: Vec<usize>,
     /// Maximum context length across all sequences.
-    max_context_len: usize,
+    pub(crate) max_context_len: usize,
     /// Whether all sequences are in decode mode (1 token each).
-    is_all_decode: bool,
+    pub(crate) is_all_decode: bool,
 }
 
 impl BatchInput {
     /// Create a `ForwardContext` referencing this batch's tensors.
-    fn forward_context<'a>(
+    ///
+    /// The single ForwardContext construction point for batch data (Phase 15
+    /// builds every target/draft context through `RowsMeta::upload` + this).
+    pub(crate) fn forward_context<'a>(
         &'a self,
         kv_caches: &'a [(Tensor, Tensor)],
         backend: &'a dyn KernelBackend,
@@ -1010,6 +1077,36 @@ impl BatchInput {
 
 // ─── Engine loop ─────────────────────────────────────────────────────────
 
+/// Result of one run-loop iteration.
+enum StepControl {
+    /// Scheduled and ran work.
+    Worked,
+    /// Nothing to run this iteration.
+    Idle,
+    /// The request channel closed.
+    Exit,
+}
+
+/// A token sampled from one row of logits with full sampling semantics.
+pub(crate) struct Sampled {
+    pub(crate) token: u32,
+    pub(crate) logprob: Option<f32>,
+    pub(crate) top_logprobs: Option<Vec<TokenLogprob>>,
+}
+
+/// Stop-token suppression rule for guided decoding: while a guided state is
+/// active the DFA controls when generation ends, so a stop token (that is not
+/// EOS) must not end the sequence mid-output. Used by `commit_token` for both
+/// plain sampling and speculative verify.
+pub(crate) fn guided_stop_suppressed(
+    guided: Option<&GuidedState>,
+    token: u32,
+    eos: u32,
+    params: &SamplingParams,
+) -> bool {
+    guided.is_some() && token != eos && params.stop_token_ids.contains(&token)
+}
+
 /// Per-request tracking: sender channel + optional in-flight counter.
 struct RequestState {
     sender: tokio::sync::mpsc::Sender<GeneratedToken>,
@@ -1025,7 +1122,7 @@ impl Drop for RequestState {
     }
 }
 
-struct ServingEngineInner {
+pub(crate) struct ServingEngineInner {
     scheduler: Scheduler,
     model: Box<dyn ModelRunner>,
     kv_caches: Vec<(Tensor, Tensor)>,
@@ -1037,8 +1134,10 @@ struct ServingEngineInner {
     request_rx: std::sync::mpsc::Receiver<EngineRequest>,
     /// Shutdown signal.
     shutdown: Arc<AtomicBool>,
-    /// Speculative decoding state (if draft model is loaded).
-    speculative: Option<SpeculativeState>,
+    /// Speculative drafting runtime (sources, policy). `None` = never speculate.
+    pub(crate) spec_runtime: Option<SpecRuntime>,
+    /// (wall nanos incl. host sync, rows) of the last plain-step target forward.
+    last_forward: (u64, usize),
     /// Kernel backend for paged attention dispatch (Metal/CUDA/CPU).
     backend: Box<dyn KernelBackend>,
     /// Shared counter for KV cache blocks in use (read by EngineHandle).
@@ -1092,123 +1191,345 @@ impl ServingEngineInner {
                 tracing::info!("Engine loop: shutdown signal received");
                 break;
             }
-
-            // 1. Drain new requests from the channel
-            self.drain_requests();
-
-            // 2. Check for cancelled sequences (client disconnected)
-            self.check_cancellations();
-
-            // 3. If no work, block-wait briefly for new requests
-            if !self.scheduler.has_work() {
-                match self
-                    .request_rx
-                    .recv_timeout(std::time::Duration::from_millis(10))
-                {
-                    Ok(req) => self.add_request(req),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        tracing::info!("Engine loop: request channel closed");
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // 4. Run one scheduling step
-            let output = self.scheduler.schedule();
-
-            // Update KV cache usage metrics
-            let total = self.scheduler.num_total_blocks();
-            let free = self.scheduler.num_free_blocks();
-            self.kv_blocks_used.store(total - free, Ordering::Relaxed);
-            self.num_waiting.store(self.scheduler.num_waiting(), Ordering::Relaxed);
-
-            // Update prefix cache hit rate metric
-            let hit_rate_bps = (self.scheduler.prefix_cache_hit_rate() * 10000.0) as u64;
-            self.prefix_cache_hit_rate_bps.store(hit_rate_bps, Ordering::Relaxed);
-            self.prefix_cache_hits
-                .store(self.scheduler.prefix_cache_hits(), Ordering::Relaxed);
-            self.prefix_cache_misses
-                .store(self.scheduler.prefix_cache_misses(), Ordering::Relaxed);
-            self.prefix_cache_hit_tokens
-                .store(self.scheduler.prefix_cache_hit_tokens(), Ordering::Relaxed);
-
-            // Update block hash snapshot for cache-aware routing
-            let active_hashes = self.scheduler.active_block_hashes();
-            *self.block_hash_snapshot.lock().unwrap() = active_hashes;
-
-            if output.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-
-            // 5. Clean up finished sequences
-            self.handle_finished(&output);
-
-            // 6. Build batch, run forward, sample, distribute
-            //    If speculative decoding is enabled and all sequences are in
-            //    decode mode, use the speculative path for better latency.
-            // Pure decode: one token per sequence and none still in prefill
-            // (a chunked prefill continuation is not first-schedule).
-            let is_all_decode = output.scheduled.iter().all(|s| {
-                s.num_tokens == 1
-                    && self
-                        .scheduler
-                        .get_sequence(s.seq_id)
-                        .is_some_and(|seq| !seq.is_prefill())
-            });
-            // Disable speculative decoding when any sequence has a guided
-            // constraint -- draft tokens would be generated without constraints,
-            // causing near-100% rejection rate.
-            let has_guided = output
-                .scheduled
-                .iter()
-                .any(|s| self.guided_states.contains_key(&s.seq_id));
-            let use_speculative = is_all_decode && self.speculative.is_some() && !has_guided;
-
-            let step_result = if use_speculative {
-                self.run_speculative_step(&output)
-            } else {
-                let result = self.run_step(&output);
-                // After normal step, sync draft model for newly prefilled sequences
-                if result.is_ok() {
-                    if let Err(e) = self.run_draft_prefill_for_new_sequences(&output) {
-                        tracing::warn!("Draft prefill sync failed: {e}");
-                    }
-                }
-                result
-            };
-
-            if let Err(e) = step_result {
-                tracing::error!(
-                    "Forward pass failed: {e} — failing {} sequence(s) in this batch",
-                    output.scheduled.len()
-                );
-                // Fail all sequences in this batch and notify clients with an
-                // explicit error (not a normal stop) so the API layer can
-                // surface it instead of returning an empty completion.
-                for sched in &output.scheduled {
-                    self.scheduler
-                        .finish_sequence(sched.seq_id, FinishReason::Cancelled);
-                    if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
-                        let _ = rs.sender.try_send(GeneratedToken {
-                            token_id: 0,
-                            finish_reason: Some(FinishReason::Error),
-                            logprob: None,
-                            top_logprobs: None,
-                        });
-                        // rs is dropped here → decrements in_flight counter
-                    }
-                    self.guided_states.remove(&sched.seq_id);
-                    if let Some(spec) = &mut self.speculative {
-                        spec.remove_sequence(sched.seq_id);
-                    }
-                }
+            if let StepControl::Exit = self.step(true) {
+                break;
             }
         }
 
         tracing::info!("Serving engine loop exited");
+    }
+
+    /// One run-loop iteration. `blocking` waits briefly for requests when
+    /// idle (the engine thread); tests pass `false`.
+    fn step(&mut self, blocking: bool) -> StepControl {
+        // 1. Drain new requests from the channel
+        self.drain_requests();
+
+        // 2. Check for cancelled sequences (client disconnected)
+        self.check_cancellations();
+
+        // 3. If no work, block-wait briefly for new requests
+        if !self.scheduler.has_work() {
+            if !blocking {
+                return StepControl::Idle;
+            }
+            match self
+                .request_rx
+                .recv_timeout(std::time::Duration::from_millis(10))
+            {
+                Ok(req) => self.add_request(req),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    tracing::info!("Engine loop: request channel closed");
+                    return StepControl::Exit;
+                }
+            }
+            return StepControl::Idle;
+        }
+
+        // 4. Run one scheduling step
+        let output = self.scheduler.schedule();
+
+        // Update KV cache usage metrics
+        let total = self.scheduler.num_total_blocks();
+        let free = self.scheduler.num_free_blocks();
+        self.kv_blocks_used.store(total - free, Ordering::Relaxed);
+        self.num_waiting.store(self.scheduler.num_waiting(), Ordering::Relaxed);
+
+        // Update prefix cache hit rate metric
+        let hit_rate_bps = (self.scheduler.prefix_cache_hit_rate() * 10000.0) as u64;
+        self.prefix_cache_hit_rate_bps.store(hit_rate_bps, Ordering::Relaxed);
+        self.prefix_cache_hits
+            .store(self.scheduler.prefix_cache_hits(), Ordering::Relaxed);
+        self.prefix_cache_misses
+            .store(self.scheduler.prefix_cache_misses(), Ordering::Relaxed);
+        self.prefix_cache_hit_tokens
+            .store(self.scheduler.prefix_cache_hit_tokens(), Ordering::Relaxed);
+
+        // Update block hash snapshot for cache-aware routing
+        let active_hashes = self.scheduler.active_block_hashes();
+        *self.block_hash_snapshot.lock().unwrap() = active_hashes;
+
+        // Preempted sequences lose their KV; reset every draft source.
+        if let Some(rt) = &mut self.spec_runtime {
+            for &seq_id in &output.preempted {
+                rt.on_remove(seq_id);
+            }
+        }
+
+        // 5. Clean up finished sequences (also when nothing else is
+        // scheduled: the last sequence's cleanup used to be skipped).
+        self.handle_finished(&output);
+
+        if output.is_empty() {
+            if blocking {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return StepControl::Idle;
+        }
+
+        // 6. Build batch, run forward, sample, distribute.
+        // Pure decode: one token per sequence and none still in prefill
+        // (a chunked prefill continuation is not first-schedule). Guided,
+        // sampled and logprob requests are gated per sequence inside the
+        // spec runtime (k = 0), not for the whole batch.
+        let is_all_decode = output.scheduled.iter().all(|s| {
+            !s.is_first_schedule
+                && s.num_tokens == 1
+                && self
+                    .scheduler
+                    .get_sequence(s.seq_id)
+                    .is_some_and(|seq| !seq.is_prefill())
+        });
+        let spec_active = self.spec_active();
+
+        let step_result = if spec_active && is_all_decode {
+            let mut rt = self.spec_runtime.take().expect("spec runtime");
+            let r = match rt.step(self, &output) {
+                Ok(spec_draft::StepOutcome::Verified) => Ok(()),
+                Ok(spec_draft::StepOutcome::NoDrafts) => self.run_step_observed(&output, &mut rt),
+                Err(e) => Err(e),
+            };
+            self.spec_runtime = Some(rt);
+            r
+        } else if spec_active {
+            let mut rt = self.spec_runtime.take().expect("spec runtime");
+            let r = self.run_step_observed(&output, &mut rt);
+            self.spec_runtime = Some(rt);
+            r
+        } else {
+            self.run_step(&output)
+        };
+
+        if let Err(e) = step_result {
+            tracing::error!(
+                "Forward pass failed: {e} — failing {} sequence(s) in this batch",
+                output.scheduled.len()
+            );
+            // Fail all sequences in this batch and notify clients with an
+            // explicit error (not a normal stop) so the API layer can
+            // surface it instead of returning an empty completion.
+            for sched in &output.scheduled {
+                self.scheduler
+                    .finish_sequence(sched.seq_id, FinishReason::Cancelled);
+                if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
+                    let _ = rs.sender.try_send(GeneratedToken {
+                        token_id: 0,
+                        finish_reason: Some(FinishReason::Error),
+                        logprob: None,
+                        top_logprobs: None,
+                    });
+                    // rs is dropped here → decrements in_flight counter
+                }
+                self.guided_states.remove(&sched.seq_id);
+                if let Some(rt) = &mut self.spec_runtime {
+                    rt.on_remove(sched.seq_id);
+                }
+            }
+        }
+        StepControl::Worked
+    }
+
+    /// Speculation runs only with a runtime whose mode is not `Off`.
+    fn spec_active(&self) -> bool {
+        self.spec_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.config().mode != SpecMode::Off)
+    }
+
+    /// Plain step (`run_step`, graphs preserved) followed by
+    /// `SpecRuntime::observe` so draft sources see every target forward.
+    fn run_step_observed(&mut self, output: &SchedulerOutput, rt: &mut SpecRuntime) -> CandleResult<()> {
+        // Host metadata and pre-step lengths, captured before the step.
+        let mut meta = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+        let mut pre: Vec<(SeqId, usize, usize, std::ops::Range<usize>)> = Vec::new();
+        {
+            let kv = self.scheduler.kv_cache();
+            for sched in &output.scheduled {
+                let Some(seq) = self.scheduler.get_sequence(sched.seq_id) else { continue };
+                let start = seq.num_computed_tokens();
+                let toks = seq.get_input_tokens_owned(sched.num_tokens);
+                let slots: Vec<u32> = (start..start + sched.num_tokens)
+                    .map(|p| kv.compute_slot(&seq.blocks, p).map_or(0, |x| x as u32))
+                    .collect();
+                let r0 = meta.num_rows();
+                meta.push_chunk(&toks, start, &slots, kv.block_table(&seq.blocks));
+                pre.push((sched.seq_id, start, seq.output_tokens.len(), r0..meta.num_rows()));
+            }
+        }
+        meta.is_all_decode = output.scheduled.iter().all(|s| s.num_tokens == 1);
+        self.last_forward = (0, 0);
+        self.run_step(output)?;
+        let committed: Vec<ObservedSeq> = pre
+            .into_iter()
+            .map(|(seq_id, first_pos, out_len, row_range)| ObservedSeq {
+                seq_id,
+                first_pos,
+                row_range,
+                next_tokens: self
+                    .scheduler
+                    .get_sequence(seq_id)
+                    .map(|s| s.output_tokens.get(out_len..).unwrap_or(&[]).to_vec())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let (forward_nanos, rows) = self.last_forward;
+        let obs = StepObservation {
+            is_verify: false,
+            batch: &meta,
+            committed: &committed,
+            target_hidden: None,
+            forward_nanos,
+            rows,
+        };
+        rt.observe(self, &obs);
+        Ok(())
+    }
+
+    /// Wall time of a target forward including the host sync (only when a
+    /// spec runtime consumes it, so plain serving pays nothing).
+    fn note_forward(&mut self, t0: std::time::Instant, rows: usize) -> CandleResult<()> {
+        if self.spec_runtime.is_some() {
+            self.device.synchronize()?;
+        }
+        self.last_forward = (t0.elapsed().as_nanos() as u64, rows);
+        Ok(())
+    }
+
+    /// Sample one row of logits for `seq_id` with the request's full
+    /// sampling semantics (guided mask, temperature/top-p/top-k, logprobs).
+    /// `None` if the sequence vanished.
+    fn sample_row(&self, seq_id: SeqId, row: &Tensor) -> CandleResult<Option<Sampled>> {
+        // Ensure F32 for sampling (model might return F16 on Metal)
+        let row = if row.dtype() != DType::F32 { row.to_dtype(DType::F32)? } else { row.clone() };
+        let mut logits_vec: Vec<f32> = row.to_vec1()?;
+
+        // Get sampling params — skip sequence if it disappeared (e.g. cancelled)
+        let params = match self.scheduler.get_sequence(seq_id) {
+            Some(seq) => seq.sampling_params.clone(),
+            None => {
+                tracing::warn!("Sequence {} vanished before sampling", seq_id);
+                return Ok(None);
+            }
+        };
+
+        // Apply guided decoding mask if active for this sequence
+        if let Some(guided) = self.guided_states.get(&seq_id) {
+            if let Some(allowed) = guided.allowed_tokens() {
+                if !allowed.is_empty() {
+                    guided::apply_guided_mask(&mut logits_vec, &allowed);
+                }
+            }
+        }
+
+        let token = sample_token(&logits_vec, &params);
+
+        // Logprobs are computed from post-mask logits, reflecting the actual
+        // sampling distribution after guided decoding constraints are applied.
+        // This means masked (disallowed) tokens appear as NEG_INFINITY in logprobs.
+        let (logprob, top_logprobs) = if params.logprobs {
+            let lp = log_softmax(&logits_vec);
+            let sampled_lp = lp[token as usize];
+            let top = if params.top_logprobs > 0 {
+                Some(top_n_logprobs(&lp, params.top_logprobs))
+            } else {
+                None
+            };
+            (Some(sampled_lp), top)
+        } else {
+            (None, None)
+        };
+        Ok(Some(Sampled { token, logprob, top_logprobs }))
+    }
+
+    /// Commit one token to a sequence: advance the guided FSM, append, check
+    /// stop/EOS/max_tokens, send the `GeneratedToken`, and finish the
+    /// sequence if needed. Shared by `sample_and_distribute` and the spec
+    /// verify path. Returns true when the sequence finished (or vanished).
+    pub(crate) fn commit_token(
+        &mut self,
+        seq_id: SeqId,
+        token_id: u32,
+        logprob: Option<f32>,
+        top_logprobs: Option<Vec<TokenLogprob>>,
+    ) -> bool {
+        // Advance guided state and check for forced completion
+        let guided_complete = if let Some(guided) = self.guided_states.get_mut(&seq_id) {
+            guided.advance(token_id);
+            // Force stop when DFA is in a final state with no more valid transitions
+            guided.is_complete() && !guided.has_valid_continuations()
+        } else {
+            false
+        };
+
+        let is_eos = token_id == self.eos_token_id;
+        let guided = self.guided_states.get(&seq_id);
+        let seq = match self.scheduler.get_sequence_mut(seq_id) {
+            Some(s) => s,
+            None => return true,
+        };
+        seq.append_token(token_id);
+
+        let should_stop = is_eos
+            || (seq.should_stop(token_id)
+                && !guided_stop_suppressed(guided, token_id, self.eos_token_id, &seq.sampling_params));
+        let reached_max = seq.reached_max_tokens();
+
+        let finish_reason = if should_stop {
+            Some(if is_eos {
+                FinishReason::EndOfSequence
+            } else {
+                FinishReason::Stop
+            })
+        } else if guided_complete {
+            // Guided decoding reached a terminal state -- force stop
+            Some(FinishReason::Stop)
+        } else if reached_max {
+            Some(FinishReason::MaxTokens)
+        } else {
+            None
+        };
+
+        if let Some(rs) = self.token_senders.get(&seq_id) {
+            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
+            if rs.sender.try_send(token).is_err() {
+                // Client disconnected — check_cancellations will handle cleanup
+            }
+        }
+
+        if let Some(reason) = finish_reason {
+            self.scheduler.finish_sequence(seq_id, reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// One run-loop iteration for tests (never blocks). True if it did work.
+    #[cfg(test)]
+    pub(crate) fn step_once(&mut self) -> bool {
+        matches!(self.step(false), StepControl::Worked)
+    }
+
+    /// Engine + spec invariants for every live decoding sequence:
+    /// `num_computed == all_tokens.len() - 1`, blocks cover `num_computed`,
+    /// plus each draft source's `debug_check`.
+    #[cfg(test)]
+    pub(crate) fn spec_invariants(&self) -> Result<(), String> {
+        let block_size = self.scheduler.block_size();
+        let mut ids: Vec<SeqId> = self.token_senders.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(seq) = self.scheduler.get_sequence(id) else { continue };
+            if !seq.is_running() || seq.is_prefill() {
+                continue;
+            }
+            spec_draft::seq_invariant(seq, block_size)?;
+            if let Some(rt) = &self.spec_runtime {
+                rt.debug_check(seq)?;
+            }
+        }
+        Ok(())
     }
 
     /// Drain all pending requests from the channel.
@@ -1259,9 +1580,9 @@ impl ServingEngineInner {
             }
         }
 
-        // Track sequence in speculative state if enabled
-        if let Some(spec) = &mut self.speculative {
-            spec.add_sequence(seq_id);
+        // Best-effort admission hook for draft sources (they also init lazily).
+        if let (Some(rt), Some(seq)) = (&mut self.spec_runtime, self.scheduler.get_sequence(seq_id)) {
+            rt.on_admit(seq);
         }
 
         tracing::debug!("Sequence {seq_id} added to scheduler");
@@ -1281,6 +1602,9 @@ impl ServingEngineInner {
             self.scheduler.cancel_request(seq_id);
             self.token_senders.remove(&seq_id);
             self.guided_states.remove(&seq_id);
+            if let Some(rt) = &mut self.spec_runtime {
+                rt.on_remove(seq_id);
+            }
         }
     }
 
@@ -1293,9 +1617,9 @@ impl ServingEngineInner {
             // Clean up guided decoding state
             self.guided_states.remove(&seq_id);
 
-            // Clean up draft blocks if speculative decoding is active
-            if let Some(spec) = &mut self.speculative {
-                spec.remove_sequence(seq_id);
+            // Reset draft-source state for this sequence
+            if let Some(rt) = &mut self.spec_runtime {
+                rt.on_remove(seq_id);
             }
 
             tracing::debug!("Sequence {seq_id} cleaned up");
@@ -1342,7 +1666,9 @@ impl ServingEngineInner {
         // Eager execution (standard path)
         let batch = self.build_batch(output)?;
         let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+        let t_fwd = std::time::Instant::now();
         let logits = self.model.forward(&batch.input_ids, &ctx)?;
+        self.note_forward(t_fwd, batch.query_start_loc.last().copied().unwrap_or(0))?;
 
         // On CUDA, try capturing a graph for this batch size if we don't have one
         #[cfg(feature = "cuda")]
@@ -1386,7 +1712,9 @@ impl ServingEngineInner {
         )?;
 
         // Replay the graph
-        let logits = self.cuda_graph_cache.replay(batch_size)?;
+        let t_fwd = std::time::Instant::now();
+        let logits = self.cuda_graph_cache.replay(batch_size)?.clone();
+        self.note_forward(t_fwd, batch_size)?;
 
         // Extract the portion of logits we need (graph may be padded)
         let logits = if logits.dim(0)? > batch_size {
@@ -1755,61 +2083,14 @@ impl ServingEngineInner {
                 continue;
             }
 
-            // Extract logits for the last token of this sequence
+            // Extract logits for the last token of this sequence and sample
+            // with the request's full semantics (guided mask, logprobs).
             let last_logits = logits.narrow(0, seq_end - 1, 1)?.squeeze(0)?;
-            // Ensure F32 for sampling (model might return F16 on Metal)
-            let last_logits = if last_logits.dtype() != DType::F32 {
-                last_logits.to_dtype(DType::F32)?
-            } else {
-                last_logits
+            let Some(sampled) = self.sample_row(sched.seq_id, &last_logits)? else {
+                offset = seq_end;
+                continue;
             };
-            let mut logits_vec: Vec<f32> = last_logits.to_vec1()?;
-
-            // Get sampling params — skip sequence if it disappeared (e.g. cancelled)
-            let params = match self.scheduler.get_sequence(sched.seq_id) {
-                Some(seq) => seq.sampling_params.clone(),
-                None => {
-                    tracing::warn!("Sequence {} vanished before sampling", sched.seq_id);
-                    offset = seq_end;
-                    continue;
-                }
-            };
-
-            // Apply guided decoding mask if active for this sequence
-            if let Some(guided) = self.guided_states.get(&sched.seq_id) {
-                if let Some(allowed) = guided.allowed_tokens() {
-                    if !allowed.is_empty() {
-                        guided::apply_guided_mask(&mut logits_vec, &allowed);
-                    }
-                }
-            }
-
-            // Sample token
-            let token_id = sample_token(&logits_vec, &params);
-
-            // Compute logprobs if requested.
-            // Logprobs are computed from post-mask logits, reflecting the actual
-            // sampling distribution after guided decoding constraints are applied.
-            // This means masked (disallowed) tokens appear as NEG_INFINITY in logprobs.
-            let (sampled_logprob, top_logprobs_vec) = if params.logprobs {
-                let lp = log_softmax(&logits_vec);
-                let sampled_lp = lp[token_id as usize];
-                let top = if params.top_logprobs > 0 {
-                    Some(top_n_logprobs(&lp, params.top_logprobs))
-                } else {
-                    None
-                };
-                (Some(sampled_lp), top)
-            } else {
-                (None, None)
-            };
-
-            // Log sampled token at debug level
-            tracing::debug!(
-                "Sampled token_id={} (step {})",
-                token_id,
-                sched.num_tokens,
-            );
+            tracing::debug!("Sampled token_id={} (step {})", sampled.token, sched.num_tokens);
 
             // Update computed token count in the scheduler
             self.scheduler
@@ -1820,67 +2101,8 @@ impl ServingEngineInner {
             // skips partial blocks, and the decode-phase early return prevents per-token scans.
             self.scheduler.register_completed_blocks(sched.seq_id);
 
-            // Advance guided state after sampling and check for forced completion
-            let guided_complete = if let Some(guided) = self.guided_states.get_mut(&sched.seq_id) {
-                guided.advance(token_id);
-                // Force stop when DFA is in a final state with no more valid transitions
-                guided.is_complete() && !guided.has_valid_continuations()
-            } else {
-                false
-            };
-
-            // Append token and check stop conditions
-            let is_eos = token_id == self.eos_token_id;
-            let seq = match self.scheduler.get_sequence_mut(sched.seq_id) {
-                Some(s) => s,
-                None => {
-                    offset = seq_end;
-                    continue;
-                }
-            };
-
-            seq.append_token(token_id);
-
-            // Suppress stop_token_ids check when guided decoding is active.
-            // The DFA controls when generation ends; allowing stop tokens to
-            // fire mid-sequence would prematurely terminate valid guided output
-            // (e.g., a stop token that happens to be in the DFA's allowed set).
-            let has_guided = self.guided_states.contains_key(&sched.seq_id);
-            let should_stop = is_eos || (!has_guided && seq.should_stop(token_id));
-            let reached_max = seq.reached_max_tokens();
-
-            let finish_reason = if should_stop {
-                Some(if is_eos {
-                    FinishReason::EndOfSequence
-                } else {
-                    FinishReason::Stop
-                })
-            } else if guided_complete {
-                // Guided decoding reached a terminal state -- force stop
-                Some(FinishReason::Stop)
-            } else if reached_max {
-                Some(FinishReason::MaxTokens)
-            } else {
-                None
-            };
-
-            // Send token to client
-            if let Some(rs) = self.token_senders.get(&sched.seq_id) {
-                let token = GeneratedToken {
-                    token_id,
-                    finish_reason,
-                    logprob: sampled_logprob,
-                    top_logprobs: top_logprobs_vec,
-                };
-                if rs.sender.try_send(token).is_err() {
-                    // Client disconnected — check_cancellations will handle cleanup
-                }
-            }
-
-            // Mark sequence as finished if needed
-            if let Some(reason) = finish_reason {
-                self.scheduler.finish_sequence(sched.seq_id, reason);
-            }
+            // Advance guided state, append, stop checks, send, finish.
+            self.commit_token(sched.seq_id, sampled.token, sampled.logprob, sampled.top_logprobs);
 
             offset = seq_end;
         }
@@ -1888,602 +2110,58 @@ impl ServingEngineInner {
         Ok(())
     }
 
-    // ─── Speculative decoding ────────────────────────────────────────────
+}
 
-    /// Run draft model prefill for newly prefilled sequences.
-    ///
-    /// After the target model processes a sequence's prompt (first schedule),
-    /// the draft model also needs to process the same prompt so its KV cache
-    /// is in sync for subsequent speculative decode steps.
-    fn run_draft_prefill_for_new_sequences(
-        &mut self,
-        output: &SchedulerOutput,
-    ) -> CandleResult<()> {
-        let spec = match &mut self.speculative {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+// ─── Speculative drafting hooks ──────────────────────────────────────────
 
-        for sched in &output.scheduled {
-            let seq = match self.scheduler.get_sequence(sched.seq_id) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            // Prompt tokens the target has computed so far (this step's chunk,
-            // and any prefix-cache hit the target skipped). The draft has its
-            // own KV cache without prefix reuse, so it catches up on all of them.
-            let target_prompt_done = seq.num_computed_tokens().min(seq.prompt_tokens.len());
-
-            // Allocate draft KV blocks for this sequence
-            let draft_blocks = match spec.draft_blocks.get_mut(&sched.seq_id) {
-                Some(b) => b,
-                None => {
-                    if sched.is_first_schedule {
-                        tracing::warn!("Draft blocks not found for seq {}", sched.seq_id);
-                    }
-                    continue;
-                }
-            };
-            if draft_blocks.num_computed_tokens >= target_prompt_done {
-                continue;
-            }
-            let num_tokens = target_prompt_done - draft_blocks.num_computed_tokens;
-            let prompt_tokens: Vec<u32> = seq.prompt_tokens.clone();
-
-            let alloc_result = spec.draft_kv_manager.allocate_slots(
-                draft_blocks,
-                num_tokens,
-                None,
-            );
-            if alloc_result.is_none() {
-                tracing::warn!(
-                    "Failed to allocate draft KV blocks for seq {}",
-                    sched.seq_id
-                );
-                continue;
-            }
-
-            // Build draft batch input for prefill
-            let start_pos = draft_blocks.num_computed_tokens;
-            let input_tokens: Vec<u32> = prompt_tokens[start_pos..start_pos + num_tokens].to_vec();
-            let positions: Vec<u32> = (start_pos..start_pos + num_tokens)
-                .map(|p| p as u32)
-                .collect();
-            let slots = spec.draft_kv_manager.compute_slot_mapping(
-                draft_blocks,
-                start_pos,
-                num_tokens,
-            );
-            let slots_u32: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
-            let table = spec.draft_kv_manager.block_table(draft_blocks);
-            let ctx_len = (start_pos + num_tokens) as u32;
-
-            let input_ids = Tensor::new(input_tokens.as_slice(), &self.device)?;
-            let positions_t = Tensor::new(positions.as_slice(), &self.device)?;
-            let slot_mapping = Tensor::new(slots_u32.as_slice(), &self.device)?;
-            let context_lens = Tensor::new(&[ctx_len], &self.device)?;
-            let max_blocks = table.len().max(1);
-            let block_table = Tensor::new(table.as_slice(), &self.device)?
-                .reshape((1, max_blocks))?;
-
-            let ctx = ForwardContext {
-                positions: &positions_t,
-                block_table: &block_table,
-                slot_mapping: &slot_mapping,
-                context_lens: &context_lens,
-                query_start_loc: &[0, num_tokens],
-                seq_lens: &[start_pos + num_tokens],
-                kv_caches: &spec.draft_kv_caches,
-                max_context_len: start_pos + num_tokens,
-                is_all_decode: false,
-                backend: self.backend.as_ref(),
-            };
-
-            // Run draft model forward (logits discarded, only KV cache matters)
-            let _logits = spec.draft_model.forward(&input_ids, &ctx)?;
-
-            // Update draft computed tokens to match target
-            draft_blocks.num_computed_tokens = start_pos + num_tokens;
-
-            tracing::debug!(
-                "Draft prefill sync complete for seq {} ({} tokens)",
-                sched.seq_id,
-                num_tokens
-            );
-        }
-
-        Ok(())
+impl spec_draft::SpecEngineCx for ServingEngineInner {
+    fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
     }
 
-    /// Run one speculative decoding step for all-decode sequences.
-    ///
-    /// 1. Draft phase: K autoregressive steps with the draft model
-    /// 2. Verify phase: single target model forward with K tokens per sequence
-    /// 3. Accept/reject per sequence with token distribution
-    fn run_speculative_step(&mut self, output: &SchedulerOutput) -> CandleResult<()> {
-        let num_seqs = output.scheduled.len();
-        if num_seqs == 0 {
-            return Ok(());
+    fn scheduler_mut(&mut self) -> &mut Scheduler {
+        &mut self.scheduler
+    }
+
+    fn draft_cx(&self, max_num_batched_tokens: usize) -> DraftCx<'_> {
+        DraftCx {
+            device: &self.device,
+            backend: self.backend.as_ref(),
+            target: self.model.as_ref(),
+            kv_caches: &self.kv_caches,
+            scheduler: &self.scheduler,
+            max_num_batched_tokens,
         }
-
-        let k = self.speculative.as_ref().unwrap().current_k;
-
-        // ── Draft phase: K autoregressive steps ──────────────────────────
-
-        // Collect the continuation token per sequence (the unprocessed decode token)
-        let mut current_tokens: Vec<u32> = Vec::with_capacity(num_seqs);
-        let mut continuation_tokens: Vec<u32> = Vec::with_capacity(num_seqs);
-        for sched in &output.scheduled {
-            let seq = self
-                .scheduler
-                .get_sequence(sched.seq_id)
-                .ok_or_else(|| candle_core::Error::Msg(
-                    format!("sequence {} vanished before speculative step", sched.seq_id)
-                ))?;
-            let last_token = seq
-                .get_input_tokens_owned(1)
-                .into_iter()
-                .next()
-                .unwrap_or(0);
-            current_tokens.push(last_token);
-            continuation_tokens.push(last_token);
-        }
-
-        let mut draft_tokens_per_seq: Vec<Vec<u32>> = vec![Vec::with_capacity(k); num_seqs];
-        let mut draft_probs_per_seq: Vec<Vec<Vec<f32>>> =
-            vec![Vec::with_capacity(k); num_seqs];
-
-        let spec = self.speculative.as_mut().unwrap();
-
-        for step in 0..k {
-            // Allocate draft KV slots for 1 new token per sequence
-            for sched in &output.scheduled {
-                let draft_blocks = match spec.draft_blocks.get_mut(&sched.seq_id) {
-                    Some(b) => b,
-                    None => {
-                        tracing::warn!("Draft blocks missing for seq {} at step {step}", sched.seq_id);
-                        return self.run_step(output);
-                    }
-                };
-                if spec
-                    .draft_kv_manager
-                    .allocate_slots(draft_blocks, 1, None)
-                    .is_none()
-                {
-                    tracing::warn!(
-                        "Draft KV allocation failed for seq {} at step {}",
-                        sched.seq_id,
-                        step
-                    );
-                    // Fall back to normal decode for this entire step
-                    // Reset draft state and use normal path
-                    for sched2 in &output.scheduled {
-                        let target_computed = self
-                            .scheduler
-                            .get_sequence(sched2.seq_id)
-                            .map_or(0, |s| s.num_computed_tokens());
-                        spec.sync_after_verify(sched2.seq_id, target_computed);
-                    }
-                    return self.run_step(output);
-                }
-            }
-
-            // Build draft batch: 1 token per sequence
-            let mut all_input_ids: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_positions: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_slot_mapping: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut query_start_loc: Vec<usize> = vec![0];
-            let mut seq_lens_vec: Vec<usize> = Vec::with_capacity(num_seqs);
-            let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
-            let mut context_lens_vec: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut max_context_len: usize = 0;
-
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let draft_blocks = match spec.draft_blocks.get(&sched.seq_id) {
-                    Some(b) => b,
-                    None => continue,
-                };
-
-                let pos = draft_blocks.num_computed_tokens;
-                let ctx_len = pos + 1;
-
-                all_input_ids.push(current_tokens[i]);
-                all_positions.push(pos as u32);
-
-                let slot = spec
-                    .draft_kv_manager
-                    .compute_slot(draft_blocks, pos)
-                    .ok_or_else(|| candle_core::Error::Msg(
-                        format!("draft KV slot missing for seq {} pos {pos}", sched.seq_id)
-                    ))?;
-                all_slot_mapping.push(slot as u32);
-
-                let table = spec.draft_kv_manager.block_table(draft_blocks);
-                block_tables.push(table);
-
-                context_lens_vec.push(ctx_len as u32);
-                seq_lens_vec.push(ctx_len);
-                query_start_loc.push(query_start_loc.last().unwrap() + 1);
-                max_context_len = max_context_len.max(ctx_len);
-            }
-
-            // Pad block tables
-            let max_blocks = block_tables.iter().map(|t| t.len()).max().unwrap_or(1);
-            let mut flat_block_table: Vec<u32> =
-                Vec::with_capacity(num_seqs * max_blocks);
-            for table in &block_tables {
-                flat_block_table.extend_from_slice(table);
-                flat_block_table
-                    .resize(flat_block_table.len() + max_blocks - table.len(), 0);
-            }
-
-            let input_ids = Tensor::new(all_input_ids.as_slice(), &self.device)?;
-            let positions = Tensor::new(all_positions.as_slice(), &self.device)?;
-            let slot_mapping = Tensor::new(all_slot_mapping.as_slice(), &self.device)?;
-            let context_lens = Tensor::new(context_lens_vec.as_slice(), &self.device)?;
-            let block_table =
-                Tensor::new(flat_block_table.as_slice(), &self.device)?
-                    .reshape((num_seqs, max_blocks))?;
-
-            let ctx = ForwardContext {
-                positions: &positions,
-                block_table: &block_table,
-                slot_mapping: &slot_mapping,
-                context_lens: &context_lens,
-                query_start_loc: &query_start_loc,
-                seq_lens: &seq_lens_vec,
-                kv_caches: &spec.draft_kv_caches,
-                max_context_len,
-                is_all_decode: true,
-                backend: self.backend.as_ref(),
-            };
-
-            // Draft forward pass
-            let draft_logits = spec.draft_model.forward(&input_ids, &ctx)?;
-
-            // Sample draft tokens and record probabilities
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let logits_i = draft_logits.narrow(0, i, 1)?.squeeze(0)?;
-                let logits_i = if logits_i.dtype() != DType::F32 {
-                    logits_i.to_dtype(DType::F32)?
-                } else {
-                    logits_i
-                };
-                let logits_vec: Vec<f32> = logits_i.to_vec1()?;
-
-                let params = match self.scheduler.get_sequence(sched.seq_id) {
-                    Some(seq) => seq.sampling_params.clone(),
-                    None => SamplingParams::default(),
-                };
-
-                // Apply temperature scaling and compute probabilities
-                let probs = if params.temperature < 1e-7 {
-                    // Greedy: put all mass on the argmax
-                    let token = argmax(&logits_vec);
-                    let mut p = vec![0.0f32; logits_vec.len()];
-                    p[token as usize] = 1.0;
-                    current_tokens[i] = token;
-                    draft_tokens_per_seq[i].push(token);
-                    p
-                } else {
-                    let inv_temp = 1.0 / params.temperature;
-                    let scaled: Vec<f32> =
-                        logits_vec.iter().map(|&l| l * inv_temp).collect();
-                    let probs = speculative::softmax_probs(&scaled);
-                    let token = sample_token(&logits_vec, &params);
-                    current_tokens[i] = token;
-                    draft_tokens_per_seq[i].push(token);
-                    probs
-                };
-
-                draft_probs_per_seq[i].push(probs);
-
-                // Update draft num_computed_tokens
-                if let Some(draft_blocks) = spec.draft_blocks.get_mut(&sched.seq_id) {
-                    draft_blocks.num_computed_tokens += 1;
-                }
-            }
-        }
-
-        // ── Verify phase: sequential single-token decode steps ──────────
-        //
-        // Run K+1 sequential forward passes through the target model, one
-        // token per sequence per step.  Each step is a standard batch-1
-        // decode (identical GEMM to baseline), which guarantees the same
-        // floating-point results as non-speculative decode.
-        //
-        // verify tokens: [T0, D0, D1, ..., D_{K-1}] where T0 is continuation
-        // logits from step j → used to verify token j+1:
-        //   step 0 processes T0   → logits verify D0
-        //   step j processes D_{j-1} → logits verify D_j
-        //   step K processes D_{K-1} → logits for bonus token
-
-        let verify_len = k + 1; // K draft + 1 continuation token
-
-        // Build per-sequence verify token lists: [T0, D0, D1, ..., D_{K-1}]
-        let mut verify_tokens_per_seq: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
-        for (i, _sched) in output.scheduled.iter().enumerate() {
-            let mut tokens = Vec::with_capacity(verify_len);
-            tokens.push(continuation_tokens[i]);
-            tokens.extend_from_slice(&draft_tokens_per_seq[i]);
-            verify_tokens_per_seq.push(tokens);
-        }
-
-        // Collect target logit probabilities: target_probs_all[seq_idx][step]
-        let mut target_probs_all: Vec<Vec<Vec<f32>>> =
-            vec![Vec::with_capacity(verify_len); num_seqs];
-
-        // K+1 sequential verify steps (each is a standard 1-token decode)
-        for step in 0..verify_len {
-            // Allocate 1 target KV slot per sequence for this step
-            for sched in &output.scheduled {
-                if self
-                    .scheduler
-                    .allocate_kv_slots(sched.seq_id, 1)
-                    .is_none()
-                {
-                    tracing::warn!(
-                        "Target KV alloc failed for speculative verify seq {} step {}",
-                        sched.seq_id,
-                        step,
-                    );
-                    return self.run_step(output);
-                }
-            }
-
-            // Build a standard decode batch: 1 token per sequence
-            let mut all_input_ids: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_positions: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_slot_mapping: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut query_start_loc: Vec<usize> = vec![0];
-            let mut seq_lens_vec: Vec<usize> = Vec::with_capacity(num_seqs);
-            let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
-            let mut context_lens_vec: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut max_context_len: usize = 0;
-
-            let target_kv_cache = self.scheduler.kv_cache();
-
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let seq = self
-                    .scheduler
-                    .get_sequence(sched.seq_id)
-                    .ok_or_else(|| candle_core::Error::Msg(
-                        format!("sequence {} vanished during verify step {step}", sched.seq_id)
-                    ))?;
-
-                let pos = seq.num_computed_tokens();
-                let ctx_len = pos + 1;
-
-                all_input_ids.push(verify_tokens_per_seq[i][step]);
-                all_positions.push(pos as u32);
-
-                let slot = target_kv_cache
-                    .compute_slot(&seq.blocks, pos)
-                    .ok_or_else(|| candle_core::Error::Msg(
-                        format!("KV slot missing for seq {} pos {pos}", sched.seq_id)
-                    ))?;
-                all_slot_mapping.push(slot as u32);
-
-                block_tables.push(target_kv_cache.block_table(&seq.blocks));
-                context_lens_vec.push(ctx_len as u32);
-                seq_lens_vec.push(ctx_len);
-                query_start_loc.push(query_start_loc.last().unwrap() + 1);
-                max_context_len = max_context_len.max(ctx_len);
-            }
-
-            // Pad block tables
-            let max_blocks = block_tables.iter().map(|t| t.len()).max().unwrap_or(1);
-            let mut flat_block_table: Vec<u32> =
-                Vec::with_capacity(num_seqs * max_blocks);
-            for table in &block_tables {
-                flat_block_table.extend_from_slice(table);
-                flat_block_table
-                    .resize(flat_block_table.len() + max_blocks - table.len(), 0);
-            }
-
-            let input_ids = Tensor::new(all_input_ids.as_slice(), &self.device)?;
-            let positions = Tensor::new(all_positions.as_slice(), &self.device)?;
-            let slot_mapping = Tensor::new(all_slot_mapping.as_slice(), &self.device)?;
-            let context_lens = Tensor::new(context_lens_vec.as_slice(), &self.device)?;
-            let block_table =
-                Tensor::new(flat_block_table.as_slice(), &self.device)?
-                    .reshape((num_seqs, max_blocks))?;
-
-            let ctx = ForwardContext {
-                positions: &positions,
-                block_table: &block_table,
-                slot_mapping: &slot_mapping,
-                context_lens: &context_lens,
-                query_start_loc: &query_start_loc,
-                seq_lens: &seq_lens_vec,
-                kv_caches: &self.kv_caches,
-                max_context_len,
-                is_all_decode: true,
-                backend: self.backend.as_ref(),
-            };
-
-            // Single-token decode forward pass (batch=num_seqs, 1 token each)
-            let logits = self.model.forward(&input_ids, &ctx)?;
-
-            // Extract logits → probs for each sequence
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let logits_i = logits.narrow(0, i, 1)?.squeeze(0)?;
-                let logits_i = if logits_i.dtype() != DType::F32 {
-                    logits_i.to_dtype(DType::F32)?
-                } else {
-                    logits_i
-                };
-                let logits_vec: Vec<f32> = logits_i.to_vec1()?;
-
-                let params = match self.scheduler.get_sequence(sched.seq_id) {
-                    Some(seq) => seq.sampling_params.clone(),
-                    None => SamplingParams::default(),
-                };
-
-                let probs = if params.temperature < 1e-7 {
-                    let mut p = vec![0.0f32; logits_vec.len()];
-                    p[argmax(&logits_vec) as usize] = 1.0;
-                    p
-                } else {
-                    let inv_temp = 1.0 / params.temperature;
-                    let scaled: Vec<f32> =
-                        logits_vec.iter().map(|&l| l * inv_temp).collect();
-                    speculative::softmax_probs(&scaled)
-                };
-
-                target_probs_all[i].push(probs);
-            }
-
-            // Advance num_computed_tokens by 1 for all sequences
-            for sched in &output.scheduled {
-                self.scheduler.update_after_step(sched.seq_id, 1);
-            }
-        }
-
-        // ── Accept/reject per sequence ───────────────────────────────────
-        //
-        // target_probs_all[i] has K+1 entries:
-        //   [0] = probs from processing T0 → verify D0
-        //   [j] = probs from processing D_{j-1} → verify D_j
-        //   [K] = probs from processing D_{K-1} → bonus token
-
-        let spec = self.speculative.as_mut().unwrap();
-        let mut total_accepted_this_step: u64 = 0;
-
-        for (i, sched) in output.scheduled.iter().enumerate() {
-            // First K entries verify draft tokens, last entry is bonus
-            let target_probs_for_verify = &target_probs_all[i][..k];
-            let bonus_probs = &target_probs_all[i][k];
-
-            // Run accept/reject
-            let result = speculative::accept_reject(
-                target_probs_for_verify,
-                &draft_probs_per_seq[i],
-                &draft_tokens_per_seq[i],
-                Some(bonus_probs),
-            );
-
-            total_accepted_this_step += result.num_accepted as u64;
-            let num_new_tokens = result.num_accepted + 1; // accepted + final
-
-            // The verify phase already updated num_computed_tokens by K+1.
-            // We need to roll back to the correct count: only num_new_tokens
-            // were actually accepted past the continuation token position.
-            // The continuation token (T0) was computed (1 step), plus
-            // num_accepted draft tokens + 1 final token = num_new_tokens.
-            // But verify ran K+1 steps total. Roll back excess:
-            let excess = verify_len - num_new_tokens;
-            if excess > 0 {
-                if let Some(seq) = self.scheduler.get_sequence_mut(sched.seq_id) {
-                    seq.blocks.num_computed_tokens -= excess;
-                }
-            }
-
-            // Sync draft state
-            let target_computed = self
-                .scheduler
-                .get_sequence(sched.seq_id)
-                .map_or(0, |s| s.num_computed_tokens());
-            spec.sync_after_verify(sched.seq_id, target_computed);
-
-            // Send all accepted tokens + final token to client
-            let seq = match self.scheduler.get_sequence_mut(sched.seq_id) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let mut should_finish = false;
-            let mut finish_reason = None;
-
-            // Append and send accepted tokens
-            for &token_id in &result.accepted_tokens {
-                seq.append_token(token_id);
-
-                let is_eos = token_id == self.eos_token_id;
-                let is_stop = seq.should_stop(token_id);
-                let is_max = seq.reached_max_tokens();
-
-                let fr = if is_eos {
-                    Some(FinishReason::EndOfSequence)
-                } else if is_stop {
-                    Some(FinishReason::Stop)
-                } else if is_max {
-                    Some(FinishReason::MaxTokens)
-                } else {
-                    None
-                };
-
-                if let Some(rs) = self.token_senders.get(&sched.seq_id) {
-                    let _ = rs.sender.try_send(GeneratedToken {
-                        token_id,
-                        finish_reason: fr,
-                        logprob: None, // TODO: logprobs for speculative tokens
-                        top_logprobs: None,
-                    });
-                }
-
-                if fr.is_some() {
-                    should_finish = true;
-                    finish_reason = fr;
-                    break;
-                }
-            }
-
-            // Append and send the final token (bonus or resampled)
-            if !should_finish {
-                let token_id = result.final_token;
-                seq.append_token(token_id);
-
-                let is_eos = token_id == self.eos_token_id;
-                let is_stop = seq.should_stop(token_id);
-                let is_max = seq.reached_max_tokens();
-
-                let fr = if is_eos {
-                    Some(FinishReason::EndOfSequence)
-                } else if is_stop {
-                    Some(FinishReason::Stop)
-                } else if is_max {
-                    Some(FinishReason::MaxTokens)
-                } else {
-                    None
-                };
-
-                if let Some(rs) = self.token_senders.get(&sched.seq_id) {
-                    let _ = rs.sender.try_send(GeneratedToken {
-                        token_id,
-                        finish_reason: fr,
-                        logprob: None, // TODO: logprobs for speculative tokens
-                        top_logprobs: None,
-                    });
-                }
-
-                if fr.is_some() {
-                    should_finish = true;
-                    finish_reason = fr;
-                }
-            }
-
-            if should_finish {
-                if let Some(reason) = finish_reason {
-                    self.scheduler.finish_sequence(sched.seq_id, reason);
-                }
-            }
-
-            tracing::debug!(
-                "Speculative: seq {} accepted {}/{} tokens + final",
-                sched.seq_id,
-                result.num_accepted,
-                k
-            );
-        }
-
-        // Update adaptive K
-        spec.total_accepted += total_accepted_this_step;
-        spec.total_drafted += (num_seqs * k) as u64;
-        spec.update_adaptive_k();
-
-        Ok(())
+    }
+
+    fn is_guided(&self, seq_id: SeqId) -> bool {
+        self.guided_states.contains_key(&seq_id)
+    }
+
+    // MERGE(12-06): swap to the 12-06 forward wrapper (MoE stats + poisoned rows).
+    fn spec_target_forward(&mut self, meta: &RowsMeta) -> CandleResult<Tensor> {
+        let batch = meta.upload(&self.device)?;
+        let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+        self.model.forward(&batch.input_ids, &ctx)
+    }
+
+    // MERGE(12-06): swap to register_completed_blocks_guarded(seq_id).
+    fn spec_register_blocks(&mut self, seq_id: SeqId) {
+        self.scheduler.register_completed_blocks(seq_id);
+    }
+
+    fn sample_row(&mut self, seq_id: SeqId, row: &Tensor) -> CandleResult<Option<Sampled>> {
+        ServingEngineInner::sample_row(self, seq_id, row)
+    }
+
+    fn commit_token(
+        &mut self,
+        seq_id: SeqId,
+        token: u32,
+        logprob: Option<f32>,
+        top_logprobs: Option<Vec<TokenLogprob>>,
+    ) -> bool {
+        ServingEngineInner::commit_token(self, seq_id, token, logprob, top_logprobs)
     }
 }
 
@@ -3178,6 +2856,7 @@ mod tests {
             &device,
             8, // draft KV blocks
             spec_config,
+            DType::F32,
         )
         .unwrap();
 
@@ -3324,6 +3003,7 @@ mod tests {
             &device,
             8,
             spec_config,
+            DType::F32,
         )
         .unwrap();
 
