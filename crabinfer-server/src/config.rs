@@ -30,6 +30,8 @@ pub struct CrabInferConfig {
     pub serving: Option<bool>,
     pub draft_model: Option<String>,
     pub num_draft_tokens: Option<u32>,
+    /// Speculation mode: auto|off|ngram|mtp|model (None = model with a draft, else off).
+    pub spec: Option<String>,
     pub enforce_eager: Option<bool>,
     pub gpu_memory_utilization: Option<f64>,
     pub max_num_seqs: Option<usize>,
@@ -65,6 +67,8 @@ pub struct CliOverrides {
     pub serving: Option<bool>,
     pub draft_model: Option<String>,
     pub num_draft_tokens: Option<u32>,
+    /// Speculation mode: auto|off|ngram|mtp|model (None = model with a draft, else off).
+    pub spec: Option<String>,
     pub enforce_eager: Option<bool>,
     pub gpu_memory_utilization: Option<f64>,
     pub max_num_seqs: Option<usize>,
@@ -107,6 +111,7 @@ impl CrabInferConfig {
         merge!(serving);
         merge!(draft_model);
         merge!(num_draft_tokens);
+        merge!(spec);
         merge!(enforce_eager);
         merge!(gpu_memory_utilization);
         merge!(max_num_seqs);
@@ -142,6 +147,7 @@ impl CrabInferConfig {
             serving: self.serving.unwrap_or(false),
             draft_model_path: self.draft_model.clone(),
             num_draft_tokens: self.num_draft_tokens.unwrap_or(4),
+            spec: self.spec.clone(),
             enforce_eager: self.enforce_eager.unwrap_or(false),
             gpu_memory_utilization: self.gpu_memory_utilization.unwrap_or(0.90),
             max_num_seqs: self.max_num_seqs.unwrap_or(64),
@@ -211,6 +217,7 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_ENFORCE_EAGER` -- set to "1" or "true" to disable CUDA graphs
 /// - `CRABINFER_SWAP_SPACE` -- CPU swap space for KV cache in GiB (0 = disabled)
 /// - `CRABINFER_ROUTING_POLICY` -- request routing policy: round-robin or cache-aware
+/// - `CRABINFER_SPEC` -- speculation mode: auto|off|ngram|mtp|model
 pub fn apply_env_overrides(config: &mut ServerConfig) {
     use std::env;
 
@@ -293,6 +300,9 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
     if let Ok(v) = env::var("CRABINFER_ROUTING_POLICY") {
         config.routing_policy = Some(v);
     }
+    if let Ok(v) = env::var("CRABINFER_SPEC") {
+        config.spec = Some(v);
+    }
 }
 
 /// Apply CLI overrides to a fully-resolved [`ServerConfig`].
@@ -329,6 +339,9 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     }
     if let Some(v) = overrides.num_draft_tokens {
         config.num_draft_tokens = v;
+    }
+    if overrides.spec.is_some() {
+        config.spec = overrides.spec.clone();
     }
     if let Some(v) = overrides.enforce_eager {
         config.enforce_eager = v;
@@ -645,5 +658,45 @@ routing_policy = "cache-aware"
         std::env::remove_var("CRABINFER_NORMALIZE_AGENT_HEADERS");
         assert!(!c.normalize_agent_headers);
         assert!(CrabInferConfig::default().to_server_config().normalize_agent_headers);
+    }
+
+    #[test]
+    fn test_spec_toml_cli_env_and_default() {
+        use crabinfer_core::serving::draft::{DraftKind, SpecMode};
+        // toml
+        let mut cfg: CrabInferConfig = toml::from_str("spec = \"ngram\"\n").unwrap();
+        assert_eq!(cfg.spec.as_deref(), Some("ngram"));
+        assert_eq!(
+            cfg.to_server_config().resolve_spec_mode().unwrap(),
+            SpecMode::Fixed(DraftKind::Ngram)
+        );
+        // CLI overrides toml
+        let overrides = CliOverrides { spec: Some("auto".to_string()), ..Default::default() };
+        cfg.merge_cli_overrides(&overrides);
+        let mut sc = cfg.to_server_config();
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Auto);
+        sc.spec = None;
+        apply_cli_overrides(&mut sc, &overrides);
+        assert_eq!(sc.spec.as_deref(), Some("auto"));
+
+        // env
+        let mut sc = ServerConfig::default();
+        std::env::set_var("CRABINFER_SPEC", "mtp");
+        apply_env_overrides(&mut sc);
+        std::env::remove_var("CRABINFER_SPEC");
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Fixed(DraftKind::Mtp));
+
+        // default rule: model with a draft model, off otherwise
+        let mut sc = ServerConfig::default();
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Off);
+        sc.draft_model_path = Some("/models/draft".to_string());
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Fixed(DraftKind::Model));
+
+        // invalid value lists the options
+        sc.spec = Some("bogus".to_string());
+        let err = sc.resolve_spec_mode().unwrap_err();
+        for opt in ["off", "auto", "ngram", "mtp", "model"] {
+            assert!(err.contains(opt), "{err}");
+        }
     }
 }

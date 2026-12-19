@@ -12,6 +12,7 @@ pub fn run(
     serving: bool,
     draft_model: Option<String>,
     num_draft_tokens: Option<u32>,
+    spec: Option<String>,
     enforce_eager: bool,
     gpu_memory_utilization: Option<f64>,
     max_num_seqs: Option<usize>,
@@ -56,6 +57,7 @@ pub fn run(
         serving: if serving { Some(true) } else { None },
         draft_model,
         num_draft_tokens,
+        spec,
         enforce_eager: if enforce_eager { Some(true) } else { None },
         gpu_memory_utilization,
         max_num_seqs,
@@ -87,6 +89,11 @@ pub fn run(
 
     if server_config.draft_model_path.is_some() && !server_config.serving {
         eprintln!("Error: --draft-model requires --serving flag");
+        std::process::exit(1);
+    }
+
+    if let Err(e) = server_config.resolve_spec_mode() {
+        eprintln!("Error: --spec: {e}");
         std::process::exit(1);
     }
 
