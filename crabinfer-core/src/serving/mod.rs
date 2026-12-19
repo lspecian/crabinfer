@@ -12,6 +12,7 @@ pub mod block;
 pub mod block_pool;
 pub mod cuda_graphs;
 pub mod disaggregated;
+pub mod draft;
 pub mod engine_loop;
 pub mod fp8;
 pub mod gpu_memory;

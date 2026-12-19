@@ -965,30 +965,33 @@ struct EngineRequest {
 }
 
 /// Batched input tensors for a single forward pass.
-struct BatchInput {
+pub(crate) struct BatchInput {
     /// Token IDs for all sequences concatenated. `[total_tokens]` u32.
-    input_ids: Tensor,
+    pub(crate) input_ids: Tensor,
     /// Per-token positions. `[total_tokens]` u32.
-    positions: Tensor,
+    pub(crate) positions: Tensor,
     /// Slot mapping for KV cache writes. `[total_tokens]` u32.
-    slot_mapping: Tensor,
+    pub(crate) slot_mapping: Tensor,
     /// Block table. `[num_seqs, max_blocks_per_seq]` u32.
-    block_table: Tensor,
+    pub(crate) block_table: Tensor,
     /// Context length per sequence. `[num_seqs]` u32.
-    context_lens: Tensor,
+    pub(crate) context_lens: Tensor,
     /// CSR offsets into the flat token tensor. Length = num_seqs + 1.
-    query_start_loc: Vec<usize>,
+    pub(crate) query_start_loc: Vec<usize>,
     /// Total context length per sequence.
-    seq_lens: Vec<usize>,
+    pub(crate) seq_lens: Vec<usize>,
     /// Maximum context length across all sequences.
-    max_context_len: usize,
+    pub(crate) max_context_len: usize,
     /// Whether all sequences are in decode mode (1 token each).
-    is_all_decode: bool,
+    pub(crate) is_all_decode: bool,
 }
 
 impl BatchInput {
     /// Create a `ForwardContext` referencing this batch's tensors.
-    fn forward_context<'a>(
+    ///
+    /// The single ForwardContext construction point for batch data (Phase 15
+    /// builds every target/draft context through `RowsMeta::upload` + this).
+    pub(crate) fn forward_context<'a>(
         &'a self,
         kv_caches: &'a [(Tensor, Tensor)],
         backend: &'a dyn KernelBackend,
