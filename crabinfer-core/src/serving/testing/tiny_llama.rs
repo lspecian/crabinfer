@@ -611,7 +611,6 @@ mod cuda_tests {
     #[test]
     fn engine_failed_capture_falls_back_to_eager() {
         let _g = gpu_lock();
-        let _g2 = crate::serving::testing::gpu_test_lock();
         let Some(dev) = cuda() else { return };
         let (eager, _, _) = engine_greedy(&dev, ServingDType::F32, true);
         for mode in [Sabotage::SyncAfter, Sabotage::SyncBefore] {
@@ -638,7 +637,6 @@ mod cuda_tests {
     #[test]
     fn engine_rejects_graphs_with_device_to_host_copies() {
         let _g = gpu_lock();
-        let _g2 = crate::serving::testing::gpu_test_lock();
         let Some(dev) = cuda() else { return };
         let (eager, _, _) = engine_greedy(&dev, ServingDType::F32, true);
         let (out, captured, replays, fired) =
