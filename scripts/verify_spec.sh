@@ -421,7 +421,7 @@ if [[ $AB -eq 1 ]]; then
   else
     AB_RC=$?
   fi
-  grep -E "^arm |A vs B|LEAK|FAIL|abort" "$OUT/ab.log" || tail -5 "$OUT/ab.log"
+  grep -E "^arm |^metrics arm|A vs B|LEAK|FAIL|abort" "$OUT/ab.log" || tail -5 "$OUT/ab.log"
   echo "ab_bench exit=$AB_RC (note: delta = (B - A) / A, so 'B faster' = spec slower)"
   (( AB_RC == 0 )) || FAIL=1
 fi
