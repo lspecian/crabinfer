@@ -65,7 +65,7 @@ pub const SKEW_COLD: usize = 15;
 /// Constant written into hidden dim 0 of every embedding row (skewed variant).
 const SKEW_DIM0: f32 = 0.15;
 /// Router weight on dim 0 for the hot experts (skewed variant).
-const SKEW_HOT_W: f32 = 0.25;
+const SKEW_HOT_W: f32 = 0.6;
 
 fn base(arch: QwenMoeArch, seed: u64) -> QwenMoeParams {
     QwenMoeParams {
@@ -232,7 +232,8 @@ fn build(p: &QwenMoeParams) -> Result<Built> {
 }
 
 /// Hidden dim 0 carries a constant on every token (embedding value
-/// `SKEW_DIM0`), hot router rows read it with `+SKEW_HOT_W`, the cold row is
+/// `SKEW_DIM0`; row 0 of every output projection is zeroed so it persists),
+/// hot router rows read it with `+SKEW_HOT_W`, the cold row is
 /// zeroed and reads it negatively, every other row ignores it.
 fn skew(w: &mut WeightBuilder, p: &QwenMoeParams) {
     let h = p.hidden;
@@ -242,8 +243,22 @@ fn skew(w: &mut WeightBuilder, p: &QwenMoeParams) {
             emb[r * h] = SKEW_DIM0;
         }
     }
-    for i in (0..p.num_layers).filter(|&i| p.is_moe_layer(i)) {
-        let router = w.data_mut(&format!("model.layers.{i}.mlp.gate.weight"));
+    for i in 0..p.num_layers {
+        // Nothing but the embedding writes dim 0, so it stays constant through
+        // the residual stream (otherwise attention output erodes the skew).
+        let l = format!("model.layers.{i}");
+        w.zero_row(&format!("{l}.self_attn.o_proj.weight"), 0);
+        if !p.is_moe_layer(i) {
+            w.zero_row(&format!("{l}.mlp.down_proj.weight"), 0);
+            continue;
+        }
+        for e in 0..p.num_experts {
+            w.zero_row(&format!("{l}.mlp.experts.{e}.down_proj.weight"), 0);
+        }
+        if p.shared_inter > 0 {
+            w.zero_row(&format!("{l}.mlp.shared_expert.down_proj.weight"), 0);
+        }
+        let router = w.data_mut(&format!("{l}.mlp.gate.weight"));
         for e in 0..p.num_experts {
             let row = &mut router[e * h..(e + 1) * h];
             if e == SKEW_COLD {

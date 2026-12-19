@@ -125,9 +125,11 @@ pub(crate) fn tokenizer_json() -> String {
         "padding": null,
         "added_tokens": added,
         "normalizer": { "type": "Lowercase" },
+        // `[\s\S]` (any char incl. newline) rather than `(?s).`: Python
+        // tokenizers uses Oniguruma, which rejects the `(?s)` flag.
         "pre_tokenizer": {
             "type": "Split",
-            "pattern": { "Regex": "(?s)." },
+            "pattern": { "Regex": "[\\s\\S]" },
             "behavior": "Isolated",
             "invert": false
         },
