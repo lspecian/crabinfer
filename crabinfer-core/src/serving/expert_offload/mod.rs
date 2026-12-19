@@ -11,6 +11,7 @@ pub mod cpu_kernel;
 pub mod cpu_pool;
 pub mod loader;
 pub mod offloaded;
+pub mod profile;
 pub mod repack;
 pub mod ring;
 pub mod stats;
@@ -159,9 +160,14 @@ pub struct OffloadConfig {
     /// Max tokens per forward (`--max-num-batched-tokens`), used to bound the
     /// pinned staging charged to the host-RAM accountant.
     pub staging_tokens: usize,
-    /// Arena chunks in pin order (hottest first, from the expert profile).
-    /// `None` = ascending chunk order.
+    /// Arena chunks in pin order (hottest first). `None` = derived from
+    /// `profile_seed` when present, else ascending chunk order.
     pub pin_chunk_order: Option<Vec<usize>>,
+    /// Expert profile loaded at startup (OFFL-05): orders the cache fill and
+    /// the arena pin order, and its counts keep accumulating.
+    pub profile_seed: Option<profile::ExpertProfile>,
+    /// (fingerprint, model id) for a fresh profile when there is no seed.
+    pub profile_identity: Option<(String, String)>,
 }
 
 impl Default for OffloadConfig {
@@ -180,6 +186,8 @@ impl Default for OffloadConfig {
             host_embed: true,
             staging_tokens: 2048,
             pin_chunk_order: None,
+            profile_seed: None,
+            profile_identity: None,
         }
     }
 }
@@ -408,6 +416,10 @@ pub struct ExpertStore {
     diet: std::sync::OnceLock<VramDiet>,
     /// Host-RAM reservation for the pinned staging bound (CUDA).
     staging_reservation: std::sync::Mutex<Option<crate::serving::host_ram::HostRamReservation>>,
+    /// Decayed routing counts (OFFL-05), observed once per layer call.
+    profile: std::sync::Mutex<profile::ExpertProfile>,
+    /// True when `profile` started from a loaded file.
+    profile_seeded: bool,
     cache: std::sync::RwLock<cache::VramExpertCache>,
     /// CUDA: pinned staging, events and the transient ring (reads the arena, so
     /// it drops before it). Lock order: `cache` before `gpu`.
@@ -503,7 +515,16 @@ impl ExpertStore {
         // leaves a cached layer partly resident (`update_ring`).
         #[cfg(feature = "cuda")]
         let gpu = std::sync::Mutex::new(offloaded::GpuState::new(device, spec.shape, spec.num_experts, 0)?);
+        let (fp, model_id) = cfg.profile_identity.clone().unwrap_or_default();
+        let seed = cfg.profile_seed.clone().filter(|p| p.matches_shape(n, spec.num_experts));
+        if cfg.profile_seed.is_some() && seed.is_none() {
+            tracing::warn!("expert profile: seed shape does not match the model ({n} MoE layers x {} experts); starting empty", spec.num_experts);
+        }
+        let profile_seeded = seed.is_some();
+        let prof = seed.unwrap_or_else(|| profile::ExpertProfile::new(fp, model_id, n, spec.num_experts, spec.top_k));
         Ok(Self {
+            profile: std::sync::Mutex::new(prof),
+            profile_seeded,
             host_embed: cfg.host_embed,
             diet: std::sync::OnceLock::new(),
             staging_reservation: std::sync::Mutex::new(None),
@@ -526,6 +547,34 @@ impl ExpertStore {
             device: device.clone(),
             arena,
         })
+    }
+
+    /// A copy of the live expert profile.
+    pub fn profile_snapshot(&self) -> profile::ExpertProfile {
+        self.profile.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// True when the profile started from a loaded file.
+    pub fn profile_seeded(&self) -> bool {
+        self.profile_seeded
+    }
+
+    /// Save the live profile atomically to `path`.
+    pub fn save_profile(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.profile_snapshot().save_atomic(path)
+    }
+
+    /// Record one layer call's routing: decode rows weight 1.0, prefill rows
+    /// [`profile::PREFILL_WEIGHT`]. At MoE layer 0 a step with decode rows
+    /// first decays every count (once per decode step).
+    pub(crate) fn observe_profile(&self, moe_layer: usize, decode_ids: &[u32], prefill_ids: &[u32]) {
+        let mut p = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        if moe_layer == 0 && !decode_ids.is_empty() {
+            p.decay_step();
+            p.decode_tokens_seen += (decode_ids.len() / p.top_k.max(1)) as u64;
+        }
+        p.observe(moe_layer, decode_ids, 1.0);
+        p.observe(moe_layer, prefill_ids, profile::PREFILL_WEIGHT);
     }
 
     /// `OffloadConfig::host_embed` (the model keeps `embed_tokens` on the host).

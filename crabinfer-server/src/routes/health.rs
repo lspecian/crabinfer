@@ -253,6 +253,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         ));
         out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
         out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
+        out.push_str(&offload_profile_metrics_text(o.profile_loaded, o.profile_rejected));
     }
 
     // Tokens per second (computed gauge)
@@ -468,6 +469,19 @@ pub fn offload_budget_metrics_text(budget_bytes: u64, floor: u64) -> String {
     )
 }
 
+/// Prometheus text for the expert profile (OFFL-05).
+pub fn offload_profile_metrics_text(loaded: bool, rejected: u64) -> String {
+    format!(
+        "# HELP crabinfer_expert_profile_loaded 1 if a matching expert usage profile was loaded at startup.\n\
+         # TYPE crabinfer_expert_profile_loaded gauge\n\
+         crabinfer_expert_profile_loaded {}\n\
+         # HELP crabinfer_expert_profile_rejected_total Expert profile files rejected at startup (fingerprint mismatch or corrupt).\n\
+         # TYPE crabinfer_expert_profile_rejected_total counter\n\
+         crabinfer_expert_profile_rejected_total {rejected}\n",
+        u8::from(loaded)
+    )
+}
+
 #[cfg(test)]
 mod offload_metrics_tests {
     use super::offload_metrics_text;
@@ -507,6 +521,9 @@ mod offload_metrics_tests {
         let t = super::offload_budget_metrics_text(123, 256 << 20);
         assert!(t.contains("# TYPE crabinfer_expert_cache_budget_bytes gauge\ncrabinfer_expert_cache_budget_bytes 123\n"));
         assert!(t.contains("crabinfer_expert_vram_floor_bytes 268435456\n"));
+        let t = super::offload_profile_metrics_text(true, 0);
+        assert!(t.contains("# TYPE crabinfer_expert_profile_loaded gauge\ncrabinfer_expert_profile_loaded 1\n"));
+        assert!(t.contains("# TYPE crabinfer_expert_profile_rejected_total counter\ncrabinfer_expert_profile_rejected_total 0\n"));
     }
 
     #[test]

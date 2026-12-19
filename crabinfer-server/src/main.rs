@@ -188,6 +188,16 @@ struct Cli {
     /// Expert offload: extra free VRAM (MiB) kept on top of the 256 MiB floor (default 0)
     #[arg(long, value_name = "N")]
     vram_reserve_mib: Option<u64>,
+
+    /// Expert offload: expert usage profile file (default
+    /// ~/.cache/crabinfer/expert-profiles/<model fingerprint>.json). Loaded at
+    /// startup when its fingerprint matches; orders the cache fill
+    #[arg(long, value_name = "PATH")]
+    expert_profile: Option<std::path::PathBuf>,
+
+    /// Expert offload: save the expert profile every N seconds (default 300; 0 = only on shutdown)
+    #[arg(long, value_name = "N")]
+    expert_profile_save_secs: Option<u64>,
 }
 
 #[tokio::main]
@@ -263,6 +273,8 @@ async fn main() {
         dump_routing: cli.dump_routing.clone(),
         expert_cache_mib: cli.expert_cache_mib,
         vram_reserve_mib: cli.vram_reserve_mib,
+        expert_profile: cli.expert_profile.clone(),
+        expert_profile_save_secs: cli.expert_profile_save_secs,
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

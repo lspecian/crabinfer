@@ -2076,7 +2076,15 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
     if let Some(r) = arena.reservation_mut() {
         r.commit();
     }
-    let pin = arena.pin(a.device, b.pin_bytes, a.cfg.pin_chunk_order.as_deref(), &PinOptions::default());
+    // Pin order: explicit, else the expert profile's hottest chunks first (OFFL-05).
+    let pin_order: Option<Vec<usize>> = a.cfg.pin_chunk_order.clone().or_else(|| {
+        a.cfg
+            .profile_seed
+            .as_ref()
+            .filter(|p| p.matches_shape(n_moe, n_exp))
+            .map(|p| p.chunk_order(arena.layout()))
+    });
+    let pin = arena.pin(a.device, b.pin_bytes, pin_order.as_deref(), &PinOptions::default());
     tracing::info!(
         "expert offload: {} experts ({:.2} GiB Q4_0) streamed in {} ms; pinned {:.2} GiB",
         streamed.experts,
@@ -2098,7 +2106,15 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
         }
     }
     let placement: Vec<_> = (0..n_moe).map(|l| store.placement(l)).collect();
-    store.configure_cache(&slots_plan(a.cfg, &placement, n_exp), &ascending_fill_order(n_exp))?;
+    // Static per-layer plan (--expert-cache-slots), filled hottest first when a
+    // profile is loaded; the server re-sizes it last otherwise (OFFL-03).
+    let slots = slots_plan(a.cfg, &placement, n_exp);
+    if store.profile_seeded() {
+        let prof = store.profile_snapshot();
+        store.configure_cache(&slots, &|l| prof.layer_order(l))?;
+    } else {
+        store.configure_cache(&slots, &ascending_fill_order(n_exp))?;
+    }
 
     let qcfg: QwenMoeConfig = serde_json::from_str(a.config_text)
         .map_err(|e| candle_core::Error::Msg(format!("Failed to parse {:?} config: {e}", a.architecture)))?;

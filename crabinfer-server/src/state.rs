@@ -33,6 +33,17 @@ pub struct AppState {
     pub offload: Option<OffloadState>,
 }
 
+impl AppState {
+    /// Save the expert profile (OFFL-05) to its path. `Ok(None)` without
+    /// offload or without a profile path.
+    pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        let Some(o) = self.offload.as_ref() else { return Ok(None) };
+        let Some(p) = o.profile_path.as_ref() else { return Ok(None) };
+        o.store.save_profile(p)?;
+        Ok(Some(p.clone()))
+    }
+}
+
 /// Expert offload facts captured at load (Phase 14). The store is shared with
 /// the model, so its counters are live.
 pub struct OffloadState {
@@ -50,6 +61,12 @@ pub struct OffloadState {
     pub vram_floor: u64,
     /// The startup budget table (logged at INFO).
     pub budget_table: String,
+    /// Expert profile file (OFFL-05); None when the checkpoint could not be fingerprinted.
+    pub profile_path: Option<std::path::PathBuf>,
+    /// A matching profile was loaded at startup (`crabinfer_expert_profile_loaded`).
+    pub profile_loaded: bool,
+    /// Profile files rejected at startup (mismatch / corrupt).
+    pub profile_rejected: u64,
 }
 
 /// KV memory budget computed at startup, exposed via /metrics.

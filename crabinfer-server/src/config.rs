@@ -71,6 +71,8 @@ pub struct CrabInferConfig {
     /// `expert_cache_mib = "auto"` or an integer MiB.
     pub expert_cache_mib: Option<ExpertCacheMib>,
     pub vram_reserve_mib: Option<u64>,
+    pub expert_profile: Option<std::path::PathBuf>,
+    pub expert_profile_save_secs: Option<u64>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -131,6 +133,10 @@ pub struct CliOverrides {
     pub expert_cache_mib: Option<ExpertCacheMib>,
     /// `--vram-reserve-mib N`.
     pub vram_reserve_mib: Option<u64>,
+    /// `--expert-profile PATH`.
+    pub expert_profile: Option<std::path::PathBuf>,
+    /// `--expert-profile-save-secs N`.
+    pub expert_profile_save_secs: Option<u64>,
 }
 
 impl CrabInferConfig {
@@ -185,6 +191,8 @@ impl CrabInferConfig {
         merge!(dump_routing);
         merge!(expert_cache_mib);
         merge!(vram_reserve_mib);
+        merge!(expert_profile);
+        merge!(expert_profile_save_secs);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -233,6 +241,8 @@ impl CrabInferConfig {
             dump_routing: self.dump_routing.clone(),
             expert_cache_mib: self.expert_cache_mib.unwrap_or_default(),
             vram_reserve_mib: self.vram_reserve_mib.unwrap_or(0),
+            expert_profile: self.expert_profile.clone(),
+            expert_profile_save_secs: self.expert_profile_save_secs.unwrap_or(DEFAULT_PROFILE_SAVE_SECS),
         }
     }
 }
@@ -555,6 +565,12 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     if let Some(v) = overrides.vram_reserve_mib {
         config.vram_reserve_mib = v;
     }
+    if overrides.expert_profile.is_some() {
+        config.expert_profile = overrides.expert_profile.clone();
+    }
+    if let Some(v) = overrides.expert_profile_save_secs {
+        config.expert_profile_save_secs = v;
+    }
 }
 
 // ─── Expert offload (Phase 14) ────────────────────────────────────────────
@@ -610,6 +626,9 @@ pub fn parse_expert_cache_mib(s: &str) -> Result<ExpertCacheMib, String> {
         .map(ExpertCacheMib::Mib)
         .map_err(|_| format!("--expert-cache-mib expects 'auto' or a MiB count, got {s:?}"))
 }
+
+/// Default `--expert-profile-save-secs` (periodic expert profile save; 0 = off).
+pub const DEFAULT_PROFILE_SAVE_SECS: u64 = 300;
 
 /// Context window used under `--expert-offload` when `--max-model-len` is unset.
 pub const OFFLOAD_DEFAULT_MAX_MODEL_LEN: usize = 8192;
@@ -1142,6 +1161,17 @@ routing_policy = "cache-aware"
             &CliOverrides { expert_cache_mib: Some(ExpertCacheMib::Mib(1)), vram_reserve_mib: Some(7), ..Default::default() },
         );
         assert_eq!((sc.expert_cache_mib, sc.vram_reserve_mib), (ExpertCacheMib::Mib(1), 7));
+        assert_eq!((sc.expert_profile.as_ref(), sc.expert_profile_save_secs), (None, 300));
+        apply_cli_overrides(
+            &mut sc,
+            &CliOverrides {
+                expert_profile: Some("/tmp/p.json".into()),
+                expert_profile_save_secs: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(sc.expert_profile.as_deref(), Some(std::path::Path::new("/tmp/p.json")));
+        assert_eq!(sc.expert_profile_save_secs, 0);
     }
 
     #[test]

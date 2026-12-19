@@ -115,6 +115,11 @@ pub struct ServerConfig {
     pub expert_cache_mib: config::ExpertCacheMib,
     /// `--vram-reserve-mib N` (default 0): added to the 256 MiB free-VRAM floor.
     pub vram_reserve_mib: u64,
+    /// `--expert-profile PATH`: persisted expert usage profile (OFFL-05).
+    /// None = `~/.cache/crabinfer/expert-profiles/<fingerprint16>.json`.
+    pub expert_profile: Option<std::path::PathBuf>,
+    /// `--expert-profile-save-secs N` (default 300; 0 = only on shutdown).
+    pub expert_profile_save_secs: u64,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -124,6 +129,26 @@ pub struct ServerConfig {
 pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     config::apply_env_overrides(&mut config);
     let state = build_state(&config)?;
+
+    // OFFL-05: periodic expert profile save (also saved on graceful shutdown).
+    if state.offload.is_some() && config.expert_profile_save_secs > 0 {
+        let st = state.clone();
+        let every = std::time::Duration::from_secs(config.expert_profile_save_secs);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let s = st.clone();
+                match tokio::task::spawn_blocking(move || s.save_expert_profile()).await {
+                    Ok(Ok(Some(p))) => tracing::debug!("expert profile saved to {}", p.display()),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => tracing::warn!("expert profile save failed: {e}"),
+                    Err(e) => tracing::warn!("expert profile save task: {e}"),
+                }
+            }
+        });
+    }
 
     let app = routes::create_router(state.clone());
     let addr = format!("{}:{}", config.host, config.port);
@@ -315,6 +340,8 @@ impl Default for ServerConfig {
             dump_routing: None,
             expert_cache_mib: config::ExpertCacheMib::Auto,
             vram_reserve_mib: 0,
+            expert_profile: None,
+            expert_profile_save_secs: config::DEFAULT_PROFILE_SAVE_SECS,
         }
     }
 }
@@ -576,6 +603,7 @@ fn load_serving_engine(
         serving_dtype, &device,
     ).map_err(|e| format!("Dtype resolution failed: {e}"))?;
 
+    let mut profile_info: Option<ProfileLoad> = None;
     // Weight VRAM: free device memory just before the model load (12-08).
     let vram_free_before_load = device_free_bytes(&device);
 
@@ -593,8 +621,10 @@ fn load_serving_engine(
             } else {
                 None
             };
-        let model = if let Some(offload_cfg) = config::offload_config(config) {
+        let model = if let Some(mut offload_cfg) = config::offload_config(config) {
             // Expert offload (Phase 14): routed experts go to the host arena.
+            // OFFL-05: fingerprint the checkpoint and try the saved profile.
+            profile_info = Some(load_expert_profile(config, model_path, &mut offload_cfg));
             if config.expert_cache_slots.is_none() {
                 tracing::warn!(
                     "--expert-cache-slots unset under --expert-offload: 0 VRAM slots per layer, every routed expert runs on the CPU"
@@ -813,6 +843,9 @@ fn load_serving_engine(
             cache_budget_bytes: 0,
             vram_floor: 0,
             budget_table: String::new(),
+            profile_path: profile_info.as_ref().and_then(|p| p.path.clone()),
+            profile_loaded: profile_info.as_ref().is_some_and(|p| p.loaded),
+            profile_rejected: profile_info.as_ref().map_or(0, |p| p.rejected),
         });
         offload_config_storage = ServerConfig {
             workers: limits.workers,
@@ -1170,6 +1203,55 @@ fn load_serving_engine(
     Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state))
 }
 
+/// Outcome of the startup expert-profile lookup.
+struct ProfileLoad {
+    /// Where the profile is read from and saved to (None: no fingerprint).
+    path: Option<std::path::PathBuf>,
+    loaded: bool,
+    /// 1 when a file was present but rejected (mismatch or corrupt).
+    rejected: u64,
+}
+
+/// Fingerprint the checkpoint, try `--expert-profile` (or the default path)
+/// and seed `cfg` with it (OFFL-05). Never fails startup: a missing,
+/// mismatched or corrupt file only logs and leaves the profile empty.
+fn load_expert_profile(
+    config: &ServerConfig,
+    model_dir: &std::path::Path,
+    cfg: &mut crabinfer_core::serving::expert_offload::OffloadConfig,
+) -> ProfileLoad {
+    use crabinfer_core::serving::expert_offload::profile::{self, ExpertProfile, ProfileError};
+    let fp = match profile::fingerprint(model_dir) {
+        Ok(fp) => fp,
+        Err(e) => {
+            tracing::warn!("expert profile: cannot fingerprint {}: {e}; profile disabled", model_dir.display());
+            return ProfileLoad { path: None, loaded: false, rejected: 0 };
+        }
+    };
+    let path = config.expert_profile.clone().unwrap_or_else(|| profile::default_profile_path(&fp));
+    let model_id = model_dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    cfg.profile_identity = Some((fp.clone(), model_id));
+    match ExpertProfile::load(&path, &fp) {
+        Ok(p) => {
+            tracing::info!(
+                "expert profile: loaded {} ({} decode tokens seen); cache fill and pin order follow it",
+                path.display(),
+                p.decode_tokens_seen
+            );
+            cfg.profile_seed = Some(p);
+            ProfileLoad { path: Some(path), loaded: true, rejected: 0 }
+        }
+        Err(ProfileError::Missing) => {
+            tracing::info!("expert profile: none at {} yet (will be saved there)", path.display());
+            ProfileLoad { path: Some(path), loaded: false, rejected: 0 }
+        }
+        Err(e) => {
+            tracing::warn!("expert profile: rejected {}: {e}; starting without a profile", path.display());
+            ProfileLoad { path: Some(path), loaded: false, rejected: 1 }
+        }
+    }
+}
+
 /// What [`size_expert_cache`] needs from the KV budget block.
 struct CacheSizingInputs {
     kv_blocks: usize,
@@ -1217,7 +1299,9 @@ fn size_expert_cache(
     if let Some(w) = act_warn {
         tracing::warn!("{w}");
     }
-    let ranking = eb::default_ranking(n_layers, n_exp);
+    // OFFL-05: the loaded profile's ranking (seeded counts), else id order.
+    let seeded = store.profile_seeded().then(|| store.profile_snapshot());
+    let ranking = crabinfer_core::serving::expert_offload::profile::fill_ranking(seeded.as_ref(), n_layers, n_exp);
     let ring_bytes = store.ring_report().1 as u64;
     let free = |d: &candle_core::Device| device_free_bytes(d).map(|f| f as u64);
 
@@ -1731,6 +1815,14 @@ async fn shutdown_signal(state: Arc<AppState>) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         tracing::info!("Serving engine shut down");
+    }
+    // OFFL-05: persist the expert profile on a graceful shutdown.
+    if state.offload.is_some() {
+        match state.save_expert_profile() {
+            Ok(Some(p)) => tracing::info!("expert profile saved to {}", p.display()),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("expert profile save failed: {e}"),
+        }
     }
 }
 
