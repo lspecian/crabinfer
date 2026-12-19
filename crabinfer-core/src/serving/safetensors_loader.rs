@@ -2187,14 +2187,18 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
         0
     };
     let pin_cap = a.cfg.pin_cap_bytes().map(|c| c.saturating_sub(staging));
-    let mut b = budget::plan_arena(layout.total_bytes() as u64, &info, pin_cap, floor)
-        .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?;
+    // 16-10: an injected accountant plans with its own floor (one floor with the host KV tier).
+    let mut b = match &a.cfg.host_ram {
+        Some(acct) => budget::plan_arena_shared(layout.total_bytes() as u64, acct, pin_cap),
+        None => budget::plan_arena(layout.total_bytes() as u64, &info, pin_cap, floor),
+    }
+    .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?;
     b.pin_bytes = b.pin_bytes.min(b.ram_budget.saturating_sub(staging));
     budget::log_budget(&b, &info);
     let reservation = match &a.cfg.host_ram {
         Some(acct) => acct
             .try_reserve_with(HostRamConsumer::ExpertArena, b.arena_bytes, &info)
-            .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?,
+            .map_err(|e| candle_core::Error::Msg(format!("expert offload: expert arena refused by host RAM accountant: {e}")))?,
         None => HostRamAccountant::global()
             .try_reserve("expert-arena", b.arena_bytes, &info)
             .map_err(|e| candle_core::Error::Msg(format!("expert offload: {e}")))?,
@@ -2231,8 +2235,24 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
             None => HostRamAccountant::global().try_reserve("expert-staging", staging, &budget::read_host_ram_info()),
         };
         match r {
-            Ok(r) => store.hold_staging_reservation(r),
+            Ok(r) => store.hold_host_reservation(r),
             Err(e) => tracing::warn!("expert offload: pinned staging reservation of {staging} bytes refused: {e}"),
+        }
+    }
+    // 14-08 CPU host prefetch ring (2 x P x expert bytes): charged like staging (16-10);
+    // refused -> drop the ring (prefetch off) rather than overcommit host RAM.
+    let ring = store.host_ring_bytes();
+    if ring > 0 {
+        let r = match &a.cfg.host_ram {
+            Some(acct) => acct.try_reserve_shared(HostRamConsumer::Other, ring).map_err(|e| e.to_string()),
+            None => HostRamAccountant::global().try_reserve("expert-prefetch-ring", ring, &budget::read_host_ram_info()),
+        };
+        match r {
+            Ok(r) => store.hold_host_reservation(r),
+            Err(e) => {
+                tracing::warn!("expert offload: host prefetch ring of {ring} bytes refused ({e}); prefetch disabled");
+                store.drop_host_ring();
+            }
         }
     }
     let placement: Vec<_> = (0..n_moe).map(|l| store.placement(l)).collect();

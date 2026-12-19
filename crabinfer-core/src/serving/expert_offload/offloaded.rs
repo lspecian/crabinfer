@@ -829,6 +829,7 @@ mod tests {
 
     #[test]
     fn offload_loads_no_device_experts() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Default);
         let m = load_offloaded(d.path(), &Device::Cpu, cfg(0));
         let loaded = crate::serving::safetensors_loader::last_loaded_weight_devices();
@@ -854,6 +855,7 @@ mod tests {
 
     #[test]
     fn executor_kind() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, _) = fixture(OffloadFixture::Default);
         let m = load_offloaded(d.path(), &Device::Cpu, cfg(4));
         assert_eq!(m.moe_executor_kinds(), vec![ExecutorKind::Offloaded; 3]);
@@ -869,6 +871,7 @@ mod tests {
     /// embed variants give bit-identical logits; lm_head is half under offload.
     #[test]
     fn host_embed_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Default);
         let ids = random_ids(0x0E3B_ED01, 32, VOCAB);
         let host = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: true, ..cfg(4) });
@@ -891,6 +894,7 @@ mod tests {
 
     #[test]
     fn offload_parity_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, _) = fixture(OffloadFixture::Default);
         let ids = random_ids(0x0FF1_0AD1, SEQ, VOCAB);
         let want = teacher_forced(load_reference(d.path(), &Device::Cpu).as_ref(), &Device::Cpu, &ids);
@@ -906,6 +910,7 @@ mod tests {
 
     #[test]
     fn offload_parity_slots_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Default);
         let ids = random_ids(0x0FF1_0AD2, SEQ, VOCAB);
         let want = teacher_forced(load_reference(d.path(), &Device::Cpu).as_ref(), &Device::Cpu, &ids);
@@ -929,6 +934,7 @@ mod tests {
 
     #[test]
     fn n_cpu_moe_effect() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Default);
         let e = info.params.num_experts;
         let eb = info.expert_shape.expert_bytes() as u64;
@@ -953,6 +959,7 @@ mod tests {
 
     #[test]
     fn deterministic_repeat() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, _) = fixture(OffloadFixture::Default);
         let prompt = random_ids(0x0FF1_0AD4, 12, VOCAB);
         let a = load_offloaded(d.path(), &Device::Cpu, cfg(6));
@@ -971,6 +978,7 @@ mod tests {
     /// The relabelled skew sends >= 85% of assignments to the high ids, never to 0.
     #[test]
     fn fixture_skewed_high() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Skewed);
         let k = info.params.top_k;
         assert_eq!(k, 2);
@@ -995,6 +1003,7 @@ mod tests {
     /// a seeded load fills the static cache with it (hottest first).
     #[test]
     fn profile_observed_and_seeded_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Skewed);
         let m = load_offloaded(d.path(), &Device::Cpu, cfg(0));
         let prompt = random_ids(0x0FF1_0AD7, 24, VOCAB);
@@ -1030,6 +1039,7 @@ mod tests {
 
     #[test]
     fn offload_refusals() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         // Dense (non-GPTQ) MoE checkpoint.
         let d = tempfile::tempdir().unwrap();
         crate::serving::testing::tiny_qwen_moe::write_tiny_qwen_moe(
@@ -1056,23 +1066,103 @@ mod tests {
         assert!(e.contains("asymmetric"), "{e}");
     }
 
-    /// 16-10 hook: an injected accountant holds the arena reservation; global() is untouched.
-    #[test]
-    fn offload_reserves_injected() {
-        let (d, _) = fixture(OffloadFixture::Default);
-        let probe: crate::serving::host_ram::RamProbe = Arc::new(|| crate::serving::host_ram::HostRamInfo {
+    /// 16-10: an accountant with a fixed probe (`avail` bytes available, `floor`).
+    fn probe_acct(floor: u64, avail: u64, cap: Option<u64>) -> Arc<HostRamAccountant> {
+        let probe: crate::serving::host_ram::RamProbe = Arc::new(move || crate::serving::host_ram::HostRamInfo {
             mem_total: 128 << 30,
-            mem_available: 64 << 30,
+            mem_available: avail,
             cgroup_max: None,
             cgroup_current: None,
             memlock_soft: None,
         });
-        let acct = HostRamAccountant::shared_with_probe(0, None, probe);
+        HostRamAccountant::shared_with_probe(floor, cap, probe)
+    }
+
+    fn try_load(dir: &Path, c: OffloadConfig) -> std::result::Result<Box<dyn ModelRunner>, String> {
+        load_model_from_safetensors_with_options(
+            dir,
+            &Device::Cpu,
+            QuantizationMethod::None,
+            None,
+            DType::F32,
+            &LoadOptions { offload: Some(c), ..Default::default() },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// 16-10 (HKV-03): an injected accountant holds the arena reservation; global() is untouched.
+    #[test]
+    fn offload_reserves_injected() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
+        let (d, _) = fixture(OffloadFixture::Default);
+        let acct = probe_acct(0, 64 << 30, None);
+        let before = HostRamAccountant::global().reserved_bytes();
         let m = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_ram: Some(Arc::clone(&acct)), ..cfg(2) });
+        assert_eq!(HostRamAccountant::global().reserved_bytes(), before, "no double reservation on global()");
         let arena = m.expert_store().unwrap().report().arena_bytes;
+        assert!(arena > 0);
         assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), arena);
+        assert_eq!(acct.reserved(HostRamConsumer::Other), 0, "CPU, prefetch off: no staging, no ring");
+        assert_eq!(acct.pending_bytes(), 0, "arena committed after streaming");
         drop(m);
         assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), 0, "dropping the model releases the arena");
+        assert_eq!(acct.reserved_bytes(), 0);
+        assert_eq!(HostRamAccountant::global().reserved_bytes(), before);
+    }
+
+    /// 16-10: refusals from the injected accountant name the floor and leave global() alone,
+    /// both at plan time (floor above available) and at reserve time (pending bytes).
+    #[test]
+    fn offload_reservation_refused() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
+        let (d, _) = fixture(OffloadFixture::Default);
+        let before = HostRamAccountant::global().reserved_bytes();
+        // Plan time: floor 8 GiB > 4 GiB available.
+        let acct = probe_acct(8 << 30, 4 << 30, None);
+        let e = try_load(d.path(), OffloadConfig { host_ram: Some(Arc::clone(&acct)), ..cfg(2) }).err().unwrap();
+        assert!(e.contains("free-RAM floor 8192 MiB"), "{e}");
+        assert_eq!(acct.reserved_bytes(), 0);
+        // Reserve time: the plan fits, but the host KV tier's pending bytes leave no room.
+        let acct = probe_acct(0, 1 << 30, None);
+        let kv = acct.try_reserve_shared(HostRamConsumer::HostKv, (1 << 30) - 4096).unwrap();
+        let e = try_load(d.path(), OffloadConfig { host_ram: Some(Arc::clone(&acct)), ..cfg(2) }).err().unwrap();
+        assert!(e.contains("expert arena refused by host RAM accountant") && e.contains("free-RAM floor"), "{e}");
+        assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), 0);
+        assert_eq!(acct.refusals(HostRamConsumer::ExpertArena, "floor"), 1);
+        drop(kv);
+        assert_eq!(acct.reserved_bytes(), 0);
+        assert_eq!(HostRamAccountant::global().reserved_bytes(), before);
+    }
+
+    /// 16-10: the CPU host prefetch ring (14-08) is charged to the injected accountant
+    /// (consumer `other`); a refused ring is dropped (prefetch off), never overcommitted.
+    #[test]
+    fn offload_prefetch_ring_charged() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
+        let (d, _) = fixture(OffloadFixture::Default);
+        let before = HostRamAccountant::global().reserved_bytes();
+        let acct = probe_acct(0, 64 << 30, None);
+        let m = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { prefetch: true, host_ram: Some(Arc::clone(&acct)), ..cfg(0) });
+        let s = m.expert_store().unwrap();
+        let (slots, ring, _) = s.ring_report();
+        assert!(slots > 0 && ring > 0, "host prefetch ring exists");
+        assert_eq!(acct.reserved(HostRamConsumer::Other), ring as u64);
+        assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), s.report().arena_bytes);
+        let arena = s.report().arena_bytes;
+        assert_eq!(HostRamAccountant::global().reserved_bytes(), before);
+        drop((s, m)); // expert_store() hands out an Arc clone
+        assert_eq!((acct.reserved(HostRamConsumer::ExpertArena), acct.reserved(HostRamConsumer::Other), acct.reserved_bytes()), (0, 0, 0), "arena and ring released on drop");
+        // Cap = arena: the arena fits, the ring is refused and dropped.
+        let acct = probe_acct(0, 64 << 30, Some(arena));
+        let m = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { prefetch: true, host_ram: Some(Arc::clone(&acct)), ..cfg(0) });
+        let s = m.expert_store().unwrap();
+        assert_eq!(s.ring_report(), (0, 0, 0), "refused ring dropped");
+        assert_eq!(acct.reserved(HostRamConsumer::Other), 0);
+        assert_eq!(acct.refusals(HostRamConsumer::Other, "cap"), 1);
+        let ids = random_ids(0x0FF1_0A10, 6, VOCAB);
+        let _ = greedy(m.as_ref(), &Device::Cpu, &ids, 2); // still runs without the ring
+        drop((s, m));
+        assert_eq!(acct.reserved_bytes(), 0);
     }
 
     // ─── 14-06: sync count, step stats, routing dump ───
@@ -1096,11 +1186,13 @@ mod tests {
 
     #[test]
     fn syncs_per_layer() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         check_syncs_per_layer(&Device::Cpu);
     }
 
     #[test]
     fn step_stats_and_overlap_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Default);
         let m = load_offloaded(d.path(), &Device::Cpu, cfg(6));
         let store = m.expert_store().unwrap();
@@ -1123,6 +1215,7 @@ mod tests {
 
     #[test]
     fn dump_routing_jsonl() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         let (d, info) = fixture(OffloadFixture::Default);
         let path = d.path().join("routing.jsonl");
         let m = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { dump_routing: Some(path.clone()), ..cfg(4) });
@@ -1202,6 +1295,7 @@ mod tests {
 
     #[test]
     fn adapt_swaps_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         check_adapt_swaps(&Device::Cpu);
     }
 
@@ -1257,6 +1351,7 @@ mod tests {
 
     #[test]
     fn prefetch_hit_accounting_cpu() {
+        let _g = crate::serving::testing::gpu_test_lock(); // global() host-RAM deltas (16-10)
         check_prefetch_hit_accounting(&Device::Cpu);
     }
 

@@ -718,6 +718,7 @@ mod tests {
 
     #[test]
     fn host_ram_instances_isolated() {
+        let _g = crate::serving::testing::gpu_test_lock(); // offload loads reserve on global() (16-10)
         let before = HostRamAccountant::global().reserved_bytes();
         let (p, _) = probe(64 * GIB);
         let a = HostRamAccountant::shared_with_probe(0, None, p);
