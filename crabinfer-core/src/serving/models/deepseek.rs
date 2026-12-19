@@ -1099,11 +1099,12 @@ impl SafetensorsDeepSeekModel {
         }
 
         tracing::info!(
-            "DeepSeek model loaded: hidden={} heads={} kv_heads={} head_size={} layers={} vocab={} mla={} kv_lora_rank={} qk_nope={} qk_rope={} v_head={} n_routed={:?} n_shared={:?}",
+            "DeepSeek model loaded: hidden={} heads={} kv_heads={} head_size={} layers={} vocab={} mla={} kv_lora_rank={} qk_nope={} qk_rope={} v_head={} n_routed={:?} n_shared={:?} router={:?}",
             model_config.hidden_size, model_config.num_heads, model_config.num_kv_heads,
             model_config.head_size, model_config.num_layers, model_config.vocab_size,
             ds_config.is_mla(), kv_lora_rank, qk_nope_head_dim, qk_rope_head_dim, v_head_dim,
             ds_config.n_routed_experts, ds_config.n_shared_experts,
+            ds_config.router_config().ok(),
         );
 
         Ok(Self {
