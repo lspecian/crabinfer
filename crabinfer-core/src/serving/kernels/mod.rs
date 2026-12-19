@@ -73,6 +73,14 @@ pub const NUM_THREADS: usize = 256;
 /// 2. Metal (if `metal` feature enabled — Apple Silicon)
 /// 3. CPU (always available, used for CI and testing)
 pub fn detect_backend(device: Option<&candle_core::Device>) -> Box<dyn KernelBackend> {
+    // An explicitly CPU device must never get the CUDA backend (tensors would
+    // not be CUDA tensors); this matters for CPU runs in cuda-feature builds.
+    let force_cpu = matches!(device, Some(d) if d.is_cpu());
+    if force_cpu {
+        tracing::info!("Kernel backend: CPU (CPU device requested)");
+        return Box::new(CpuBackend::new());
+    }
+
     #[cfg(feature = "cuda")]
     {
         match CudaBackend::new_with_device(device, 0) {

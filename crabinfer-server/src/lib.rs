@@ -83,36 +83,7 @@ pub struct ServerConfig {
 /// compatible endpoints until a SIGINT is received.
 pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     config::apply_env_overrides(&mut config);
-    tracing::info!("Loading model: {}", config.model_path);
-
-    let created_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let (engine, serving_engine, model_info, model_id) = if config.serving {
-        load_serving_engine(&config)?
-    } else {
-        load_legacy_engine(&config)?
-    };
-
-    tracing::info!(
-        "Model loaded: {} ({}, {})",
-        model_id,
-        model_info.architecture,
-        model_info.quantization
-    );
-
-    let state = Arc::new(AppState {
-        engine,
-        inference_lock: tokio::sync::Mutex::new(()),
-        serving_engine,
-        model_info,
-        model_id,
-        created_at,
-        metrics: state::ServerMetrics::new(),
-        chat_template: config.chat_template.clone(),
-    });
+    let state = build_state(&config)?;
 
     let app = routes::create_router(state.clone());
     let addr = format!("{}:{}", config.host, config.port);
@@ -176,6 +147,79 @@ pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::err
     }
 
     Ok(())
+}
+
+/// Load the model and build the shared [`AppState`] without binding a socket.
+///
+/// Used by [`run_server`] and by in-process HTTP tests (via `create_router`).
+/// When `config.serving` is true and the model is a HuggingFace repo ID this
+/// uses `block_in_place`, so it must run on a multi-thread tokio runtime.
+pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::error::Error>> {
+    tracing::info!("Loading model: {}", config.model_path);
+
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let (engine, serving_engine, model_info, model_id) = if config.serving {
+        load_serving_engine(config)?
+    } else {
+        load_legacy_engine(config)?
+    };
+
+    tracing::info!(
+        "Model loaded: {} ({}, {})",
+        model_id,
+        model_info.architecture,
+        model_info.quantization
+    );
+
+    Ok(Arc::new(AppState {
+        engine,
+        inference_lock: tokio::sync::Mutex::new(()),
+        serving_engine,
+        model_info,
+        model_id,
+        created_at,
+        metrics: state::ServerMetrics::new(),
+        chat_template: config.chat_template.clone(),
+    }))
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            model_path: String::new(),
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            context_length: 4096,
+            cpu: false,
+            advertise: false,
+            serving: false,
+            draft_model_path: None,
+            num_draft_tokens: 4,
+            enforce_eager: false,
+            gpu_memory_utilization: 0.90,
+            max_num_seqs: 64,
+            max_num_batched_tokens: 2048,
+            disable_prefix_cache: false,
+            quantization: "none".to_string(),
+            kv_cache_dtype: "auto".to_string(),
+            dtype: "auto".to_string(),
+            max_model_len: None,
+            chat_template: None,
+            swap_space: 0.0,
+            workers: 1,
+            enable_lora: false,
+            max_loras: 4,
+            lora_modules: None,
+            block_size: 16,
+            routing_policy: None,
+            tensor_parallel_size: 1,
+            pipeline_parallel_stages: 1,
+        }
+    }
 }
 
 /// Load the legacy single-request engine.

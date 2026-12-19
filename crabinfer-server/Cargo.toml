@@ -51,3 +51,9 @@ tokio-stream = "0.1"
 
 # System memory detection
 libc = "0.2"
+
+[dev-dependencies]
+crabinfer-core = { path = "../crabinfer-core", default-features = false, features = ["providers", "test-fixtures"] }
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
