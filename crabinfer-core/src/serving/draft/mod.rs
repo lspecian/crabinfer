@@ -402,6 +402,14 @@ impl SourcePolicy for FixedPolicy {
     fn record(&mut self, _: SeqId, _: DraftKind, _: usize, _: usize) {}
 }
 
+/// A source's usable depth: its `max_k`, but never more than one sequence's
+/// verify can hold (`max_verify_rows - 1`). A depth that can never fit is a
+/// per-model limit (e.g. the 4-row GGUF cap, 15-06), not a batch effect, so
+/// it is clamped here instead of being counted as `skipped{batch_cap}`.
+pub(crate) fn depth_cap(config: &SpecConfig, max_k: usize) -> usize {
+    max_k.min(config.max_verify_rows.saturating_sub(1))
+}
+
 /// Shrink k from the LAST sequence backwards until `sum(k_i + 1)` fits both
 /// `max_verify_rows` and `max_num_batched_tokens`. Returns the indices whose
 /// k was reduced (each counts one `skipped{batch_cap}`). Shared with 15-05.
@@ -488,14 +496,14 @@ impl SpecRuntime {
     ) -> Self {
         let mut policy = policy;
         for s in &sources {
-            policy.set_source_max_k(s.kind(), s.max_k());
+            policy.set_source_max_k(s.kind(), depth_cap(&config, s.max_k()));
         }
         Self { config, sources, policy, metrics, shadows: Default::default() }
     }
 
     pub fn add_source(&mut self, s: Box<dyn DraftSource>) {
         self.sources.retain(|x| x.kind() != s.kind());
-        self.policy.set_source_max_k(s.kind(), s.max_k());
+        self.policy.set_source_max_k(s.kind(), depth_cap(&self.config, s.max_k()));
         self.sources.push(s);
     }
 
@@ -530,7 +538,7 @@ impl SpecRuntime {
     }
 
     fn max_k_for(&self, kind: DraftKind) -> usize {
-        self.sources.iter().find(|s| s.kind() == kind).map_or(0, |s| s.max_k())
+        self.sources.iter().find(|s| s.kind() == kind).map_or(0, |s| depth_cap(&self.config, s.max_k()))
     }
 
     /// Policy choice per sequence, clamped to the source's `max_k`, gated by
@@ -1084,6 +1092,34 @@ mod tests {
         fn propose(&mut self, _: &mut DraftCx, req: &[(SeqId, usize)]) -> Result<Vec<DraftProposal>> {
             Ok(req.iter().map(|_| DraftProposal::default()).collect())
         }
+    }
+
+    /// A 4-row verify cap (GGUF on CUDA, 15-06) clamps one sequence's depth
+    /// to 3 without counting skipped{batch_cap}; the batch cap still counts
+    /// when several sequences do not fit.
+    #[test]
+    fn verify_row_cap_clamps_depth_without_skip() {
+        for mode in [SpecMode::Fixed(DraftKind::Ngram), SpecMode::Auto] {
+            let metrics = Arc::new(SpecMetrics::new());
+            let cfg = SpecConfig { mode, num_draft_tokens: 5, max_verify_rows: 4, ..SpecConfig::default() };
+            let mut rt = SpecRuntime::new(cfg, vec![Box::new(Fake(DraftKind::Ngram, 5))], metrics.clone());
+            if mode == SpecMode::Auto {
+                // Give n-gram a strong estimate so Auto picks it.
+                for _ in 0..4 {
+                    rt.policy.record_shadow(1, 5, 5);
+                }
+            }
+            let ks = rt.choose_ks(&[1], &|_, _| None);
+            if ks[0].0 == DraftKind::Ngram {
+                assert!(ks[0].1 <= 3, "{mode:?}: {ks:?}");
+            }
+            assert_eq!(metrics.snapshot().skipped(SkipReason::BatchCap), 0, "{mode:?}");
+            let ks = rt.choose_ks(&[1, 2], &|_, _| None);
+            assert!(ks.iter().map(|(_, k)| k + 1).sum::<usize>() <= 4, "{mode:?}: {ks:?}");
+        }
+        let cfg = SpecConfig { max_verify_rows: 4, ..SpecConfig::default() };
+        assert_eq!(depth_cap(&cfg, 5), 3);
+        assert_eq!(depth_cap(&cfg, 2), 2);
     }
 
     #[test]
