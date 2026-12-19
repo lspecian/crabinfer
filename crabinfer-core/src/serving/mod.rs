@@ -40,6 +40,8 @@ pub mod tensor_parallel;
 pub mod testing;
 pub mod tokenizer_cache;
 pub mod worker_pool;
+pub mod lifecycle;
+pub mod planner;
 pub use worker_pool::RoutingPolicy;
 
 #[cfg(test)]

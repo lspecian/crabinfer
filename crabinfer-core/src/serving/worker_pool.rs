@@ -367,6 +367,34 @@ impl WorkerPool {
             w.shutdown();
         }
     }
+
+    /// Liveness tokens of every worker engine (17-01); all report
+    /// `strong_count() == 0` once the engines have been dropped.
+    pub fn live_tokens(&self) -> Vec<std::sync::Weak<super::lifecycle::LiveToken>> {
+        self.workers.iter().map(|w| w.live_token()).collect()
+    }
+
+    /// Unload (17-01): `shutdown()`, drop this pool's handles (their
+    /// `request_tx` senders drop), then join every engine thread within
+    /// `timeout` overall. In-flight requests end: the engine exits after its
+    /// current step and drops their senders (17-04 drains via leases first).
+    /// Returns the first error but still attempts every join; a timed-out
+    /// handle stays in its shared slot. Clones of this pool or its handles
+    /// that are still alive keep `embed_table` (a device tensor) alive.
+    pub fn shutdown_and_join(self, timeout: std::time::Duration) -> Result<(), String> {
+        self.shutdown();
+        let slots: Vec<_> = self.workers.iter().map(|w| w.join_slot()).collect();
+        drop(self);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut first_err = None;
+        for slot in slots {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Err(e) = super::lifecycle::join_slot_with_timeout(&slot, left) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
 }
 
 impl Clone for WorkerPool {

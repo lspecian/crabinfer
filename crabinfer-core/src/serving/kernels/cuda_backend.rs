@@ -20,6 +20,9 @@ const PAGED_ATTENTION_CU: &str = include_str!("paged_attention.cu");
 /// Module name used for caching the compiled PTX in candle's CudaDevice.
 const MODULE_NAME: &str = "crabinfer_paged_attn";
 
+/// Number of paged-attention NVRTC compiles in this process (17-01 PTX cache).
+pub static PAGED_ATTN_NVRTC_COMPILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 // ─── CudaBackend ──────────────────────────────────────────────────────────
 
 /// NVIDIA CUDA backend implementing `KernelBackend`.
@@ -63,15 +66,29 @@ impl CudaBackend {
             options,
             ..Default::default()
         };
-        let ptx = candle_core::cuda_backend::cudarc::nvrtc::safe::compile_ptx_with_opts(
-            PAGED_ATTENTION_CU,
-            opts,
-        )
-        .map_err(|e| format!("failed to compile CUDA kernels: {e}"))?;
-
-        // Extract compiled PTX text so it can be loaded by candle's module system.
-        // `to_src()` converts the NVRTC-compiled image into a PTX source string.
-        let compiled_ptx = ptx.to_src();
+        // NVRTC runs once per process and option set (17-01: reloads after an
+        // unload skip the compile). The options only vary by device arch.
+        static PAGED_ATTN_PTX: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<String>, String>>> =
+            std::sync::OnceLock::new();
+        let cache = PAGED_ATTN_PTX.get_or_init(Default::default);
+        let key = opts.options.clone();
+        let cached = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned();
+        let compiled_ptx = match cached {
+            Some(src) => src,
+            None => {
+                let ptx = candle_core::cuda_backend::cudarc::nvrtc::safe::compile_ptx_with_opts(
+                    PAGED_ATTENTION_CU,
+                    opts,
+                )
+                .map_err(|e| format!("failed to compile CUDA kernels: {e}"))?;
+                PAGED_ATTN_NVRTC_COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Extract compiled PTX text so it can be loaded by candle's module system.
+                // `to_src()` converts the NVRTC-compiled image into a PTX source string.
+                let src = ptx.to_src();
+                cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, src.clone());
+                src
+            }
+        };
 
         // Log available kernel entry points for debugging
         let entries: Vec<&str> = compiled_ptx
