@@ -194,10 +194,12 @@ impl VramExpertCache {
                 let mk = |p: ExpertProj| -> Result<QTensor> {
                     let (n, k) = shape.dims(p);
                     let zeros = vec![0u8; cap * shape.proj_bytes(p)];
-                    // Borrowed, not Owned: the fork's `as_t_slice` takes the Cow by
-                    // value and returns a slice into it, so an owned buffer is freed
-                    // before the H2D copy reads it (use-after-free; segfaults once
-                    // the allocation is large enough to be munmapped).
+                    // Borrowed, not Owned: before candle fork 64a7f587 ("fix(quantized):
+                    // as_t_slice borrows instead of consuming the Cow") `as_t_slice`
+                    // took the Cow by value and returned a slice into it, so an owned
+                    // buffer was freed before the H2D copy read it (use-after-free;
+                    // segfaults once the allocation is large enough to be munmapped).
+                    // Kept Borrowed so older fork checkouts stay safe.
                     let st = QStorage::from_data(Cow::Borrowed(&zeros), device, GgmlDType::Q4_0)?;
                     QTensor::new(st, (cap, n, k))
                 };
