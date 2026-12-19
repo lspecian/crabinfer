@@ -502,10 +502,15 @@ pub struct SafetensorsLlamaModel {
     norm: RmsNorm,
     lm_head: MaybeQuantizedLinear,
     config: ModelConfig,
+    /// `embed_table` is kept on the host (`LoadOptions::embeddings_on_host`).
+    embeddings_on_host: bool,
 }
 
 impl ModelRunner for SafetensorsLlamaModel {
     fn graph_capture(&self) -> super::models::GraphCapture {
+        if self.embeddings_on_host {
+            return super::models::GraphCapture::Unsupported("embeddings on host");
+        }
         super::models::graph_capture_for_linear(self.layers.first().map(|l| &l.attn_q))
     }
 
@@ -523,7 +528,8 @@ impl ModelRunner for SafetensorsLlamaModel {
     }
 
     fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let embeddings = self.embed_table.index_select(input_ids, 0)?;
+        let ids = input_ids.to_device(self.embed_table.device())?;
+        let embeddings = self.embed_table.index_select(&ids, 0)?;
         embeddings.mean(0)
     }
 
@@ -538,6 +544,7 @@ impl ModelRunner for SafetensorsLlamaModel {
             norm: self.norm.clone(),
             lm_head: self.lm_head.clone(),
             config: self.config.clone(),
+            embeddings_on_host: self.embeddings_on_host,
         })
     }
 
@@ -565,7 +572,8 @@ impl SafetensorsLlamaModel {
     /// and calls `reformat_for_marlin()` to convert weights to Marlin tile layout.
     ///
     /// Returns the number of layers successfully reformatted.
-    fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>) -> Result<usize> {
+    /// `park_qweight` (`--weights-via-host`): see [`park_qweight_on_host`].
+    fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>, park_qweight: bool) -> Result<usize> {
         let mut marlin_count = 0;
 
         // Helper closure to process a single MaybeQuantizedLinear
@@ -575,12 +583,14 @@ impl SafetensorsLlamaModel {
                     gptq.backend = Some(Arc::clone(backend));
                     if gptq.reformat_for_marlin(backend.as_ref())? {
                         marlin_count += 1;
+                        park_qweight_on_host(gptq, park_qweight)?;
                     }
                 }
                 MaybeQuantizedLinear::Awq(ref mut awq) => {
                     awq.inner_mut().backend = Some(Arc::clone(backend));
                     if awq.inner_mut().reformat_for_marlin(backend.as_ref())? {
                         marlin_count += 1;
+                        park_qweight_on_host(awq.inner_mut(), park_qweight)?;
                     }
                 }
                 _ => {}
@@ -713,10 +723,15 @@ pub struct SafetensorsQwenModel {
     config: ModelConfig,
     /// MTP layers (MiMo); KV at cache layer `num_layers + i`.
     mtp_layers: Vec<super::models::mtp::MtpLayer>,
+    /// `embed_table` is kept on the host (`LoadOptions::embeddings_on_host`).
+    embeddings_on_host: bool,
 }
 
 impl ModelRunner for SafetensorsQwenModel {
     fn graph_capture(&self) -> super::models::GraphCapture {
+        if self.embeddings_on_host {
+            return super::models::GraphCapture::Unsupported("embeddings on host");
+        }
         super::models::graph_capture_for_linear(self.layers.first().map(|l| &l.attn_q))
     }
 
@@ -786,7 +801,8 @@ impl ModelRunner for SafetensorsQwenModel {
     }
 
     fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let embeddings = self.embed_table.index_select(input_ids, 0)?;
+        let ids = input_ids.to_device(self.embed_table.device())?;
+        let embeddings = self.embed_table.index_select(&ids, 0)?;
         embeddings.mean(0)
     }
 
@@ -802,6 +818,7 @@ impl ModelRunner for SafetensorsQwenModel {
             lm_head: self.lm_head.clone(),
             config: self.config.clone(),
             mtp_layers: self.mtp_layers.clone(),
+            embeddings_on_host: self.embeddings_on_host,
         })
     }
 
@@ -839,7 +856,8 @@ impl SafetensorsQwenModel {
     }
 
     /// Activate Marlin fused kernel for all GPTQ/AWQ layers.
-    fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>) -> Result<usize> {
+    /// `park_qweight` (`--weights-via-host`): see [`park_qweight_on_host`].
+    fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>, park_qweight: bool) -> Result<usize> {
         let mut marlin_count = 0;
 
         let mut process_linear = |linear: &mut MaybeQuantizedLinear| -> Result<()> {
@@ -848,12 +866,14 @@ impl SafetensorsQwenModel {
                     gptq.backend = Some(Arc::clone(backend));
                     if gptq.reformat_for_marlin(backend.as_ref())? {
                         marlin_count += 1;
+                        park_qweight_on_host(gptq, park_qweight)?;
                     }
                 }
                 MaybeQuantizedLinear::Awq(ref mut awq) => {
                     awq.inner_mut().backend = Some(Arc::clone(backend));
                     if awq.inner_mut().reformat_for_marlin(backend.as_ref())? {
                         marlin_count += 1;
+                        park_qweight_on_host(awq.inner_mut(), park_qweight)?;
                     }
                 }
                 _ => {}
@@ -1152,6 +1172,85 @@ pub(crate) fn load_proj_auto(
     load_linear(weights, &format!("{prefix}.weight"), device, quantization, dtype)
 }
 
+/// After a successful Marlin repack, move the original packed `qweight` to
+/// the host when `park` (`--weights-via-host`, 15-07). The Marlin forward reads
+/// only `qweight_marlin`/`scales`/`qzeros`, so the device copy is dead weight
+/// (half the INT4 VRAM: ~3.2 GB on a 7B). The host copy keeps the shape for
+/// `memory_bytes` and the naive dequant fallback. Default loads keep both.
+fn park_qweight_on_host(g: &mut super::quantization::GptqLinear, park: bool) -> Result<()> {
+    if park && !g.qweight.device().is_cpu() {
+        g.qweight = g.qweight.to_device(&Device::Cpu)?;
+    }
+    Ok(())
+}
+
+/// Per-prefix GPTQ/FP detection inside one checkpoint (15-07): `{prefix}.qweight`
+/// present -> packed GPTQ/AWQ (group size inferred, as [`load_proj_auto`]);
+/// absent -> the dense `{prefix}.weight` in `fp_dtype`, unquantized. MiMo GPTQ
+/// exports keep the MTP block (and lm_head) FP16 next to INT4 decoder layers.
+pub(crate) fn load_linear_auto(
+    weights: &HashMap<String, Tensor>,
+    prefix: &str,
+    device: &Device,
+    quantization: QuantizationMethod,
+    fp_dtype: DType,
+) -> Result<MaybeQuantizedLinear> {
+    if weights.contains_key(&format!("{prefix}.qweight")) {
+        load_proj_auto(weights, prefix, device, quantization, fp_dtype)
+    } else {
+        load_linear(weights, &format!("{prefix}.weight"), device, QuantizationMethod::None, fp_dtype)
+    }
+}
+
+/// Load the embedding table (FP32, DTYPE-04) on the device, or on the host
+/// under [`LoadOptions::embeddings_on_host`].
+fn load_embed_table(
+    weights: &HashMap<String, Tensor>,
+    device: &Device,
+    options: &LoadOptions,
+) -> Result<Tensor> {
+    let dev = if options.embeddings_on_host { &Device::Cpu } else { device };
+    if options.embeddings_on_host {
+        tracing::info!("--embeddings-on-host: embed_tokens stays on the CPU (FP32); CUDA graphs disabled");
+    }
+    load_tensor_fp32(weights, "model.embed_tokens.weight", dev)
+}
+
+/// Output projection.
+///
+/// - `lm_head.qweight` present: packed GPTQ/AWQ (Marlin-activated with the layers).
+/// - Untied `lm_head.weight` stored F16/BF16 with a half serving dtype: kept in
+///   half precision (15-07). This narrows DTYPE-04 for untied heads only: an
+///   FP32 copy of a 150k-vocab head costs 2.5 GB at hidden 4096, which is what
+///   keeps 7B GPTQ models off 6 GB cards. Embeddings and norms stay FP32. The
+///   logits come out in the head's dtype; the engine converts rows to F32.
+/// - Anything else (F32 on disk or F32 serving): FP32 as before.
+/// - Tied: shares the FP32 embedding table (a device copy when the table is on
+///   the host).
+fn load_lm_head(
+    weights: &HashMap<String, Tensor>,
+    embed_table: &Tensor,
+    device: &Device,
+    quantization: QuantizationMethod,
+    serving_dtype: DType,
+) -> Result<MaybeQuantizedLinear> {
+    let is_half = |d: DType| matches!(d, DType::F16 | DType::BF16);
+    if weights.contains_key("lm_head.qweight") {
+        return load_linear_auto(weights, "lm_head", device, quantization, serving_dtype);
+    }
+    if let Some(w) = weights.get("lm_head.weight") {
+        let dtype = if is_half(w.dtype()) && is_half(serving_dtype) { serving_dtype } else { DType::F32 };
+        return load_linear(weights, "lm_head.weight", device, QuantizationMethod::None, dtype);
+    }
+    let table = if embed_table.device().same_device(device) {
+        embed_table.clone()
+    } else {
+        embed_table.to_device(device)?
+    };
+    let qmm = candle_core::quantized::QMatMul::Tensor(table);
+    MaybeQuantizedLinear::from_qmatmul(qmm, QuantizationMethod::None, device)
+}
+
 /// Routed-expert weight of a MoE checkpoint (`model.layers.{i}.mlp.experts.{e}.*`).
 /// Shared experts (`mlp.shared_expert(s).*`) and routers (`mlp.gate.*`) do not match.
 pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
@@ -1227,6 +1326,16 @@ pub struct LoadOptions {
     /// Expert offload (Phase 14): routed experts of a sym-GPTQ MoE checkpoint go
     /// to the host arena instead of the device. `None` = the normal load.
     pub offload: Option<super::expert_offload::OffloadConfig>,
+    /// `--weights-via-host` (15-07): stage every safetensors tensor on the host
+    /// and upload it as each layer is built, so peak VRAM during load is about
+    /// the final weight VRAM (no all-tensors-on-device map next to the cast /
+    /// repacked copies). Host RAM peaks at about the checkpoint size.
+    pub weights_via_host: bool,
+    /// `--embeddings-on-host` (15-07): keep `embed_tokens` on the CPU
+    /// (index_select on the host, upload `[n_tokens, H]`). The model then
+    /// reports `GraphCapture::Unsupported` (the lookup syncs with the host).
+    /// A tied lm_head still gets its own device copy.
+    pub embeddings_on_host: bool,
 }
 
 /// [`load_model_from_safetensors_with_backend`] with [`LoadOptions`].
@@ -1380,8 +1489,11 @@ fn load_model_inner(
     // GPU copies here would coexist with the executor's copy (~2x expert VRAM).
     let experts_on_cpu = device.is_cuda() && architecture.is_moe();
     let mut weights: HashMap<String, Tensor> = HashMap::new();
+    if options.weights_via_host {
+        tracing::info!("--weights-via-host: staging safetensors on the host, uploading per tensor at layer construction");
+    }
     for (name, _view) in tensors.tensors() {
-        let tensor = if experts_on_cpu && is_routed_expert_tensor(&name) {
+        let tensor = if options.weights_via_host || (experts_on_cpu && is_routed_expert_tensor(&name)) {
             tensors.load(&name, &Device::Cpu)?
         } else if device.is_cuda() {
             // Direct GPU loading — no CPU roundtrip (requires I32/I16 CUDA kernels from Plan 01)
@@ -1586,15 +1698,10 @@ fn load_model_inner(
             };
 
             // Load embeddings (always FP32 — norm/embed preservation per DTYPE-04)
-            let embed_table = load_tensor_fp32(&weights, "model.embed_tokens.weight", device)?;
+            let embed_table = load_embed_table(&weights, device, options)?;
 
-            // Load output projection (lm_head stays FP32 — tied to embed_table)
-            let lm_head = if weights.contains_key("lm_head.weight") {
-                load_linear(&weights, "lm_head.weight", device, QuantizationMethod::None, DType::F32)?
-            } else {
-                let qmm = candle_core::quantized::QMatMul::Tensor(embed_table.clone());
-                MaybeQuantizedLinear::from_qmatmul(qmm, QuantizationMethod::None, device)?
-            };
+            // Output projection (see load_lm_head: untied half heads stay half)
+            let lm_head = load_lm_head(&weights, &embed_table, device, effective_quantization, serving_dtype)?;
 
             // Final norm (always FP32)
             let norm_weight = load_tensor_fp32(&weights, "model.norm.weight", device)?;
@@ -1739,11 +1846,7 @@ fn load_model_inner(
                 }
                 // Per-prefix GPTQ detection: MTP linears are FP in GPTQ MiMo checkpoints.
                 let mtp_proj = |p: &str| -> Result<MaybeQuantizedLinear> {
-                    if weights.contains_key(&format!("{p}.qweight")) {
-                        load_proj(&weights, p)
-                    } else {
-                        load_linear(&weights, &format!("{p}.weight"), device, QuantizationMethod::None, serving_dtype)
-                    }
+                    load_linear_auto(&weights, p, device, effective_quantization, serving_dtype)
                 };
                 mtp_layers.push(super::models::mtp::MtpLayer::load(
                     &weights,
@@ -1765,12 +1868,13 @@ fn load_model_inner(
                 lm_head,
                 config: model_config,
                 mtp_layers,
+                embeddings_on_host: options.embeddings_on_host,
             };
 
             // Activate Marlin fused kernels for GPTQ/AWQ layers on CUDA
             if device.is_cuda() {
                 if let Some(ref backend) = kernel_backend {
-                    let marlin_count = model.activate_marlin(backend)?;
+                    let marlin_count = model.activate_marlin(backend, options.weights_via_host)?;
                     if marlin_count > 0 {
                         tracing::info!(
                             "Activated Marlin fused kernel for {marlin_count} quantized layers"
@@ -1813,18 +1917,11 @@ fn load_model_inner(
     };
 
     // ── Load embeddings (always FP32 — norm/embed preservation per DTYPE-04) ──
-    let embed_table = load_tensor_fp32(&weights, "model.embed_tokens.weight", device)?;
+    let embed_table = load_embed_table(&weights, device, options)?;
 
     // ── Load output projection ──
-    // lm_head is never quantized — it maps hidden states to vocab logits.
-    // Keep as FP32 (tied to embed_table which is FP32; QMatMul handles mixed dtypes).
-    let lm_head = if weights.contains_key("lm_head.weight") {
-        load_linear(&weights, "lm_head.weight", device, QuantizationMethod::None, DType::F32)?
-    } else {
-        // Tied embeddings: reuse embed_tokens
-        let qmm = candle_core::quantized::QMatMul::Tensor(embed_table.clone());
-        MaybeQuantizedLinear::from_qmatmul(qmm, QuantizationMethod::None, device)?
-    };
+    // Tied heads share the FP32 embed_table; untied half heads stay half (load_lm_head).
+    let lm_head = load_lm_head(&weights, &embed_table, device, effective_quantization, serving_dtype)?;
 
     // ── Load final norm (always FP32) ──
     let norm_weight = load_tensor_fp32(&weights, "model.norm.weight", device)?;
@@ -1915,12 +2012,13 @@ fn load_model_inner(
         norm,
         lm_head,
         config: model_config,
+        embeddings_on_host: options.embeddings_on_host,
     };
 
     // Activate Marlin fused kernels for GPTQ/AWQ layers on CUDA
     if device.is_cuda() {
         if let Some(ref backend) = kernel_backend {
-            let marlin_count = model.activate_marlin(backend)?;
+            let marlin_count = model.activate_marlin(backend, options.weights_via_host)?;
             if marlin_count > 0 {
                 tracing::info!(
                     "Activated Marlin fused kernel for {marlin_count} quantized layers"
@@ -2801,6 +2899,181 @@ mod tests {
             )
             .unwrap();
             assert!(load(d2.path()).is_ok());
+        }
+    }
+
+    // ── Loader memory options (15-07) ───────────────────────────────────
+
+    mod load_options {
+        use super::super::*;
+        use crate::serving::kernels::detect_backend;
+        use crate::serving::testing::tiny_mimo::{self, rows_ctx, write_tiny_mimo, TinyMimoVariant};
+        use crate::serving::testing::{suite_device, tiny_llama};
+
+        const PROMPT: [u32; 8] = [5, 17, 3, 40, 9, 22, 11, 30];
+
+        fn load_opts(dir: &Path, dev: &Device, dtype: DType, opts: &LoadOptions) -> Box<dyn ModelRunner> {
+            load_model_from_safetensors_with_options(dir, dev, QuantizationMethod::None, None, dtype, opts).unwrap()
+        }
+
+        /// Prefill logits plus (for MTP models) the MTP logits of every row.
+        fn run(m: &dyn ModelRunner, dev: &Device, dtype: DType) -> (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>) {
+            let backend = detect_backend(Some(dev));
+            let kv = tiny_mimo::kv_caches(m.num_kv_layers(), dtype, dev).unwrap();
+            let b = rows_ctx(&PROMPT, 0, dev).unwrap();
+            let ctx = b.forward_context(&kv, backend.as_ref());
+            let (logits, hidden) = m.forward_with_hidden(&b.input_ids, &ctx).unwrap();
+            let host = |t: &Tensor| -> Vec<Vec<f32>> { t.to_dtype(DType::F32).unwrap().to_vec2().unwrap() };
+            let mtp = (m.num_mtp_layers() > 0).then(|| {
+                let next: Vec<u32> = PROMPT[1..].iter().copied().chain([7]).collect();
+                let next = Tensor::new(next.as_slice(), dev).unwrap();
+                let rows: Vec<usize> = (0..PROMPT.len()).collect();
+                let (l, _) = m.mtp_forward(hidden.as_ref().unwrap(), &next, &ctx, 0, &rows).unwrap();
+                host(&l)
+            });
+            (host(&logits), mtp)
+        }
+
+        fn fixtures() -> Vec<(&'static str, tempfile::TempDir)> {
+            let a = tempfile::tempdir().unwrap();
+            tiny_llama::write_tiny_llama(a.path()).unwrap();
+            let b = tempfile::tempdir().unwrap();
+            write_tiny_mimo(b.path(), TinyMimoVariant::AttnNoisy).unwrap();
+            vec![("tiny_llama", a), ("tiny_mimo", b)]
+        }
+
+        #[test]
+        fn weights_via_host_same_output() {
+            let _g = crate::serving::testing::gpu_test_lock();
+            let (dev, dtype, _) = suite_device();
+            for (name, d) in fixtures() {
+                let base = run(load_opts(d.path(), &dev, dtype, &LoadOptions::default()).as_ref(), &dev, dtype);
+                let opts = LoadOptions { weights_via_host: true, ..Default::default() };
+                let m = load_opts(d.path(), &dev, dtype, &opts);
+                assert!(
+                    last_loaded_weight_devices().iter().all(|(_, d)| d.is_cpu()),
+                    "{name}: --weights-via-host must stage every tensor on the host"
+                );
+                assert!(m.embedding_table().unwrap().device().same_device(&dev), "{name}: weights end on the target device");
+                assert_eq!(run(m.as_ref(), &dev, dtype), base, "{name}: logits must be identical");
+            }
+        }
+
+        #[test]
+        fn embeddings_on_host_same_output() {
+            let _g = crate::serving::testing::gpu_test_lock();
+            let (dev, dtype, _) = suite_device();
+            for (name, d) in fixtures() {
+                let base_m = load_opts(d.path(), &dev, dtype, &LoadOptions::default());
+                let base = run(base_m.as_ref(), &dev, dtype);
+                let opts = LoadOptions { embeddings_on_host: true, ..Default::default() };
+                let m = load_opts(d.path(), &dev, dtype, &opts);
+                assert!(m.embedding_table().unwrap().device().is_cpu(), "{name}");
+                assert_eq!(m.graph_capture(), crate::serving::models::GraphCapture::Unsupported("embeddings on host"));
+                assert_ne!(base_m.graph_capture(), m.graph_capture(), "{name}: default load is unchanged");
+                assert_eq!(run(m.as_ref(), &dev, dtype), base, "{name}: logits must be identical");
+                // embed() works with ids on the target device.
+                let ids = Tensor::new(&PROMPT[..3], &dev).unwrap();
+                let e0: Vec<f32> = base_m.embed(&ids).unwrap().to_vec1().unwrap();
+                assert_eq!(m.embed(&ids).unwrap().to_vec1::<f32>().unwrap(), e0);
+            }
+        }
+
+        /// The host-gather path itself (table on the CPU, ids on the GPU), tied
+        /// and untied heads. Runs whenever a CUDA device exists.
+        #[cfg(feature = "cuda")]
+        #[test]
+        fn embeddings_on_host_cuda_tied_and_untied() {
+            let Some(dev) = crate::serving::testing::cuda_test_device() else { return };
+            let _g = crate::serving::testing::gpu_test_lock();
+            let tied = tempfile::tempdir().unwrap();
+            tiny_llama::write_tiny_llama(tied.path()).unwrap();
+            let f = tied.path().join("model.safetensors");
+            let mut w = candle_core::safetensors::load(&f, &Device::Cpu).unwrap();
+            w.remove("lm_head.weight");
+            candle_core::safetensors::save(&w, &f).unwrap();
+            let mut dirs = fixtures();
+            dirs.push(("tiny_llama_tied", tied));
+            for dtype in [DType::F32, DType::BF16] {
+                for (name, d) in &dirs {
+                    let base = run(load_opts(d.path(), &dev, dtype, &LoadOptions::default()).as_ref(), &dev, dtype);
+                    let opts = LoadOptions { embeddings_on_host: true, weights_via_host: true, ..Default::default() };
+                    let m = load_opts(d.path(), &dev, dtype, &opts);
+                    assert!(m.embedding_table().unwrap().device().is_cpu());
+                    assert_eq!(run(m.as_ref(), &dev, dtype), base, "{name} {dtype:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn lm_head_fp16_kept() {
+            let dev = Device::Cpu;
+            let v = 16usize;
+            let h = 8usize;
+            let embed = Tensor::ones((v, h), DType::F32, &dev).unwrap();
+            let head = |dt: DType| -> HashMap<String, Tensor> {
+                let mut w = HashMap::new();
+                w.insert("lm_head.weight".to_string(), Tensor::ones((v, h), dt, &dev).unwrap());
+                w
+            };
+            let cd = |w: &HashMap<String, Tensor>, serving: DType| {
+                load_lm_head(w, &embed, &dev, QuantizationMethod::None, serving).unwrap().compute_dtype()
+            };
+            // untied half on disk + half serving dtype: stays half
+            assert_eq!(cd(&head(DType::F16), DType::F16), Some(DType::F16));
+            assert_eq!(cd(&head(DType::BF16), DType::BF16), Some(DType::BF16));
+            // F16 on disk, BF16 serving: no cross-cast, stays F16 (load_tensor rule)
+            assert_eq!(cd(&head(DType::F16), DType::BF16), Some(DType::F16));
+            // F32 serving or F32 on disk: FP32 as before
+            assert_eq!(cd(&head(DType::F16), DType::F32), Some(DType::F32));
+            assert_eq!(cd(&head(DType::F32), DType::F16), Some(DType::F32));
+            // tied: shares the FP32 embedding table
+            assert_eq!(cd(&HashMap::new(), DType::F16), Some(DType::F32));
+
+            // Whole model: an F16 untied head in a BF16-served tiny MiMo keeps F16
+            // logits; the default F32 load is unchanged.
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_mimo(d.path(), TinyMimoVariant::AttnNoisy).unwrap();
+            let f = d.path().join("model.safetensors");
+            let mut w = candle_core::safetensors::load(&f, &Device::Cpu).unwrap();
+            let lm = w["lm_head.weight"].to_dtype(DType::F16).unwrap();
+            w.insert("lm_head.weight".to_string(), lm);
+            candle_core::safetensors::save(&w, &f).unwrap();
+            let m32 = load_opts(d.path(), &dev, DType::F32, &LoadOptions::default());
+            let kv = tiny_mimo::kv_caches(m32.num_kv_layers(), DType::F32, &dev).unwrap();
+            let b = rows_ctx(&PROMPT, 0, &dev).unwrap();
+            let backend = detect_backend(Some(&dev));
+            let l = m32.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+            assert_eq!(l.dtype(), DType::F32, "F32 serving keeps the FP32 head");
+        }
+
+        #[test]
+        fn per_prefix_quant() {
+            // One hand-written safetensors file: `a` packed GPTQ (in 64, out 32,
+            // group 32), `b` dense F16 — as in MiMo GPTQ (INT4 decoder, FP16 MTP).
+            let (k, n, g) = (64usize, 32usize, 32usize);
+            let dev = Device::Cpu;
+            let mut w: HashMap<String, Tensor> = HashMap::new();
+            let qw: Vec<u32> = (0..(k / 8) * n).map(|i| (i as u32).wrapping_mul(0x9E37_79B9)).collect();
+            w.insert("a.qweight".into(), Tensor::from_vec(qw, (k / 8, n), &dev).unwrap());
+            w.insert("a.qzeros".into(), Tensor::from_vec(vec![0x7777_7777u32; (k / g) * (n / 8)], (k / g, n / 8), &dev).unwrap());
+            w.insert("a.scales".into(), Tensor::full(0.01f32, (k / g, n), &dev).unwrap().to_dtype(DType::F16).unwrap());
+            w.insert("b.weight".into(), Tensor::ones((n, k), DType::F16, &dev).unwrap());
+            let d = tempfile::tempdir().unwrap();
+            let f = d.path().join("model.safetensors");
+            candle_core::safetensors::save(&w, &f).unwrap();
+            let w = candle_core::safetensors::load(&f, &dev).unwrap();
+
+            let a = load_linear_auto(&w, "a", &dev, QuantizationMethod::Gptq, DType::F16).unwrap();
+            assert!(a.is_packed_int4(), "prefix with .qweight loads as GPTQ");
+            let b = load_linear_auto(&w, "b", &dev, QuantizationMethod::Gptq, DType::F16).unwrap();
+            assert!(!b.is_packed_int4(), "prefix without .qweight loads as FP");
+            assert_eq!(b.compute_dtype(), Some(DType::F16));
+            let x = Tensor::ones((2, k), DType::F32, &dev).unwrap();
+            assert_eq!(a.forward(&x).unwrap().dims(), &[2, n]);
+            assert_eq!(b.forward(&x.to_dtype(DType::F16).unwrap()).unwrap().dims(), &[2, n]);
+            // a missing prefix is an error, not a silent FP fallback
+            assert!(load_linear_auto(&w, "c", &dev, QuantizationMethod::Gptq, DType::F16).is_err());
         }
     }
 }

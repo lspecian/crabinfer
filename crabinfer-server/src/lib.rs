@@ -39,6 +39,12 @@ pub struct ServerConfig {
     pub mtp_depth: usize,
     /// Disable CUDA graphs and use eager execution (for debugging).
     pub enforce_eager: bool,
+    /// `--weights-via-host`: stage safetensors tensors on the host and upload
+    /// them per tensor at layer construction (peak load VRAM ~= final weights).
+    pub weights_via_host: bool,
+    /// `--embeddings-on-host`: keep the safetensors embedding table on the CPU
+    /// (host gather, `[n_tokens, H]` upload; disables CUDA graphs).
+    pub embeddings_on_host: bool,
     /// Fraction of GPU memory to use for KV cache (0.0-1.0, default 0.90).
     pub gpu_memory_utilization: f64,
     /// Maximum concurrent sequences in the serving engine (default: 64).
@@ -240,6 +246,21 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
     }))
 }
 
+/// `eos_token_id` of a safetensors model directory: `config.json` first, then
+/// `generation_config.json`. A list value takes its first element (MiMo /
+/// Qwen chat checkpoints: `<|im_end|>` 151645). `None` when neither file has it.
+pub fn eos_from_model_config(model_dir: &std::path::Path) -> Option<u32> {
+    ["config.json", "generation_config.json"].iter().find_map(|f| {
+        let text = std::fs::read_to_string(model_dir.join(f)).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let id = match v.get("eos_token_id")? {
+            serde_json::Value::Array(a) => a.first()?.as_u64()?,
+            other => other.as_u64()?,
+        };
+        u32::try_from(id).ok()
+    })
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -256,6 +277,8 @@ impl Default for ServerConfig {
             spec_dwell: 8,
             mtp_depth: 1,
             enforce_eager: false,
+            weights_via_host: false,
+            embeddings_on_host: false,
             gpu_memory_utilization: 0.90,
             max_num_seqs: 64,
             max_num_batched_tokens: 2048,
@@ -517,12 +540,20 @@ fn load_serving_engine(
                 quantization,
                 marlin_backend,
                 resolved_serving_dtype,
-                &crabinfer_core::serving::safetensors_loader::LoadOptions { offload: Some(offload_cfg) },
+                &crabinfer_core::serving::safetensors_loader::LoadOptions {
+                    offload: Some(offload_cfg),
+                    ..Default::default()
+                },
             )
             .map_err(|e| format!("Failed to load safetensors model with --expert-offload: {e}"))?
         } else {
-            crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_backend(
-                model_path, &device, quantization, marlin_backend, resolved_serving_dtype,
+            let load_options = crabinfer_core::serving::safetensors_loader::LoadOptions {
+                weights_via_host: config.weights_via_host,
+                embeddings_on_host: config.embeddings_on_host,
+                ..Default::default()
+            };
+            crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_options(
+                model_path, &device, quantization, marlin_backend, resolved_serving_dtype, &load_options,
             )
             .map_err(|e| format!("Failed to load safetensors model: {e}"))?
         };
@@ -580,8 +611,10 @@ fn load_serving_engine(
             ).into());
         };
 
-        // Detect EOS from tokenizer (no GGUF metadata available)
-        let eos = tokenizer.token_to_id("<|endoftext|>")
+        // EOS: config.json / generation_config.json `eos_token_id` first (15-07),
+        // then the tokenizer's well-known end tokens (no GGUF metadata here).
+        let eos = eos_from_model_config(model_path)
+            .or_else(|| tokenizer.token_to_id("<|endoftext|>"))
             .or_else(|| tokenizer.token_to_id("<|end|>"))
             .or_else(|| tokenizer.token_to_id("</s>"))
             .or_else(|| tokenizer.token_to_id("<|eot_id|>"))
@@ -1494,6 +1527,22 @@ mod tests {
         assert_ne!(got, split_draft_blocks);
         assert!(got * draft_bpb <= split_draft_blocks * target_bpb);
         assert_eq!(super::draft_kv_blocks(5, target_bpb, 0), 0);
+    }
+
+    /// 15-07: config.json, then generation_config.json, then None (tokenizer fallback).
+    #[test]
+    fn eos_from_config() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), None, "no files: tokenizer fallback");
+        std::fs::write(d.path().join("config.json"), r#"{"hidden_size": 8}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), None, "no eos field: tokenizer fallback");
+        std::fs::write(d.path().join("generation_config.json"), r#"{"eos_token_id": [151645, 151643]}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151645), "generation_config list: first");
+        std::fs::write(d.path().join("config.json"), r#"{"eos_token_id": 151645}"#).unwrap();
+        std::fs::write(d.path().join("generation_config.json"), r#"{"eos_token_id": 151643}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151645), "config.json wins");
+        std::fs::write(d.path().join("config.json"), r#"{"eos_token_id": null}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151643), "null falls through");
     }
 
     /// The KV budget counts the MTP cache layer (num_kv_layers), and is
