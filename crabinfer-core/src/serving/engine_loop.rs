@@ -124,6 +124,9 @@ pub struct ServingEngineConfig {
     /// Number of pipeline parallel stages. Default: 1 (disabled).
     /// When > 1, model layers are partitioned across stages for pipeline parallelism.
     pub pipeline_parallel_stages: usize,
+    /// Model-level stop ids besides the primary `eos_token_id` (e.g. Qwen2.5
+    /// `<|endoftext|>` next to `<|im_end|>`). Each ends a sequence like EOS.
+    pub extra_eos_token_ids: Vec<u32>,
 }
 
 impl Default for ServingEngineConfig {
@@ -148,6 +151,7 @@ impl Default for ServingEngineConfig {
             lora_modules: Vec::new(),
             tensor_parallel_size: 1,
             pipeline_parallel_stages: 1,
+            extra_eos_token_ids: Vec::new(),
         }
     }
 }
@@ -271,6 +275,9 @@ pub struct EngineHandle {
     live: std::sync::Weak<super::lifecycle::LiveToken>,
     /// Engine thread handle (17-01), shared by clones; None without a thread.
     join_slot: super::lifecycle::JoinSlot,
+    /// Shared by clones; the last clone's drop stops and joins the engine
+    /// thread ([`super::lifecycle::EngineThreadGuard`]).
+    _thread_guard: Arc<super::lifecycle::EngineThreadGuard>,
 }
 
 /// Speculative decoding setup for [`EngineHandle::start_with_spec`].
@@ -433,6 +440,7 @@ impl Clone for EngineHandle {
             kv_cache_spec: self.kv_cache_spec.clone(),
             live: self.live.clone(),
             join_slot: self.join_slot.clone(),
+            _thread_guard: self._thread_guard.clone(),
         }
     }
 }
@@ -828,6 +836,12 @@ impl EngineHandle {
         };
 
         let live = super::lifecycle::LiveToken::new();
+        let mut eos_token_ids = vec![eos_token_id];
+        for &id in &config.extra_eos_token_ids {
+            if !eos_token_ids.contains(&id) {
+                eos_token_ids.push(id);
+            }
+        }
         let engine = ServingEngineInner {
             scheduler,
             model,
@@ -837,6 +851,7 @@ impl EngineHandle {
             kv_quant_mode: kv_spec.mode,
             device,
             eos_token_id,
+            eos_token_ids,
             token_senders: HashMap::new(),
             request_rx,
             shutdown: shutdown.clone(),
@@ -877,6 +892,8 @@ impl EngineHandle {
             _live: live.clone(),
         };
 
+        let join_slot: super::lifecycle::JoinSlot = Arc::new(Mutex::new(None));
+        let thread_guard = super::lifecycle::EngineThreadGuard::new(shutdown.clone(), join_slot.clone());
         let handle = Self {
             request_tx,
             tokenizer: Arc::new(CachedTokenizer::new(tokenizer, 2048)),
@@ -907,7 +924,8 @@ impl EngineHandle {
             kv_hash_tag,
             kv_cache_spec: Some(Arc::new(kv_spec)),
             live: Arc::downgrade(&live),
-            join_slot: Arc::new(Mutex::new(None)),
+            join_slot,
+            _thread_guard: thread_guard,
         };
         Ok((engine, handle))
     }
@@ -965,6 +983,11 @@ impl EngineHandle {
             kv_cache_spec: None,
             live: std::sync::Weak::new(),
             join_slot: Arc::new(Mutex::new(None)),
+            // No engine thread: the guard has nothing to join.
+            _thread_guard: super::lifecycle::EngineThreadGuard::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Mutex::new(None)),
+            ),
         }
     }
 
@@ -1450,6 +1473,8 @@ pub(crate) struct ServingEngineInner {
     kv_quant_mode: super::quantization::KvQuantMode,
     device: Device,
     eos_token_id: u32,
+    /// All model stop ids: `eos_token_id` first, then `extra_eos_token_ids`.
+    eos_token_ids: Vec<u32>,
     /// Per-sequence request state (sender + in-flight counter).
     token_senders: HashMap<SeqId, RequestState>,
     /// Receives new requests from HTTP handlers.
@@ -1830,7 +1855,7 @@ impl ServingEngineInner {
             false
         };
 
-        let is_eos = token_id == self.eos_token_id;
+        let is_eos = self.eos_token_ids.contains(&token_id);
         let guided = self.guided_states.get(&seq_id);
         let seq = match self.scheduler.get_sequence_mut(seq_id) {
             Some(s) => s,
@@ -4164,6 +4189,41 @@ mod kv_quant_engine_tests {
         }
         let clone = handle.clone();
         assert_eq!(clone.kv_cache_spec().unwrap().bytes_per_block(), spec.bytes_per_block());
+    }
+
+    /// Greedy tokens and finish reasons of one request (max 3 tokens) on the
+    /// zero-logit ShapeModel, with primary eos `eos` and model-level extras.
+    fn run_eos(eos: u32, extra: Vec<u32>) -> Vec<(u32, Option<FinishReason>)> {
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let c = ServingEngineConfig { extra_eos_token_ids: extra, ..cfg(KVCacheDType::Auto) };
+        let (mut eng, handle) =
+            EngineHandle::build_engine(Box::new(ShapeModel::new(16, 0, true)), tok, eos, Device::Cpu, c, None).unwrap();
+        let params = SamplingParams { temperature: 0.0, max_tokens: 3, ..SamplingParams::default() };
+        let mut rx = handle.submit(vec![1, 2, 3], params).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..16 {
+            eng.step_once();
+            while let Ok(t) = rx.try_recv() {
+                out.push((t.token_id, t.finish_reason));
+            }
+            if out.last().is_some_and(|t| t.1.is_some()) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Every model-level stop id (not only the primary eos) ends a sequence
+    /// with EndOfSequence (Qwen2.5 lists [<|im_end|>, <|endoftext|>]).
+    #[test]
+    fn extra_eos_token_ids_stop_generation() {
+        let plain = run_eos(1000, vec![]);
+        assert_eq!(plain.len(), 3, "{plain:?}");
+        assert_eq!(plain[2].1, Some(FinishReason::MaxTokens));
+        let t = plain[0].0;
+        assert_ne!(t, 1000);
+        assert_eq!(run_eos(1000, vec![t]), vec![(t, Some(FinishReason::EndOfSequence))]);
+        assert_eq!(run_eos(t, vec![1000]), vec![(t, Some(FinishReason::EndOfSequence))]);
     }
 
     #[test]
