@@ -676,8 +676,11 @@ impl CudaGraphCache {
         );
 
         // Exact batch size only: the graph's kernels were launched for
-        // `batch_size` rows, and padding rows would need dummy slot/context
-        // values that never touch live KV blocks.
+        // `batch_size` rows. Callers with fewer rows pad them BEFORE upload:
+        // speculative verify (15-06) builds the padding rows as decode rows
+        // on a reserved scratch KV block (`draft::verify::pad_rows`: token 0,
+        // position 0, scratch slot, context_len 1), so they never touch live
+        // KV blocks. Plain decode only replays exact-size graphs.
         if input_ids.elem_count() != batch_size || context_lens.elem_count() != batch_size {
             candle_core::bail!(
                 "graph for batch_size={batch_size} got {} tokens / {} seqs",

@@ -133,8 +133,14 @@ fn fixture() -> Fixture {
     Fixture { _tmp: tmp, dir, perturbed }
 }
 
+/// Suite device/dtype (CPU F32 unless CRABINFER_TEST_DEVICE=cuda, 15-06).
+fn dev() -> Device {
+    crate::serving::testing::suite_device().0
+}
+
 fn load(dir: &Path) -> Box<dyn ModelRunner> {
-    load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    let (d, dt, _) = crate::serving::testing::suite_device();
+    load_model_from_safetensors(dir, &d, QuantizationMethod::None, dt).unwrap()
 }
 
 fn counting(dir: &Path) -> (Box<dyn ModelRunner>, Counts) {
@@ -147,9 +153,12 @@ fn engine_cfg(blocks: usize, budget: usize) -> ServingEngineConfig {
         max_num_seqs: 8,
         max_num_batched_tokens: budget,
         block_size: 16,
-        num_kv_cache_blocks: Some(blocks),
+        // GPU graphs mode: +1 for the verify scratch block (15-06), so the
+        // usable pool matches the CPU configuration.
+        num_kv_cache_blocks: Some(blocks + crate::serving::testing::suite_device().2 as usize),
         enable_prefix_cache: false,
-        enforce_eager: true,
+        enforce_eager: !crate::serving::testing::suite_device().2,
+        serving_dtype: crate::serving::testing::suite_serving_dtype(),
         watermark_low: 2.0,
         watermark_high: 2.0,
         ..ServingEngineConfig::default()
@@ -164,7 +173,7 @@ fn spec_state(draft: Box<dyn ModelRunner>, k: usize) -> SpeculativeState {
         max_draft_tokens: 8,
         shared_kv_cache: false,
     };
-    SpeculativeState::new(draft, &Device::Cpu, 64, cfg, DType::F32).unwrap()
+    SpeculativeState::new(draft, &dev(), 64, cfg, crate::serving::testing::suite_device().1).unwrap()
 }
 
 fn model_setup(draft: Box<dyn ModelRunner>, k: usize, mode: SpecMode) -> SpecSetup {
@@ -181,7 +190,7 @@ fn build(
     cfg: ServingEngineConfig,
 ) -> (ServingEngineInner, EngineHandle) {
     let tok = Tokenizer::from_file(fx.dir.join("tokenizer.json")).unwrap();
-    EngineHandle::build_engine(target, tok, EOS_TOKEN_ID, Device::Cpu, cfg, spec).unwrap()
+    EngineHandle::build_engine(target, tok, EOS_TOKEN_ID, dev(), cfg, spec).unwrap()
 }
 
 fn greedy(max_tokens: usize) -> SamplingParams {
@@ -253,7 +262,7 @@ fn spec_single_target_forward_per_step() {
     let (outs, steps) = drive(&mut eng, &h, &[prompt], &greedy(24), |_| {});
     let n_out = outs[0].len();
     let m = h.spec_metrics();
-    let fwd = counts.total();
+    let fwd = eng.target_forwards_for_test(counts.total());
     assert!(n_out >= 12, "output too short to exercise spec: {outs:?}");
     assert!(m.verify_steps > 0);
     // Tokens: 1 from the prefill step, `emitted` from verify steps, 1 per plain decode step.
@@ -414,11 +423,11 @@ fn model_draft_truncates_after_reject() {
     let (draft, dc) = counting(&fx.dir);
     let mut md = ModelDraft::new(spec_state(draft, 3));
     let target = load(&fx.dir);
-    let backend = detect_backend(Some(&Device::Cpu));
+    let backend = detect_backend(Some(&dev()));
     let kv: Vec<(Tensor, Tensor)> = Vec::new();
     let p = {
         let mut cx = DraftCx {
-            device: &Device::Cpu,
+            device: &dev(),
             backend: backend.as_ref(),
             target: target.as_ref(),
             kv_caches: &kv,
@@ -446,7 +455,7 @@ fn model_draft_truncates_after_reject() {
         rows: 4,
     };
     let mut cx = DraftCx {
-        device: &Device::Cpu,
+        device: &dev(),
         backend: backend.as_ref(),
         target: target.as_ref(),
         kv_caches: &kv,
@@ -496,7 +505,7 @@ fn spec_off_unchanged() {
     let (got, steps) = drive(&mut eng, &h, &prompts, &params, |_| {});
     assert_eq!(got, want);
     assert_eq!(dc.total(), 0, "draft must never run with --spec off");
-    assert_eq!(tc.total(), steps);
+    assert_eq!(eng.target_forwards_for_test(tc.total()), steps);
     assert_eq!(h.spec_metrics(), SpecMetricsSnapshot::default());
 }
 
@@ -647,7 +656,7 @@ fn ngram_engine_greedy_equals_off() {
     let m = h.spec_metrics();
     eprintln!("ngram: offered={} accepted={} verify={}", m.offered(DraftKind::Ngram), m.accepted(DraftKind::Ngram), m.verify_steps);
     assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
-    assert_eq!(counts.total(), steps, "one target forward per engine step");
+    assert_eq!(eng.target_forwards_for_test(counts.total()), steps, "one target forward per engine step");
 }
 
 // ─── MTP source (15-03) ──────────────────────────────────────────────────
@@ -674,7 +683,7 @@ fn build_dir(
     cfg: ServingEngineConfig,
 ) -> (ServingEngineInner, EngineHandle) {
     let tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
-    EngineHandle::build_engine(target, tok, tiny_mimo::EOS_TOKEN_ID, Device::Cpu, cfg, spec).unwrap()
+    EngineHandle::build_engine(target, tok, tiny_mimo::EOS_TOKEN_ID, dev(), cfg, spec).unwrap()
 }
 
 fn spec_only(mode: SpecMode, k: usize, depth: usize) -> SpecSetup {
@@ -708,7 +717,7 @@ fn mimo_prompt(seed: u32, len: usize) -> Vec<u32> {
 /// frontier, kv caches) for comparison with the engine's pending draft.
 fn fresh_mtp(dir: &Path, all: &[u32]) -> (u32, Vec<(Tensor, Tensor)>) {
     let m = load(dir);
-    let dev = Device::Cpu;
+    let dev = dev();
     let backend = detect_backend(Some(&dev));
     let kv = tiny_mimo::kv_caches(m.num_kv_layers(), DType::F32, &dev).unwrap();
     let n = all.len();
@@ -727,8 +736,8 @@ fn fresh_mtp(dir: &Path, all: &[u32]) -> (u32, Vec<(Tensor, Tensor)>) {
 fn kv_entry(kv: &[(Tensor, Tensor)], layer: usize, slot: usize) -> Vec<f32> {
     let (k, v) = &kv[layer];
     let (b, o) = (slot / 16, slot % 16);
-    let kk: Vec<f32> = k.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_vec1().unwrap();
-    let vv: Vec<f32> = v.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let kk: Vec<f32> = k.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+    let vv: Vec<f32> = v.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
     [kk, vv].concat()
 }
 
@@ -774,10 +783,10 @@ fn mtp_single_forward_per_step() {
     let (outs, steps) = drive(&mut eng, &h, &[mimo_prompt(3, 16)], &greedy(24), |_| {});
     let m = h.spec_metrics();
     assert!(m.verify_steps > 0);
-    assert_eq!(c.total(), steps, "exactly one target forward per engine step");
+    assert_eq!(eng.target_forwards_for_test(c.total()), steps, "exactly one target forward per engine step");
     assert_eq!(c.hidden.load(Ordering::SeqCst), steps, "every target forward carries the hidden (MTP model)");
     assert_eq!(c.mtp.load(Ordering::SeqCst), steps, "one MTP catch-up per target forward (depth 1)");
-    assert!(c.total() < outs[0].len(), "MTP must save target forwards");
+    assert!(eng.target_forwards_for_test(c.total()) < outs[0].len(), "MTP must save target forwards");
 }
 
 /// After spec steps with rollbacks, the pending MTP draft equals the one a
@@ -976,4 +985,475 @@ fn auto_switches_to_ngram_on_cycle() {
     assert!(m.offered(DraftKind::Mtp) > 0, "{m:?}");
     assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
     assert!(m.switches_to(DraftKind::Ngram) > 0, "{m:?}");
+}
+
+// ─── CUDA: verify through padded decode graphs (15-06) ───────────────────
+
+/// GPU-only engine tests (always CUDA, independent of the suite device).
+/// Skipped with a message when no CUDA device is present.
+#[cfg(feature = "cuda")]
+mod cuda_graph_tests {
+    use super::*;
+    use crate::serving::testing::{cuda_test_device, gpu_test_lock};
+
+    fn cuda() -> Option<Device> {
+        let d = cuda_test_device();
+        if d.is_none() {
+            eprintln!("skipping: no CUDA device");
+        }
+        d
+    }
+
+    fn load_on(dir: &Path, dev: &Device, dt: DType) -> Box<dyn ModelRunner> {
+        load_model_from_safetensors(dir, dev, QuantizationMethod::None, dt).unwrap()
+    }
+
+    fn cfg_on(graphs: bool, max_graph_bs: usize) -> ServingEngineConfig {
+        ServingEngineConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 256,
+            block_size: 16,
+            num_kv_cache_blocks: Some(64),
+            enable_prefix_cache: false,
+            enforce_eager: !graphs,
+            max_cuda_graph_batch_size: max_graph_bs,
+            watermark_low: 2.0,
+            watermark_high: 2.0,
+            ..ServingEngineConfig::default()
+        }
+    }
+
+    struct GpuRun {
+        outs: Vec<Vec<u32>>,
+        steps: usize,
+        m: SpecMetricsSnapshot,
+        verify_replays: u64,
+        replays: u64,
+        captured_before: u64,
+        captured_after: u64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_on(
+        dev: &Device,
+        dir: &Path,
+        eos: u32,
+        target: Box<dyn ModelRunner>,
+        spec: Option<SpecSetup>,
+        cfg: ServingEngineConfig,
+        prompts: &[Vec<u32>],
+        params: &SamplingParams,
+        after_warmup: impl FnOnce(),
+    ) -> GpuRun {
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        let graphs = !cfg.enforce_eager;
+        let (mut eng, h) = EngineHandle::build_engine(target, tok, eos, dev.clone(), cfg, spec).unwrap();
+        if graphs {
+            eng.warmup_graphs_for_test();
+        }
+        after_warmup();
+        let captured_before = h.cuda_graphs_captured();
+        let (outs, steps) = drive(&mut eng, &h, prompts, params, |_| {});
+        GpuRun {
+            outs,
+            steps,
+            m: h.spec_metrics(),
+            verify_replays: eng.verify_graph_replays_for_test(),
+            replays: h.cuda_graph_replays(),
+            captured_before,
+            captured_after: h.cuda_graphs_captured(),
+        }
+    }
+
+    fn ngram_prompts() -> Vec<Vec<u32>> {
+        vec![
+            repeated(&[10, 11, 12, 13], 24),
+            repeated(&[40, 41, 42, 43, 44, 45], 30),
+            [repeated(&[5, 6, 7], 12), (50..60).collect()].concat(),
+        ]
+    }
+
+    /// N-gram verify replays decode graphs (padded rows -> scratch block) on
+    /// CUDA, F32 and BF16, and greedy output equals spec-off eager on the
+    /// same device.
+    #[test]
+    fn spec_verify_graph_replay() {
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let fx = fixture();
+        let prompts = ngram_prompts();
+        let params = greedy(32);
+        for dt in [DType::F32, DType::BF16] {
+            let off = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, dt), None, cfg_on(false, 32), &prompts, &params, || {});
+            let spec = run_on(
+                &dev,
+                &fx.dir,
+                EOS_TOKEN_ID,
+                load_on(&fx.dir, &dev, dt),
+                Some(ngram_setup(5)),
+                cfg_on(true, 32),
+                &prompts,
+                &params,
+                || {},
+            );
+            eprintln!(
+                "{dt:?}: verify_steps={} verify_replays={} replays={} offered={} accepted={}",
+                spec.m.verify_steps,
+                spec.verify_replays,
+                spec.replays,
+                spec.m.offered(DraftKind::Ngram),
+                spec.m.accepted(DraftKind::Ngram)
+            );
+            assert_eq!(spec.outs, off.outs, "{dt:?}: graph-replayed spec output != spec-off eager");
+            assert!(spec.m.verify_steps > 0, "{dt:?}: no verify step");
+            assert!(spec.verify_replays > 0, "{dt:?}: verify never replayed a graph");
+            assert!(spec.replays >= spec.verify_replays, "{dt:?}: replay counter not shared");
+            assert_eq!(spec.verify_replays, spec.m.verify_steps, "{dt:?}: every verify fits a warmed graph");
+        }
+    }
+
+    /// HARD on CUDA: one target forward (eager forward OR graph replay) per
+    /// engine step, with graphs on.
+    #[test]
+    fn spec_single_forward_cuda() {
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let fx = fixture();
+        let c = Counts::default();
+        let target: Box<dyn ModelRunner> = Box::new(CountingModel { inner: load_on(&fx.dir, &dev, DType::F32), c: c.clone() });
+        let mut base = 0;
+        let r = run_on(
+            &dev,
+            &fx.dir,
+            EOS_TOKEN_ID,
+            target,
+            Some(ngram_setup(5)),
+            cfg_on(true, 32),
+            &ngram_prompts(),
+            &greedy(32),
+            || base = c.total(),
+        );
+        // A capture also calls forward once (recorded, not run): plain decode
+        // lazily captures its exact batch size (3 here) during the run.
+        let lazy = (r.captured_after - r.captured_before) as usize;
+        let eager = c.total() - base - lazy;
+        eprintln!("steps={} eager={eager} replays={} verify_replays={}", r.steps, r.replays, r.verify_replays);
+        assert!(r.verify_replays > 0);
+        assert_eq!(eager + r.replays as usize, r.steps, "one target forward or replay per step");
+    }
+
+    /// MTP verify stays eager on CUDA (graph output has no hidden state);
+    /// output equals spec-off.
+    #[test]
+    fn spec_mtp_eager_cuda() {
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let fx = mimo(TinyMimoVariant::BigramIdentity);
+        let prompts = vec![mimo_prompt(1, 12), mimo_prompt(2, 9)];
+        let params = greedy(24);
+        let off = run_on(&dev, &fx.dir, tiny_mimo::EOS_TOKEN_ID, load_on(&fx.dir, &dev, DType::F32), None, cfg_on(false, 32), &prompts, &params, || {});
+        let spec = run_on(
+            &dev,
+            &fx.dir,
+            tiny_mimo::EOS_TOKEN_ID,
+            load_on(&fx.dir, &dev, DType::F32),
+            Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 3, 1)),
+            cfg_on(true, 32),
+            &prompts,
+            &params,
+            || {},
+        );
+        eprintln!("mtp cuda: {:?} verify_replays={}", spec.m, spec.verify_replays);
+        assert_eq!(spec.outs, off.outs);
+        assert!(spec.m.accepted(DraftKind::Mtp) > 0, "{:?}", spec.m);
+        assert_eq!(spec.verify_replays, 0, "MTP verify must run eager");
+    }
+
+    /// R = 4 seqs x (k+1) = 24 rows > largest capture size 16: that verify
+    /// runs eager (explicit fallback), output equals spec-off, no panic.
+    #[test]
+    fn spec_verify_rows_exceed_graphs() {
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let fx = fixture();
+        let prompts = vec![
+            repeated(&[10, 11, 12, 13], 24),
+            repeated(&[40, 41, 42], 30),
+            repeated(&[20, 21, 22, 23, 24], 25),
+            repeated(&[60, 61], 20),
+        ];
+        let params = greedy(24);
+        let off = run_on(&dev, &fx.dir, EOS_TOKEN_ID, load_on(&fx.dir, &dev, DType::F32), None, cfg_on(false, 16), &prompts, &params, || {});
+        let spec = run_on(
+            &dev,
+            &fx.dir,
+            EOS_TOKEN_ID,
+            load_on(&fx.dir, &dev, DType::F32),
+            Some(ngram_setup(7)),
+            cfg_on(true, 16),
+            &prompts,
+            &params,
+            || {},
+        );
+        let eager_verifies = spec.m.verify_steps - spec.verify_replays;
+        eprintln!("rows>graphs: verify_steps={} replays={} eager={eager_verifies}", spec.m.verify_steps, spec.verify_replays);
+        assert_eq!(spec.outs, off.outs);
+        assert!(eager_verifies > 0, "no verify exceeded the largest graph: {:?}", spec.m);
+    }
+
+    /// The scratch block is reserved once (graphs + spec on) and never
+    /// handed to a sequence.
+    #[test]
+    fn spec_scratch_block_reserved() {
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let fx = fixture();
+        let tok = Tokenizer::from_file(fx.dir.join("tokenizer.json")).unwrap();
+        let (mut eng, h) = EngineHandle::build_engine(
+            load_on(&fx.dir, &dev, DType::F32),
+            tok.clone(),
+            EOS_TOKEN_ID,
+            dev.clone(),
+            cfg_on(true, 32),
+            Some(ngram_setup(5)),
+        )
+        .unwrap();
+        let scratch = eng.graph_scratch_block_for_test().expect("scratch reserved") as usize;
+        let mut seen = std::collections::HashSet::new();
+        let prompts = ngram_prompts();
+        let mut rxs: Vec<_> = prompts.iter().map(|p| h.submit(p.clone(), greedy(24)).unwrap()).collect();
+        for _ in 0..400 {
+            eng.step_once();
+            for id in 0..64u64 {
+                if let Some(s) = SpecEngineCx::scheduler(&eng).get_sequence(id) {
+                    seen.extend(s.blocks.block_ids.iter().copied());
+                }
+            }
+            for rx in rxs.iter_mut() {
+                while rx.try_recv().is_ok() {}
+            }
+        }
+        assert!(!seen.is_empty());
+        assert!(!seen.contains(&scratch), "scratch block {scratch} handed to a sequence");
+        // Spec off or eager: no scratch.
+        let (eng2, _) = EngineHandle::build_engine(load_on(&fx.dir, &dev, DType::F32), tok, EOS_TOKEN_ID, dev.clone(), cfg_on(true, 32), None).unwrap();
+        assert!(eng2.graph_scratch_block_for_test().is_none());
+    }
+
+    fn gpu_lock_or_skip() -> std::sync::MutexGuard<'static, ()> {
+        gpu_test_lock()
+    }
+
+    /// Pitfall 6 on the GPU: logits of R expanded verify rows (one forward at
+    /// GEMM M = R, and M = 8 with scratch padding rows as a graph replay
+    /// runs) vs R sequential 1-row decodes of the same positions, tiny Llama
+    /// on CUDA. F32 must agree to ~1e-4; BF16 (weights, activations, KV)
+    /// drifts by rounding only. Also a decode row inside a mixed
+    /// chunked-prefill batch vs alone. The measured BF16 drift bounds the
+    /// equivalence harness's near-tie tolerance
+    /// (`testing::BF16_NEAR_TIE_NATS` >= 2 x drift is asserted here).
+    #[test]
+    fn bf16_verify_vs_decode_logit_drift() {
+        use crate::serving::engine_loop::allocate_kv_caches;
+        use crate::serving::kernels::BLOCK_SIZE;
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let fx = fixture();
+        for dt in [DType::F32, DType::BF16] {
+            let model = load_on(&fx.dir, &dev, dt);
+            let backend = detect_backend(Some(&dev));
+            let nblocks = 8;
+            let kv = allocate_kv_caches(
+                tiny_llama::NUM_LAYERS, nblocks, tiny_llama::NUM_KV_HEADS, tiny_llama::HEAD_SIZE, BLOCK_SIZE, dt, &dev,
+            )
+            .unwrap();
+            // Sequence A: blocks 0..3; sequence B (mixed batch): 3..6;
+            // scratch: block 7.
+            let table: Vec<u32> = vec![0, 1, 2];
+            let table_b: Vec<u32> = vec![3, 4, 5];
+            let prompt: Vec<u32> = (10..31).collect();
+            let mut pre = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+            let slots: Vec<u32> = (0..prompt.len() as u32).collect();
+            pre.push_chunk(&prompt, 0, &slots, table.clone());
+            let b = pre.upload(&dev).unwrap();
+            model.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+            let p = prompt.len();
+            let mut worst = 0f32;
+            for r in [2usize, 4, 6, 8] {
+                let mut meta = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+                for j in 0..r {
+                    meta.push_decode_row(40 + j as u32, p + j, (p + j) as u32, table.clone());
+                }
+                let copy = |kv: &[(Tensor, Tensor)]| -> Vec<(Tensor, Tensor)> {
+                    kv.iter().map(|(k, v)| (k.copy().unwrap(), v.copy().unwrap())).collect()
+                };
+                let to_rows = |l: Tensor, n: usize| -> Vec<Vec<f32>> {
+                    l.narrow(0, 0, n).unwrap().to_dtype(DType::F32).unwrap().to_vec2().unwrap()
+                };
+                // Sequential 1-row decodes (M = 1).
+                let kv_seq = copy(&kv);
+                let mut seq_rows = Vec::new();
+                for j in 0..r {
+                    let b = meta.subset(&[j]).upload(&dev).unwrap();
+                    let l = model.forward(&b.input_ids, &b.forward_context(&kv_seq, backend.as_ref())).unwrap();
+                    seq_rows.extend(to_rows(l, 1));
+                }
+                // Expanded (M = R) and padded (M = 8, scratch block nblocks-1).
+                let kv_exp = copy(&kv);
+                let b = meta.upload(&dev).unwrap();
+                let exp = to_rows(model.forward(&b.input_ids, &b.forward_context(&kv_exp, backend.as_ref())).unwrap(), r);
+                let kv_pad = copy(&kv);
+                let padded = verify::pad_rows(&meta, 8, (nblocks - 1) as u32, BLOCK_SIZE);
+                let b = padded.upload(&dev).unwrap();
+                let pad = to_rows(model.forward(&b.input_ids, &b.forward_context(&kv_pad, backend.as_ref())).unwrap(), r);
+                let d = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+                    a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+                };
+                let (de, dp) = (d(&exp, &seq_rows), d(&pad, &seq_rows));
+                eprintln!("{dt:?} R={r}: max|logit(M=R) - logit(M=1)| = {de:.6}, padded M=8: {dp:.6}");
+                worst = worst.max(de).max(dp);
+            }
+            // Mixed batch (what the spec-off reference runs while a later
+            // request's chunked prefill is co-scheduled): A's decode row
+            // next to a 24-token prefill chunk of B, through the prefill
+            // attention path, vs A's decode alone.
+            let mut mixed_worst = 0f32;
+            for chunk in [8usize, 24] {
+                let kv_m = kv.iter().map(|(k, v)| (k.copy().unwrap(), v.copy().unwrap())).collect::<Vec<_>>();
+                let mut m = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+                let toks_b: Vec<u32> = (60..60 + chunk as u32).collect();
+                let slots_b: Vec<u32> = (48..48 + chunk as u32).collect();
+                m.push_chunk(&toks_b, 0, &slots_b, table_b.clone());
+                m.push_chunk(&[40], p, &[p as u32], table.clone());
+                m.is_all_decode = false;
+                let b = m.upload(&dev).unwrap();
+                let l = model.forward(&b.input_ids, &b.forward_context(&kv_m, backend.as_ref())).unwrap();
+                let got: Vec<f32> = l.get(chunk).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+                let kv_d = kv.iter().map(|(k, v)| (k.copy().unwrap(), v.copy().unwrap())).collect::<Vec<_>>();
+                let mut one = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+                one.push_decode_row(40, p, p as u32, table.clone());
+                let b = one.upload(&dev).unwrap();
+                let l = model.forward(&b.input_ids, &b.forward_context(&kv_d, backend.as_ref())).unwrap();
+                let want: Vec<f32> = l.get(0).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+                let dm = got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                eprintln!("{dt:?} mixed (prefill chunk {chunk} + 1 decode row): max|logit - logit(decode M=1)| = {dm:.6}");
+                mixed_worst = mixed_worst.max(dm);
+            }
+            eprintln!("{dt:?}: worst verify drift {worst:.6}, worst mixed-batch drift {mixed_worst:.6}");
+            if dt == DType::F32 {
+                assert!(worst.max(mixed_worst) < 1e-3, "F32 drift {worst} / {mixed_worst}");
+            } else {
+                // Verify rows themselves stay at rounding noise.
+                assert!(worst < 1e-3, "BF16 verify drift {worst}");
+                let bound = crate::serving::testing::BF16_NEAR_TIE_NATS;
+                assert!(2.0 * worst.max(mixed_worst) <= bound, "BF16 drift {mixed_worst} exceeds the near-tie bound {bound}");
+            }
+        }
+    }
+
+    /// Verify cost curve on a real model: wall time of ONE verify forward of
+    /// R expanded rows (one sequence at context `p`), R = 1..8, graph replay
+    /// (padded to the capture size) vs eager, synced like the runtime
+    /// (on-device argmax + host copy). Prints a table; asserts nothing but
+    /// finiteness. Model: CRABINFER_COST_MODEL (GGUF file or safetensors
+    /// dir; default SmolLM2-360M Q8_0 GGUF), tokenizer from
+    /// CRABINFER_COST_TOKENIZER (default the local SmolLM2 tokenizer.json).
+    #[test]
+    #[ignore = "needs a real model on disk and a CUDA GPU; prints the verify cost curve"]
+    fn verify_cost_curve_real() {
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        let model_path = std::env::var("CRABINFER_COST_MODEL").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            home.join(".crabinfer/models/smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf")
+        });
+        let tok_path = std::env::var("CRABINFER_COST_TOKENIZER").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            home.join(".crabinfer/models/smollm2-360m-instruct-st/tokenizer.json")
+        });
+        if !model_path.exists() || !tok_path.exists() {
+            eprintln!("skipping: {} or {} missing", model_path.display(), tok_path.display());
+            return;
+        }
+        let load_real = || -> Box<dyn ModelRunner> {
+            if model_path.is_dir() {
+                let dt = crate::serving::quantization::resolve_serving_dtype(Default::default(), &dev).unwrap();
+                load_model_from_safetensors(&model_path, &dev, QuantizationMethod::None, dt).unwrap()
+            } else {
+                let mut f = std::fs::File::open(&model_path).unwrap();
+                let ct = candle_core::quantized::gguf_file::Content::read(&mut f).unwrap();
+                crate::serving::models::load_model_from_gguf(ct, &mut f, &dev, QuantizationMethod::None).unwrap()
+            }
+        };
+        let iters: usize = std::env::var("CRABINFER_COST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        let ctxs: Vec<usize> = std::env::var("CRABINFER_COST_CTX")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![128, 512]);
+        let cfg = |graphs: bool| ServingEngineConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 512,
+            block_size: 16,
+            num_kv_cache_blocks: Some(80),
+            enable_prefix_cache: false,
+            enforce_eager: !graphs,
+            max_cuda_graph_batch_size: 32,
+            ..ServingEngineConfig::default()
+        };
+        let spec = || Some(SpecSetup { config: SpecConfig { mode: SpecMode::Fixed(DraftKind::Ngram), ..SpecConfig::default() }, draft: None });
+        let mut engines = Vec::new();
+        for graphs in [true, false] {
+            let tok = Tokenizer::from_file(&tok_path).unwrap();
+            let (mut eng, _h) = EngineHandle::build_engine(load_real(), tok, 2, dev.clone(), cfg(graphs), spec()).unwrap();
+            if graphs {
+                eng.warmup_graphs_for_test();
+            }
+            engines.push((graphs, eng, _h));
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        eprintln!("verify cost curve: model={} iters={iters}", model_path.display());
+        eprintln!("ctx  R  graph_ms  graph/R1  eager_ms  eager/R1  graph_size");
+        for &p in &ctxs {
+            let mut base = [0f64; 2];
+            for r in 1..=8usize {
+                let mut meta = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+                let table: Vec<u32> = (0..((p + 8) / 16 + 1) as u32).collect();
+                for j in 0..r {
+                    meta.push_decode_row(100 + j as u32, p + j, (p + j) as u32, table.clone());
+                }
+                let mut ms = [0f64; 2];
+                for (i, (_graphs, eng, _)) in engines.iter_mut().enumerate() {
+                    let before = eng.verify_graph_replays_for_test();
+                    let mut ts = Vec::with_capacity(iters);
+                    for it in 0..iters + 3 {
+                        let t0 = std::time::Instant::now();
+                        let (logits, _) = SpecEngineCx::spec_target_forward(eng, &meta, false).unwrap();
+                        let am: Vec<u32> = logits.argmax(candle_core::D::Minus1).unwrap().to_vec1().unwrap();
+                        let dt = t0.elapsed().as_secs_f64() * 1e3;
+                        assert_eq!(am.len(), r);
+                        if it >= 3 {
+                            ts.push(dt);
+                        }
+                    }
+                    if i == 0 {
+                        assert!(eng.verify_graph_replays_for_test() > before, "R={r}: graph engine did not replay");
+                    }
+                    ms[i] = median(ts);
+                }
+                if r == 1 {
+                    base = ms;
+                }
+                let gs = verify::graph_size_for_rows(r, &[1, 2, 4, 8, 16, 32]).unwrap();
+                eprintln!(
+                    "{p:<4} {r}  {:>8.3}  {:>8.3}  {:>8.3}  {:>8.3}  {gs}",
+                    ms[0],
+                    ms[0] / base[0],
+                    ms[1],
+                    ms[1] / base[1]
+                );
+            }
+        }
+    }
 }
