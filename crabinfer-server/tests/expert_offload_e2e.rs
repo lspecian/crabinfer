@@ -75,18 +75,19 @@ async fn offl01_drop_returns_pinned() {
     let st = state(&offload_config(dir.path(), |_| {}));
     chat(&st, PROMPT, 2).await;
     let report = st.offload.as_ref().expect("offload state").store.report();
-    assert!(HostRamAccountant::global().reserved(HostRamConsumer::ExpertArena) >= arena0 + report.arena_bytes);
+    // 16-05: the arena reserves from this server's accountant (AppState.host_ram),
+    // not the process-global one.
+    let acct = st.host_ram.clone();
+    assert!(acct.reserved(HostRamConsumer::ExpertArena) >= report.arena_bytes);
+    assert_eq!(HostRamAccountant::global().reserved(HostRamConsumer::ExpertArena), arena0, "global() charged");
     if ON_CUDA {
         assert!(report.pinned_bytes > 0);
         assert!(PinnedAccountant::global().bytes() >= pinned0 + report.pinned_bytes);
     }
     drop_and_wait(st);
     assert_eq!(PinnedAccountant::global().bytes(), pinned0, "pinned bytes not returned");
-    assert_eq!(
-        HostRamAccountant::global().reserved(HostRamConsumer::ExpertArena),
-        arena0,
-        "arena reservation not returned"
-    );
+    assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), 0, "arena reservation not returned");
+    assert_eq!(HostRamAccountant::global().reserved(HostRamConsumer::ExpertArena), arena0);
 }
 
 /// One OFFL-04 run: (cache_bytes, misses, hits, content, VRAM consumed by startup).
