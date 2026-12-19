@@ -224,6 +224,16 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.kv_blocks_total()).sum()
     }
 
+    /// True if any worker runs with CUDA graphs enabled.
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.workers.iter().any(|w| w.cuda_graphs_enabled())
+    }
+
+    /// Total captured CUDA graphs across workers.
+    pub fn cuda_graphs_captured(&self) -> u64 {
+        self.workers.iter().map(|w| w.cuda_graphs_captured()).sum()
+    }
+
     /// Aggregate KV cache usage ratio (0.0 = empty, 1.0 = full).
     pub fn kv_cache_usage(&self) -> f64 {
         let total = self.kv_blocks_total();

@@ -86,7 +86,22 @@ pub struct ModelConfig {
 ///
 /// The trait requires `Send + Sync` because the engine loop may hold
 /// the model across await points.
+/// Whether a model's decode forward can be captured into a CUDA graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphCapture {
+    /// Forward is fully device-side and capture-safe.
+    Supported,
+    /// Forward needs host sync (or similar); the engine must run eager.
+    Unsupported(&'static str),
+}
+
 pub trait ModelRunner: Send + Sync {
+    /// Declares whether CUDA graph capture is safe for this model.
+    /// Default: [`GraphCapture::Supported`].
+    fn graph_capture(&self) -> GraphCapture {
+        GraphCapture::Supported
+    }
+
     /// Batched forward pass with paged KV cache.
     ///
     /// # Arguments

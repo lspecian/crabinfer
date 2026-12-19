@@ -779,6 +779,12 @@ impl SafetensorsDeepSeekModel {
 }
 
 impl ModelRunner for SafetensorsDeepSeekModel {
+    fn graph_capture(&self) -> super::GraphCapture {
+        super::GraphCapture::Unsupported(
+            "MoE routing (per-token to_vec1) and MLA SDPA (host-built mask) require host sync",
+        )
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
 

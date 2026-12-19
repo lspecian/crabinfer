@@ -262,6 +262,19 @@ mod tests {
     }
 
     #[test]
+    fn graph_capture_unsupported_for_moe() {
+        use crate::serving::models::GraphCapture;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_moe(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32)
+            .unwrap();
+        match m.graph_capture() {
+            GraphCapture::Unsupported(r) => assert!(r.contains("MoE") && r.contains("MLA"), "{r}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn tiny_moe_tokenizer_distinct_chars() {
         let d = tempfile::tempdir().unwrap();
         let spec = write_tiny_moe(d.path()).unwrap();

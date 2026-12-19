@@ -26,7 +26,7 @@ use super::arena::{TensorArena, TensorBufferPool};
 use super::guided::{self, GuidedState, IndexCache};
 use super::kernels::{KernelBackend, BLOCK_SIZE};
 use super::kv_cache::KVCacheConfig;
-use super::models::{ForwardContext, ModelRunner};
+use super::models::{ForwardContext, GraphCapture, ModelRunner};
 use super::scheduler::{Scheduler, SchedulerConfig, SchedulerOutput};
 use super::sequence::{FinishReason, SamplingParams, SeqId};
 use super::speculative::{self, SpeculativeState};
@@ -192,6 +192,10 @@ pub struct EngineHandle {
     kv_blocks_total: Arc<std::sync::atomic::AtomicUsize>,
     /// Prefix cache hit rate × 10000 (for atomic storage as integer).
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether CUDA graphs are enabled for this engine (model capability and flags).
+    cuda_graphs_enabled: bool,
+    /// Number of captured CUDA graphs (published by the engine thread).
+    cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
     /// Number of sequences waiting in the scheduler queue.
     num_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Snapshot of active block content hashes, updated by the engine loop
@@ -218,6 +222,22 @@ pub struct EngineHandle {
     embedding_model: Option<Arc<Mutex<Box<dyn ModelRunner>>>>,
 }
 
+/// Single source of truth for whether CUDA graphs run: `--enforce-eager` or a
+/// model that declares [`GraphCapture::Unsupported`] force eager execution.
+/// Returns `(enabled, reason_if_disabled)`.
+pub(crate) fn resolve_graph_enabled(
+    enforce_eager: bool,
+    cap: GraphCapture,
+) -> (bool, Option<String>) {
+    if enforce_eager {
+        return (false, Some("--enforce-eager".to_string()));
+    }
+    match cap {
+        GraphCapture::Supported => (true, None),
+        GraphCapture::Unsupported(reason) => (false, Some(reason.to_string())),
+    }
+}
+
 impl Clone for EngineHandle {
     fn clone(&self) -> Self {
         Self {
@@ -230,6 +250,8 @@ impl Clone for EngineHandle {
             kv_blocks_used: self.kv_blocks_used.clone(),
             kv_blocks_total: self.kv_blocks_total.clone(),
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
+            cuda_graphs_enabled: self.cuda_graphs_enabled,
+            cuda_graphs_captured: self.cuda_graphs_captured.clone(),
             num_waiting: self.num_waiting.clone(),
             block_hash_snapshot: self.block_hash_snapshot.clone(),
             embed_table: self.embed_table.clone(),
@@ -404,6 +426,7 @@ impl EngineHandle {
         let kv_blocks_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let kv_blocks_total = Arc::new(std::sync::atomic::AtomicUsize::new(num_blocks));
         let prefix_cache_hit_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cuda_graphs_captured = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let num_waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let block_hash_snapshot: Arc<Mutex<Vec<BlockHash>>> = Arc::new(Mutex::new(Vec::new()));
         let guided_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -419,8 +442,21 @@ impl EngineHandle {
         let backend = super::kernels::detect_backend(Some(&device));
 
         // Initialize CUDA graph cache
+        let (graphs_enabled, graph_reason) =
+            resolve_graph_enabled(config.enforce_eager, model.graph_capture());
+        if !graphs_enabled {
+            if let Some(reason) = &graph_reason {
+                if config.enforce_eager {
+                    tracing::info!("CUDA graphs: disabled ({reason})");
+                } else {
+                    tracing::info!(
+                        "CUDA graphs: disabled for this model (runs eager): {reason}"
+                    );
+                }
+            }
+        }
         let graph_config = super::cuda_graphs::CudaGraphConfig {
-            enabled: !config.enforce_eager,
+            enabled: graphs_enabled,
             max_capture_batch_size: config.max_cuda_graph_batch_size,
             max_seq_len_for_capture: 4096,
             warmup_batch_sizes: Vec::new(),
@@ -435,8 +471,10 @@ impl EngineHandle {
             kv_dtype,
         );
         // Pre-allocate graph buffers (actual capture happens in warmup or lazily)
-        if let Err(e) = cuda_graph_cache.prepare_warmup() {
-            tracing::warn!("CUDA graph buffer allocation failed: {e}");
+        if graphs_enabled {
+            if let Err(e) = cuda_graph_cache.prepare_warmup() {
+                tracing::warn!("CUDA graph buffer allocation failed: {e}");
+            }
         }
 
         // Initialize arena and buffer pool for zero-allocation batch building.
@@ -484,6 +522,7 @@ impl EngineHandle {
             kv_blocks_used: kv_blocks_used.clone(),
             num_waiting: num_waiting.clone(),
             prefix_cache_hit_rate_bps: prefix_cache_hit_rate_bps.clone(),
+            cuda_graphs_captured: cuda_graphs_captured.clone(),
             cuda_graph_cache,
             arena,
             buffer_pool,
@@ -513,6 +552,8 @@ impl EngineHandle {
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_rate_bps,
+            cuda_graphs_enabled: graphs_enabled,
+            cuda_graphs_captured,
             num_waiting,
             block_hash_snapshot,
             embed_table,
@@ -556,6 +597,8 @@ impl EngineHandle {
             kv_blocks_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             kv_blocks_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cuda_graphs_enabled: false,
+            cuda_graphs_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             num_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             block_hash_snapshot: Arc::new(Mutex::new(Vec::new())),
             embed_table: None,
@@ -659,6 +702,15 @@ impl EngineHandle {
     }
 
     /// Prefix cache hit rate (0.0–1.0).
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.cuda_graphs_enabled
+    }
+
+    /// Number of CUDA graphs captured so far.
+    pub fn cuda_graphs_captured(&self) -> u64 {
+        self.cuda_graphs_captured.load(Ordering::Relaxed)
+    }
+
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         self.prefix_cache_hit_rate_bps.load(Ordering::Relaxed) as f64 / 10000.0
     }
@@ -931,6 +983,8 @@ struct ServingEngineInner {
     num_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Prefix cache hit rate in basis points (read by EngineHandle).
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    /// Captured CUDA graph count (read by EngineHandle).
+    cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
     /// CUDA graph cache for decode step acceleration.
     cuda_graph_cache: super::cuda_graphs::CudaGraphCache,
     /// Bump-pointer arena for CPU-side scratch memory during batch building.
@@ -959,6 +1013,8 @@ impl ServingEngineInner {
         // Warmup: capture CUDA graphs for common decode batch sizes
         #[cfg(feature = "cuda")]
         self.warmup_cuda_graphs();
+        #[cfg(feature = "cuda")]
+        self.publish_graph_count();
 
         loop {
             if self.shutdown.load(Ordering::Acquire) {
@@ -1204,6 +1260,7 @@ impl ServingEngineInner {
             if let Err(e) = self.capture_graph_for_batch_size(batch_size) {
                 tracing::debug!("Lazy graph capture failed for batch_size={batch_size}: {e}");
             }
+            self.publish_graph_count();
         }
 
         self.sample_and_distribute(output, &logits)
@@ -1241,6 +1298,13 @@ impl ServingEngineInner {
         self.sample_and_distribute(output, &logits)
     }
 
+    /// Publish the captured-graph count for /metrics.
+    #[cfg(feature = "cuda")]
+    fn publish_graph_count(&self) {
+        self.cuda_graphs_captured
+            .store(self.cuda_graph_cache.num_captured() as u64, Ordering::Relaxed);
+    }
+
     /// Warmup: capture CUDA graphs for common decode batch sizes.
     ///
     /// Runs dummy decode forward passes under CUDA stream capture to record
@@ -1249,7 +1313,7 @@ impl ServingEngineInner {
     #[cfg(feature = "cuda")]
     fn warmup_cuda_graphs(&mut self) {
         if !self.cuda_graph_cache.is_enabled() {
-            tracing::info!("CUDA graphs disabled (--enforce-eager), skipping warmup");
+            tracing::debug!("CUDA graphs disabled (enforce-eager or model capability), skipping warmup");
             return;
         }
 
@@ -2754,11 +2818,13 @@ mod tests {
     /// Mock model that returns fixed logits (always predicts token 42).
     struct MockModel {
         config: ModelConfig,
+        graph_unsupported: bool,
     }
 
     impl MockModel {
         fn new() -> Self {
             Self {
+                graph_unsupported: false,
                 config: ModelConfig {
                     hidden_size: 64,
                     intermediate_size: 256,
@@ -2792,7 +2858,16 @@ mod tests {
         fn clone_model(&self) -> Box<dyn ModelRunner> {
             Box::new(MockModel {
                 config: self.config.clone(),
+                graph_unsupported: self.graph_unsupported,
             })
+        }
+
+        fn graph_capture(&self) -> GraphCapture {
+            if self.graph_unsupported {
+                GraphCapture::Unsupported("mock host sync")
+            } else {
+                GraphCapture::Supported
+            }
         }
 
         fn num_layers(&self) -> usize {
@@ -2871,6 +2946,57 @@ mod tests {
         let last = tokens.last().unwrap();
         assert!(last.finish_reason.is_some());
 
+        handle.shutdown();
+    }
+
+    #[test]
+    fn graph_gate() {
+        let (on, r) = resolve_graph_enabled(true, GraphCapture::Supported);
+        assert!(!on);
+        assert!(r.unwrap().contains("--enforce-eager"));
+        let (on, r) = resolve_graph_enabled(false, GraphCapture::Unsupported("x"));
+        assert!(!on);
+        assert!(r.unwrap().contains("x"));
+        assert_eq!(resolve_graph_enabled(false, GraphCapture::Supported), (true, None));
+        assert_eq!(MockModel::new().graph_capture(), GraphCapture::Supported);
+    }
+
+    #[test]
+    fn graph_gate_engine() {
+        let tokenizer = Tokenizer::from_bytes(MINIMAL_TOKENIZER_JSON.as_bytes()).unwrap();
+        let mut model = MockModel::new();
+        model.graph_unsupported = true;
+        let handle = EngineHandle::start(
+            Box::new(model),
+            tokenizer,
+            0,
+            Device::Cpu,
+            ServingEngineConfig {
+                max_num_seqs: 4,
+                max_num_batched_tokens: 128,
+                num_kv_cache_blocks: Some(8),
+                enable_prefix_cache: false,
+                enforce_eager: false,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        let mut rx = handle
+            .submit(
+                vec![1, 2, 3],
+                SamplingParams { temperature: 0.0, max_tokens: 5, ..SamplingParams::default() },
+            )
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            while let Some(tok) = rx.recv().await {
+                if tok.finish_reason.is_some() {
+                    break;
+                }
+            }
+        });
+        assert!(!handle.cuda_graphs_enabled());
+        assert_eq!(handle.cuda_graphs_captured(), 0);
         handle.shutdown();
     }
 

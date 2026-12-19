@@ -143,6 +143,16 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                 b.budget_bytes
             ));
         }
+        out.push_str(&format!(
+            "# HELP crabinfer_cuda_graphs_enabled 1 if CUDA graph capture is enabled for the served model.\n\
+             # TYPE crabinfer_cuda_graphs_enabled gauge\n\
+             crabinfer_cuda_graphs_enabled {}\n\
+             # HELP crabinfer_cuda_graphs_captured Number of CUDA graphs captured.\n\
+             # TYPE crabinfer_cuda_graphs_captured gauge\n\
+             crabinfer_cuda_graphs_captured {}\n",
+            engine.cuda_graphs_enabled() as u8,
+            engine.cuda_graphs_captured()
+        ));
         let prefix_hit_rate = engine.prefix_cache_hit_rate();
         let num_waiting = engine.num_waiting();
         out.push_str(&format!(

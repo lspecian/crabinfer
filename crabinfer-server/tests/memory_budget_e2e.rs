@@ -84,3 +84,20 @@ async fn kv_budget_shared_across_two_workers() {
     assert_eq!(allocated, blocks_total * report.bytes_per_block as f64);
     assert_eq!(blocks_total as u64, 2 * report.blocks_per_worker);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moe_fixture_runs_eager_without_enforce_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = fixture_state(dir.path(), 1, false);
+    let (status, body) = post_json(
+        &state,
+        "/v1/chat/completions",
+        json!({"model": "x", "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 2, "temperature": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (_, text) = get_text(&state, "/metrics").await;
+    assert_eq!(metric(&text, "crabinfer_cuda_graphs_enabled"), Some(0.0), "{text}");
+    assert_eq!(metric(&text, "crabinfer_cuda_graphs_captured"), Some(0.0));
+}
