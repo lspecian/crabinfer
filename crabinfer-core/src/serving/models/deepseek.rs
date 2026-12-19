@@ -23,7 +23,9 @@ use candle_core::{Device, Result, Tensor};
 use candle_nn::Module;
 use crate::serving::kernels::KernelBackend;
 
-use super::attention::{precompute_rope, PagedAttentionLayer};
+use super::attention::{
+    causal_mask_with_offset, gather_cached_kv, precompute_rope, PagedAttentionLayer,
+};
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 use crate::serving::safetensors_loader::{load_linear, load_tensor, load_tensor_fp32};
@@ -292,7 +294,7 @@ impl MlaLayer {
         // Compute attention via SDPA (MLA head_size differs from standard)
         // For now, use the simple SDPA path since MLA's head geometry
         // doesn't fit the standard paged attention kernel directly.
-        let attn_out = self.sdpa_attention(&q_full, &k_full, &v, ctx)?;
+        let attn_out = self.sdpa_attention(&q_full, &k_full, &v, key_cache, value_cache, ctx)?;
 
         // Output projection
         let attn_proj = self.attn_output.forward(&attn_out)?;
@@ -308,11 +310,17 @@ impl MlaLayer {
     }
 
     /// Simple SDPA attention for MLA (per-sequence, handles variable head dimensions).
+    ///
+    /// Tokens already in the paged cache (context longer than this step's new
+    /// tokens: prefix-cache hit, later prefill chunk, decode) are gathered back
+    /// from the cache so the new queries attend to the whole context.
     fn sdpa_attention(
         &self,
         query: &Tensor,
         key: &Tensor,
         value: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
         ctx: &ForwardContext,
     ) -> Result<Tensor> {
         let head_size = self.qk_nope_head_dim + self.qk_rope_head_dim;
@@ -329,18 +337,38 @@ impl MlaLayer {
             }
 
             // [seq_len, num_heads, head_size] -> [1, num_heads, seq_len, head_size]
-            let q_seq = query.narrow(0, start, seq_len)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
-            let k_seq = key.narrow(0, start, seq_len)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
-            let v_seq = value.narrow(0, start, seq_len)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+            let mut k_new = key.narrow(0, start, seq_len)?;
+            let mut v_new = value.narrow(0, start, seq_len)?;
 
-            // Attention: [1, num_heads, seq_len, seq_len]
+            // Earlier context from the paged cache. Only when the cache's head
+            // geometry matches this layer's K/V (the cache is allocated with a
+            // single head_size; MLA configs with v_head_dim != qk head dim do
+            // not round-trip through it yet).
+            let ctx_len = ctx.seq_lens.get(seq_idx).copied().unwrap_or(seq_len);
+            let mut num_cached = ctx_len.saturating_sub(seq_len);
+            if num_cached > 0 {
+                let v_cache_head = value_cache.dims().get(2).copied().unwrap_or(0);
+                if v_cache_head != self.v_head_dim || v_cache_head != head_size {
+                    num_cached = 0;
+                }
+            }
+            if num_cached > 0 {
+                let (k_cached, v_cached) = gather_cached_kv(
+                    key_cache, value_cache, ctx.block_table, seq_idx, num_cached,
+                )?;
+                k_new = Tensor::cat(&[&k_cached.to_dtype(k_new.dtype())?, &k_new], 0)?;
+                v_new = Tensor::cat(&[&v_cached.to_dtype(v_new.dtype())?, &v_new], 0)?;
+            }
+
+            let q_seq = query.narrow(0, start, seq_len)?.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+            let k_seq = k_new.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+            let v_seq = v_new.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+
+            // Attention: [1, num_heads, seq_len, num_cached + seq_len]
             let attn_weights = (q_seq.matmul(&k_seq.t()?)? * scale)?;
 
-            // Causal mask
-            let mask: Vec<u8> = (0..seq_len)
-                .flat_map(|i| (0..seq_len).map(move |j| u8::from(j > i)))
-                .collect();
-            let mask = Tensor::from_slice(&mask, (seq_len, seq_len), query.device())?;
+            // Causal mask (offset by the cached context)
+            let mask = causal_mask_with_offset(seq_len, num_cached, query.device())?;
             let neg_inf = Tensor::new(f32::NEG_INFINITY, query.device())?
                 .to_dtype(attn_weights.dtype())?
                 .broadcast_as(attn_weights.shape())?;

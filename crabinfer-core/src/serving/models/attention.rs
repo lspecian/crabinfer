@@ -410,7 +410,7 @@ fn causal_mask(seq_len: usize, device: &Device) -> Result<Tensor> {
 ///
 /// Returns a `[seq_len, offset + seq_len]` u8 tensor: query `i` (absolute
 /// position `offset + i`) may see key `j` iff `j <= offset + i`.
-fn causal_mask_with_offset(seq_len: usize, offset: usize, device: &Device) -> Result<Tensor> {
+pub(crate) fn causal_mask_with_offset(seq_len: usize, offset: usize, device: &Device) -> Result<Tensor> {
     let kv_len = offset + seq_len;
     let mask: Vec<u8> = (0..seq_len)
         .flat_map(|i| (0..kv_len).map(move |j| u8::from(j > offset + i)))
@@ -437,14 +437,16 @@ fn has_cached_context(ctx: &ForwardContext) -> bool {
 ///
 /// Returns `(k, v)`, each `[num_tokens, num_kv_heads, head_size]` in the
 /// cache dtype.
-fn gather_cached_kv(
+pub(crate) fn gather_cached_kv(
     key_cache: &Tensor,
     value_cache: &Tensor,
     block_table: &Tensor,
     seq_idx: usize,
     num_tokens: usize,
 ) -> Result<(Tensor, Tensor)> {
-    let (_, num_kv_heads, head_size, block_size) = value_cache.dims4()?;
+    let (_, num_kv_heads, v_head_size, block_size) = value_cache.dims4()?;
+    let (_, _, k_outer, _, k_x) = key_cache.dims5()?;
+    let k_head_size = k_outer * k_x;
     let num_blocks = (num_tokens + block_size - 1) / block_size;
 
     // Block table is small; read this row on the host.
@@ -462,14 +464,14 @@ fn gather_cached_kv(
         .index_select(&ids, 0)?
         .permute((0, 3, 1, 2, 4))?
         .contiguous()?
-        .reshape((num_blocks * block_size, num_kv_heads, head_size))?
+        .reshape((num_blocks * block_size, num_kv_heads, k_head_size))?
         .narrow(0, 0, num_tokens)?;
     // V: [nb, H, D, BS] -> [nb, BS, H, D] -> [nb*BS, H, D]
     let v = value_cache
         .index_select(&ids, 0)?
         .permute((0, 3, 1, 2))?
         .contiguous()?
-        .reshape((num_blocks * block_size, num_kv_heads, head_size))?
+        .reshape((num_blocks * block_size, num_kv_heads, v_head_size))?
         .narrow(0, 0, num_tokens)?;
     Ok((k, v))
 }
