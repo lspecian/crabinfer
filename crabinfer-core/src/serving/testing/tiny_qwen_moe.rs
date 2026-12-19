@@ -285,6 +285,8 @@ pub(crate) struct SymGptq {
     pub g_idx: Vec<i32>,
     /// Exact dequantized `[out, in]` (true zero 8).
     pub dequant: Vec<f32>,
+    /// Unpacked `[in, out]` nibbles (the AWQ variant repacks these).
+    pub q: Vec<u8>,
 }
 
 /// Symmetric 4-bit GPTQ: per (group, out column) `scale = max|w| / 7`,
@@ -324,7 +326,26 @@ pub(crate) fn quantize_sym(w: &[f32], out: usize, inp: usize, g: usize) -> Resul
     // Stored v1 zero = true zero - 1 = 7 in every nibble.
     let qzeros_v1 = vec![0x7777_7777u32; ng * (out / 8)];
     let g_idx = (0..inp).map(|i| (i / g) as i32).collect();
-    Ok(SymGptq { qweight, scales, qzeros_v1, g_idx, dequant })
+    Ok(SymGptq { qweight, scales, qzeros_v1, g_idx, dequant, q })
+}
+
+/// AutoAWQ GEMM packing, written independently of the loader and following
+/// AutoAWQ's `WQLinear_GEMM.from_linear`: `qweight[:, c] |= q[:, 8c +
+/// order_map[i]] << 4i`, same for zeros. `q` is `[rows, n]`; the result is
+/// `[rows, n/8]` int32.
+pub(crate) fn autoawq_pack(q: &[u8], rows: usize, n: usize) -> Vec<i32> {
+    const ORDER_MAP: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+    let mut out = vec![0i32; rows * n / 8];
+    for r in 0..rows {
+        for c in 0..n / 8 {
+            let mut v = 0u32;
+            for (i, &o) in ORDER_MAP.iter().enumerate() {
+                v |= (q[r * n + 8 * c + o] as u32 & 0xF) << (4 * i);
+            }
+            out[r * n / 8 + c] = v as i32;
+        }
+    }
+    out
 }
 
 fn i32_tensor(v: &[u32], shape: &[usize]) -> Result<Tensor> {
@@ -443,6 +464,54 @@ pub fn write_tiny_qwen_moe(dir: &Path, p: &QwenMoeParams) -> Result<TinyMoeSpec>
     std::fs::write(dir.join("config.json"), config_json(p, p.gptq.is_some()))?;
     std::fs::write(dir.join("tokenizer.json"), tokenizer_json())?;
     Ok(spec(p))
+}
+
+/// AutoAWQ (GEMM, zero_point) checkpoint of the GPTQ variant `p`: the SAME
+/// symmetric 4-bit quantization (`quantize_sym`, true zero 8, F16 scales), but
+/// stored the way AutoAWQ stores it: `qweight [in, out/8]` and `qzeros
+/// [in/g, out/8]` packed along the output dim in AutoAWQ nibble order, true
+/// zeros (no v1 offset), no `g_idx`, `quant_method: awq`. AWQ dequantizes
+/// `(q - z) * s`, so the weights equal the GPTQ variant's exactly and the
+/// golden is `qwen3_moe_gptq_dense_twin`.
+pub fn write_tiny_qwen_moe_awq(dir: &Path, p: &QwenMoeParams) -> Result<TinyMoeSpec> {
+    let g = p.gptq.ok_or_else(|| candle_core::Error::Msg("write_tiny_qwen_moe_awq needs a GPTQ variant".into()))?;
+    std::fs::create_dir_all(dir)?;
+    let Built { w, quantized } = build(p)?;
+    let mut out = HashMap::new();
+    for (name, (v, shape)) in w.tensors {
+        if quantized.contains(&name) {
+            let prefix = name.strip_suffix(".weight").unwrap();
+            let (o, i) = (shape[0], shape[1]);
+            let qg = quantize_sym(&v, o, i, g.group_size)?;
+            let ng = i / g.group_size;
+            let zeros = vec![8u8; ng * o];
+            let qw = autoawq_pack(&qg.q, i, o);
+            let qz = autoawq_pack(&zeros, ng, o);
+            out.insert(format!("{prefix}.qweight"), Tensor::from_vec(qw, vec![i, o / 8], &Device::Cpu)?);
+            out.insert(format!("{prefix}.qzeros"), Tensor::from_vec(qz, vec![ng, o / 8], &Device::Cpu)?);
+            out.insert(format!("{prefix}.scales"), Tensor::from_vec(qg.scales, vec![ng, o], &Device::Cpu)?);
+        } else {
+            out.insert(name, Tensor::from_vec(v, shape, &Device::Cpu)?.to_dtype(DType::F16)?);
+        }
+    }
+    let qcfg = awq_config(g.group_size);
+    std::fs::write(dir.join("quantize_config.json"), qcfg.to_string())?;
+    candle_core::safetensors::save(&out, dir.join("model.safetensors"))?;
+    let mut cfg: serde_json::Value = serde_json::from_str(&config_json(p, true)).expect("config json");
+    cfg["quantization_config"] = qcfg;
+    std::fs::write(dir.join("config.json"), cfg.to_string())?;
+    std::fs::write(dir.join("tokenizer.json"), tokenizer_json())?;
+    Ok(spec(p))
+}
+
+fn awq_config(group_size: usize) -> serde_json::Value {
+    serde_json::json!({
+        "quant_method": "awq",
+        "bits": 4,
+        "group_size": group_size,
+        "zero_point": true,
+        "version": "gemm"
+    })
 }
 
 /// GPTQ variant only: the same model with every quantized weight replaced by
@@ -605,6 +674,53 @@ mod tests {
         let r16: Vec<f32> = qs["model.layers.1.mlp.gate.weight"].to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
         let r32: Vec<f32> = ts["model.layers.1.mlp.gate.weight"].flatten_all().unwrap().to_vec1().unwrap();
         assert_eq!(r16, r32);
+    }
+
+    /// The AutoAWQ fixture loads through the real AWQ loader path
+    /// (`load_proj_auto` -> AutoAWQ GEMM detection -> `awq_to_gptq_layout`)
+    /// and dequantizes to the GPTQ dense twin bit for bit, so the twin's HF
+    /// golden is also the AWQ fixture's golden.
+    #[test]
+    fn awq_fixture_matches_dense_twin() {
+        use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
+        use crate::serving::safetensors_loader::load_proj_auto;
+        let p = qwen3_moe_gptq_params();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        write_tiny_qwen_moe_awq(a.path(), &p).unwrap();
+        write_tiny_qwen_moe_awq(b.path(), &p).unwrap();
+        assert_eq!(
+            sha256_file(&a.path().join("model.safetensors")).unwrap(),
+            sha256_file(&b.path().join("model.safetensors")).unwrap()
+        );
+        assert!(write_tiny_qwen_moe_awq(a.path(), &qwen3_moe_params()).is_err());
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(a.path().join("config.json")).unwrap()).unwrap();
+        assert_eq!(cfg["quantization_config"]["quant_method"], "awq");
+        assert_eq!(cfg["quantization_config"]["version"], "gemm");
+        let qs = read_st(a.path());
+        let h = p.hidden;
+        // AutoAWQ GEMM layout: [K, N/8] along the output dim, no g_idx.
+        assert_eq!(qs["model.layers.0.self_attn.k_proj.qweight"].dims(), &[h, p.num_kv_heads * p.head_dim / 8]);
+        assert_eq!(qs["model.layers.0.mlp.experts.3.down_proj.qweight"].dims(), &[p.moe_inter, h / 8]);
+        assert_eq!(qs["model.layers.0.mlp.experts.3.down_proj.qzeros"].dims(), &[2, h / 8]);
+        assert!(!qs.keys().any(|k| k.ends_with(".g_idx")));
+
+        let t = tempfile::tempdir().unwrap();
+        write_dense_twin(t.path(), &p).unwrap();
+        let ts = read_st(t.path());
+        for prefix in [
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.1.self_attn.o_proj",
+            "model.layers.2.mlp.experts.7.down_proj",
+            "model.layers.0.mlp.experts.0.gate_proj",
+        ] {
+            let l = load_proj_auto(&qs, prefix, &Device::Cpu, QuantizationMethod::Awq, DType::F32).unwrap();
+            let MaybeQuantizedLinear::Awq(awq) = &l else { panic!("{prefix}: AWQ expected") };
+            let deq: Vec<f32> = awq.dequantize(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let twin: Vec<f32> = ts[&format!("{prefix}.weight")].flatten_all().unwrap().to_vec1().unwrap();
+            assert_eq!(deq, twin, "{prefix}");
+        }
     }
 
     #[test]

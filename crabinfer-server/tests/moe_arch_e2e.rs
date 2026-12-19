@@ -1,5 +1,6 @@
 //! HTTP end-to-end: each Phase 12 MoE architecture fixture (Qwen2-MoE,
-//! Qwen3-MoE, OLMoE) is served through `build_state()` + the real router, and
+//! Qwen3-MoE, OLMoE, DeepSeek V2 group-limited / V2 YaRN / V3, GPTQ and AWQ
+//! Qwen3-MoE) is served through `build_state()` + the real router, and
 //! `/v1/completions` greedy must return exactly the HF golden continuation
 //! (text equal to the golden ids decoded the server's way, same token count).
 //!
@@ -79,10 +80,10 @@ fn metric(text: &str, name: &str) -> f64 {
         .unwrap_or_else(|| panic!("metric {name} missing:\n{text}"))
 }
 
-async fn serves_golden(name: &str) {
+async fn serves_golden(name: &str) -> Arc<AppState> {
     let dir = tempfile::tempdir().unwrap();
     let g = write_fixture(name, dir.path());
-    serves_golden_in(name, dir.path(), &g).await;
+    serves_golden_in(name, dir.path(), &g).await
 }
 
 /// Serve `dir` and require the golden continuation of `g` over HTTP. Returns
@@ -181,6 +182,64 @@ async fn qwen3_moe_skew_visible() {
     }
     eprintln!("distinct experts per step: unskewed {} skewed {}", distinct[0], distinct[1]);
     assert!(distinct[1] < distinct[0], "skewed {} must be < unskewed {}", distinct[1], distinct[0]);
+}
+
+/// AutoAWQ (GEMM, zero_point) Qwen3-MoE: the same symmetric quantization as
+/// the GPTQ fixture, stored in the AutoAWQ layout (`[K, N/8]`, AutoAWQ nibble
+/// order, true zeros, `quant_method: awq`), so it must serve the same dense
+/// twin golden. IndexedW4A16 rejects AWQ by design, so every MoE layer runs
+/// Grouped on CPU and CUDA alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qwen3_moe_awq_serves_golden() {
+    use crabinfer_core::serving::testing::tiny_qwen_moe::{qwen3_moe_gptq_params, write_tiny_qwen_moe_awq};
+    let dir = tempfile::tempdir().unwrap();
+    write_tiny_qwen_moe_awq(dir.path(), &qwen3_moe_gptq_params()).unwrap();
+    let g = load_golden("qwen3_moe_gptq_dense_twin");
+    let state = serves_golden_in("qwen3_moe_awq", dir.path(), &g).await;
+    let m = get_text(&state, "/metrics").await;
+    let grouped = executor_calls(&m, "grouped");
+    let (w4, fused) = (executor_calls(&m, "indexed_w4a16"), executor_calls(&m, "fused_half"));
+    let per_token = executor_calls(&m, "per_token");
+    let steps = metric(&m, "crabinfer_moe_steps_total");
+    eprintln!(
+        "qwen3_moe_awq: executor calls grouped={grouped} indexed_w4a16={w4} fused_half={fused} \
+         per_token={per_token}; moe_steps={steps}"
+    );
+    assert!(grouped > 0.0, "AWQ MoE must run Grouped:\n{m}");
+    assert_eq!(w4 + fused + per_token, 0.0, "AWQ MoE is Grouped-only:\n{m}");
+    assert!(steps > 0.0, "{m}");
+}
+
+/// The DeepSeek routing variants served over HTTP: the golden matches and the
+/// MoE step and executor counters move.
+async fn deepseek_serves_golden(name: &str) {
+    let state = serves_golden(name).await;
+    let m = get_text(&state, "/metrics").await;
+    let steps = metric(&m, "crabinfer_moe_steps_total");
+    let calls: f64 =
+        ["grouped", "fused_half", "indexed_w4a16", "per_token"].iter().map(|l| executor_calls(&m, l)).sum();
+    eprintln!("{name}: moe_steps={steps} executor_calls={calls}");
+    assert!(steps > 0.0, "{name}: crabinfer_moe_steps_total must move:\n{m}");
+    assert!(calls > 0.0, "{name}: crabinfer_moe_executor_calls_total must move:\n{m}");
+}
+
+/// DeepSeek V3: sigmoid scores + e_score_correction_bias, noaux_tc group
+/// selection, norm_topk_prob and routed_scaling_factor 2.5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ds_v3_serves_golden() {
+    deepseek_serves_golden("ds_v3").await;
+}
+
+/// DeepSeek V2 group_limited_greedy routing with routed_scaling_factor 2.0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ds_v2_group_serves_golden() {
+    deepseek_serves_golden("ds_v2_group").await;
+}
+
+/// DeepSeek V2 softmax greedy with YaRN rope (scale 1.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ds_v2_yarn_serves_golden() {
+    deepseek_serves_golden("ds_v2_yarn").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

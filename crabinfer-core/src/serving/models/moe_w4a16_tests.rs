@@ -12,6 +12,9 @@ use crate::serving::models::moe::{
     reference_moe, with_cpu_ctx, ExecutorChoice, ExecutorKind, ExpertWeights, MoeBlock, MoeStats, RouterConfig,
 };
 use crate::serving::quantization::{AwqLinear, GptqLinear, MaybeQuantizedLinear, QuantizationMethod};
+// AutoAWQ GEMM packer (independent of the loader), shared with the AWQ
+// Qwen3-MoE serving fixture.
+use crate::serving::testing::tiny_qwen_moe::autoawq_pack;
 
 pub(super) struct Rng(pub u64);
 impl Rng {
@@ -232,24 +235,6 @@ fn awq_grouped_parity() {
     let e2 = try_build(&experts, &RouterConfig::softmax_greedy(e, 2, true), &Device::Cpu).err().unwrap();
     assert!(e2.contains("AWQ"), "{e2}");
     grouped_vs_dense_reference(experts, h, 1e-3, "awq from_float");
-}
-
-/// AutoAWQ GEMM packing (written independently of the loader, following
-/// AutoAWQ's `WQLinear_GEMM.from_linear`: `qweight[:, c] |= q[:, 8c +
-/// order_map[i]] << 4i`, same for zeros) -> `[K, N/8]` int32.
-fn autoawq_pack(q: &[u8], rows: usize, n: usize) -> Vec<i32> {
-    const ORDER_MAP: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
-    let mut out = vec![0i32; rows * n / 8];
-    for r in 0..rows {
-        for c in 0..n / 8 {
-            let mut v = 0u32;
-            for (i, &o) in ORDER_MAP.iter().enumerate() {
-                v |= (q[r * n + 8 * c + o] as u32 & 0xF) << (4 * i);
-            }
-            out[r * n / 8 + c] = v as i32;
-        }
-    }
-    out
 }
 
 /// One AutoAWQ-format linear: tensors for `{prefix}.{qweight,qzeros,scales}`

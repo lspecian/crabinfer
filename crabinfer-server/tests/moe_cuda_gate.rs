@@ -1,6 +1,6 @@
 //! 12-08 CUDA server gate ("no silent fallback" for the bf16 MoE path).
 //!
-//! The qwen2_moe, qwen3_moe and ds_v2_yarn fixtures are served through
+//! The qwen2_moe, qwen3_moe, ds_v2_yarn and ds_v3 fixtures are served through
 //! `build_state()` + the real router with the DEFAULT dtype (auto = BF16 on
 //! sm_80+) and no executor override. Every fixture must:
 //! - run every MoE layer on FusedHalf (`executor="fused_half"` > 0, `grouped`
@@ -186,6 +186,13 @@ async fn qwen3_moe_default_is_fused_half() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ds_v2_yarn_default_is_fused_half() {
     gate("ds_v2_yarn").await;
+}
+
+/// DeepSeek V3 routing (sigmoid + bias, noaux_tc groups, renorm, scale 2.5)
+/// on the default BF16 FusedHalf path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ds_v3_default_is_fused_half() {
+    gate("ds_v3").await;
 }
 
 /// The tolerance rule itself: exact passes, a low-margin first flip passes and
