@@ -1322,12 +1322,12 @@ mod tests {
     #[test]
     fn spec_max_verify_rows_rules() {
         let d = crabinfer_core::serving::draft::SpecConfig::default().max_verify_rows;
-        assert_eq!(spec_max_verify_rows(true, None), 4);
-        assert_eq!(spec_max_verify_rows(false, None), d);
-        assert_eq!(spec_max_verify_rows(true, Some("32")), 32);
-        assert_eq!(spec_max_verify_rows(false, Some(" 6 ")), 6);
-        assert_eq!(spec_max_verify_rows(true, Some("1")), 4);
-        assert_eq!(spec_max_verify_rows(true, Some("x")), 4);
+        assert_eq!(super::spec_max_verify_rows(true, None), 4);
+        assert_eq!(super::spec_max_verify_rows(false, None), d);
+        assert_eq!(super::spec_max_verify_rows(true, Some("32")), 32);
+        assert_eq!(super::spec_max_verify_rows(false, Some(" 6 ")), 6);
+        assert_eq!(super::spec_max_verify_rows(true, Some("1")), 4);
+        assert_eq!(super::spec_max_verify_rows(true, Some("x")), 4);
     }
 
     /// Draft KV is re-sized from the DRAFT config in float bytes: the target's
