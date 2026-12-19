@@ -18,8 +18,9 @@
 #             4 PASS-RELAXED (k8v4 only), 3 usage/infrastructure error.
 #
 # GPU locking: either wrap the whole script in `flock /tmp/crabinfer-gpu.lock`, or set
-# KVQ_GPU_LOCK=/tmp/crabinfer-gpu.lock to take the lock per GPU step (each harness
-# run and each server session) and leave builds unlocked.
+# KVQ_GPU_LOCK=/tmp/crabinfer-gpu.lock: the script then builds unlocked and takes the
+# lock once, before the first GPU step, holding it until it exits (every server's whole
+# lifetime and every harness run are inside the lock; servers are killed on exit).
 #
 # Usage: kv_quality_gate.sh --mode <fp16|bf16|int8|k8v4> [--models smollm2-gguf,smollm2-st,qwen2.5-0.5b]
 #        [--n 8192,16384] [--out-dir /tmp/crabinfer-kvq/<mode>] [--port 18095] [--skip-build]
@@ -72,10 +73,16 @@ model_path() {
 model_dtype()  { case "$1" in smollm2-gguf) echo f32;; *) echo bf16;; esac; }
 model_maxlen() { case "$1" in smollm2-gguf|smollm2-st) echo 8192;; *) echo 16384;; esac; }
 model_flags()  { case "$1" in smollm2-gguf) echo "--enforce-eager";; *) echo "";; esac; }
+# Chunked check feasibility on a 6 GB GPU: the single-shot arm materializes logits for
+# every prompt token (7.7K x 151936 vocab x 4 B = 4.7 GB for Qwen) and OOMs.
+model_chunked_skip() {
+  case "$1" in
+    qwen2.5-0.5b|qwen3-0.6b) echo "single-shot ~7.7K prefill OOMs on 6 GB (full-vocab logits for every prompt token: 7.7K x 151936 x 4 B = 4.7 GB)";;
+    *) echo "";;
+  esac
+}
 is_16k_model() { [[ "$(model_maxlen "$1")" -ge 16384 ]]; }
 
-# ── GPU lock per step ──
-gpu() { if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then flock "$KVQ_GPU_LOCK" "$@"; else "$@"; fi; }
 
 # ── Build once, then run copies (concurrent source edits cannot change a running gate) ──
 HARNESS="$OUT_DIR/bin/kv_quality"
@@ -96,6 +103,14 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
 fi
 [[ -x "$HARNESS" && -x "$SERVER" ]] || { echo "binaries missing in $OUT_DIR/bin (drop --skip-build)" >&2; exit 3; }
 export KVQ_GIT_COMMIT; KVQ_GIT_COMMIT=$(cat "$OUT_DIR/bin/commit" 2>/dev/null || echo unknown)
+
+# ── GPU lock for the rest of the run (released when the script exits) ──
+if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then
+  exec 9>>"$KVQ_GPU_LOCK"
+  echo "waiting for GPU lock $KVQ_GPU_LOCK"
+  flock 9
+  echo "GPU lock held"
+fi
 
 # ── Corpus snapshot (shared by harness and needle) ──
 CORPUS="$OUT_DIR/corpus.txt"
@@ -128,15 +143,6 @@ stop_server() {
   SERVER_PID=""
 }
 
-# A "server session" runs under the GPU lock as one unit: a function exported to a subshell.
-session() {  # session NAME FN ARGS...  (FN runs with a started server)
-  local fn="$1"; shift
-  if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then
-    exec 9>>"$KVQ_GPU_LOCK"; flock 9; "$fn" "$@"; local rc=$?; flock -u 9; exec 9>&-; return $rc
-  else
-    "$fn" "$@"
-  fi
-}
 
 # ── 1. Validity (fp16 only), cached per model ──
 validity_run() {  # model
@@ -177,7 +183,7 @@ for m in "${MODEL_LIST[@]}"; do
   [[ -e "$p" ]] || { echo "model $m not found at $p (set KVQ_MODEL_*)"; exit 3; }
   if is_16k_model "$m" && [[ ! -f "$OUT_DIR/../validity-$m.json" ]]; then
     echo "== validity: $m"
-    session validity_run "$m"
+    validity_run "$m"
   fi
 done
 
@@ -196,7 +202,7 @@ if want harness; then
       (( n <= $(model_maxlen "$m") )) || continue
       out="$OUT_DIR/harness-$m-$n.json"
       echo "== harness: $m N=$n modes=$(cand_modes)"
-      if ! gpu "$HARNESS" --model "$(model_path "$m")" --device cuda --dtype "$(model_dtype "$m")" \
+      if ! "$HARNESS" --model "$(model_path "$m")" --device cuda --dtype "$(model_dtype "$m")" \
           --ref fp16 --modes "$(cand_modes)" --n "$n" --corpus "$CORPUS" --out "$out" \
           >/dev/null 2>"$OUT_DIR/logs/harness-$m-$n.log"; then
         echo "   harness failed: $(tail -1 "$OUT_DIR/logs/harness-$m-$n.log")"
@@ -235,11 +241,11 @@ if want needle; then
     fp="$OUT_DIR/../needle-$m-fp16.json"   # fp16 baseline shared across mode runs
     if [[ ! -f "$fp" ]] || python3 -c 'import json,sys; sys.exit(0 if "error" in json.load(open(sys.argv[1])) else 1)' "$fp"; then
       echo "== needle: $m fp16 (baseline)"
-      session needle_run "$m" fp16 "$fp"
+      needle_run "$m" fp16 "$fp"
     fi
     if [[ "$MODE" != fp16 ]]; then
       echo "== needle: $m $MODE"
-      session needle_run "$m" "$MODE" "$OUT_DIR/needle-$m-$MODE.json"
+      needle_run "$m" "$MODE" "$OUT_DIR/needle-$m-$MODE.json"
     else
       cp "$fp" "$OUT_DIR/needle-$m-fp16.json"
     fi
@@ -318,8 +324,14 @@ EOF
 if want chunked; then
   for m in "${MODEL_LIST[@]}"; do
     model_valid "$m" || { echo "== chunked: $m BLOCKED (invalid)"; continue; }
+    skip=$(model_chunked_skip "$m")
+    if [[ -n "$skip" && -z "${KVQ_FORCE_CHUNKED:-}" ]]; then
+      echo "== chunked: $m SKIPPED ($skip)"
+      python3 -c 'import json,sys; json.dump({"skipped": sys.argv[1]}, open(sys.argv[2], "w"))' "$skip" "$OUT_DIR/chunked-$m-$MODE.json"
+      continue
+    fi
     echo "== chunked: $m kv=$MODE"
-    session chunked_run "$m" "$MODE" "$OUT_DIR/chunked-$m-$MODE.json"
+    chunked_run "$m" "$MODE" "$OUT_DIR/chunked-$m-$MODE.json"
   done
 fi
 
@@ -422,7 +434,9 @@ for m in models:
                 gated = mode in T["chunked_gated_modes"]
                 cip = T["chunked_identical_prefix"]
                 req = cip.get(mode, cip.get(gate_mode))
-                if "error" in c:
+                if "skipped" in c:
+                    add("chunked", True, "SKIPPED: " + c["skipped"], req, gated=False)
+                elif "error" in c:
                     add("chunked", False, c["error"], req, gated=gated)
                 else:
                     k = min(req, c["len_chunked"], c["len_single"])
