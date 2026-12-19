@@ -40,6 +40,9 @@ pub struct KvBudgetReport {
     pub workers: u64,
     /// Resolved KV mode label (fp16, bf16, f32, int8, k8v4).
     pub kv_mode: String,
+    /// GPU free-memory drop around the model load, before the draft model and
+    /// the KV pool (weights only; 0 off CUDA).
+    pub weights_vram_bytes: u64,
 }
 
 // ─── Histogram ────────────────────────────────────────────────────────────
