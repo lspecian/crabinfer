@@ -403,9 +403,12 @@ pub struct ExpertStore {
     /// Per-request accumulators + hit-rate histogram.
     requests: stats::RequestStats,
     dump: Option<stats::RoutingDump>,
-    probe: stats::OffloadProbe,
-    /// Effective prefill tau (`prefill_tau_override` or the probe).
-    tau: usize,
+    /// Startup probe (run once, when the first ring is allocated).
+    probe: std::sync::RwLock<stats::OffloadProbe>,
+    /// `OffloadConfig::{ring_slots, prefill_tau_override}`.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    ring_slots: usize,
+    tau_override: Option<usize>,
     /// Host waits on the GPU inside the offloaded layers (test counter).
     debug_syncs: std::sync::atomic::AtomicU64,
     /// Host-side nanoseconds per phase: [sync wait, GPU enqueue, CPU misses].
@@ -457,36 +460,18 @@ impl ExpertStore {
             })?),
             None => None,
         };
+        // The ring and the probe come with the first `configure_cache` that
+        // leaves a cached layer partly resident (`update_ring`).
         #[cfg(feature = "cuda")]
-        let (gpu, probe) = {
-            let mut g = offloaded::GpuState::new(device, spec.shape, spec.num_experts, cfg.ring_slots)?;
-            let probe = match g.as_mut() {
-                Some(g) => offloaded::run_probe(g, &spec, &arena, &pool),
-                None => stats::OffloadProbe::default(),
-            };
-            (std::sync::Mutex::new(g), probe)
-        };
-        #[cfg(not(feature = "cuda"))]
-        let probe = stats::OffloadProbe::default();
-        let tau = cfg.prefill_tau_override.unwrap_or(probe.tau);
-        if device.is_cuda() {
-            tracing::info!(
-                "offload probe: h2d={:.2}GB/s expert_h2d={:.0}us cpu_row={:.1}us (m=1 {:.1}us) tau={}{}",
-                probe.h2d_gbps,
-                probe.expert_h2d_us,
-                probe.cpu_us_per_row_m8,
-                probe.cpu_us_m1,
-                if probe.tau == usize::MAX { "inf".to_string() } else { probe.tau.to_string() },
-                if cfg.prefill_tau_override.is_some() { format!(" (override {tau})") } else { String::new() },
-            );
-        }
+        let gpu = std::sync::Mutex::new(offloaded::GpuState::new(device, spec.shape, spec.num_experts, 0)?);
         Ok(Self {
             stats: OffloadStats::new(n, spec.num_experts),
             step: std::sync::Mutex::new(stats::StepBuffer::new(n)),
             requests: stats::RequestStats::default(),
             dump,
-            probe,
-            tau,
+            probe: std::sync::RwLock::new(stats::OffloadProbe::default()),
+            ring_slots: cfg.ring_slots,
+            tau_override: cfg.prefill_tau_override,
             debug_syncs: std::sync::atomic::AtomicU64::new(0),
             timings: Default::default(),
             spec,
@@ -531,14 +516,55 @@ impl ExpertStore {
         self.requests.hist.snapshot()
     }
 
-    /// Startup probe results.
+    /// Startup probe results (default / tau MAX until a ring exists).
     pub fn probe(&self) -> stats::OffloadProbe {
-        self.probe
+        *self.probe.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Effective prefill streaming threshold (`usize::MAX` = never stream).
     pub fn prefill_tau(&self) -> usize {
-        self.tau
+        self.tau_override.unwrap_or_else(|| self.probe().tau)
+    }
+
+    /// Allocate the transient ring (and run the startup probe once) when prefill
+    /// streaming can happen: CUDA, `ring_slots > 0`, pinned arena experts and a
+    /// cached layer that is not fully resident. Otherwise drop it (no VRAM).
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    fn update_ring(&self, slots: &[usize]) -> candle_core::Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let partial = slots
+                .iter()
+                .zip(&self.placement)
+                .any(|(&s, p)| *p == LayerPlacement::Cached && s < self.spec.num_experts);
+            let needed = partial && self.ring_slots > 0 && self.arena.pinned_bytes() > 0;
+            let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(g) = g.as_mut() else { return Ok(()) };
+            if !needed {
+                g.ring = None;
+                return Ok(());
+            }
+            if g.ring.is_none() {
+                g.ring = ring::TransientRing::new(&self.device, self.spec.shape, self.spec.num_experts, self.ring_slots)?;
+            }
+            let mut probe = self.probe.write().unwrap_or_else(|e| e.into_inner());
+            if probe.h2d_gbps == 0.0 && g.ring.is_some() {
+                *probe = offloaded::run_probe(g, &self.spec, &self.arena, &self.pool);
+                let tau = self.tau_override.unwrap_or(probe.tau);
+                tracing::info!(
+                    "offload probe: h2d={:.2}GB/s expert_h2d={:.0}us cpu_row={:.1}us (m=1 {:.1}us) tau={}{}; ring {} slots ({:.1} MiB)",
+                    probe.h2d_gbps,
+                    probe.expert_h2d_us,
+                    probe.cpu_us_per_row_m8,
+                    probe.cpu_us_m1,
+                    if probe.tau == usize::MAX { "inf".to_string() } else { probe.tau.to_string() },
+                    if self.tau_override.is_some() { format!(" (override {tau})") } else { String::new() },
+                    g.ring.as_ref().map_or(0, |r| r.total_slots()),
+                    g.ring.as_ref().map_or(0, |r| r.bytes()) as f64 / (1u64 << 20) as f64,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Host waits on the GPU taken inside offloaded layers (one per layer call).
@@ -636,6 +662,9 @@ impl ExpertStore {
         self.stats.add_pcie_bytes(pcie);
         let report = CacheReport { slots: slots.clone(), bytes: c.total_bytes(), pcie_bytes: pcie };
         *guard = c;
+        drop(guard);
+        self.update_ring(&slots)?;
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
             "expert offload: cache {} slots over {n} MoE layers ({:.1} MiB, {} backend), {:.1} MiB filled",
             slots.iter().sum::<usize>(),
