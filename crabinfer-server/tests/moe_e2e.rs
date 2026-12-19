@@ -32,6 +32,9 @@ fn config(dir: &std::path::Path, workers: usize) -> ServerConfig {
         dtype: "f32".to_string(),
         workers,
         enforce_eager: true,
+        // Four tests build engines concurrently in this binary; keep each
+        // KV budget small so they fit side by side on one GPU.
+        gpu_memory_utilization: 0.1,
         block_size: 16,
         max_num_seqs: 4,
         max_num_batched_tokens: 256,
