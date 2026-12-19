@@ -150,7 +150,7 @@ check_chunked() {
   for _ in $(seq 1 8); do
     write_request "$reps" 1 "$WORK/probe.json"
     code=$(post "$WORK/probe.json" "$WORK/probe.out")
-    [[ "$code" == 200 ]] || { echo "probe HTTP $code: $(head -c 300 "$WORK/probe.out")"; exit 1; }
+    [[ "$code" == 200 ]] || { echo "probe HTTP $code: $(head -c 300 "$WORK/probe.out")"; tail -20 "$WORK/b.log"; nvidia-smi; exit 1; }
     n=$(prompt_tokens "$WORK/probe.out")
     echo "  reps=$reps prompt_tokens=$n"
     (( n >= lo && n <= hi )) && break
