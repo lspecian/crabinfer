@@ -36,7 +36,8 @@ pub struct SwappedBlock {
 /// the same size as a GPU KV cache block. During preemption, GPU blocks
 /// are copied to CPU slots; on resume, they're copied back.
 pub struct SwapManager {
-    /// KV cache config for computing block sizes.
+    /// KV cache config for computing block sizes (kept for the slot bookkeeping API).
+    #[allow(dead_code)]
     kv_config: KVCacheConfig,
     /// Total number of CPU swap slots.
     num_cpu_slots: usize,
