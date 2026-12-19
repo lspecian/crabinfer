@@ -127,6 +127,8 @@ pub struct ServingEngineConfig {
     /// Model-level stop ids besides the primary `eos_token_id` (e.g. Qwen2.5
     /// `<|endoftext|>` next to `<|im_end|>`). Each ends a sequence like EOS.
     pub extra_eos_token_ids: Vec<u32>,
+    /// Host KV tier (16-04). `None` (default): no tier. Needs `enable_prefix_cache`.
+    pub host_kv: Option<HostKvEngineConfig>,
 }
 
 impl Default for ServingEngineConfig {
@@ -152,8 +154,198 @@ impl Default for ServingEngineConfig {
             tensor_parallel_size: 1,
             pipeline_parallel_stages: 1,
             extra_eos_token_ids: Vec::new(),
+            host_kv: None,
         }
     }
+}
+
+// ── host KV tier (16-04) ──
+
+/// Host KV tier settings for one engine (HKV-01/02/03/05). The server (16-05)
+/// builds this; `ServingEngineConfig::host_kv = None` means no tier.
+///
+/// One tier per engine: with `--workers N` every worker gets its own tier, so
+/// `budget_bytes` is the per-engine share (the server divides the total by N).
+/// The tier is owned by the engine and dropped with it, so a model unload
+/// (Phase 17, 17-04) drops it too: a later model can never be served blocks
+/// from the previous one. A future design that keeps a tier across a model
+/// swap MUST recompute and compare the namespace before serving any entry;
+/// the simplest correct rule is "drop the tier on unload".
+#[derive(Debug, Clone)]
+pub struct HostKvEngineConfig {
+    /// Upper bound of the tier's host memory for this engine.
+    pub budget_bytes: u64,
+    /// Shared host-RAM accountant (floor/cap); the expert arena uses the same one.
+    pub accountant: Arc<super::host_ram::HostRamAccountant>,
+    /// Model identity for the namespace. Empty: a fallback hash of the
+    /// `ModelConfig` Debug text plus the KV layer counts.
+    pub model_fingerprint: Vec<u8>,
+    /// Pin chunks (mmap + cuMemHostRegister) on CUDA. Ignored on CPU.
+    pub want_pinned: bool,
+    /// Chunk size of the tier's host allocations.
+    pub chunk_bytes: u64,
+    /// When a host hit is restored instead of recomputed.
+    pub restore: super::host_kv::RestorePolicy,
+    /// Auto-pinned system prefix (HKV-04). Read once when the tier is installed.
+    pub pin: super::host_kv::PinConfig,
+    /// How often the engine checks the RAM floor and shrinks the tier.
+    pub pressure_check: std::time::Duration,
+}
+
+impl HostKvEngineConfig {
+    /// Defaults: 64 MiB chunks, pinned, min 2 restore blocks, 1 s pressure check.
+    pub fn new(budget_bytes: u64, accountant: Arc<super::host_ram::HostRamAccountant>) -> Self {
+        Self {
+            budget_bytes,
+            accountant,
+            model_fingerprint: Vec::new(),
+            want_pinned: true,
+            chunk_bytes: super::host_kv::DEFAULT_CHUNK_BYTES,
+            restore: super::host_kv::RestorePolicy::default(),
+            pin: super::host_kv::PinConfig::default(),
+            pressure_check: std::time::Duration::from_secs(1),
+        }
+    }
+}
+
+/// Host tier namespace for `/metrics` labels: `hex` of the [`super::host_kv::TierNamespace`],
+/// the KV mode (`KvQuantMode` Display) and the KV data dtype (Debug).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKvNamespaceInfo {
+    pub hex: String,
+    pub kv_mode: String,
+    pub data_dtype: String,
+}
+
+/// Engine-side host tier state: the runtime (shared with the scheduler's
+/// demotion sink), the accountant and the pressure-tick clock.
+struct EngineHostKv {
+    rt: super::host_kv::SharedHostKv,
+    accountant: Arc<super::host_ram::HostRamAccountant>,
+    pressure_check: std::time::Duration,
+    chunk_bytes: u64,
+    last_check: std::time::Instant,
+}
+
+/// Rope part of the namespace key: base, rotary dims, the model's native
+/// context (scaled window for rope_scaling models) and the `--max-model-len`
+/// override. `ModelConfig` has no other rope fields.
+fn host_kv_rope_key(native: &super::models::ModelConfig, max_model_len: Option<usize>) -> String {
+    format!(
+        "theta={:?}|dim={}|native_len={}|max_model_len={:?}",
+        native.rope_theta, native.rope_dim, native.max_seq_len, max_model_len
+    )
+}
+
+/// Fallback model fingerprint when the server supplies none.
+fn host_kv_fallback_fingerprint(native: &super::models::ModelConfig, num_kv_layers: usize, num_mtp: usize) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{native:?}|kv_layers={num_kv_layers}|mtp={num_mtp}").as_bytes());
+    h.finalize().to_vec()
+}
+
+/// Build the host tier and its copier over the allocated KV planes. `None`
+/// (with one warning) when the device or the layout cannot be tiered; never
+/// an error, so an odd layout cannot take the server down.
+#[allow(clippy::too_many_arguments)]
+fn build_host_kv(
+    hk: &HostKvEngineConfig,
+    kv_caches: &[(Tensor, Tensor)],
+    kv_scales: Option<&[(Tensor, Tensor)]>,
+    num_blocks: usize,
+    kv_spec: &super::quantization::KvCacheSpec,
+    serving_dtype: DType,
+    quant_method: &str,
+    rope_key: &str,
+    fingerprint: &[u8],
+    device: &Device,
+) -> Option<(super::host_kv::HostKvRuntime, HostKvNamespaceInfo)> {
+    use super::host_kv::{copier::KvBlockCopier, HostKvConfig, HostKvRuntime, HostKvTier, NamespaceInputs};
+    let layout = match super::host_kv::copier::plane_bytes_from_tensors(kv_caches, kv_scales, num_blocks, kv_spec) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("host KV tier disabled: KV layout not tierable: {e}");
+            return None;
+        }
+    };
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut restore = hk.restore.clone();
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut want_pinned = false;
+    let copier: Box<dyn KvBlockCopier> = match device {
+        Device::Cpu => match super::host_kv::cpu_copier::CpuCopier::new(kv_caches, kv_scales, num_blocks, kv_spec) {
+            Ok(c) => Box::new(c),
+            Err(e) => {
+                tracing::warn!("host KV tier disabled: CPU copier: {e}");
+                return None;
+            }
+        },
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_) => {
+            match super::host_kv::cuda_copier::CudaCopier::new(kv_caches, kv_scales, num_blocks, kv_spec, device) {
+                Ok(c) => {
+                    match c.probe_h2d_bandwidth(64 << 20) {
+                        Ok(bw) => {
+                            tracing::info!("host KV tier: H2D probe {:.2} GB/s", bw / 1e9);
+                            restore.h2d_bytes_per_sec = Some(bw);
+                        }
+                        Err(e) => tracing::warn!("host KV tier: H2D probe failed: {e}"),
+                    }
+                    want_pinned = hk.want_pinned;
+                    Box::new(c)
+                }
+                Err(e) => {
+                    tracing::warn!("host KV tier disabled: CUDA copier: {e}");
+                    return None;
+                }
+            }
+        }
+        other => {
+            tracing::warn!("host KV tier disabled on {other:?}: KV already in host memory");
+            return None;
+        }
+    };
+    let ns = super::host_kv::namespace(&NamespaceInputs {
+        model_fingerprint: fingerprint,
+        spec: kv_spec,
+        serving_dtype,
+        quant_method,
+        rope_key,
+    });
+    let info = HostKvNamespaceInfo {
+        hex: ns.hex(),
+        kv_mode: kv_spec.mode.to_string(),
+        data_dtype: format!("{:?}", kv_spec.data_dtype),
+    };
+    tracing::info!(
+        "host KV tier: namespace {} (kv {}, {}), budget {:.1} MiB, slot {} B ({} layers x {} planes), chunks {:.1} MiB {}",
+        info.hex,
+        info.kv_mode,
+        info.data_dtype,
+        hk.budget_bytes as f64 / (1 << 20) as f64,
+        layout.slot_bytes,
+        layout.num_layers,
+        layout.planes_per_layer,
+        hk.chunk_bytes as f64 / (1 << 20) as f64,
+        if want_pinned { "pinned" } else if device.is_cuda() { "pageable" } else { "heap" },
+    );
+    let tier = HostKvTier::new(
+        ns,
+        layout,
+        HostKvConfig {
+            budget_bytes: hk.budget_bytes,
+            chunk_bytes: hk.chunk_bytes,
+            want_pinned,
+            max_pinned_fraction: hk.pin.host_max_fraction,
+        },
+        hk.accountant.clone(),
+        device,
+    );
+    let mut rt = HostKvRuntime::new(tier, copier);
+    rt.restore = restore;
+    rt.pin = hk.pin.clone();
+    Some((rt, info))
 }
 
 /// Refuse a `--max-model-len` longer than the model's native context
@@ -271,6 +463,12 @@ pub struct EngineHandle {
     kv_hash_tag: u64,
     /// KV cache layout (None for embedding-only handles).
     kv_cache_spec: Option<Arc<super::quantization::KvCacheSpec>>,
+    /// Host KV tier stats (16-04); None without a tier.
+    host_kv_stats: Option<Arc<super::host_kv::HostKvStats>>,
+    /// Host KV tier namespace labels (16-04); None without a tier.
+    host_kv_ns: Option<HostKvNamespaceInfo>,
+    /// Scheduler prompt tokens computed (published every step).
+    prompt_tokens_computed: Arc<std::sync::atomic::AtomicU64>,
     /// Engine liveness (17-01): dead once `ServingEngineInner` dropped.
     live: std::sync::Weak<super::lifecycle::LiveToken>,
     /// Engine thread handle (17-01), shared by clones; None without a thread.
@@ -438,6 +636,9 @@ impl Clone for EngineHandle {
             moe_metrics: self.moe_metrics.clone(),
             kv_hash_tag: self.kv_hash_tag,
             kv_cache_spec: self.kv_cache_spec.clone(),
+            host_kv_stats: self.host_kv_stats.clone(),
+            host_kv_ns: self.host_kv_ns.clone(),
+            prompt_tokens_computed: self.prompt_tokens_computed.clone(),
             live: self.live.clone(),
             join_slot: self.join_slot.clone(),
             _thread_guard: self._thread_guard.clone(),
@@ -687,6 +888,55 @@ impl EngineHandle {
         let kv_hash_tag = kv_spec.hash_tag();
         scheduler.set_kv_hash_tag(kv_hash_tag);
 
+        // ── host KV tier (16-04) ──
+        // Built after the model load and KV allocation (a shared-accountant
+        // arena refusal is a hard load error, so the tier must not reserve
+        // first; its chunks are lazy anyway), installed before any admission
+        // so every registered block carries demotion metadata. The draft
+        // model's KV is not tiered: draft catch-up after a restore is the
+        // 11-05 path.
+        let mut host_kv: Option<EngineHostKv> = None;
+        let mut host_kv_ns: Option<HostKvNamespaceInfo> = None;
+        if let Some(hk) = &config.host_kv {
+            if !config.enable_prefix_cache {
+                tracing::warn!("host KV tier disabled: needs the prefix cache");
+            } else {
+                let native = model.config();
+                let fingerprint = if hk.model_fingerprint.is_empty() {
+                    host_kv_fallback_fingerprint(native, num_kv_layers, model.num_mtp_layers())
+                } else {
+                    hk.model_fingerprint.clone()
+                };
+                if let Some((rt, info)) = build_host_kv(
+                    hk,
+                    &kv_caches,
+                    kv_scales.as_deref(),
+                    num_blocks,
+                    &kv_spec,
+                    serving_dtype,
+                    &format!("{:?}", config.quantization),
+                    &host_kv_rope_key(native, config.max_model_len),
+                    &fingerprint,
+                    &device,
+                ) {
+                    let rt = rt.into_shared();
+                    scheduler.set_host_tier(Some(rt.clone()));
+                    host_kv = Some(EngineHostKv {
+                        rt,
+                        accountant: hk.accountant.clone(),
+                        pressure_check: hk.pressure_check,
+                        chunk_bytes: hk.chunk_bytes,
+                        last_check: std::time::Instant::now(),
+                    });
+                    host_kv_ns = Some(info);
+                }
+            }
+        }
+        let host_kv_stats = host_kv
+            .as_ref()
+            .map(|h| h.rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats());
+        let prompt_tokens_computed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
         // Create channels, shutdown signal, and shared metrics counters
         let (request_tx, request_rx) = std::sync::mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -891,6 +1141,8 @@ impl EngineHandle {
             guided_cache_size: guided_cache_size.clone(),
             moe_metrics: moe_metrics.clone(),
             poisoned: std::collections::HashSet::new(),
+            host_kv,
+            prompt_tokens_computed: prompt_tokens_computed.clone(),
             _live: live.clone(),
         };
 
@@ -925,6 +1177,9 @@ impl EngineHandle {
             moe_metrics,
             kv_hash_tag,
             kv_cache_spec: Some(Arc::new(kv_spec)),
+            host_kv_stats,
+            host_kv_ns,
+            prompt_tokens_computed,
             live: Arc::downgrade(&live),
             join_slot,
             _thread_guard: thread_guard,
@@ -983,6 +1238,9 @@ impl EngineHandle {
             moe_metrics: Arc::new(MoeMetrics::default()),
             kv_hash_tag: 0,
             kv_cache_spec: None,
+            host_kv_stats: None,
+            host_kv_ns: None,
+            prompt_tokens_computed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             live: std::sync::Weak::new(),
             join_slot: Arc::new(Mutex::new(None)),
             // No engine thread: the guard has nothing to join.
@@ -1186,6 +1444,27 @@ impl EngineHandle {
     /// with the best prefix match.
     pub fn block_hashes(&self) -> Vec<BlockHash> {
         self.block_hash_snapshot.lock().unwrap().clone()
+    }
+
+    /// Host KV tier counters and gauges (16-04); None without a tier.
+    pub fn host_kv_stats(&self) -> Option<super::host_kv::HostKvStatsSnapshot> {
+        self.host_kv_stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Whether this engine runs a host KV tier.
+    pub fn host_kv_enabled(&self) -> bool {
+        self.host_kv_stats.is_some()
+    }
+
+    /// Host KV tier namespace labels (hex, KV mode, data dtype); None without a tier.
+    pub fn host_kv_namespace(&self) -> Option<HostKvNamespaceInfo> {
+        self.host_kv_ns.clone()
+    }
+
+    /// Prompt tokens actually prefilled (prefix-cache and host-tier hits
+    /// excluded; monotonic). The HKV-01 proxy: a host restore lowers it.
+    pub fn prompt_tokens_computed(&self) -> u64 {
+        self.prompt_tokens_computed.load(Ordering::Relaxed)
     }
 
     /// Signal the engine loop to shut down gracefully.
@@ -1562,8 +1841,72 @@ pub(crate) struct ServingEngineInner {
     /// forward (filled by `forward_target`, consumed by sampling and by
     /// `register_completed_blocks_guarded`).
     poisoned: std::collections::HashSet<SeqId>,
+    /// Host KV tier (16-04): one tier per engine (per worker). With
+    /// `--workers N` each worker owns a tier sized budget/N; chosen over one
+    /// pool-wide tier so there are no cross-worker stream invariants, at the
+    /// cost of no cross-worker host reuse. The draft model's KV is not tiered.
+    /// Owned by the engine and cleared in `Drop` (Phase 17: unload drops it).
+    host_kv: Option<EngineHostKv>,
+    /// Scheduler's prompt tokens computed (read by EngineHandle).
+    prompt_tokens_computed: Arc<std::sync::atomic::AtomicU64>,
     /// Counts this engine in `lifecycle::engines_live()` (17-01).
     _live: Arc<super::lifecycle::LiveToken>,
+}
+
+// ── host KV tier (16-04) ──
+impl ServingEngineInner {
+    /// Once per `pressure_check`: when the shared accountant reports free RAM
+    /// below the floor, shrink the tier by at least the deficit (plus one
+    /// chunk of slack). The copier's serving-stream sync runs before any chunk
+    /// is freed. The runtime lock is held only around tier/copier calls.
+    fn host_kv_pressure_tick(&mut self) {
+        let Some(h) = &mut self.host_kv else { return };
+        if h.last_check.elapsed() < h.pressure_check {
+            return;
+        }
+        h.last_check = std::time::Instant::now();
+        let Some(deficit) = h.accountant.under_floor() else { return };
+        let mut g = h.rt.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = &mut *g;
+        let cap = rt.tier.capacity_bytes();
+        if cap == 0 {
+            return;
+        }
+        let target = cap.saturating_sub(deficit.saturating_add(h.chunk_bytes));
+        let copier = &rt.copier;
+        let freed = rt.tier.shrink_to(target, &|| copier.sync());
+        if freed > 0 {
+            tracing::warn!(
+                "host KV tier: free RAM {:.1} MiB under the floor; shrank {:.1} MiB -> {:.1} MiB",
+                deficit as f64 / (1 << 20) as f64,
+                cap as f64 / (1 << 20) as f64,
+                rt.tier.capacity_bytes() as f64 / (1 << 20) as f64,
+            );
+        }
+    }
+
+    /// Host tier runtime (tests).
+    #[cfg(test)]
+    pub(crate) fn host_kv_runtime(&self) -> Option<super::host_kv::SharedHostKv> {
+        self.host_kv.as_ref().map(|h| h.rt.clone())
+    }
+}
+
+impl Drop for ServingEngineInner {
+    /// Clear the host tier (sync, unregister pinned chunks, release the
+    /// accountant) while the KV tensors and the device are still alive, and
+    /// detach it from the scheduler's demotion sink (Pitfall 9).
+    fn drop(&mut self) {
+        if let Some(h) = self.host_kv.take() {
+            {
+                let mut g = h.rt.lock().unwrap_or_else(|e| e.into_inner());
+                let rt = &mut *g;
+                let copier = &rt.copier;
+                rt.tier.clear(&|| copier.sync());
+            }
+            self.scheduler.set_host_tier(None);
+        }
+    }
 }
 
 impl ServingEngineInner {
@@ -1593,6 +1936,9 @@ impl ServingEngineInner {
     /// One run-loop iteration. `blocking` waits briefly for requests when
     /// idle (the engine thread); tests pass `false`.
     fn step(&mut self, blocking: bool) -> StepControl {
+        // Host KV RAM floor (16-04), rate-limited; also runs when idle.
+        self.host_kv_pressure_tick();
+
         // 1. Drain new requests from the channel
         self.drain_requests();
 
@@ -1636,6 +1982,8 @@ impl ServingEngineInner {
             .store(self.scheduler.prefix_cache_misses(), Ordering::Relaxed);
         self.prefix_cache_hit_tokens
             .store(self.scheduler.prefix_cache_hit_tokens(), Ordering::Relaxed);
+        self.prompt_tokens_computed
+            .store(self.scheduler.prompt_tokens_computed(), Ordering::Relaxed);
 
         // Update block hash snapshot for cache-aware routing
         let active_hashes = self.scheduler.active_block_hashes();

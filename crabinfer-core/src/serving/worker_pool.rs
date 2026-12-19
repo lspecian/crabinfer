@@ -312,6 +312,26 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.prefix_cache_hit_tokens()).sum()
     }
 
+    /// Host KV tier stats merged over the workers that have a tier (16-04);
+    /// None when no worker has one.
+    pub fn host_kv_stats(&self) -> Option<super::host_kv::HostKvStatsSnapshot> {
+        self.workers.iter().filter_map(|w| w.host_kv_stats()).reduce(|mut a, b| {
+            a.merge(&b);
+            a
+        })
+    }
+
+    /// Prompt tokens computed, summed across workers.
+    pub fn prompt_tokens_computed(&self) -> u64 {
+        self.workers.iter().map(|w| w.prompt_tokens_computed()).sum()
+    }
+
+    /// Host KV tier namespace of the first worker (all workers load the same
+    /// model with the same KV spec, so they share one namespace).
+    pub fn host_kv_namespace(&self) -> Option<super::engine_loop::HostKvNamespaceInfo> {
+        self.workers[0].host_kv_namespace()
+    }
+
     /// Speculative decoding counters summed across workers. Only worker 0
     /// is started with a draft model (the server loads one draft), so the
     /// other workers contribute zeros unless they are given their own sources.
