@@ -1,16 +1,20 @@
 //! `OffloadedExperts`: the Phase 12 `ExpertExecutor` for offloaded MoE layers
-//! (plan 14-04, OFFL-01/OFFL-04).
+//! (plans 14-04 / 14-06, OFFL-01/02/04/08).
 //!
-//! Per layer call (correct, not yet fast; 14-06 adds the single pinned sync,
-//! GPU/CPU overlap and prefill streaming):
-//! 1. `plan.host()`: the one counted D2H of ids + weights; plus one read of x.
-//! 2. Slot ids from the cache (`Cached`) or all misses (`CpuOnly`).
-//! 3. CUDA hits: `run_slot_experts` over the layer's GPU slots (3 launches),
-//!    summed over k, then `mark_layer_used`. Host backend hits: the CPU kernel on
-//!    the cache's host slot blobs (counted as hits, not CPU misses).
-//! 4. Misses: grouped by expert (ascending id, tokens in order) and computed on
-//!    the CPU pool from the arena blobs.
-//! 5. y = y_hit + y_cpu, `[T, H]` in `x.dtype()` on `x.device()`.
+//! Per layer call on CUDA (14-06, Pattern 2: one host wait per layer):
+//! a. Enqueue one pinned D2H of topk ids, topk weights and x (f32) on S0.
+//! b. Record an event and synchronize it: THE host wait (`debug_syncs`).
+//! c. Host planning: slot ids (cache hits), prefill ring split (tau), CPU jobs.
+//! d. Routing H2D from pinned staging, hit GEMMs over the slot cache,
+//!    `mark_layer_used`; in prefill, ring batches (stage on S1, GEMM on S0).
+//! e. Record `hits_done`; the layer overlapped if it is not complete yet.
+//! f. CPU misses on the pool, concurrent with the GPU work.
+//! g. y_cpu H2D from pinned staging on S0, added to the GPU sum.
+//!
+//! The cache write lock is held for the whole layer (mark_layer_used must follow
+//! the hit GEMMs with no install in between). The host backend (non-CUDA) keeps
+//! the simple path: hits run the CPU kernel on the host slot blobs, misses on the
+//! pool, one pool call over both (bit-identical to all-miss).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,7 +28,16 @@ use crate::serving::models::ForwardContext;
 
 /// Above this many tokens a GPU hit GEMM uses the fork's WMMA prefill path
 /// (activations converted to f16/bf16); at or below, the f32 MMVQ decode path.
+/// Only when [`WMMA_PREFILL`] is on.
 pub const PREFILL_MIN_TOKENS: usize = 8;
+
+/// Use the fork's WMMA GGUF prefill kernel (`moe_gemm_gguf_prefill_kernel`,
+/// candle-kernels/src/moe/moe_wmma_gguf.cu) for GPU hit GEMMs above
+/// [`PREFILL_MIN_TOKENS`]. 14-06 found a shared-memory race in that kernel (no
+/// `__syncthreads()` between the WMMA loop of K step `k` and the A-tile load of
+/// step `k + 1`; ring prefill logits differed run to run by up to 2.3). The fork
+/// now has the barrier, so this is on; set it to false to force the MMVQ path.
+pub const WMMA_PREFILL: bool = true;
 
 fn err(m: impl Into<String>) -> candle_core::Error {
     candle_core::Error::Msg(m.into())
@@ -68,6 +81,44 @@ fn group(ids: &[u32], w: &[f32], k: usize, keep: impl Fn(usize) -> bool) -> BTre
     m
 }
 
+/// Per-token count of `true` entries in a `[T*k]` mask.
+fn per_token(mask: &[bool], k: usize) -> Vec<u16> {
+    mask.chunks(k).map(|c| c.iter().filter(|&&b| b).count() as u16).collect()
+}
+
+/// Feed the expert profile and write the layer's routing to `--dump-routing`: decode rows (1-token
+/// segments, or every row of an all-decode step) and prefill rows as separate
+/// records of the same (step, layer).
+fn dump_routing(store: &ExpertStore, step: u64, layer: usize, off: usize, ids: &[u32], k: usize, ctx: &ForwardContext) {
+    if ctx.is_all_decode {
+        store.observe_profile(layer, ids, &[]);
+        if let Some(d) = store.routing_dump() {
+            d.write(step, layer, false, ids, k);
+        }
+        return;
+    }
+    let qsl = ctx.query_start_loc;
+    let (mut dec, mut pre) = (Vec::new(), Vec::new());
+    for (i, row) in ids.chunks(k).enumerate() {
+        let r = off + i;
+        let is_decode = qsl.windows(2).find(|w| w[0] <= r && r < w[1]).is_some_and(|w| w[1] - w[0] == 1);
+        if is_decode { dec.extend_from_slice(row) } else { pre.extend_from_slice(row) }
+    }
+    // Expert profile (OFFL-05): decode 1.0, prefill 0.1.
+    store.observe_profile(layer, &dec, &pre);
+    let Some(d) = store.routing_dump() else { return };
+    d.write(step, layer, false, &dec, k);
+    d.write(step, layer, true, &pre, k);
+}
+
+/// Everything a layer call reports back to the store.
+struct LayerOutcome {
+    y: Tensor,
+    record: LayerRecord,
+    per_token_hits: Vec<u16>,
+    overlapped: bool,
+}
+
 impl ExpertExecutor for OffloadedExperts {
     fn kind(&self) -> ExecutorKind {
         ExecutorKind::Offloaded
@@ -82,7 +133,7 @@ impl ExpertExecutor for OffloadedExperts {
         }
     }
 
-    fn run(&self, _layer_idx: usize, x: &Tensor, plan: &RoutePlan, _ctx: &ForwardContext) -> Result<Tensor> {
+    fn run(&self, _layer_idx: usize, x: &Tensor, plan: &RoutePlan, ctx: &ForwardContext) -> Result<Tensor> {
         let store = &*self.store;
         let shape = store.spec.shape;
         let (t, hd) = x.dims2()?;
@@ -99,100 +150,482 @@ impl ExpertExecutor for OffloadedExperts {
         if t == 0 {
             return Tensor::zeros((0, hd), x.dtype(), x.device());
         }
-        // (a) One counted D2H of ids + weights, one read of x.
-        // TODO(14-06): one pinned D2H + one event for ids, weights and x.
+        let l = self.moe_layer;
+        let (off, step) = {
+            let mut b = store.step_buffer().lock().unwrap_or_else(|e| e.into_inner());
+            let off = b.begin(l, t);
+            (off, b.forward)
+        };
+        if l == 0 {
+            store.counters().record_tokens(t as u64);
+        }
+        let prefill = !ctx.is_all_decode;
+        #[cfg(feature = "cuda")]
+        let out = if x.device().is_cuda() {
+            self.run_cuda(x, plan, ctx, prefill, off, step)?
+        } else {
+            self.run_host(x, plan, ctx, off, step)?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let out = {
+            let _ = prefill;
+            self.run_host(x, plan, ctx, off, step)?
+        };
+        store.counters().record_layer(l, out.record);
+        if out.overlapped {
+            store.counters().record_overlap();
+        }
+        store
+            .step_buffer()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(off, &out.per_token_hits, k as u16);
+        out.y.to_dtype(x.dtype())
+    }
+}
+
+impl OffloadedExperts {
+    /// Host backend (and any non-CUDA device): one host read, CPU kernel for hits
+    /// (host slots) and misses (arena) in one pool call.
+    fn run_host(&self, x: &Tensor, plan: &RoutePlan, ctx: &ForwardContext, off: usize, step: u64) -> Result<LayerOutcome> {
+        let store = &*self.store;
+        let shape = store.spec.shape;
+        let (t, hd) = x.dims2()?;
+        let k = plan.top_k;
+        let l = self.moe_layer;
+        // The one host read of the layer (ids + weights + x).
         let h = plan.host()?;
         let xh: Vec<f32> = x.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
-        let l = self.moe_layer;
+        store.count_sync();
         store.counters().record_assignments(l, &h.topk_ids);
-        let placement = store.placement(l);
+        dump_routing(store, step, l, off, &h.topk_ids, k, ctx);
 
-        let mut y_cpu = vec![0f32; t * hd];
-        #[allow(unused_mut)]
-        let mut y_gpu: Option<Tensor> = None;
-        let (hits, misses, cpu_experts);
-        {
-            #[cfg(feature = "cuda")]
-            let mut cache = store.cache().write().unwrap_or_else(|e| e.into_inner());
-            #[cfg(not(feature = "cuda"))]
-            let cache = store.cache().read().unwrap_or_else(|e| e.into_inner());
-            // (b) Slot ids per assignment (-1 = miss).
-            let (slot_ids, hit) = match placement {
-                LayerPlacement::Cached => cache.build_slot_ids(l, &h.topk_ids),
-                LayerPlacement::CpuOnly => (vec![-1; t * k], vec![false; t * k]),
-            };
-            hits = hit.iter().filter(|&&b| b).count();
-            misses = t * k - hits;
-            // (c) Misses grouped by expert, blobs from the arena.
-            let miss_groups = group(&h.topk_ids, &h.topk_w, k, |a| !hit[a]);
-            cpu_experts = miss_groups.len();
-            let mut jobs: Vec<MissJob> = miss_groups
-                .into_iter()
-                .map(|(e, tokens)| MissJob { expert_id: e, blob: store.arena().expert(l, e as usize), tokens })
-                .collect();
-
-            // (d) Hits.
-            if hits > 0 {
-                if cache.is_gpu() {
-                    #[cfg(feature = "cuda")]
-                    {
-                        let w: Vec<f32> =
-                            h.topk_w.iter().zip(&hit).map(|(&w, &is_hit)| if is_hit { w } else { 0.0 }).collect();
-                        let w = Tensor::from_vec(w, t * k, x.device())?;
-                        let is_prefill = t > PREFILL_MIN_TOKENS;
-                        let dt = if x.dtype() == DType::BF16 { DType::BF16 } else { DType::F16 };
-                        let r = super::cache::run_slot_experts(&cache, l, x, &slot_ids, &w, k, is_prefill, dt)?;
-                        y_gpu = Some(r.reshape((t, k, hd))?.sum(1)?);
-                        cache.mark_layer_used(l)?;
-                    }
-                } else {
-                    // Host backend: hit and miss experts are disjoint, so one pool
-                    // call over both (ascending expert id) stays deterministic.
-                    for (e, tokens) in group(&h.topk_ids, &h.topk_w, k, |a| hit[a]) {
-                        let slot = slot_ids[tokens_first_assignment(&h.topk_ids, &hit, e)] as u32;
-                        let blob = cache
-                            .host_slot(l, slot)
-                            .ok_or_else(|| err(format!("OffloadedExperts: layer {l} slot {slot} has no host blob")))?;
-                        jobs.push(MissJob { expert_id: e, blob, tokens });
-                    }
-                    jobs.sort_by_key(|j| j.expert_id);
-                }
-            }
-            // (e) CPU pool (host-backend hits included). Blocking; after the GPU enqueue.
-            // TODO(14-06): ring-stream prefill misses to the GPU instead of the CPU.
-            if !jobs.is_empty() {
-                store.pool().run_misses(&shape, &jobs, &xh, &mut y_cpu);
-            }
-        }
-
-        // (f) Combine to [T, H] in x.dtype.
-        let y = if misses > 0 || y_gpu.is_none() {
-            let cpu = Tensor::from_vec(y_cpu, (t, hd), x.device())?;
-            match y_gpu {
-                Some(g) => (g + cpu)?,
-                None => cpu,
-            }
-        } else {
-            y_gpu.expect("checked")
+        let cache = store.cache().read().unwrap_or_else(|e| e.into_inner());
+        let (slot_ids, hit) = match store.placement(l) {
+            LayerPlacement::Cached => cache.build_slot_ids(l, &h.topk_ids),
+            LayerPlacement::CpuOnly => (vec![-1; t * k], vec![false; t * k]),
         };
-        // (g) Counters.
-        store.counters().record_layer(
-            l,
-            LayerRecord {
+        let hits = hit.iter().filter(|&&b| b).count();
+        let misses = t * k - hits;
+        let miss_groups = group(&h.topk_ids, &h.topk_w, k, |a| !hit[a]);
+        let cpu_experts = miss_groups.len();
+        let mut jobs: Vec<MissJob> = miss_groups
+            .into_iter()
+            .map(|(e, tokens)| MissJob { expert_id: e, blob: store.arena().expert(l, e as usize), tokens })
+            .collect();
+        for (e, tokens) in group(&h.topk_ids, &h.topk_w, k, |a| hit[a]) {
+            let slot = slot_ids[first_hit(&h.topk_ids, &hit, e)] as u32;
+            let blob = cache
+                .host_slot(l, slot)
+                .ok_or_else(|| err(format!("OffloadedExperts: layer {l} slot {slot} has no host blob")))?;
+            jobs.push(MissJob { expert_id: e, blob, tokens });
+        }
+        jobs.sort_by_key(|j| j.expert_id);
+        let mut y = vec![0f32; t * hd];
+        if !jobs.is_empty() {
+            store.pool().run_misses(&shape, &jobs, &xh, &mut y);
+        }
+        drop(cache);
+        Ok(LayerOutcome {
+            y: Tensor::from_vec(y, (t, hd), x.device())?,
+            record: LayerRecord {
                 hits: hits as u64,
                 misses: misses as u64,
                 cpu_experts: cpu_experts as u64,
                 cpu_token_rows: misses as u64,
                 pcie_bytes: 0,
             },
-        );
-        y.to_dtype(x.dtype())
+            per_token_hits: per_token(&hit, k),
+            overlapped: false,
+        })
     }
 }
 
 /// Index of the first hit assignment of expert `e` (its slot id is shared by all).
-fn tokens_first_assignment(ids: &[u32], hit: &[bool], e: u32) -> usize {
+fn first_hit(ids: &[u32], hit: &[bool], e: u32) -> usize {
     ids.iter().zip(hit).position(|(&i, &h)| h && i == e).expect("expert has a hit assignment")
+}
+
+// ─── CUDA: pinned staging, single sync, overlap, ring ─────────────────────
+
+#[cfg(feature = "cuda")]
+pub use cuda_impl::{run_probe, GpuState};
+
+#[cfg(feature = "cuda")]
+mod cuda_impl {
+    use super::*;
+    use crate::serving::expert_offload::cache::{run_slot_experts_routed, SlotRouting};
+    use crate::serving::expert_offload::ring::TransientRing;
+    use crate::serving::expert_offload::stats::{self, OffloadProbe};
+    use crate::serving::expert_offload::{arena::HostExpertArena, cpu_pool::ExpertCpuPool, loader, ExpertShape};
+    use crate::serving::models::moe::fresh;
+    use candle_core::cuda_backend::cudarc::driver::{sys, CudaEvent, CudaStream};
+
+    fn ck(r: sys::CUresult, what: &str) -> Result<()> {
+        if r == sys::CUresult::CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(err(format!("{what}: {r:?}")))
+        }
+    }
+
+    /// Page-locked staging (`cuMemAllocHost_v2`, registered with PinnedAccountant).
+    pub struct PinnedBuf {
+        ptr: *mut u8,
+        cap: usize,
+    }
+
+    // SAFETY: owned buffer, only touched under the store's gpu mutex.
+    unsafe impl Send for PinnedBuf {}
+
+    impl PinnedBuf {
+        fn empty() -> Self {
+            Self { ptr: std::ptr::null_mut(), cap: 0 }
+        }
+
+        /// Grow to at least `bytes`. The caller guarantees no copy from/to the old
+        /// buffer is in flight (every caller is past the layer's sync point or
+        /// before any enqueue that uses it).
+        fn ensure(&mut self, bytes: usize) -> Result<()> {
+            if bytes <= self.cap {
+                return Ok(());
+            }
+            self.free();
+            let cap = bytes.max(self.cap * 2).max(64 << 10);
+            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: plain allocation call; the context is current (bound by the caller).
+            ck(unsafe { sys::cuMemAllocHost_v2(&mut p, cap) }, "offload staging cuMemAllocHost")?;
+            crate::serving::swap::PinnedAccountant::global().add(cap);
+            self.ptr = p as *mut u8;
+            self.cap = cap;
+            Ok(())
+        }
+
+        fn free(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: allocated by cuMemAllocHost_v2 above.
+                unsafe { sys::cuMemFreeHost(self.ptr as *mut std::ffi::c_void) };
+                crate::serving::swap::PinnedAccountant::global().sub(self.cap);
+                self.ptr = std::ptr::null_mut();
+                self.cap = 0;
+            }
+        }
+
+        /// Typed view of `[off, off + n)` elements of 4-byte `T` (off in bytes).
+        ///
+        /// # Safety
+        /// No in-flight copy may write the range; `off % 4 == 0`.
+        unsafe fn view<T: Copy>(&self, off: usize, n: usize) -> &mut [T] {
+            assert!(std::mem::size_of::<T>() == 4 && off % 4 == 0 && off + n * 4 <= self.cap);
+            std::slice::from_raw_parts_mut(self.ptr.add(off) as *mut T, n)
+        }
+
+        fn at(&self, off: usize) -> *mut std::ffi::c_void {
+            debug_assert!(off <= self.cap);
+            // SAFETY: in bounds.
+            unsafe { self.ptr.add(off) as *mut std::ffi::c_void }
+        }
+    }
+
+    impl Drop for PinnedBuf {
+        fn drop(&mut self) {
+            self.free();
+        }
+    }
+
+    /// CUDA state of a store: staging, the two per-layer events and the ring.
+    pub struct GpuState {
+        s0: Arc<CudaStream>,
+        d2h: PinnedBuf,
+        h2d: PinnedBuf,
+        ev_sync: CudaEvent,
+        ev_hits: CudaEvent,
+        pub(crate) ring: Option<TransientRing>,
+    }
+
+    // SAFETY: CudaEvent/CudaStream are thread-safe handles; buffers are owned.
+    unsafe impl Send for GpuState {}
+
+    impl Drop for GpuState {
+        fn drop(&mut self) {
+            // Pending H2D copies read the staging buffers.
+            let _ = self.s0.synchronize();
+        }
+    }
+
+    impl GpuState {
+        pub fn new(device: &Device, shape: ExpertShape, num_experts: usize, ring_slots: usize) -> Result<Option<Self>> {
+            let Device::Cuda(cd) = device else { return Ok(None) };
+            let s0 = cd.cuda_stream();
+            s0.context().bind_to_thread().map_err(|e| err(format!("bind: {e}")))?;
+            let ev = |what: &str| s0.context().new_event(None).map_err(|e| err(format!("{what} event: {e}")));
+            let (ev_sync, ev_hits) = (ev("sync")?, ev("hits")?);
+            let ring = TransientRing::new(device, shape, num_experts, ring_slots)?;
+            Ok(Some(Self { s0, d2h: PinnedBuf::empty(), h2d: PinnedBuf::empty(), ev_sync, ev_hits, ring }))
+        }
+    }
+
+    /// Startup micro-probe: pinned H2D into the ring (64 MiB), one CPU expert at
+    /// m = 1 and m = 8, tau from both.
+    pub fn run_probe(g: &mut GpuState, spec: &loader::OffloadExpertSpec, arena: &HostExpertArena, pool: &ExpertCpuPool) -> OffloadProbe {
+        let shape = spec.shape;
+        let eb = shape.expert_bytes();
+        let n = spec.moe_layers.len();
+        let mut srcs = Vec::new();
+        'o: for l in 0..n {
+            for e in 0..spec.num_experts {
+                let r = arena.expert(l, e);
+                if r.pinned {
+                    srcs.push(r);
+                    if srcs.len() * eb >= 64 << 20 {
+                        break 'o;
+                    }
+                }
+            }
+        }
+        let gbps = g.ring.as_mut().and_then(|r| r.probe_h2d(&shape, &srcs, 64 << 20)).unwrap_or(0.0);
+        if n == 0 || spec.num_experts == 0 {
+            return OffloadProbe { h2d_gbps: gbps, ..Default::default() };
+        }
+        let blob = arena.expert(0, 0);
+        let m1 = stats::probe_cpu_expert_us(pool, &shape, blob, 1, 5);
+        let m8 = stats::probe_cpu_expert_us(pool, &shape, blob, 8, 5) / 8.0;
+        OffloadProbe {
+            h2d_gbps: gbps,
+            expert_h2d_us: if gbps > 0.0 { eb as f64 / (gbps * 1e3) } else { 0.0 },
+            cpu_us_m1: m1,
+            cpu_us_per_row_m8: m8,
+            tau: stats::compute_tau(gbps, eb, m8),
+        }
+    }
+
+    /// Base device address of a fresh (offset 0) u32/f32 CUDA tensor.
+    fn dptr(t: &Tensor, s0: &Arc<CudaStream>) -> Result<u64> {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        use candle_core::Storage;
+        let (st, layout) = t.storage_and_layout();
+        let Storage::Cuda(cs) = &*st else { return Err(err("offload staging: tensor is not on CUDA")) };
+        let base = match t.dtype() {
+            DType::U32 => cs.as_cuda_slice::<u32>()?.device_ptr(s0).0,
+            DType::F32 => cs.as_cuda_slice::<f32>()?.device_ptr(s0).0,
+            d => return Err(err(format!("offload staging: unsupported dtype {d:?}"))),
+        };
+        Ok(base + (layout.start_offset() * 4) as u64)
+    }
+
+    /// Uninitialized device tensor filled by an async H2D from `buf[off..]`.
+    fn upload(buf: &PinnedBuf, off: usize, n: usize, dtype: DType, shape: &[usize], dev: &Device, s0: &Arc<CudaStream>) -> Result<Tensor> {
+        // SAFETY: every element is written by the copy below before any kernel reads it
+        // (both on S0).
+        let t = unsafe { Tensor::empty(shape, dtype, dev)? };
+        if n > 0 {
+            let p = dptr(&t, s0)?;
+            // SAFETY: pinned source in bounds; destination is a fresh n*4-byte buffer.
+            ck(unsafe { sys::cuMemcpyHtoDAsync_v2(p, buf.at(off), n * 4, s0.cu_stream()) }, "staging H2D")?;
+        }
+        Ok(t)
+    }
+
+    /// Write one routing block (sorted ids, slot ids, weights) at `off` and upload it.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_routing(
+        buf: &PinnedBuf,
+        off: usize,
+        slot_ids: &[i32],
+        w: &[f32],
+        keep: impl Fn(usize) -> bool,
+        dev: &Device,
+        s0: &Arc<CudaStream>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let m = slot_ids.len();
+        let r = SlotRouting::from_slot_ids(slot_ids);
+        // SAFETY: past this layer's sync point nothing reads the block; offsets are 4-aligned.
+        unsafe {
+            buf.view::<u32>(off, m).copy_from_slice(&r.sorted_token_ids);
+            buf.view::<u32>(off + 4 * m, m).copy_from_slice(&r.expert_ids);
+            let wv = buf.view::<f32>(off + 8 * m, m);
+            for (a, o) in wv.iter_mut().enumerate() {
+                *o = if keep(a) { w[a] } else { 0.0 };
+            }
+        }
+        Ok((
+            upload(buf, off, m, DType::U32, &[m], dev, s0)?,
+            upload(buf, off + 4 * m, m, DType::U32, &[m], dev, s0)?,
+            upload(buf, off + 8 * m, m, DType::F32, &[m], dev, s0)?,
+        ))
+    }
+
+    impl OffloadedExperts {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn run_cuda(
+            &self,
+            x: &Tensor,
+            plan: &RoutePlan,
+            ctx: &ForwardContext,
+            prefill: bool,
+            off: usize,
+            step: u64,
+        ) -> Result<LayerOutcome> {
+            let store = &*self.store;
+            let shape = store.spec.shape;
+            let e_total = store.spec.num_experts;
+            let (t, hd) = x.dims2()?;
+            let k = plan.top_k;
+            let m = t * k;
+            let l = self.moe_layer;
+            let dev = x.device();
+
+            // Lock order: cache, then gpu state (both for the whole layer).
+            let mut cache = store.cache().write().unwrap_or_else(|e| e.into_inner());
+            let mut gpu = store.gpu_state().lock().unwrap_or_else(|e| e.into_inner());
+            let g = gpu.as_mut().ok_or_else(|| err("OffloadedExperts: CUDA store without GPU state"))?;
+            let GpuState { s0, d2h, h2d, ev_sync, ev_hits, ring } = g;
+            s0.context().bind_to_thread().map_err(|e| err(format!("bind: {e}")))?;
+
+            // (a) One pinned D2H of ids, weights and x.
+            let ids_d = fresh(&plan.topk_ids.flatten_all()?.to_dtype(DType::U32)?)?;
+            let w_d = fresh(&plan.topk_w.flatten_all()?.to_dtype(DType::F32)?)?;
+            let x32 = fresh(&x.to_dtype(DType::F32)?)?;
+            let (o_w, o_x) = (4 * m, 8 * m);
+            d2h.ensure(o_x + 4 * t * hd)?;
+            for (src, o, n) in [(&ids_d, 0, m), (&w_d, o_w, m), (&x32, o_x, t * hd)] {
+                let p = dptr(src, s0)?;
+                // SAFETY: pinned destination in bounds; the source tensors outlive the sync below.
+                ck(unsafe { sys::cuMemcpyDtoHAsync_v2(d2h.at(o), p, n * 4, s0.cu_stream()) }, "staging D2H")?;
+            }
+            // (b) THE host wait of the layer.
+            let t_sync = std::time::Instant::now();
+            ev_sync.record(s0).map_err(|e| err(format!("record sync: {e}")))?;
+            ev_sync.synchronize().map_err(|e| err(format!("sync: {e}")))?;
+            store.add_timing(0, t_sync.elapsed());
+            store.count_sync();
+            // SAFETY: the D2H completed; nothing writes d2h until the next layer.
+            let (ids, w, xh): (&[u32], &[f32], &[f32]) =
+                unsafe { (d2h.view::<u32>(0, m), d2h.view::<f32>(o_w, m), d2h.view::<f32>(o_x, t * hd)) };
+            if let Some(&bad) = ids.iter().find(|&&e| e as usize >= e_total) {
+                return Err(err(format!("RoutePlan: expert id {bad} out of range (num_experts {e_total})")));
+            }
+
+            // (c) Host planning.
+            store.counters().record_assignments(l, ids);
+            dump_routing(store, step, l, off, ids, k, ctx);
+            let placement = store.placement(l);
+            let (slot_ids, hit) = match placement {
+                LayerPlacement::Cached => cache.build_slot_ids(l, ids),
+                LayerPlacement::CpuOnly => (vec![-1; m], vec![false; m]),
+            };
+            let hits = hit.iter().filter(|&&b| b).count();
+            let misses = m - hits;
+            // Prefill ring split (Cached layers only: n_cpu_moe keeps its meaning).
+            let mut in_ring = vec![false; e_total];
+            let mut ring_experts: Vec<u32> = Vec::new();
+            let tau = store.prefill_tau();
+            if prefill && misses > 0 && placement == LayerPlacement::Cached && tau != usize::MAX && ring.is_some() {
+                let mut counts = vec![0u32; e_total];
+                let mut resident = vec![false; e_total];
+                for (a, &e) in ids.iter().enumerate() {
+                    counts[e as usize] += 1;
+                    resident[e as usize] |= hit[a];
+                }
+                let pinned: Vec<bool> = (0..e_total).map(|e| counts[e] > 0 && store.arena().expert(l, e).pinned).collect();
+                ring_experts = stats::split_prefill(&counts, &resident, &pinned, tau).ring;
+                for &e in &ring_experts {
+                    in_ring[e as usize] = true;
+                }
+            }
+            let cpu_mask: Vec<bool> = (0..m).map(|a| !hit[a] && !in_ring[ids[a] as usize]).collect();
+            let miss_groups = group(ids, w, k, |a| cpu_mask[a]);
+            let cpu_experts = miss_groups.len();
+            let cpu_rows = cpu_mask.iter().filter(|&&b| b).count();
+            let jobs: Vec<MissJob> = miss_groups
+                .into_iter()
+                .map(|(e, tokens)| MissJob { expert_id: e, blob: store.arena().expert(l, e as usize), tokens })
+                .collect();
+
+            let batch = ring.as_ref().map_or(1, |r| r.batch_slots().max(1));
+            let n_batches = ring_experts.len().div_ceil(batch);
+            let block = 12 * m;
+            let o_y = block * (1 + n_batches);
+            h2d.ensure(o_y + 4 * t * hd)?;
+
+            // (d) GPU work: cache hits, then ring batches.
+            let t_gpu = std::time::Instant::now();
+            let is_prefill_kernel = WMMA_PREFILL && t > PREFILL_MIN_TOKENS;
+            let dt = if x.dtype() == DType::BF16 { DType::BF16 } else { DType::F16 };
+            let mut acc: Option<Tensor> = None;
+            let add = |acc: Option<Tensor>, r: Tensor| -> Result<Option<Tensor>> {
+                Ok(Some(match acc {
+                    None => r,
+                    Some(a) => (a + r)?,
+                }))
+            };
+            if hits > 0 {
+                let (sorted, eids, wt) = upload_routing(h2d, 0, &slot_ids, w, |a| hit[a], dev, s0)?;
+                let r = run_slot_experts_routed(&cache, l, &x32, &sorted, &eids, &wt, k, is_prefill_kernel, dt)?;
+                cache.mark_layer_used(l)?;
+                acc = add(acc, r)?;
+            }
+            let mut pcie = 0u64;
+            if let Some(ring) = ring.as_mut() {
+                for (b, chunk) in ring_experts.chunks(batch).enumerate() {
+                    let srcs: Vec<_> = chunk.iter().map(|&e| (e, store.arena().expert(l, e as usize))).collect();
+                    let (half, bytes) = ring.stage(&srcs)?;
+                    pcie += bytes;
+                    let (rs, _) = ring.cache().build_slot_ids(half, ids);
+                    let (sorted, eids, wt) = upload_routing(h2d, block * (1 + b), &rs, w, |a| rs[a] >= 0, dev, s0)?;
+                    let r = run_slot_experts_routed(ring.cache(), half, &x32, &sorted, &eids, &wt, k, is_prefill_kernel, dt)?;
+                    ring.mark_used(half)?;
+                    acc = add(acc, r)?;
+                }
+            }
+            // (e) Overlap probe: is the GPU still busy when the CPU starts?
+            let gpu_work = acc.is_some();
+            let mut overlapped = false;
+            if gpu_work {
+                ev_hits.record(s0).map_err(|e| err(format!("record hits: {e}")))?;
+                overlapped = !jobs.is_empty() && !ev_hits.is_complete();
+            }
+            store.add_timing(1, t_gpu.elapsed());
+            // (f) CPU misses, concurrent with the GPU.
+            let y_gpu = match acc {
+                Some(a) => Some(a.reshape((t, k, hd))?.sum(1)?),
+                None => None,
+            };
+            let y = if !jobs.is_empty() {
+                // SAFETY: past the sync point; the previous layer's y H2D completed.
+                let y_cpu = unsafe { h2d.view::<f32>(o_y, t * hd) };
+                y_cpu.fill(0.0);
+                let t_cpu = std::time::Instant::now();
+                store.pool().run_misses(&shape, &jobs, xh, y_cpu);
+                store.add_timing(2, t_cpu.elapsed());
+                // (g) Staged H2D + add.
+                let yc = upload(h2d, o_y, t * hd, DType::F32, &[t, hd], dev, s0)?;
+                match y_gpu {
+                    Some(g) => (g + yc)?,
+                    None => yc,
+                }
+            } else {
+                match y_gpu {
+                    Some(g) => g,
+                    None => Tensor::zeros((t, hd), DType::F32, dev)?,
+                }
+            };
+            // ids_d / w_d / x32 drop here; their D2H completed at the sync.
+            drop((ids_d, w_d));
+            Ok(LayerOutcome {
+                y,
+                record: LayerRecord {
+                    hits: hits as u64,
+                    misses: misses as u64,
+                    cpu_experts: cpu_experts as u64,
+                    cpu_token_rows: cpu_rows as u64,
+                    pcie_bytes: pcie,
+                },
+                per_token_hits: per_token(&hit, k),
+                overlapped,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -230,7 +663,7 @@ mod tests {
             QuantizationMethod::None,
             None,
             DType::F32,
-            &LoadOptions { offload: Some(c) },
+            &LoadOptions { offload: Some(c), ..Default::default() },
         )
         .unwrap()
     }
@@ -292,6 +725,30 @@ mod tests {
         }
         let reference = load_reference(d.path(), &Device::Cpu);
         assert!(reference.expert_store().is_none());
+    }
+
+    /// 14-07 VRAM diet: the host embedding gather is exact, so host and device
+    /// embed variants give bit-identical logits; lm_head is half under offload.
+    #[test]
+    fn host_embed_cpu() {
+        let (d, info) = fixture(OffloadFixture::Default);
+        let ids = random_ids(0x0E3B_ED01, 32, VOCAB);
+        let host = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: true, ..cfg(4) });
+        let dev = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { host_embed: false, ..cfg(4) });
+        let a = teacher_forced(host.as_ref(), &Device::Cpu, &ids);
+        let b = teacher_forced(dev.as_ref(), &Device::Cpu, &ids);
+        assert_eq!(a, b, "host gather must equal the device gather exactly");
+        let (dh, dd) = (host.expert_store().unwrap(), dev.expert_store().unwrap());
+        let (dh, dd) = (dh.diet().unwrap().clone(), dd.diet().unwrap().clone());
+        let p = &info.params;
+        assert!(dh.embed_host_bytes >= (VOCAB * p.hidden * 2) as u64, "{dh:?}");
+        assert_eq!(dd.embed_host_bytes, 0);
+        assert_eq!(dh.lm_head_dtype, "F16");
+        assert_eq!(dh.lm_head_bytes * 2, dh.lm_head_f32_bytes, "half lm_head");
+        assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::BF16), DType::BF16);
+        assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::F32), DType::F16);
+        // The embeddings endpoint still works off the host table.
+        assert!(host.embedding_table().is_some_and(|t| t.device().is_cpu()));
     }
 
     #[test]
@@ -396,6 +853,43 @@ mod tests {
         assert!(share >= 0.85, "hot share {share}");
     }
 
+    /// OFFL-05: the store's profile learns the Skewed hot set from routing, and
+    /// a seeded load fills the static cache with it (hottest first).
+    #[test]
+    fn profile_observed_and_seeded_cpu() {
+        let (d, info) = fixture(OffloadFixture::Skewed);
+        let m = load_offloaded(d.path(), &Device::Cpu, cfg(0));
+        let prompt = random_ids(0x0FF1_0AD7, 24, VOCAB);
+        let _ = greedy(m.as_ref(), &Device::Cpu, &prompt, 6);
+        let store = m.expert_store().unwrap();
+        assert!(!store.profile_seeded());
+        let p = store.profile_snapshot();
+        assert_eq!(p.decode_tokens_seen, 5, "5 decode steps of 1 token");
+        for l in 0..p.num_layers {
+            let row = &p.counts[l];
+            let hot: f32 = info.hot_experts.iter().map(|&e| row[e as usize]).sum();
+            let all: f32 = row.iter().sum();
+            assert!(hot >= 0.6 * all, "layer {l}: hot share {} of {row:?}", hot / all);
+            assert_eq!(row[0], 0.0, "cold expert 0 never routed");
+        }
+        // Prefill counts at 0.1: 24 prompt tokens x k contribute 0.1 each.
+        let total: f32 = p.counts.iter().flatten().sum();
+        assert!(total > 0.0 && total < (24.0 * 0.1 + 5.0) * 2.0 * p.num_layers as f32 + 1e-3, "{total}");
+        let seeded = load_offloaded(
+            d.path(),
+            &Device::Cpu,
+            OffloadConfig { profile_seed: Some(p.clone()), ..cfg(3) },
+        );
+        let s2 = seeded.expert_store().unwrap();
+        assert!(s2.profile_seeded());
+        for l in 0..p.num_layers {
+            let res: Vec<u32> = s2.cache().read().unwrap().residents(l).into_iter().flatten().collect();
+            assert_eq!(res, p.layer_order(l)[..3].to_vec(), "layer {l}: seeded fill is the profile's top 3, hottest first");
+        }
+        // The seeded counts keep accumulating.
+        assert_eq!(s2.profile_snapshot().counts, p.counts);
+    }
+
     #[test]
     fn offload_refusals() {
         // Dense (non-GPTQ) MoE checkpoint.
@@ -405,7 +899,7 @@ mod tests {
             &crate::serving::testing::tiny_qwen_moe::qwen3_moe_params(),
         )
         .unwrap();
-        let opts = LoadOptions { offload: Some(cfg(0)) };
+        let opts = LoadOptions { offload: Some(cfg(0)), ..Default::default() };
         let e = load_model_from_safetensors_with_options(d.path(), &Device::Cpu, QuantizationMethod::None, None, DType::F32, &opts)
             .err()
             .unwrap()
@@ -441,6 +935,87 @@ mod tests {
         assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), arena);
         drop(m);
         assert_eq!(acct.reserved(HostRamConsumer::ExpertArena), 0, "dropping the model releases the arena");
+    }
+
+    // ─── 14-06: sync count, step stats, routing dump ───
+
+    /// Over one decode step the store takes exactly one host wait per MoE layer.
+    fn check_syncs_per_layer(dev: &Device) {
+        let (d, info) = fixture(OffloadFixture::Default);
+        let m = load_offloaded(d.path(), dev, cfg(6));
+        let store = m.expert_store().unwrap();
+        let prompt = random_ids(0x0FF1_0AE1, 12, VOCAB);
+        let s0 = store.debug_syncs();
+        let _ = greedy(m.as_ref(), dev, &prompt, 1); // prefill only
+        let s1 = store.debug_syncs();
+        let _ = greedy(m.as_ref(), dev, &prompt, 2); // prefill + 1 decode step
+        let s2 = store.debug_syncs();
+        let layers = info.params.num_layers as u64;
+        eprintln!("syncs_per_layer({dev:?}): prefill {} decode {}", s1 - s0, (s2 - s1) - (s1 - s0));
+        assert_eq!(s1 - s0, layers, "prefill: one sync per MoE layer");
+        assert_eq!((s2 - s1) - (s1 - s0), layers, "decode step: one sync per MoE layer");
+    }
+
+    #[test]
+    fn syncs_per_layer() {
+        check_syncs_per_layer(&Device::Cpu);
+    }
+
+    #[test]
+    fn step_stats_and_overlap_cpu() {
+        let (d, info) = fixture(OffloadFixture::Default);
+        let m = load_offloaded(d.path(), &Device::Cpu, cfg(6));
+        let store = m.expert_store().unwrap();
+        assert_eq!(store.prefill_tau(), usize::MAX, "CPU: never stream");
+        assert_eq!(store.ring_report(), (0, 0, 0));
+        let ids = random_ids(0x0FF1_0AE2, 10, VOCAB);
+        let _ = teacher_forced(m.as_ref(), &Device::Cpu, &ids);
+        let st = store.take_step().expect("one forward");
+        let kl = (info.params.top_k * info.params.num_layers) as u16;
+        assert_eq!(st.per_token_total, vec![kl; 10]);
+        let s = store.stats();
+        assert_eq!(st.hits(), s.hits);
+        assert_eq!(s.steps, 1);
+        assert_eq!(s.tokens, 10);
+        assert_eq!(s.layers_overlapped, 0, "no overlap on the host backend");
+        assert!(store.take_step().is_none());
+        let per = st.per_seq(&[0, 4, 10]);
+        assert_eq!(per[0].1 + per[1].1, 10 * kl as u64);
+    }
+
+    #[test]
+    fn dump_routing_jsonl() {
+        let (d, info) = fixture(OffloadFixture::Default);
+        let path = d.path().join("routing.jsonl");
+        let m = load_offloaded(d.path(), &Device::Cpu, OffloadConfig { dump_routing: Some(path.clone()), ..cfg(4) });
+        let prompt = random_ids(0x0FF1_0AE3, 5, VOCAB);
+        let _ = greedy(m.as_ref(), &Device::Cpu, &prompt, 3); // prefill + 2 decode steps
+        m.expert_store().unwrap().flush_routing_dump();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let recs: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let layers = info.params.num_layers;
+        let k = info.params.top_k;
+        let pre: Vec<_> = recs.iter().filter(|r| r["phase"] == "prefill").collect();
+        let dec: Vec<_> = recs.iter().filter(|r| r["phase"] == "decode").collect();
+        assert_eq!(pre.len(), layers, "{text}");
+        assert_eq!(dec.len(), 2 * layers, "2 decode steps x 3 MoE layers");
+        for r in &pre {
+            assert_eq!(r["ids"].as_array().unwrap().len(), 5);
+        }
+        let mut last = (0u64, 0u64);
+        for (i, r) in dec.iter().enumerate() {
+            let ids = r["ids"].as_array().unwrap();
+            assert_eq!(ids.len(), 1);
+            let row = ids[0].as_array().unwrap();
+            assert_eq!(row.len(), k);
+            assert!(row.iter().all(|e| e.as_u64().unwrap() < info.params.num_experts as u64));
+            assert_eq!(r["layer"].as_u64().unwrap(), (i % layers) as u64, "MoE layer index");
+            let key = (r["step"].as_u64().unwrap(), r["layer"].as_u64().unwrap());
+            assert!(i == 0 || key > last, "records in (step, layer) order");
+            last = key;
+        }
+        let steps: std::collections::BTreeSet<u64> = recs.iter().map(|r| r["step"].as_u64().unwrap()).collect();
+        assert_eq!(steps.len(), 3, "prefill + 2 decode forwards");
     }
 
     // ─── CUDA (child process: moe_gemm_gguf initializes cudart, 12-03 dev. 2) ───
@@ -510,5 +1085,161 @@ mod tests {
         let same = g_gpu.iter().zip(&g_cpu).filter(|(a, b)| a == b).count();
         eprintln!("cuda_offload_parity: greedy gpu {g_gpu:?} / repeat {g_gpu2:?} / cpu {g_cpu:?} ({same}/8 equal)");
         assert_eq!(g_gpu, g_gpu2, "GPU decode repeat");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_overlap_ring_suite() {
+        crate::serving::expert_offload::cache::gpu_test_util::run_child_suite(
+            "expert_offload::offloaded::tests::cuda1406_",
+            5,
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_overlap_ring_suite"]
+    fn cuda1406_syncs_per_layer() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        check_syncs_per_layer(&dev);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_overlap_ring_suite"]
+    fn cuda1406_overlap_counter() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        for (f, slots) in [(OffloadFixture::Default, 6), (OffloadFixture::Large, 6)] {
+            let (d, info) = fixture(f);
+            // No ring: prefill misses run on the CPU too (overlap in prefill and decode).
+            let m = load_offloaded(d.path(), &dev, OffloadConfig { ring_slots: 0, ..cfg(slots) });
+            let store = m.expert_store().unwrap();
+            let p = store.probe();
+            eprintln!("cuda1406 probe ({f:?}, expert {} B): {p:?}", info.expert_shape.expert_bytes());
+            assert_eq!(p.h2d_gbps, 0.0, "no ring: nothing to probe into");
+            assert_eq!(store.prefill_tau(), usize::MAX);
+            let prompt = random_ids(0x0FF1_0AE4, 48, VOCAB);
+            let _ = greedy(m.as_ref(), &dev, &prompt, 1);
+            let (b, c0, t0) = (store.stats(), store.debug_syncs(), store.layer_timings_ns());
+            let _ = greedy(m.as_ref(), &dev, &prompt, 8);
+            let (s, c1, t1) = (store.stats(), store.debug_syncs(), store.layer_timings_ns());
+            let calls = (c1 - c0) as f64;
+            eprintln!(
+                "cuda1406_overlap_counter({f:?}): overlapped {} of {} layer calls (48-token prefill + 7 decode); hits {} misses {}; per layer: sync {:.1} us, GPU enqueue {:.1} us, CPU misses {:.1} us",
+                s.layers_overlapped - b.layers_overlapped,
+                c1 - c0,
+                s.hits - b.hits,
+                s.misses - b.misses,
+                (t1[0] - t0[0]) as f64 / calls / 1e3,
+                (t1[1] - t0[1]) as f64 / calls / 1e3,
+                (t1[2] - t0[2]) as f64 / calls / 1e3,
+            );
+            assert!(s.hits > b.hits && s.misses > b.misses);
+            if f == OffloadFixture::Large {
+                assert!(s.layers_overlapped > b.layers_overlapped, "GPU hits still running when the CPU started");
+            }
+        }
+    }
+
+    /// Ring streaming in prefill (tau 1): logits, and checks on pcie bytes and
+    /// the decode cache (no admission).
+    #[cfg(feature = "cuda")]
+    fn ring_run(dev: &Device, dir: &Path, info: &OffloadFixtureInfo, ring_slots: usize, ids: &[u32]) -> Vec<Vec<f32>> {
+        let eb = info.expert_shape.expert_bytes() as u64;
+        let m = load_offloaded(dir, dev, OffloadConfig { ring_slots, prefill_tau_override: Some(1), ..cfg(2) });
+        let store = m.expert_store().unwrap();
+        let p = store.probe();
+        eprintln!("probe (expert {eb} B): {p:?}");
+        assert!(p.h2d_gbps > 0.0 && p.tau >= 1 && p.tau < usize::MAX, "pinned arena + ring: probe measured");
+        let layers = info.params.num_layers;
+        let residents: Vec<_> = (0..layers).map(|l| store.cache().read().unwrap().residents(l)).collect();
+        let pcie0 = store.stats().pcie_bytes;
+        let got = teacher_forced(m.as_ref(), dev, ids);
+        let (slots, bytes, staged) = store.ring_report();
+        let s = store.stats();
+        eprintln!(
+            "ring_run(R={ring_slots}): ring {slots} slots ({bytes} B), staged {staged} experts, pcie +{} B, cpu_experts {}",
+            s.pcie_bytes - pcie0,
+            s.cpu_experts
+        );
+        assert!(staged >= 6 * layers as u64, "streamed experts: {staged}");
+        assert_eq!(s.pcie_bytes - pcie0, staged * eb, "pcie_bytes += ring experts x expert_bytes");
+        let after: Vec<_> = (0..layers).map(|l| store.cache().read().unwrap().residents(l)).collect();
+        assert_eq!(residents, after, "prefill streaming admits nothing into the decode cache");
+        got
+    }
+
+    #[cfg(feature = "cuda")]
+    fn max_abs(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_overlap_ring_suite"]
+    fn cuda1406_ring_prefill_parity() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        // (1) Default fixture: ring prefill vs all-CPU prefill, 14-04 parity contract.
+        let (d, info) = fixture(OffloadFixture::Default);
+        let ids = random_ids(0x0FF1_0AE5, 96, VOCAB);
+        let cpu = load_offloaded(d.path(), &dev, OffloadConfig { prefill_tau_override: Some(usize::MAX), ..cfg(2) });
+        let want = teacher_forced(cpu.as_ref(), &dev, &ids);
+        assert_eq!(cpu.expert_store().unwrap().ring_report().2, 0, "tau MAX streams nothing");
+        drop(cpu);
+        let got = ring_run(&dev, d.path(), &info, 32, &ids);
+        check_parity("ring prefill (Default, tau 1, R 32) vs all-CPU prefill (tau MAX)", &want, &got);
+        // (2) Large fixture: ring prefill (2 slots + streamed) vs every expert
+        // resident on the GPU (16 slots, tau MAX): same kernel on the same bytes,
+        // each assignment row non-zero in exactly one launch -> bit-identical.
+        let (d, info) = fixture(OffloadFixture::Large);
+        let e = info.params.num_experts;
+        let all = load_offloaded(d.path(), &dev, OffloadConfig { prefill_tau_override: Some(usize::MAX), ..cfg(e) });
+        let resident = teacher_forced(all.as_ref(), &dev, &ids);
+        assert_eq!(all.expert_store().unwrap().stats().misses, 0);
+        drop(all);
+        let got = ring_run(&dev, d.path(), &info, 32, &ids);
+        let mx = max_abs(&resident, &got);
+        eprintln!("ring prefill (Large) vs all-resident GPU: max |dlogit| {mx:.3e}");
+        assert_eq!(mx, 0.0, "streamed experts must compute exactly like resident ones");
+        let cpu = load_offloaded(d.path(), &dev, OffloadConfig { prefill_tau_override: Some(usize::MAX), ..cfg(2) });
+        let (t1, kl, mxc) = parity(&teacher_forced(cpu.as_ref(), &dev, &ids), &got);
+        eprintln!("ring prefill (Large) vs all-CPU prefill (info, Pitfall 11 numerics): top-1 {t1:.4} KL {kl:.3e} max {mxc:.3e}");
+    }
+
+    /// R = 2 (1 slot per half): every streamed expert reuses a slot two batches
+    /// later, so a missing last-use wait would corrupt results.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_overlap_ring_suite"]
+    fn cuda1406_ring_double_buffer_ordering() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        let (d, info) = fixture(OffloadFixture::Large);
+        let ids = random_ids(0x0FF1_0AE6, 96, VOCAB);
+        let wide = ring_run(&dev, d.path(), &info, 32, &ids);
+        let narrow = ring_run(&dev, d.path(), &info, 2, &ids);
+
+        let mx = max_abs(&wide, &narrow);
+        let scale = wide.iter().flatten().map(|v| v.abs()).fold(0.0, f32::max);
+        eprintln!("ring R=2 vs R=32: max |dlogit| {mx:.3e} (max |logit| {scale:.3e})");
+        // Rows of one assignment are non-zero in exactly one batch, so the
+        // batch sums are exact: R=2 must reproduce R=32 bit for bit.
+        assert_eq!(mx, 0.0, "R=2 diverges from R=32: {mx} (max |logit| {scale})");
+    }
+
+    /// Repeated ring prefills on one model are bit-identical (14-06 found the
+    /// WMMA prefill race this way; see [`WMMA_PREFILL`]).
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU child test; run by cuda_overlap_ring_suite"]
+    fn cuda1406_ring_deterministic() {
+        let Some((_g, dev)) = crate::serving::expert_offload::cache::gpu_test_util::gpu() else { return };
+        let (d, _info) = fixture(OffloadFixture::Large);
+        let ids = random_ids(0x0FF1_0AE6, 96, VOCAB);
+        let m = load_offloaded(d.path(), &dev, OffloadConfig { ring_slots: 32, prefill_tau_override: Some(1), ..cfg(2) });
+        let first = teacher_forced(m.as_ref(), &dev, &ids);
+        for i in 0..3 {
+            let b = teacher_forced(m.as_ref(), &dev, &ids);
+            assert_eq!(max_abs(&first, &b), 0.0, "ring prefill repeat {i} differs");
+        }
     }
 }

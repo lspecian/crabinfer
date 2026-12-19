@@ -251,6 +251,9 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
             o.max_batch,
             o.max_model_len,
         ));
+        out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
+        out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
+        out.push_str(&offload_profile_metrics_text(o.profile_loaded, o.profile_rejected));
     }
 
     // Tokens per second (computed gauge)
@@ -407,6 +410,78 @@ pub fn offload_metrics_text(
     )
 }
 
+/// Prometheus text for the 14-06 offload series: PCIe bytes, overlap and step
+/// counters, computed tokens, the per-request hit-rate histogram and the
+/// startup probe gauges (tau, pinned H2D GB/s).
+pub fn offload_metrics_text_v2(
+    s: &crabinfer_core::serving::expert_offload::OffloadStatsSnapshot,
+    h: &crabinfer_core::serving::expert_offload::stats::HistogramSnapshot,
+    p: &crabinfer_core::serving::expert_offload::stats::OffloadProbe,
+) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "# HELP crabinfer_expert_pcie_bytes_total Expert bytes copied host to device (cache fill and prefill ring).\n\
+         # TYPE crabinfer_expert_pcie_bytes_total counter\n\
+         crabinfer_expert_pcie_bytes_total {}\n\
+         # HELP crabinfer_expert_layers_overlapped_total Offloaded MoE layer calls whose GPU hits were still running when the CPU misses started.\n\
+         # TYPE crabinfer_expert_layers_overlapped_total counter\n\
+         crabinfer_expert_layers_overlapped_total {}\n\
+         # HELP crabinfer_expert_offload_steps_total Engine steps that ran offloaded MoE layers.\n\
+         # TYPE crabinfer_expert_offload_steps_total counter\n\
+         crabinfer_expert_offload_steps_total {}\n\
+         # HELP crabinfer_expert_tokens_total Token rows forwarded through the offloaded MoE layers (computed tokens, prefix-cache hits excluded).\n\
+         # TYPE crabinfer_expert_tokens_total counter\n\
+         crabinfer_expert_tokens_total {}\n\
+         # HELP crabinfer_expert_offload_tau Prefill streaming threshold: tokens per expert from which a miss is streamed to the GPU (-1 = never).\n\
+         # TYPE crabinfer_expert_offload_tau gauge\n\
+         crabinfer_expert_offload_tau {}\n\
+         # HELP crabinfer_expert_h2d_gbps Pinned host-to-device GB/s measured at startup (0 = not measured).\n\
+         # TYPE crabinfer_expert_h2d_gbps gauge\n\
+         crabinfer_expert_h2d_gbps {:.3}\n\
+         # HELP crabinfer_expert_request_hit_rate Per-request expert cache hit rate (hits / routed assignments).\n\
+         # TYPE crabinfer_expert_request_hit_rate histogram\n",
+        s.pcie_bytes,
+        s.layers_overlapped,
+        s.steps,
+        s.tokens,
+        if p.tau == usize::MAX { -1i64 } else { p.tau as i64 },
+        p.h2d_gbps,
+    );
+    for (le, c) in &h.buckets {
+        let le = if le.is_infinite() { "+Inf".to_string() } else { format!("{le:.1}") };
+        let _ = writeln!(out, "crabinfer_expert_request_hit_rate_bucket{{le=\"{le}\"}} {c}");
+    }
+    let _ = writeln!(out, "crabinfer_expert_request_hit_rate_sum {}", h.sum);
+    let _ = writeln!(out, "crabinfer_expert_request_hit_rate_count {}", h.count);
+    out
+}
+
+/// Prometheus text for the 14-07 size-last budget: the bytes the VRAM budget
+/// allowed the expert cache and the free-VRAM floor.
+pub fn offload_budget_metrics_text(budget_bytes: u64, floor: u64) -> String {
+    format!(
+        "# HELP crabinfer_expert_cache_budget_bytes VRAM the size-last budget allowed the expert cache (before the per-layer cap).\n\
+         # TYPE crabinfer_expert_cache_budget_bytes gauge\n\
+         crabinfer_expert_cache_budget_bytes {budget_bytes}\n\
+         # HELP crabinfer_expert_vram_floor_bytes Free VRAM kept after the expert cache fill (256 MiB + --vram-reserve-mib).\n\
+         # TYPE crabinfer_expert_vram_floor_bytes gauge\n\
+         crabinfer_expert_vram_floor_bytes {floor}\n"
+    )
+}
+
+/// Prometheus text for the expert profile (OFFL-05).
+pub fn offload_profile_metrics_text(loaded: bool, rejected: u64) -> String {
+    format!(
+        "# HELP crabinfer_expert_profile_loaded 1 if a matching expert usage profile was loaded at startup.\n\
+         # TYPE crabinfer_expert_profile_loaded gauge\n\
+         crabinfer_expert_profile_loaded {}\n\
+         # HELP crabinfer_expert_profile_rejected_total Expert profile files rejected at startup (fingerprint mismatch or corrupt).\n\
+         # TYPE crabinfer_expert_profile_rejected_total counter\n\
+         crabinfer_expert_profile_rejected_total {rejected}\n",
+        u8::from(loaded)
+    )
+}
+
 #[cfg(test)]
 mod offload_metrics_tests {
     use super::offload_metrics_text;
@@ -439,6 +514,47 @@ mod offload_metrics_tests {
             assert!(t.contains(&format!("# TYPE {name} {ty}\n")), "{name} TYPE\n{t}");
             assert!(t.contains(&format!("\n{name} {v}\n")), "{name} = {v}\n{t}");
         }
+    }
+
+    #[test]
+    fn offload_budget_metrics_shape() {
+        let t = super::offload_budget_metrics_text(123, 256 << 20);
+        assert!(t.contains("# TYPE crabinfer_expert_cache_budget_bytes gauge\ncrabinfer_expert_cache_budget_bytes 123\n"));
+        assert!(t.contains("crabinfer_expert_vram_floor_bytes 268435456\n"));
+        let t = super::offload_profile_metrics_text(true, 0);
+        assert!(t.contains("# TYPE crabinfer_expert_profile_loaded gauge\ncrabinfer_expert_profile_loaded 1\n"));
+        assert!(t.contains("# TYPE crabinfer_expert_profile_rejected_total counter\ncrabinfer_expert_profile_rejected_total 0\n"));
+    }
+
+    #[test]
+    fn offload_metrics_v2_shape() {
+        use crabinfer_core::serving::expert_offload::stats::{OffloadHistogram, OffloadProbe};
+        let s = OffloadStatsSnapshot { pcie_bytes: 99, layers_overlapped: 3, steps: 5, tokens: 40, ..Default::default() };
+        let h = OffloadHistogram::default();
+        h.observe(0.25);
+        h.observe(0.95);
+        let p = OffloadProbe { h2d_gbps: 6.7, tau: 9, ..Default::default() };
+        let t = super::offload_metrics_text_v2(&s, &h.snapshot(), &p);
+        for (name, ty, v) in [
+            ("crabinfer_expert_pcie_bytes_total", "counter", "99"),
+            ("crabinfer_expert_layers_overlapped_total", "counter", "3"),
+            ("crabinfer_expert_offload_steps_total", "counter", "5"),
+            ("crabinfer_expert_tokens_total", "counter", "40"),
+            ("crabinfer_expert_offload_tau", "gauge", "9"),
+            ("crabinfer_expert_h2d_gbps", "gauge", "6.700"),
+        ] {
+            assert!(t.contains(&format!("# TYPE {name} {ty}\n")), "{name} TYPE\n{t}");
+            assert!(t.contains(&format!("\n{name} {v}\n")), "{name} = {v}\n{t}");
+        }
+        assert!(t.contains("# TYPE crabinfer_expert_request_hit_rate histogram\n"));
+        assert!(t.contains("crabinfer_expert_request_hit_rate_bucket{le=\"0.2\"} 0\n"), "{t}");
+        assert!(t.contains("crabinfer_expert_request_hit_rate_bucket{le=\"0.3\"} 1\n"), "{t}");
+        assert!(t.contains("crabinfer_expert_request_hit_rate_bucket{le=\"1.0\"} 2\n"), "{t}");
+        assert!(t.contains("crabinfer_expert_request_hit_rate_bucket{le=\"+Inf\"} 2\n"), "{t}");
+        assert!(t.contains("crabinfer_expert_request_hit_rate_count 2\n"), "{t}");
+        assert!(t.contains("crabinfer_expert_request_hit_rate_sum 1.2\n"), "{t}");
+        let never = super::offload_metrics_text_v2(&s, &h.snapshot(), &OffloadProbe::default());
+        assert!(never.contains("\ncrabinfer_expert_offload_tau -1\n"));
     }
 }
 

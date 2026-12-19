@@ -63,6 +63,22 @@ struct Cli {
     #[arg(long)]
     enforce_eager: bool,
 
+    /// Safetensors: stage weights on the host and upload them per tensor while
+    /// layers are built, so peak VRAM during load is about the final weight size
+    #[arg(long)]
+    weights_via_host: bool,
+
+    /// Safetensors: keep the embedding table in host RAM (token lookup on the
+    /// CPU, rows uploaded per step). Saves vocab*hidden*4 bytes of VRAM; disables
+    /// CUDA graphs
+    #[arg(long)]
+    embeddings_on_host: bool,
+
+    /// Safetensors: keep an untied F16/BF16 lm_head in half precision instead of
+    /// FP32 (saves vocab*hidden*2 bytes; half logits tie more often)
+    #[arg(long)]
+    half_lm_head: bool,
+
     /// Fraction of GPU memory to use for KV cache (0.0-1.0)
     #[arg(long)]
     gpu_memory_utilization: Option<f64>,
@@ -174,6 +190,30 @@ struct Cli {
     /// Expert offload: CPU expert pool threads (default: physical cores minus one)
     #[arg(long, value_name = "N")]
     expert_cpu_threads: Option<usize>,
+
+    /// Expert offload: write the router's top-k ids per (step, MoE layer) as JSONL to PATH (policy replay)
+    #[arg(long, value_name = "PATH")]
+    dump_routing: Option<std::path::PathBuf>,
+
+    /// Expert offload: VRAM expert cache budget, `auto` (default: sized last
+    /// from free VRAM after weights, KV, activations and the ring, keeping a
+    /// 256 MiB floor) or a MiB cap. --expert-cache-slots overrides it
+    #[arg(long, value_name = "auto|N", value_parser = config::parse_expert_cache_mib)]
+    expert_cache_mib: Option<config::ExpertCacheMib>,
+
+    /// Expert offload: extra free VRAM (MiB) kept on top of the 256 MiB floor (default 0)
+    #[arg(long, value_name = "N")]
+    vram_reserve_mib: Option<u64>,
+
+    /// Expert offload: expert usage profile file (default
+    /// ~/.cache/crabinfer/expert-profiles/<model fingerprint>.json). Loaded at
+    /// startup when its fingerprint matches; orders the cache fill
+    #[arg(long, value_name = "PATH")]
+    expert_profile: Option<std::path::PathBuf>,
+
+    /// Expert offload: save the expert profile every N seconds (default 300; 0 = only on shutdown)
+    #[arg(long, value_name = "N")]
+    expert_profile_save_secs: Option<u64>,
 }
 
 #[tokio::main]
@@ -220,6 +260,9 @@ async fn main() {
         spec: cli.spec,
         mtp_depth: cli.mtp_depth,
         enforce_eager: if cli.enforce_eager { Some(true) } else { None },
+        weights_via_host: if cli.weights_via_host { Some(true) } else { None },
+        embeddings_on_host: if cli.embeddings_on_host { Some(true) } else { None },
+        half_lm_head: if cli.half_lm_head { Some(true) } else { None },
         gpu_memory_utilization: cli.gpu_memory_utilization,
         max_num_seqs: cli.max_num_seqs,
         max_num_batched_tokens: cli.max_num_batched_tokens,
@@ -246,6 +289,11 @@ async fn main() {
         offload_max_batch: cli.offload_max_batch,
         expert_pin_gib: cli.expert_pin_gib,
         expert_cpu_threads: cli.expert_cpu_threads,
+        dump_routing: cli.dump_routing.clone(),
+        expert_cache_mib: cli.expert_cache_mib,
+        vram_reserve_mib: cli.vram_reserve_mib,
+        expert_profile: cli.expert_profile.clone(),
+        expert_profile_save_secs: cli.expert_profile_save_secs,
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

@@ -1849,6 +1849,10 @@ impl ServingEngineInner {
             None
         };
 
+        if finish_reason.is_some() {
+            // Before the final token reaches the client (its /metrics scrape follows).
+            self.finish_offload_request(seq_id, true);
+        }
         if let Some(rs) = self.token_senders.get(&seq_id) {
             let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
             if rs.sender.try_send(token).is_err() {
@@ -2028,6 +2032,7 @@ impl ServingEngineInner {
         for seq_id in cancelled {
             tracing::debug!("Sequence {seq_id} cancelled (client disconnected)");
             self.scheduler.cancel_request(seq_id);
+            self.finish_offload_request(seq_id, false);
             self.token_senders.remove(&seq_id);
             self.guided_states.remove(&seq_id);
             if let Some(rt) = &mut self.spec_runtime {
@@ -2039,6 +2044,8 @@ impl ServingEngineInner {
     /// Remove finished sequences from the scheduler and clean up senders.
     fn handle_finished(&mut self, output: &SchedulerOutput) {
         for &seq_id in &output.finished {
+            // Error/abort finishes that did not pass commit_token (no-op otherwise).
+            self.finish_offload_request(seq_id, true);
             self.token_senders.remove(&seq_id);
             self.scheduler.remove_finished(seq_id);
 
@@ -2662,6 +2669,7 @@ impl ServingEngineInner {
     /// Drain `take_moe_step_stats` and fold it into the counters and the
     /// poisoned set.
     fn absorb_moe_stats(&mut self, query_start_loc: &[usize], owners: RowOwners<'_>) {
+        self.absorb_offload_stats(query_start_loc, &owners);
         let Some(st) = self.model.take_moe_step_stats() else { return };
         self.moe_metrics.record_step(&st);
         for &t in &st.nonfinite_tokens {
@@ -2671,6 +2679,34 @@ impl ServingEngineInner {
                 }
                 None => tracing::warn!("non-finite MoE row {t} has no owning sequence"),
             }
+        }
+    }
+
+    /// Expert offload (14-06, OFFL-08): attribute the step's per-token expert
+    /// hits to their sequences (read once per step, next to the MoE stats).
+    fn absorb_offload_stats(&mut self, query_start_loc: &[usize], owners: &RowOwners<'_>) {
+        let Some(store) = self.model.expert_store() else { return };
+        let Some(st) = store.take_step() else { return };
+        match owners {
+            RowOwners::Segments(ids) => {
+                for (id, (h, t)) in ids.iter().zip(st.per_seq(query_start_loc)) {
+                    store.record_request(*id, h, t);
+                }
+            }
+            RowOwners::Slots { .. } => {
+                for (row, (&h, &t)) in st.per_token_hits.iter().zip(&st.per_token_total).enumerate() {
+                    if let Some(id) = self.row_owner(row, query_start_loc, owners) {
+                        store.record_request(id, h as u64, t as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Expert offload: a request finished (`observe` its hit rate) or went away.
+    fn finish_offload_request(&self, seq_id: SeqId, observe: bool) {
+        if let Some(store) = self.model.expert_store() {
+            store.finish_request(seq_id, observe);
         }
     }
 

@@ -39,6 +39,15 @@ pub struct ServerConfig {
     pub mtp_depth: usize,
     /// Disable CUDA graphs and use eager execution (for debugging).
     pub enforce_eager: bool,
+    /// `--weights-via-host`: stage safetensors tensors on the host and upload
+    /// them per tensor at layer construction (peak load VRAM ~= final weights).
+    pub weights_via_host: bool,
+    /// `--embeddings-on-host`: keep the safetensors embedding table on the CPU
+    /// (host gather, `[n_tokens, H]` upload; disables CUDA graphs).
+    pub embeddings_on_host: bool,
+    /// `--half-lm-head`: keep an untied F16/BF16 lm_head in half precision
+    /// (default: FP32 per DTYPE-04).
+    pub half_lm_head: bool,
     /// Fraction of GPU memory to use for KV cache (0.0-1.0, default 0.90).
     pub gpu_memory_utilization: f64,
     /// Maximum concurrent sequences in the serving engine (default: 64).
@@ -108,6 +117,18 @@ pub struct ServerConfig {
     pub expert_pin_gib: Option<f64>,
     /// `--expert-cpu-threads N`: CPU expert pool workers. None = physical cores - 1.
     pub expert_cpu_threads: Option<usize>,
+    /// `--dump-routing PATH`: JSONL routing trace under expert offload (14-06).
+    pub dump_routing: Option<std::path::PathBuf>,
+    /// `--expert-cache-mib auto|N` (default auto): VRAM expert cache budget,
+    /// sized last from free VRAM. `--expert-cache-slots` overrides it.
+    pub expert_cache_mib: config::ExpertCacheMib,
+    /// `--vram-reserve-mib N` (default 0): added to the 256 MiB free-VRAM floor.
+    pub vram_reserve_mib: u64,
+    /// `--expert-profile PATH`: persisted expert usage profile (OFFL-05).
+    /// None = `~/.cache/crabinfer/expert-profiles/<fingerprint16>.json`.
+    pub expert_profile: Option<std::path::PathBuf>,
+    /// `--expert-profile-save-secs N` (default 300; 0 = only on shutdown).
+    pub expert_profile_save_secs: u64,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -117,6 +138,26 @@ pub struct ServerConfig {
 pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     config::apply_env_overrides(&mut config);
     let state = build_state(&config)?;
+
+    // OFFL-05: periodic expert profile save (also saved on graceful shutdown).
+    if state.offload.is_some() && config.expert_profile_save_secs > 0 {
+        let st = state.clone();
+        let every = std::time::Duration::from_secs(config.expert_profile_save_secs);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let s = st.clone();
+                match tokio::task::spawn_blocking(move || s.save_expert_profile()).await {
+                    Ok(Ok(Some(p))) => tracing::debug!("expert profile saved to {}", p.display()),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => tracing::warn!("expert profile save failed: {e}"),
+                    Err(e) => tracing::warn!("expert profile save task: {e}"),
+                }
+            }
+        });
+    }
 
     let app = routes::create_router(state.clone());
     let addr = format!("{}:{}", config.host, config.port);
@@ -209,6 +250,9 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         .unwrap_or_default()
         .as_secs();
 
+    if config.dump_routing.is_some() && !config.expert_offload {
+        return Err("--dump-routing requires --expert-offload (it traces the offloaded MoE layers)".into());
+    }
     if config.expert_offload && !config.serving {
         return Err("--expert-offload requires --serving (the PagedAttention serving engine)".into());
     }
@@ -225,6 +269,26 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         model_info.quantization
     );
 
+    let metrics = state::ServerMetrics::new();
+    // Expert offload: re-check free VRAM on the first request (Pitfall 10).
+    if let (Some(o), true) = (offload.as_ref(), cfg!(feature = "cuda")) {
+        let device = o.store.device().clone();
+        let floor = o.vram_floor;
+        metrics.set_first_request_hook(Box::new(move || {
+            if let Some(f) = crabinfer_core::serving::gpu_memory::device_free_bytes(&device) {
+                if (f as u64) < floor {
+                    tracing::warn!(
+                        "expert offload: free VRAM {:.1} MiB at the first request is below the {:.1} MiB floor",
+                        f as f64 / (1u64 << 20) as f64,
+                        floor as f64 / (1u64 << 20) as f64
+                    );
+                } else {
+                    tracing::info!("expert offload: free VRAM {:.1} MiB at the first request", f as f64 / (1u64 << 20) as f64);
+                }
+            }
+        }));
+    }
+
     Ok(Arc::new(AppState {
         engine,
         inference_lock: tokio::sync::Mutex::new(()),
@@ -232,12 +296,30 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         model_info,
         model_id,
         created_at,
-        metrics: state::ServerMetrics::new(),
+        metrics,
         chat_template: config.chat_template.clone(),
         kv_budget,
         normalize_agent_headers: config.normalize_agent_headers,
         offload,
     }))
+}
+
+/// Primary `eos_token_id` of a safetensors model directory: the first id of
+/// [`model_config_eos_ids`] (config.json first, then generation_config.json;
+/// a list contributes its first element first, e.g. MiMo / Qwen chat
+/// checkpoints: `<|im_end|>` 151645). `None` when neither file has one.
+pub fn eos_from_model_config(model_dir: &std::path::Path) -> Option<u32> {
+    model_config_eos_ids(model_dir).first().copied()
+}
+
+/// Every `eos_token_id` of a safetensors model directory (int or list, in
+/// config.json then generation_config.json, deduplicated). Empty when
+/// neither file names one.
+pub fn model_config_eos_ids(model_dir: &std::path::Path) -> Vec<u32> {
+    let read = |f: &str| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(model_dir.join(f)).ok()?).ok()
+    };
+    union_eos_ids(read("config.json").as_ref(), read("generation_config.json").as_ref())
 }
 
 impl Default for ServerConfig {
@@ -256,6 +338,9 @@ impl Default for ServerConfig {
             spec_dwell: 8,
             mtp_depth: 1,
             enforce_eager: false,
+            weights_via_host: false,
+            embeddings_on_host: false,
+            half_lm_head: false,
             gpu_memory_utilization: 0.90,
             max_num_seqs: 64,
             max_num_batched_tokens: 2048,
@@ -282,6 +367,11 @@ impl Default for ServerConfig {
             offload_max_batch: config::DEFAULT_OFFLOAD_MAX_BATCH,
             expert_pin_gib: None,
             expert_cpu_threads: None,
+            dump_routing: None,
+            expert_cache_mib: config::ExpertCacheMib::Auto,
+            vram_reserve_mib: 0,
+            expert_profile: None,
+            expert_profile_save_secs: config::DEFAULT_PROFILE_SAVE_SECS,
         }
     }
 }
@@ -465,18 +555,25 @@ fn json_eos_ids(v: Option<&serde_json::Value>) -> Vec<u32> {
     }
 }
 
-/// Stop token ids of a safetensors model: the union of `eos_token_id` from
-/// generation_config.json and config.json (that order, deduplicated); the
-/// vocab heuristic (else 2) only when neither names any. First id = primary.
-pub(crate) fn resolve_safetensors_eos(
-    generation_config: Option<&serde_json::Value>,
-    config: Option<&serde_json::Value>,
-    heuristic: impl FnOnce() -> Option<u32>,
-) -> Vec<u32> {
+/// Union of `eos_token_id` from config.json then generation_config.json
+/// (each an int or a list), deduplicated in that order.
+fn union_eos_ids(config: Option<&serde_json::Value>, generation_config: Option<&serde_json::Value>) -> Vec<u32> {
     let mut ids = Vec::new();
-    for id in json_eos_ids(generation_config).into_iter().chain(json_eos_ids(config)) {
+    for id in json_eos_ids(config).into_iter().chain(json_eos_ids(generation_config)) {
         push_unique(&mut ids, id);
     }
+    ids
+}
+
+/// Stop token ids of a safetensors model: [`union_eos_ids`] of its config
+/// files; the vocab heuristic (else 2) only when neither names any. The
+/// first id is the primary EOS.
+pub(crate) fn resolve_safetensors_eos(
+    config: Option<&serde_json::Value>,
+    generation_config: Option<&serde_json::Value>,
+    heuristic: impl FnOnce() -> Option<u32>,
+) -> Vec<u32> {
+    let mut ids = union_eos_ids(config, generation_config);
     if ids.is_empty() {
         ids.push(heuristic().unwrap_or(2));
     }
@@ -485,12 +582,11 @@ pub(crate) fn resolve_safetensors_eos(
 
 /// [`resolve_safetensors_eos`] for a model directory.
 pub(crate) fn safetensors_eos_ids(dir: &std::path::Path, tokenizer: &tokenizers::Tokenizer) -> Vec<u32> {
-    let read = |f: &str| -> Option<serde_json::Value> {
-        serde_json::from_str(&std::fs::read_to_string(dir.join(f)).ok()?).ok()
-    };
-    resolve_safetensors_eos(read("generation_config.json").as_ref(), read("config.json").as_ref(), || {
-        heuristic_eos(|t| tokenizer.token_to_id(t))
-    })
+    let ids = model_config_eos_ids(dir);
+    if ids.is_empty() {
+        return vec![heuristic_eos(|t| tokenizer.token_to_id(t)).unwrap_or(2)];
+    }
+    ids
 }
 
 /// Stop token ids of a GGUF model: `tokenizer.ggml.eos_token_id` (else the
@@ -610,6 +706,7 @@ fn load_serving_engine(
         serving_dtype, &device,
     ).map_err(|e| format!("Dtype resolution failed: {e}"))?;
 
+    let mut profile_info: Option<ProfileLoad> = None;
     // Weight VRAM: free device memory just before the model load (12-08).
     let vram_free_before_load = device_free_bytes(&device);
 
@@ -627,8 +724,10 @@ fn load_serving_engine(
             } else {
                 None
             };
-        let model = if let Some(offload_cfg) = config::offload_config(config) {
+        let model = if let Some(mut offload_cfg) = config::offload_config(config) {
             // Expert offload (Phase 14): routed experts go to the host arena.
+            // OFFL-05: fingerprint the checkpoint and try the saved profile.
+            profile_info = Some(load_expert_profile(config, model_path, &mut offload_cfg));
             if config.expert_cache_slots.is_none() {
                 tracing::warn!(
                     "--expert-cache-slots unset under --expert-offload: 0 VRAM slots per layer, every routed expert runs on the CPU"
@@ -648,12 +747,21 @@ fn load_serving_engine(
                 quantization,
                 marlin_backend,
                 resolved_serving_dtype,
-                &crabinfer_core::serving::safetensors_loader::LoadOptions { offload: Some(offload_cfg) },
+                &crabinfer_core::serving::safetensors_loader::LoadOptions {
+                    offload: Some(offload_cfg),
+                    ..Default::default()
+                },
             )
             .map_err(|e| format!("Failed to load safetensors model with --expert-offload: {e}"))?
         } else {
-            crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_backend(
-                model_path, &device, quantization, marlin_backend, resolved_serving_dtype,
+            let load_options = crabinfer_core::serving::safetensors_loader::LoadOptions {
+                weights_via_host: config.weights_via_host,
+                embeddings_on_host: config.embeddings_on_host,
+                half_lm_head: config.half_lm_head,
+                ..Default::default()
+            };
+            crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_options(
+                model_path, &device, quantization, marlin_backend, resolved_serving_dtype, &load_options,
             )
             .map_err(|e| format!("Failed to load safetensors model: {e}"))?
         };
@@ -835,6 +943,12 @@ fn load_serving_engine(
             workers: limits.workers,
             max_batch: limits.max_num_seqs,
             max_model_len: limits.max_model_len,
+            cache_budget_bytes: 0,
+            vram_floor: 0,
+            budget_table: String::new(),
+            profile_path: profile_info.as_ref().and_then(|p| p.path.clone()),
+            profile_loaded: profile_info.as_ref().is_some_and(|p| p.loaded),
+            profile_rejected: profile_info.as_ref().map_or(0, |p| p.rejected),
         });
         offload_config_storage = ServerConfig {
             workers: limits.workers,
@@ -1109,6 +1223,7 @@ fn load_serving_engine(
         _ => None,
     };
 
+    let sizing_device = device.clone();
     let handle = EngineHandle::start_with_spec(
         model,
         tokenizer,
@@ -1172,7 +1287,215 @@ fn load_serving_engine(
         if pool.num_workers() == 1 { "" } else { "s" },
     );
 
+    // ── Expert offload: size the VRAM expert cache LAST (OFFL-03) ──
+    // Weights, KV (capped above) and the ring are allocated now; activations
+    // are reserved explicitly.
+    if let Some(ref mut o) = offload_state {
+        size_expert_cache(
+            config,
+            o,
+            &sizing_device,
+            &CacheSizingInputs {
+                kv_blocks: num_workers * target_blocks,
+                bytes_per_block,
+                budget_reserve: reserve as u64,
+                weights_vram_bytes,
+            },
+        )?;
+    }
+
     Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state))
+}
+
+/// Outcome of the startup expert-profile lookup.
+struct ProfileLoad {
+    /// Where the profile is read from and saved to (None: no fingerprint).
+    path: Option<std::path::PathBuf>,
+    loaded: bool,
+    /// 1 when a file was present but rejected (mismatch or corrupt).
+    rejected: u64,
+}
+
+/// Fingerprint the checkpoint, try `--expert-profile` (or the default path)
+/// and seed `cfg` with it (OFFL-05). Never fails startup: a missing,
+/// mismatched or corrupt file only logs and leaves the profile empty.
+fn load_expert_profile(
+    config: &ServerConfig,
+    model_dir: &std::path::Path,
+    cfg: &mut crabinfer_core::serving::expert_offload::OffloadConfig,
+) -> ProfileLoad {
+    use crabinfer_core::serving::expert_offload::profile::{self, ExpertProfile, ProfileError};
+    let fp = match profile::fingerprint(model_dir) {
+        Ok(fp) => fp,
+        Err(e) => {
+            tracing::warn!("expert profile: cannot fingerprint {}: {e}; profile disabled", model_dir.display());
+            return ProfileLoad { path: None, loaded: false, rejected: 0 };
+        }
+    };
+    let path = config.expert_profile.clone().unwrap_or_else(|| profile::default_profile_path(&fp));
+    let model_id = model_dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    cfg.profile_identity = Some((fp.clone(), model_id));
+    match ExpertProfile::load(&path, &fp) {
+        Ok(p) => {
+            tracing::info!(
+                "expert profile: loaded {} ({} decode tokens seen); cache fill and pin order follow it",
+                path.display(),
+                p.decode_tokens_seen
+            );
+            cfg.profile_seed = Some(p);
+            ProfileLoad { path: Some(path), loaded: true, rejected: 0 }
+        }
+        Err(ProfileError::Missing) => {
+            tracing::info!("expert profile: none at {} yet (will be saved there)", path.display());
+            ProfileLoad { path: Some(path), loaded: false, rejected: 0 }
+        }
+        Err(e) => {
+            tracing::warn!("expert profile: rejected {}: {e}; starting without a profile", path.display());
+            ProfileLoad { path: Some(path), loaded: false, rejected: 1 }
+        }
+    }
+}
+
+/// What [`size_expert_cache`] needs from the KV budget block.
+struct CacheSizingInputs {
+    kv_blocks: usize,
+    bytes_per_block: usize,
+    /// `MemoryBudget.activation_reserve`.
+    budget_reserve: u64,
+    weights_vram_bytes: u64,
+}
+
+/// Size and fill the VRAM expert cache after everything else is allocated
+/// (OFFL-03, Pattern 3): `budget = free - floor - reserve - activations - margin`,
+/// slots assigned by the global ranking (capped at E per layer, 0 for CPU-only
+/// layers), filled hottest first; re-check free VRAM and shrink the
+/// lowest-ranked slots while it is below the floor. Logs the budget table.
+/// `--expert-cache-slots` keeps the loader's static per-layer plan.
+fn size_expert_cache(
+    config: &ServerConfig,
+    o: &mut state::OffloadState,
+    device: &candle_core::Device,
+    k: &CacheSizingInputs,
+) -> Result<(), String> {
+    use crabinfer_core::serving::expert_offload::budget::{self as eb, MIB};
+    use crabinfer_core::serving::expert_offload::cache::VramExpertCache;
+    use crabinfer_core::serving::expert_offload::LayerPlacement;
+    use crabinfer_core::serving::gpu_memory::device_free_bytes;
+
+    let store = std::sync::Arc::clone(&o.store);
+    let spec = &store.spec;
+    let n_layers = spec.moe_layers.len();
+    let n_exp = spec.num_experts;
+    let per_slot = VramExpertCache::bytes_for(&spec.shape, 1) as u64;
+    let caps: Vec<usize> = (0..n_layers)
+        .map(|l| if store.placement(l) == LayerPlacement::CpuOnly { 0 } else { n_exp })
+        .collect();
+    let cap_total: usize = caps.iter().sum();
+    let reserve = config.vram_reserve_mib.saturating_mul(MIB);
+    let floor = eb::DEFAULT_VRAM_FLOOR + reserve;
+    let estimate = eb::prefill_activation_estimate(
+        config.max_num_batched_tokens,
+        spec.top_k,
+        spec.shape.inter,
+        spec.shape.hidden,
+    );
+    let (activations, act_warn) = eb::offload_activation_reserve(k.budget_reserve, estimate);
+    if let Some(w) = act_warn {
+        tracing::warn!("{w}");
+    }
+    // OFFL-05: the loaded profile's ranking (seeded counts), else id order.
+    let seeded = store.profile_seeded().then(|| store.profile_snapshot());
+    let ranking = crabinfer_core::serving::expert_offload::profile::fill_ranking(seeded.as_ref(), n_layers, n_exp);
+    let ring_bytes = store.ring_report().1 as u64;
+    let free = |d: &candle_core::Device| device_free_bytes(d).map(|f| f as u64);
+
+    let budget_bytes;
+    if let Some(s) = config.expert_cache_slots {
+        if config.expert_cache_mib != config::ExpertCacheMib::Auto {
+            tracing::warn!("--expert-cache-slots {s} and --expert-cache-mib both set; --expert-cache-slots wins");
+        }
+        // Static per-layer plan from the loader.
+        budget_bytes = store.report().cache_bytes;
+    } else {
+        let free0 = free(device);
+        let planned = eb::plan_vram_cache(
+            free0,
+            eb::DEFAULT_VRAM_FLOOR,
+            reserve,
+            activations,
+            eb::MARGIN,
+            per_slot,
+            config.expert_cache_mib.explicit(),
+        );
+        for w in &planned.warnings {
+            if free0.is_none() && config.expert_cache_mib == config::ExpertCacheMib::Auto {
+                tracing::info!("expert cache: {w} (CPU device: pass --expert-cache-mib N or --expert-cache-slots N)");
+            } else {
+                tracing::warn!("expert cache: {w}");
+            }
+        }
+        budget_bytes = planned.budget_bytes;
+        let mut slots = planned.slots.min(cap_total);
+        for attempt in 0..4 {
+            let per_layer = eb::assign_slots_by_rank(&ranking, slots, &caps);
+            let lens: Vec<usize> = per_layer.iter().map(Vec::len).collect();
+            store
+                .configure_cache(&lens, &|l| per_layer[l].clone())
+                .map_err(|e| format!("expert cache fill: {e}"))?;
+            let Some(after) = free(device) else { break };
+            let need = floor + activations;
+            if after >= need || slots == 0 {
+                break;
+            }
+            let shrunk = eb::shrink_plan(slots, per_slot, need - after);
+            tracing::warn!(
+                "expert cache: free VRAM {:.1} MiB after the fill is below floor + activations {:.1} MiB; shrinking {slots} -> {shrunk} slots (attempt {})",
+                after as f64 / MIB as f64,
+                need as f64 / MIB as f64,
+                attempt + 1
+            );
+            slots = shrunk;
+        }
+    }
+
+    let report = store.report();
+    let free_after = free(device);
+    let diet = store.diet().cloned().unwrap_or_default();
+    let ring_now = store.ring_report().1 as u64;
+    let table = eb::format_budget_table(&eb::BudgetTable {
+        total_vram: crabinfer_core::serving::gpu_memory::query_gpu_memory_info().map_or(0, |i| i.total_bytes as u64),
+        max_model_len: o.max_model_len,
+        max_batch: o.max_batch,
+        non_expert_weights: k.weights_vram_bytes.saturating_sub(ring_bytes),
+        attention: diet.attention_bytes,
+        embed_host: diet.embed_host_bytes,
+        lm_head: diet.lm_head_bytes,
+        kv_blocks: k.kv_blocks,
+        bytes_per_block: k.bytes_per_block,
+        activations,
+        ring: ring_now,
+        floor,
+        reserve,
+        margin: eb::MARGIN,
+        budget_bytes,
+        cache_slots: report.cache_slots.iter().sum(),
+        cache_bytes: report.cache_bytes,
+        free_after,
+    });
+    tracing::info!("{table}");
+    if let Some(f) = free_after {
+        if f < floor {
+            tracing::warn!(
+                "expert offload: free VRAM {:.1} MiB after the cache fill is below the {:.1} MiB floor",
+                f as f64 / MIB as f64,
+                floor as f64 / MIB as f64
+            );
+        }
+    }
+    o.cache_budget_bytes = budget_bytes;
+    o.vram_floor = floor;
+    o.budget_table = table;
+    Ok(())
 }
 
 /// KV cache layout and budget split chosen at startup.
@@ -1224,7 +1547,16 @@ pub fn kv_blocks_for(
     let budget = budget
         .clone()
         .with_kv_bytes_override(config.kv_cache_memory_bytes.map(|b| b as usize));
-    let split = budget.split(bytes_per_block, config.workers.max(1), draft_frac);
+    // Expert offload (OFFL-03): KV is capped at max_batch full-length sequences
+    // so the expert cache, sized last, gets the rest of VRAM.
+    let cap = config.expert_offload.then(|| {
+        crabinfer_core::serving::gpu_memory::offload_kv_blocks(
+            config.max_num_seqs,
+            config.max_model_len.unwrap_or(model_config.max_seq_len),
+            config.block_size,
+        )
+    });
+    let split = budget.split_capped(bytes_per_block, config.workers.max(1), draft_frac, cap);
     let kv_mode = kv_mode_label(&spec);
     if split.floor_override {
         return Err(kv_floor_error(config, &split, bytes_per_block, &kv_mode, draft_frac));
@@ -1588,6 +1920,14 @@ async fn shutdown_signal(state: Arc<AppState>) {
         }
         tracing::info!("Serving engine shut down");
     }
+    // OFFL-05: persist the expert profile on a graceful shutdown.
+    if state.offload.is_some() {
+        match state.save_expert_profile() {
+            Ok(Some(p)) => tracing::info!("expert profile saved to {}", p.display()),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("expert profile save failed: {e}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1694,21 +2034,30 @@ mod tests {
     fn safetensors_eos_union_of_configs() {
         use serde_json::json;
         let heur = || Some(0u32);
-        let ids = |g: Option<serde_json::Value>, c: Option<serde_json::Value>| {
-            super::resolve_safetensors_eos(g.as_ref(), c.as_ref(), heur)
+        // (config.json, generation_config.json)
+        let ids = |c: Option<serde_json::Value>, g: Option<serde_json::Value>| {
+            super::resolve_safetensors_eos(c.as_ref(), g.as_ref(), heur)
         };
         assert_eq!(ids(Some(json!({"eos_token_id": 2})), Some(json!({"eos_token_id": 2}))), vec![2]);
         assert_eq!(
-            ids(Some(json!({"eos_token_id": [151645, 151643]})), Some(json!({"eos_token_id": 151645}))),
+            ids(Some(json!({"eos_token_id": 151645})), Some(json!({"eos_token_id": [151645, 151643]}))),
             vec![151645, 151643]
         );
         assert_eq!(ids(None, Some(json!({"eos_token_id": [7, 9]}))), vec![7, 9]);
+        // config.json first (15-07 precedence), then generation_config extras.
         assert_eq!(ids(Some(json!({"eos_token_id": 5})), Some(json!({"eos_token_id": [6, 5]}))), vec![5, 6]);
+        assert_eq!(ids(Some(json!({"eos_token_id": null})), Some(json!({"eos_token_id": 4}))), vec![4]);
         // Neither file names an eos (absent, null, wrong type): heuristic.
         assert_eq!(ids(None, None), vec![0]);
-        assert_eq!(ids(Some(json!({"eos_token_id": null})), Some(json!({"bos_token_id": 1}))), vec![0]);
-        assert_eq!(ids(Some(json!({"eos_token_id": "x"})), None), vec![0]);
+        assert_eq!(ids(Some(json!({"bos_token_id": 1})), Some(json!({"eos_token_id": null}))), vec![0]);
+        assert_eq!(ids(None, Some(json!({"eos_token_id": "x"}))), vec![0]);
         assert_eq!(super::resolve_safetensors_eos(None, None, || None), vec![2]);
+        // Directory form: model_config_eos_ids / eos_from_model_config agree.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("config.json"), r#"{"eos_token_id": 151645}"#).unwrap();
+        std::fs::write(d.path().join("generation_config.json"), r#"{"eos_token_id": [151645, 151643]}"#).unwrap();
+        assert_eq!(super::model_config_eos_ids(d.path()), vec![151645, 151643]);
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151645));
     }
 
     /// GGUF: tokenizer.ggml.eos_token_id plus the chat family's end-of-turn
@@ -1833,6 +2182,22 @@ mod tests {
         assert_ne!(got, split_draft_blocks);
         assert!(got * draft_bpb <= split_draft_blocks * target_bpb);
         assert_eq!(super::draft_kv_blocks(5, target_bpb, 0), 0);
+    }
+
+    /// 15-07: config.json, then generation_config.json, then None (tokenizer fallback).
+    #[test]
+    fn eos_from_config() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), None, "no files: tokenizer fallback");
+        std::fs::write(d.path().join("config.json"), r#"{"hidden_size": 8}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), None, "no eos field: tokenizer fallback");
+        std::fs::write(d.path().join("generation_config.json"), r#"{"eos_token_id": [151645, 151643]}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151645), "generation_config list: first");
+        std::fs::write(d.path().join("config.json"), r#"{"eos_token_id": 151645}"#).unwrap();
+        std::fs::write(d.path().join("generation_config.json"), r#"{"eos_token_id": 151643}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151645), "config.json wins");
+        std::fs::write(d.path().join("config.json"), r#"{"eos_token_id": null}"#).unwrap();
+        assert_eq!(super::eos_from_model_config(d.path()), Some(151643), "null falls through");
     }
 
     /// The KV budget counts the MTP cache layer (num_kv_layers), and is

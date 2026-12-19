@@ -11,8 +11,10 @@ pub mod cpu_kernel;
 pub mod cpu_pool;
 pub mod loader;
 pub mod offloaded;
-
+pub mod profile;
 pub mod repack;
+pub mod ring;
+pub mod stats;
 
 /// Weights per Q4_0 / Q8_0 block (ggml QK4_0 == QK8_0 == 32).
 pub const QK: usize = 32;
@@ -146,6 +148,26 @@ pub struct OffloadConfig {
     /// Host-RAM accountant for the arena reservation. `None` = `HostRamAccountant::global()`.
     /// Phase 16 (16-10) injects the AppState accountant here.
     pub host_ram: Option<std::sync::Arc<crate::serving::host_ram::HostRamAccountant>>,
+    /// Transient prefill ring slots (CUDA; 0 disables prefill streaming).
+    pub ring_slots: usize,
+    /// Test / diagnostic only (no CLI flag): replace the probed prefill tau.
+    pub prefill_tau_override: Option<usize>,
+    /// `--dump-routing PATH`: JSONL routing trace (one record per step and MoE layer).
+    pub dump_routing: Option<std::path::PathBuf>,
+    /// Keep `embed_tokens` on the host and gather there (14-07 VRAM diet):
+    /// only the `[T, H]` activations go to the device.
+    pub host_embed: bool,
+    /// Max tokens per forward (`--max-num-batched-tokens`), used to bound the
+    /// pinned staging charged to the host-RAM accountant.
+    pub staging_tokens: usize,
+    /// Arena chunks in pin order (hottest first). `None` = derived from
+    /// `profile_seed` when present, else ascending chunk order.
+    pub pin_chunk_order: Option<Vec<usize>>,
+    /// Expert profile loaded at startup (OFFL-05): orders the cache fill and
+    /// the arena pin order, and its counts keep accumulating.
+    pub profile_seed: Option<profile::ExpertProfile>,
+    /// (fingerprint, model id) for a fresh profile when there is no seed.
+    pub profile_identity: Option<(String, String)>,
 }
 
 impl Default for OffloadConfig {
@@ -158,6 +180,14 @@ impl Default for OffloadConfig {
             pin_gib: None,
             max_chunk_bytes: arena::DEFAULT_CHUNK_BYTES,
             host_ram: None,
+            ring_slots: ring::DEFAULT_RING_SLOTS,
+            prefill_tau_override: None,
+            dump_routing: None,
+            host_embed: true,
+            staging_tokens: 2048,
+            pin_chunk_order: None,
+            profile_seed: None,
+            profile_identity: None,
         }
     }
 }
@@ -231,6 +261,7 @@ pub struct OffloadStats {
     pcie_bytes: std::sync::atomic::AtomicU64,
     steps: std::sync::atomic::AtomicU64,
     layers_overlapped: std::sync::atomic::AtomicU64,
+    tokens: std::sync::atomic::AtomicU64,
     /// Per MoE layer (hits, misses).
     layer_hits: Vec<std::sync::atomic::AtomicU64>,
     layer_misses: Vec<std::sync::atomic::AtomicU64>,
@@ -249,6 +280,8 @@ pub struct OffloadStatsSnapshot {
     pub pcie_bytes: u64,
     pub steps: u64,
     pub layers_overlapped: u64,
+    /// Token rows forwarded through the first MoE layer (computed tokens).
+    pub tokens: u64,
 }
 
 impl OffloadStats {
@@ -301,6 +334,11 @@ impl OffloadStats {
         self.steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Token rows forwarded (counted at MoE layer 0).
+    pub fn record_tokens(&self, n: u64) {
+        self.tokens.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// A layer whose GPU hits overlapped its CPU misses (14-06).
     pub fn record_overlap(&self) {
         self.layers_overlapped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -316,6 +354,7 @@ impl OffloadStats {
             pcie_bytes: self.pcie_bytes.load(Relaxed),
             steps: self.steps.load(Relaxed),
             layers_overlapped: self.layers_overlapped.load(Relaxed),
+            tokens: self.tokens.load(Relaxed),
         }
     }
 
@@ -371,10 +410,39 @@ pub struct OffloadReport {
 /// drops before the arena.
 pub struct ExpertStore {
     pub spec: loader::OffloadExpertSpec,
+    /// `OffloadConfig::host_embed`.
+    host_embed: bool,
+    /// What the loader's VRAM diet saved (set once at load).
+    diet: std::sync::OnceLock<VramDiet>,
+    /// Host-RAM reservation for the pinned staging bound (CUDA).
+    staging_reservation: std::sync::Mutex<Option<crate::serving::host_ram::HostRamReservation>>,
+    /// Decayed routing counts (OFFL-05), observed once per layer call.
+    profile: std::sync::Mutex<profile::ExpertProfile>,
+    /// True when `profile` started from a loaded file.
+    profile_seeded: bool,
     cache: std::sync::RwLock<cache::VramExpertCache>,
+    /// CUDA: pinned staging, events and the transient ring (reads the arena, so
+    /// it drops before it). Lock order: `cache` before `gpu`.
+    #[cfg(feature = "cuda")]
+    gpu: std::sync::Mutex<Option<offloaded::GpuState>>,
     pool: cpu_pool::ExpertCpuPool,
     placement: Vec<LayerPlacement>,
     stats: OffloadStats,
+    /// Per-token counts of the current forward (drained once per engine step).
+    step: std::sync::Mutex<stats::StepBuffer>,
+    /// Per-request accumulators + hit-rate histogram.
+    requests: stats::RequestStats,
+    dump: Option<stats::RoutingDump>,
+    /// Startup probe (run once, when the first ring is allocated).
+    probe: std::sync::RwLock<stats::OffloadProbe>,
+    /// `OffloadConfig::{ring_slots, prefill_tau_override}`.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    ring_slots: usize,
+    tau_override: Option<usize>,
+    /// Host waits on the GPU inside the offloaded layers (test counter).
+    debug_syncs: std::sync::atomic::AtomicU64,
+    /// Host-side nanoseconds per phase: [sync wait, GPU enqueue, CPU misses].
+    timings: [std::sync::atomic::AtomicU64; 3],
     pin: arena::PinReport,
     device: candle_core::Device,
     arena: arena::HostExpertArena,
@@ -389,6 +457,27 @@ impl std::fmt::Debug for ExpertStore {
             .field("device", &self.device)
             .finish()
     }
+}
+
+/// What the 14-07 VRAM diet kept off the device (bytes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VramDiet {
+    /// Embedding table kept on the host (0 = on the device).
+    pub embed_host_bytes: u64,
+    /// lm_head device bytes and dtype.
+    pub lm_head_bytes: u64,
+    pub lm_head_dtype: String,
+    /// lm_head bytes an F32 lm_head would have taken.
+    pub lm_head_f32_bytes: u64,
+    /// GPTQ attention projections on the device (Marlin layout, after the release).
+    pub attention_bytes: u64,
+    /// Raw GPTQ qweight bytes released after the Marlin reformat.
+    pub raw_qweight_released: u64,
+    /// Measured device free-memory change across Marlin activation + release
+    /// (positive = freed; CUDA only).
+    pub marlin_vram_delta: Option<i64>,
+    /// Pinned staging bound charged to the host-RAM accountant.
+    pub staging_reserved: u64,
 }
 
 /// Default fill order: expert ids ascending.
@@ -416,16 +505,221 @@ impl ExpertStore {
         let placement = placements(cfg, n);
         let cache = cache::VramExpertCache::new(device, spec.shape, spec.num_experts, &vec![0; n])?;
         let pool = cpu_pool::ExpertCpuPool::new(cfg.cpu_threads).map_err(candle_core::Error::Msg)?;
+        let dump = match &cfg.dump_routing {
+            Some(p) => Some(stats::RoutingDump::create(p).map_err(|e| {
+                candle_core::Error::Msg(format!("--dump-routing {}: {e}", p.display()))
+            })?),
+            None => None,
+        };
+        // The ring and the probe come with the first `configure_cache` that
+        // leaves a cached layer partly resident (`update_ring`).
+        #[cfg(feature = "cuda")]
+        let gpu = std::sync::Mutex::new(offloaded::GpuState::new(device, spec.shape, spec.num_experts, 0)?);
+        let (fp, model_id) = cfg.profile_identity.clone().unwrap_or_default();
+        let seed = cfg.profile_seed.clone().filter(|p| p.matches_shape(n, spec.num_experts));
+        if cfg.profile_seed.is_some() && seed.is_none() {
+            tracing::warn!("expert profile: seed shape does not match the model ({n} MoE layers x {} experts); starting empty", spec.num_experts);
+        }
+        let profile_seeded = seed.is_some();
+        let prof = seed.unwrap_or_else(|| profile::ExpertProfile::new(fp, model_id, n, spec.num_experts, spec.top_k));
         Ok(Self {
+            profile: std::sync::Mutex::new(prof),
+            profile_seeded,
+            host_embed: cfg.host_embed,
+            diet: std::sync::OnceLock::new(),
+            staging_reservation: std::sync::Mutex::new(None),
             stats: OffloadStats::new(n, spec.num_experts),
+            step: std::sync::Mutex::new(stats::StepBuffer::new(n)),
+            requests: stats::RequestStats::default(),
+            dump,
+            probe: std::sync::RwLock::new(stats::OffloadProbe::default()),
+            ring_slots: cfg.ring_slots,
+            tau_override: cfg.prefill_tau_override,
+            debug_syncs: std::sync::atomic::AtomicU64::new(0),
+            timings: Default::default(),
             spec,
             cache: std::sync::RwLock::new(cache),
+            #[cfg(feature = "cuda")]
+            gpu,
             pool,
             placement,
             pin,
             device: device.clone(),
             arena,
         })
+    }
+
+    /// A copy of the live expert profile.
+    pub fn profile_snapshot(&self) -> profile::ExpertProfile {
+        self.profile.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// True when the profile started from a loaded file.
+    pub fn profile_seeded(&self) -> bool {
+        self.profile_seeded
+    }
+
+    /// Save the live profile atomically to `path`.
+    pub fn save_profile(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.profile_snapshot().save_atomic(path)
+    }
+
+    /// Record one layer call's routing: decode rows weight 1.0, prefill rows
+    /// [`profile::PREFILL_WEIGHT`]. At MoE layer 0 a step with decode rows
+    /// first decays every count (once per decode step).
+    pub(crate) fn observe_profile(&self, moe_layer: usize, decode_ids: &[u32], prefill_ids: &[u32]) {
+        let mut p = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        if moe_layer == 0 && !decode_ids.is_empty() {
+            p.decay_step();
+            p.decode_tokens_seen += (decode_ids.len() / p.top_k.max(1)) as u64;
+        }
+        p.observe(moe_layer, decode_ids, 1.0);
+        p.observe(moe_layer, prefill_ids, profile::PREFILL_WEIGHT);
+    }
+
+    /// `OffloadConfig::host_embed` (the model keeps `embed_tokens` on the host).
+    pub fn host_embed(&self) -> bool {
+        self.host_embed
+    }
+
+    /// The loader's VRAM diet report (None before the model is built).
+    pub fn diet(&self) -> Option<&VramDiet> {
+        self.diet.get()
+    }
+
+    pub(crate) fn set_diet(&self, d: VramDiet) {
+        let _ = self.diet.set(d);
+    }
+
+    pub(crate) fn hold_staging_reservation(&self, r: crate::serving::host_ram::HostRamReservation) {
+        *self.staging_reservation.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    }
+
+    /// Drain the last forward's per-token counts (once per engine step; counts
+    /// the step). `None` if no offloaded layer ran since the last take.
+    pub fn take_step(&self) -> Option<stats::OffloadStepStats> {
+        let s = self.step.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        self.stats.record_step();
+        Some(s)
+    }
+
+    /// Flush the `--dump-routing` writer (it also flushes every 64 lines and on drop).
+    pub fn flush_routing_dump(&self) {
+        if let Some(d) = &self.dump {
+            d.flush();
+        }
+    }
+
+    /// Add one request's share of a step.
+    pub fn record_request(&self, seq: u64, hits: u64, total: u64) {
+        self.requests.add(seq, hits, total);
+    }
+
+    /// A request finished (`observe`: record its hit rate) or was cancelled.
+    pub fn finish_request(&self, seq: u64, observe: bool) -> Option<f64> {
+        self.requests.finish(seq, observe)
+    }
+
+    /// Per-request expert hit-rate histogram.
+    pub fn request_hit_rate(&self) -> stats::HistogramSnapshot {
+        self.requests.hist.snapshot()
+    }
+
+    /// Startup probe results (default / tau MAX until a ring exists).
+    pub fn probe(&self) -> stats::OffloadProbe {
+        *self.probe.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Effective prefill streaming threshold (`usize::MAX` = never stream).
+    pub fn prefill_tau(&self) -> usize {
+        self.tau_override.unwrap_or_else(|| self.probe().tau)
+    }
+
+    /// Allocate the transient ring (and run the startup probe once) when prefill
+    /// streaming can happen: CUDA, `ring_slots > 0`, pinned arena experts and a
+    /// cached layer that is not fully resident. Otherwise drop it (no VRAM).
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    fn update_ring(&self, slots: &[usize]) -> candle_core::Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let partial = slots
+                .iter()
+                .zip(&self.placement)
+                .any(|(&s, p)| *p == LayerPlacement::Cached && s < self.spec.num_experts);
+            let needed = partial && self.ring_slots > 0 && self.arena.pinned_bytes() > 0;
+            let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(g) = g.as_mut() else { return Ok(()) };
+            if !needed {
+                g.ring = None;
+                return Ok(());
+            }
+            if g.ring.is_none() {
+                g.ring = ring::TransientRing::new(&self.device, self.spec.shape, self.spec.num_experts, self.ring_slots)?;
+            }
+            let mut probe = self.probe.write().unwrap_or_else(|e| e.into_inner());
+            if probe.h2d_gbps == 0.0 && g.ring.is_some() {
+                *probe = offloaded::run_probe(g, &self.spec, &self.arena, &self.pool);
+                let tau = self.tau_override.unwrap_or(probe.tau);
+                tracing::info!(
+                    "offload probe: h2d={:.2}GB/s expert_h2d={:.0}us cpu_row={:.1}us (m=1 {:.1}us) tau={}{}; ring {} slots ({:.1} MiB)",
+                    probe.h2d_gbps,
+                    probe.expert_h2d_us,
+                    probe.cpu_us_per_row_m8,
+                    probe.cpu_us_m1,
+                    if probe.tau == usize::MAX { "inf".to_string() } else { probe.tau.to_string() },
+                    if self.tau_override.is_some() { format!(" (override {tau})") } else { String::new() },
+                    g.ring.as_ref().map_or(0, |r| r.total_slots()),
+                    g.ring.as_ref().map_or(0, |r| r.bytes()) as f64 / (1u64 << 20) as f64,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Host waits on the GPU taken inside offloaded layers (one per layer call).
+    pub fn debug_syncs(&self) -> u64 {
+        self.debug_syncs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn step_buffer(&self) -> &std::sync::Mutex<stats::StepBuffer> {
+        &self.step
+    }
+
+    pub(crate) fn routing_dump(&self) -> Option<&stats::RoutingDump> {
+        self.dump.as_ref()
+    }
+
+    /// Accumulated host time (ns) of [sync wait, GPU enqueue, CPU misses] over
+    /// all offloaded layer calls (CUDA path).
+    pub fn layer_timings_ns(&self) -> [u64; 3] {
+        let r = |i: usize| self.timings[i].load(std::sync::atomic::Ordering::Relaxed);
+        [r(0), r(1), r(2)]
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn add_timing(&self, phase: usize, d: std::time::Duration) {
+        self.timings[phase].fetch_add(d.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_sync(&self) {
+        self.debug_syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gpu_state(&self) -> &std::sync::Mutex<Option<offloaded::GpuState>> {
+        &self.gpu
+    }
+
+    /// Transient ring slots and bytes (0 on CPU or when disabled).
+    pub fn ring_report(&self) -> (usize, usize, u64) {
+        #[cfg(feature = "cuda")]
+        {
+            let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = g.as_ref().and_then(|g| g.ring.as_ref()) {
+                return (r.total_slots(), r.bytes(), r.staged());
+            }
+        }
+        (0, 0, 0)
     }
 
     /// (Re)allocate the slot cache with `slots_per_layer` and fill layer `l`'s slots
@@ -477,6 +771,9 @@ impl ExpertStore {
         self.stats.add_pcie_bytes(pcie);
         let report = CacheReport { slots: slots.clone(), bytes: c.total_bytes(), pcie_bytes: pcie };
         *guard = c;
+        drop(guard);
+        self.update_ring(&slots)?;
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
             "expert offload: cache {} slots over {n} MoE layers ({:.1} MiB, {} backend), {:.1} MiB filled",
             slots.iter().sum::<usize>(),

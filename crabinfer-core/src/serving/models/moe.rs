@@ -1089,6 +1089,11 @@ impl MoeBlock {
         self.shared.as_mut()
     }
 
+    /// Router and shared expert, borrowed together (disjoint fields).
+    pub(crate) fn router_and_shared_mut(&mut self) -> (&mut MaybeQuantizedLinear, Option<&mut SharedExpert>) {
+        (&mut self.router, self.shared.as_mut())
+    }
+
     /// Mutable per-expert MLPs if this block is the executor's only owner.
     pub(crate) fn experts_mut(&mut self) -> Option<&mut [SwiGluMlp]> {
         Arc::get_mut(&mut self.executor).and_then(|e| e.experts_mut())

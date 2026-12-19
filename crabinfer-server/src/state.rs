@@ -33,6 +33,17 @@ pub struct AppState {
     pub offload: Option<OffloadState>,
 }
 
+impl AppState {
+    /// Save the expert profile (OFFL-05) to its path. `Ok(None)` without
+    /// offload or without a profile path.
+    pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        let Some(o) = self.offload.as_ref() else { return Ok(None) };
+        let Some(p) = o.profile_path.as_ref() else { return Ok(None) };
+        o.store.save_profile(p)?;
+        Ok(Some(p.clone()))
+    }
+}
+
 /// Expert offload facts captured at load (Phase 14). The store is shared with
 /// the model, so its counters are live.
 pub struct OffloadState {
@@ -43,6 +54,19 @@ pub struct OffloadState {
     pub max_batch: usize,
     /// Effective context window (--max-model-len, or the offload default).
     pub max_model_len: usize,
+    /// Bytes the VRAM budget allowed the expert cache before the per-layer
+    /// cap (OFFL-03; `crabinfer_expert_cache_budget_bytes`).
+    pub cache_budget_bytes: u64,
+    /// Free-VRAM floor kept after the fill (256 MiB + --vram-reserve-mib).
+    pub vram_floor: u64,
+    /// The startup budget table (logged at INFO).
+    pub budget_table: String,
+    /// Expert profile file (OFFL-05); None when the checkpoint could not be fingerprinted.
+    pub profile_path: Option<std::path::PathBuf>,
+    /// A matching profile was loaded at startup (`crabinfer_expert_profile_loaded`).
+    pub profile_loaded: bool,
+    /// Profile files rejected at startup (mismatch / corrupt).
+    pub profile_rejected: u64,
 }
 
 /// KV memory budget computed at startup, exposed via /metrics.
@@ -163,6 +187,9 @@ pub struct ServerMetrics {
     /// Inter-token latency (seconds).
     pub itl: Histogram,
 
+    /// Runs once on the first request (expert offload re-checks free VRAM).
+    first_request_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    first_request_seen: std::sync::atomic::AtomicBool,
 }
 
 impl ServerMetrics {
@@ -178,10 +205,22 @@ impl ServerMetrics {
             request_latency: Histogram::new(LATENCY_BUCKETS),
             ttft: Histogram::new(LATENCY_BUCKETS),
             itl: Histogram::new(ITL_BUCKETS),
+            first_request_hook: std::sync::Mutex::new(None),
+            first_request_seen: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Register a hook run once, on the first request.
+    pub fn set_first_request_hook(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.first_request_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
     pub fn inc_request(&self) {
+        if !self.first_request_seen.swap(true, Ordering::AcqRel) {
+            if let Some(f) = self.first_request_hook.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                f();
+            }
+        }
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.requests_running.fetch_add(1, Ordering::Relaxed);
     }
