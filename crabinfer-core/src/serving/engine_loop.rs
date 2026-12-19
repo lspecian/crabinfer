@@ -4328,6 +4328,10 @@ mod tests {
 #[path = "engine_loop_moe_tests.rs"]
 mod moe_guard_tests;
 
+#[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_host_kv_tests.rs"]
+mod host_kv_tests;
+
 // ─── Quantized-KV plumbing tests (plan 13-02) ───────────────────────────
 
 #[cfg(test)]
