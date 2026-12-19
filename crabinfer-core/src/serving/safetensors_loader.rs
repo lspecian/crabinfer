@@ -1068,6 +1068,7 @@ fn record_loaded_devices(weights: &HashMap<String, Tensor>) {
 /// Test hook: `(name, device)` of every weights-map entry of the most recent
 /// load on this thread, as loaded (before any model constructor ran).
 #[cfg(test)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn last_loaded_weight_devices() -> Vec<(String, Device)> {
     LOADED_DEVICES.with(|d| d.borrow().clone())
 }
@@ -1098,6 +1099,20 @@ pub fn load_model_from_safetensors_with_backend(
     quantization: QuantizationMethod,
     kernel_backend: Option<Arc<dyn KernelBackend>>,
     serving_dtype: DType,
+) -> Result<Box<dyn ModelRunner>> {
+    load_model_from_safetensors_with_moe_choice(model_dir, device, quantization, kernel_backend, serving_dtype, None)
+}
+
+/// [`load_model_from_safetensors_with_backend`] with an explicit MoE executor
+/// choice for Qwen-MoE/OLMoE (`None` = `CRABINFER_MOE_EXECUTOR`, unset = Auto).
+/// Tests use it to force an executor without touching the process env.
+pub fn load_model_from_safetensors_with_moe_choice(
+    model_dir: &Path,
+    device: &Device,
+    quantization: QuantizationMethod,
+    kernel_backend: Option<Arc<dyn KernelBackend>>,
+    serving_dtype: DType,
+    moe_choice: Option<super::models::moe::ExecutorChoice>,
 ) -> Result<Box<dyn ModelRunner>> {
     // ── Read config.json ──
     let config_path = model_dir.join("config.json");
@@ -1349,9 +1364,28 @@ pub fn load_model_from_safetensors_with_backend(
             return Ok(Box::new(model));
         }
         ModelArchitecture::Qwen2Moe | ModelArchitecture::Qwen3Moe | ModelArchitecture::Olmoe => {
-            return Err(candle_core::Error::Msg(format!(
-                "{architecture:?}: MoE model loader not wired yet (12-04 Task 2)"
-            )));
+            use super::models::qwen_moe::{QwenMoeConfig, QwenMoeVariant, SafetensorsQwenMoeModel};
+            let cfg: QwenMoeConfig = serde_json::from_str(&config_text).map_err(|e| {
+                candle_core::Error::Msg(format!("Failed to parse {architecture:?} config: {e}"))
+            })?;
+            let variant = QwenMoeVariant::from_architecture(architecture)?;
+            let mut model = match moe_choice {
+                Some(choice) => SafetensorsQwenMoeModel::from_safetensors_with_choice(
+                    variant, &cfg, &weights, device, effective_quantization, weight_dtype, choice,
+                )?,
+                None => SafetensorsQwenMoeModel::from_safetensors(
+                    variant, &cfg, &weights, device, effective_quantization, weight_dtype,
+                )?,
+            };
+            if device.is_cuda() {
+                if let Some(ref backend) = kernel_backend {
+                    let marlin_count = model.activate_marlin(backend)?;
+                    if marlin_count > 0 {
+                        tracing::info!("Activated Marlin fused kernel for {marlin_count} quantized layers");
+                    }
+                }
+            }
+            return Ok(Box::new(model));
         }
         ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3 => {
             let is_qwen3 = architecture == ModelArchitecture::Qwen3;

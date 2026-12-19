@@ -19,6 +19,7 @@ pub mod moe;
 pub(crate) mod moe_fused;
 pub(crate) mod moe_w4a16;
 pub mod phi3;
+pub mod qwen_moe;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
