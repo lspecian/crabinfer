@@ -162,7 +162,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         .unwrap_or_default()
         .as_secs();
 
-    let (engine, serving_engine, model_info, model_id) = if config.serving {
+    let (engine, serving_engine, model_info, model_id, kv_budget) = if config.serving {
         load_serving_engine(config)?
     } else {
         load_legacy_engine(config)?
@@ -184,6 +184,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         created_at,
         metrics: state::ServerMetrics::new(),
         chat_template: config.chat_template.clone(),
+        kv_budget,
     }))
 }
 
@@ -231,6 +232,7 @@ fn load_legacy_engine(
         Option<crabinfer_core::serving::worker_pool::WorkerPool>,
         ModelInfo,
         String,
+        Option<state::KvBudgetReport>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -249,7 +251,7 @@ fn load_legacy_engine(
     let model_info = engine.model_info()?;
     let model_id = model_info.model_name.clone();
 
-    Ok((Some(Arc::new(engine)), None, model_info, model_id))
+    Ok((Some(Arc::new(engine)), None, model_info, model_id, None))
 }
 
 /// Load the GGUF model directly and create the PagedAttention serving engine.
@@ -265,6 +267,7 @@ fn load_serving_engine(
         Option<crabinfer_core::serving::worker_pool::WorkerPool>,
         ModelInfo,
         String,
+        Option<state::KvBudgetReport>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -479,7 +482,7 @@ fn load_serving_engine(
                 let handle = EngineHandle::new_embedding_only(model, tokenizer);
                 let pool = WorkerPool::new(vec![handle]);
                 tracing::info!("Embedding-only serving engine started");
-                return Ok((None, Some(pool), model_info, model_id));
+                return Ok((None, Some(pool), model_info, model_id, None));
             }
         }
     }
@@ -487,24 +490,72 @@ fn load_serving_engine(
     let model_config = model.config().clone();
     tracing::info!("EOS token ID: {eos_token_id}");
 
-    // ── Calculate KV cache blocks based on available memory ──
-    let total_blocks = estimate_kv_cache_blocks(&model_config, &device, config.block_size);
-
-    // If a draft model is specified, split the KV cache budget
-    let (target_blocks, draft_info) = if config.draft_model_path.is_some() {
-        // 85% for target, 15% for draft
-        let target = (total_blocks as f64 * 0.85) as usize;
-        let draft = total_blocks - target;
-        (target.max(16), Some(draft.max(4)))
-    } else {
-        (total_blocks, None)
-    };
-
+    // ── Calculate KV cache budget from measured memory (after weights loaded) ──
+    // CUDA: total VRAM x --gpu-memory-utilization minus VRAM already used minus an
+    // activation reserve. Other devices: legacy RAM heuristic. The budget is split
+    // once across all workers (and the draft model share).
+    let num_workers = config.workers.max(1);
+    let kv_dtype_bytes = kv_cache_dtype
+        .resolve(resolved_serving_dtype)
+        .size_in_bytes();
+    let bytes_per_block = crabinfer_core::serving::gpu_memory::kv_block_bytes(
+        &model_config,
+        kv_dtype_bytes,
+        config.block_size,
+    );
+    let reserve = crabinfer_core::serving::gpu_memory::activation_reserve(
+        &model_config,
+        config.max_num_batched_tokens,
+        num_workers,
+    );
+    let budget = crabinfer_core::serving::gpu_memory::MemoryBudget::from_device(
+        &device,
+        config.gpu_memory_utilization,
+        reserve,
+    );
+    let split = budget.split(
+        bytes_per_block,
+        num_workers,
+        config.draft_model_path.is_some().then_some(0.15),
+    );
+    let target_blocks = split.blocks_per_worker;
+    let draft_info = split.draft_blocks;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     tracing::info!(
-        "KV cache: {target_blocks} blocks ({} tokens capacity, block_size={})",
+        "KV budget: total={:.2}GB fraction={:.2} used_now={:.2}GB reserve={:.2}GB kv={:.2}GB workers={} blocks_per_worker={} bytes_per_block={} kv_dtype={:?}",
+        budget.total as f64 / GB,
+        budget.fraction,
+        budget.used_now as f64 / GB,
+        budget.activation_reserve as f64 / GB,
+        split.kv_bytes as f64 / GB,
+        num_workers,
+        target_blocks,
+        bytes_per_block,
+        kv_cache_dtype,
+    );
+    if split.floor_override {
+        tracing::warn!(
+            "KV budget too small for the minimum block floor; overriding to {target_blocks} blocks/worker (may exceed --gpu-memory-utilization)"
+        );
+    } else {
+        let allocated = num_workers * target_blocks * bytes_per_block
+            + draft_info.unwrap_or(0) * bytes_per_block;
+        debug_assert!(allocated <= split.kv_bytes);
+        if allocated > split.kv_bytes {
+            tracing::warn!("KV allocation {allocated} exceeds budget {}", split.kv_bytes);
+        }
+    }
+    tracing::info!(
+        "KV cache: {target_blocks} blocks/worker ({} tokens capacity, block_size={})",
         target_blocks * config.block_size,
         config.block_size,
     );
+    let kv_report = state::KvBudgetReport {
+        budget_bytes: split.kv_bytes as u64,
+        bytes_per_block: bytes_per_block as u64,
+        blocks_per_worker: target_blocks as u64,
+        workers: num_workers as u64,
+    };
 
     // ── Parse LoRA modules ──
     let lora_modules = if let Some(ref lora_str) = config.lora_modules {
@@ -565,7 +616,6 @@ fn load_serving_engine(
     // to the model and clone tokenizer/device/config so we can create
     // additional workers after the first. clone_model() is cheap: candle
     // tensors share storage via Arc.
-    let num_workers = config.workers.max(1);
     let model_for_cloning: Option<Box<dyn crabinfer_core::serving::models::ModelRunner>> =
         if num_workers > 1 {
             Some(model.clone_model())
@@ -659,7 +709,7 @@ fn load_serving_engine(
             num_workers,
         );
 
-        // Each worker gets its own KV cache allocation (same size as worker 0).
+        // The KV budget was split once across workers above (blocks_per_worker each).
         // All workers share model weights via tensor Arc cloning.
         let blocks_per_worker = target_blocks;
         let model_template = model_for_cloning
@@ -697,7 +747,7 @@ fn load_serving_engine(
         if pool.num_workers() == 1 { "" } else { "s" },
     );
 
-    Ok((None, Some(pool), model_info, model_id))
+    Ok((None, Some(pool), model_info, model_id, Some(kv_report)))
 }
 
 /// Parse a routing policy string into a [`crabinfer_core::serving::worker_pool::RoutingPolicy`].
@@ -890,83 +940,6 @@ fn model_stem_to_dirs(stem: &str) -> Vec<String> {
         }
     }
     candidates
-}
-
-/// Estimate the number of KV cache blocks based on model size and available memory.
-fn estimate_kv_cache_blocks(
-    model_config: &crabinfer_core::serving::models::ModelConfig,
-    _device: &candle_core::Device,
-    block_size: usize,
-) -> usize {
-    // Each block stores block_size tokens of KV data per layer per head
-    // K: [num_kv_heads, head_size/x, block_size, x] per layer
-    // V: [num_kv_heads, head_size, block_size] per layer
-    // With F32: bytes_per_block = 4 * num_kv_heads * head_size * block_size * 2 (K+V) * num_layers
-    let bytes_per_block_per_layer =
-        4 * model_config.num_kv_heads * model_config.head_size * block_size * 2; // 4 bytes for F32, *2 for K+V
-    let bytes_per_block = bytes_per_block_per_layer * model_config.num_layers;
-
-    // Query system memory and allocate a reasonable fraction for KV cache.
-    // On Apple Silicon unified memory systems, model weights + KV cache + OS
-    // all share the same physical RAM. Reserve:
-    //   - Model weights (roughly file_size, already loaded)
-    //   - OS + other apps (~4GB)
-    //   - KV cache gets up to 25% of total physical RAM, capped at 8GB
-    let total_mem = get_total_system_memory();
-    let kv_cache_budget = if total_mem > 0 {
-        let quarter = total_mem / 4;
-        let cap = 8usize * 1024 * 1024 * 1024; // 8GB max
-        let budget = quarter.min(cap);
-        tracing::info!(
-            "System memory: {:.1}GB, KV cache budget: {:.1}GB",
-            total_mem as f64 / (1024.0 * 1024.0 * 1024.0),
-            budget as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
-        budget
-    } else {
-        // Fallback: 2GB if we can't detect system memory
-        tracing::warn!("Could not detect system memory, using 2GB KV cache budget");
-        2usize * 1024 * 1024 * 1024
-    };
-
-    let num_blocks = kv_cache_budget / bytes_per_block.max(1);
-
-    // Clamp to reasonable range
-    num_blocks.clamp(16, 8192)
-}
-
-/// Query total physical memory (platform-specific).
-fn get_total_system_memory() -> usize {
-    #[cfg(target_os = "macos")]
-    {
-        use std::mem;
-        let mut size: u64 = 0;
-        let mut len = mem::size_of::<u64>();
-        let mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-        let ret = unsafe {
-            libc::sysctl(
-                mib.as_ptr() as *mut _,
-                2,
-                &mut size as *mut u64 as *mut _,
-                &mut len as *mut _,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if ret == 0 { size as usize } else { 0 }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) } as usize;
-        page_size * pages
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        0 // Unknown platform
-    }
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {

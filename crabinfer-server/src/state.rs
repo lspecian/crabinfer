@@ -25,6 +25,17 @@ pub struct AppState {
     pub metrics: ServerMetrics,
     /// Optional chat template override (architecture name or file path).
     pub chat_template: Option<String>,
+    /// KV budget computed at startup (serving engine only).
+    pub kv_budget: Option<KvBudgetReport>,
+}
+
+/// KV memory budget computed at startup, exposed via /metrics.
+#[derive(Debug, Clone)]
+pub struct KvBudgetReport {
+    pub budget_bytes: u64,
+    pub bytes_per_block: u64,
+    pub blocks_per_worker: u64,
+    pub workers: u64,
 }
 
 // ─── Histogram ────────────────────────────────────────────────────────────

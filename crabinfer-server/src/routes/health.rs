@@ -131,6 +131,18 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
              # TYPE crabinfer_in_flight_requests gauge\n\
              crabinfer_in_flight_requests {in_flight}\n"
         ));
+        if let Some(ref b) = state.kv_budget {
+            let allocated = kv_total as u64 * b.bytes_per_block;
+            out.push_str(&format!(
+                "# HELP crabinfer_kv_budget_bytes KV cache byte budget computed at startup.\n\
+                 # TYPE crabinfer_kv_budget_bytes gauge\n\
+                 crabinfer_kv_budget_bytes {}\n\
+                 # HELP crabinfer_kv_allocated_bytes KV cache bytes allocated across all workers.\n\
+                 # TYPE crabinfer_kv_allocated_bytes gauge\n\
+                 crabinfer_kv_allocated_bytes {allocated}\n",
+                b.budget_bytes
+            ));
+        }
         let prefix_hit_rate = engine.prefix_cache_hit_rate();
         let num_waiting = engine.num_waiting();
         out.push_str(&format!(
