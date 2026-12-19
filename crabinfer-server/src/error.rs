@@ -40,6 +40,19 @@ impl ServerError {
     }
 }
 
+impl ServerError {
+    /// Map a serving-engine submit error: overload -> 429, a prompt that
+    /// does not fit `max_model_len` -> 400, anything else -> 500.
+    pub fn from_engine(e: crabinfer_core::serving::engine_loop::EngineError) -> Self {
+        use crabinfer_core::serving::engine_loop::EngineError;
+        match e {
+            EngineError::Overloaded => Self::too_many_requests("server is overloaded, try again later"),
+            EngineError::PromptTooLong { .. } => Self::bad_request(e.to_string()),
+            _ => Self::internal(format!("engine error: {e}")),
+        }
+    }
+}
+
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let body = json!({

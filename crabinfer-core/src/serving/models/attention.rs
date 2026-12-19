@@ -429,6 +429,13 @@ impl PagedAttentionLayer {
     ///
     /// Tile rows `[r0, r1)` see keys `[0, start_pos + r1)` with key `j` masked
     /// iff `j > start_pos + i`. Returns `[q_len, H * D]`.
+    ///
+    /// Numerics: per-row results do not depend on the tile height except
+    /// through cuBLAS kernel selection. On CUDA (sm_86, F32) SGEMM picks a
+    /// different kernel for M <= 16 rows, so a final prefill chunk or
+    /// prefix-hit suffix of <= 16 tokens differs from single-shot prefill at
+    /// the ulp level (17+ rows are bit-exact). See
+    /// `testing::gguf_real::smollm2_final_chunk_size_drift_is_bounded`.
     pub(crate) fn sdpa_tiled(
         &self,
         q: &Tensor,

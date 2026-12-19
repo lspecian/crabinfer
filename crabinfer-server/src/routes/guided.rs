@@ -127,15 +127,7 @@ pub async fn guided_completions(
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
-        match e {
-            EngineError::Overloaded => {
-                ServerError::too_many_requests("server is overloaded, try again later")
-            }
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
-    })?;
+    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
 
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut token_logprobs: Vec<TokenLogprobInfo> = Vec::new();
@@ -301,15 +293,7 @@ async fn guided_completions_stream(
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
-        match e {
-            EngineError::Overloaded => {
-                ServerError::too_many_requests("server is overloaded, try again later")
-            }
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
-    })?;
+    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -153,7 +153,7 @@ async fn serving_messages(
 
     let mut rx = engine
         .submit(prompt_tokens, params)
-        .map_err(|e| ServerError::internal(format!("engine error: {e}")))?;
+        .map_err(ServerError::from_engine)?;
 
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut stop_reason = "end_turn".to_string();
@@ -410,7 +410,7 @@ async fn serving_messages_stream(
 
     let mut rx = engine
         .submit(prompt_tokens, params)
-        .map_err(|e| ServerError::internal(format!("engine error: {e}")))?;
+        .map_err(ServerError::from_engine)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
