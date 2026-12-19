@@ -168,13 +168,19 @@ extern "C" __global__ void copy_blocks_bf16(
 //   3. Compute dot products (attention scores)
 //   4. Online softmax reduction
 //   5. Weighted sum of values → output
+//
+// Cache modes (13-04): MODE 0 = float cache (cache_t == scalar_t, scale
+// pointers unused); MODE 1 = int8 cache (cache_t = signed char) with f32
+// per-(token, kv_head) scales k_scale/v_scale [num_blocks, num_kv_heads,
+// block_size]. The int8 path dequantizes in registers: the score is
+// (q · k_i8) * ks * scale and the value term p * vs * v_i8.
 
-template <typename scalar_t>
+template <typename scalar_t, typename cache_t, int MODE>
 __global__ void paged_attention_v1_kernel(
     scalar_t* __restrict__ output,          // [num_seqs, num_heads, head_size]
     const scalar_t* __restrict__ query,     // [num_seqs, num_heads, head_size]
-    const scalar_t* __restrict__ key_cache,
-    const scalar_t* __restrict__ value_cache,
+    const cache_t* __restrict__ key_cache,
+    const cache_t* __restrict__ value_cache,
     const int* __restrict__ block_tables,   // [num_seqs, max_blocks_per_seq]
     const int* __restrict__ context_lens,   // [num_seqs]
     int num_kv_heads,
@@ -184,7 +190,9 @@ __global__ void paged_attention_v1_kernel(
     int kv_block_stride,                    // num_kv_heads * head_size * block_size
     int kv_head_stride,                     // head_size * block_size
     int head_size,
-    int block_size
+    int block_size,
+    const float* __restrict__ k_scale,      // MODE 1 only
+    const float* __restrict__ v_scale       // MODE 1 only
 ) {
     const int head_idx = blockIdx.x;
     const int seq_idx = blockIdx.y;
@@ -219,7 +227,7 @@ __global__ void paged_attention_v1_kernel(
     float exp_sum = 0.0f;
     float acc[4] = {0.0f};  // accumulated output per dim
 
-    const int x = 16 / sizeof(scalar_t);
+    const int x = 16 / sizeof(cache_t);
 
     for (int tok = 0; tok < ctx_len; tok++) {
         const int block_idx = tok / block_size;
@@ -267,6 +275,9 @@ __global__ void paged_attention_v1_kernel(
             for (int w = 0; w < num_warps; w++) {
                 score += warp_dots[w];
             }
+            if (MODE == 1) {
+                score *= k_scale[(physical_block * num_kv_heads + kv_head) * block_size + block_offset];
+            }
             score *= scale;
             s_score = score;
         }
@@ -279,6 +290,10 @@ __global__ void paged_attention_v1_kernel(
         float exp_score = expf(score - max_score);
         float correction = expf(old_max - max_score);
         exp_sum = exp_sum * correction + exp_score;
+        float p_v = exp_score;
+        if (MODE == 1) {
+            p_v *= v_scale[(physical_block * num_kv_heads + kv_head) * block_size + block_offset];
+        }
 
         // Correct accumulated output and add weighted value
         for (int i = 0; i < dims_per_thread; i++) {
@@ -298,7 +313,7 @@ __global__ void paged_attention_v1_kernel(
                                  + kv_head * vc_head_stride
                                  + d * block_size
                                  + block_offset;
-                acc[i] += exp_score * (float)value_cache[vc_idx];
+                acc[i] += p_v * (float)value_cache[vc_idx];
             }
         }
         // All threads have read s_score before the next token overwrites
@@ -326,12 +341,12 @@ extern "C" __global__ void paged_attention_v1_f32(
     int q_stride, int kv_block_stride, int kv_head_stride,
     int head_size, int block_size
 ) {
-    paged_attention_v1_kernel<float>(
+    paged_attention_v1_kernel<float, float, 0>(
         output, query, key_cache, value_cache,
         block_tables, context_lens,
         num_kv_heads, scale, max_blocks_per_seq,
         q_stride, kv_block_stride, kv_head_stride,
-        head_size, block_size
+        head_size, block_size, nullptr, nullptr
     );
 }
 
@@ -343,12 +358,12 @@ extern "C" __global__ void paged_attention_v1_f16(
     int q_stride, int kv_block_stride, int kv_head_stride,
     int head_size, int block_size
 ) {
-    paged_attention_v1_kernel<__half>(
+    paged_attention_v1_kernel<__half, __half, 0>(
         output, query, key_cache, value_cache,
         block_tables, context_lens,
         num_kv_heads, scale, max_blocks_per_seq,
         q_stride, kv_block_stride, kv_head_stride,
-        head_size, block_size
+        head_size, block_size, nullptr, nullptr
     );
 }
 
@@ -360,12 +375,12 @@ extern "C" __global__ void paged_attention_v1_bf16(
     int q_stride, int kv_block_stride, int kv_head_stride,
     int head_size, int block_size
 ) {
-    paged_attention_v1_kernel<__nv_bfloat16>(
+    paged_attention_v1_kernel<__nv_bfloat16, __nv_bfloat16, 0>(
         output, query, key_cache, value_cache,
         block_tables, context_lens,
         num_kv_heads, scale, max_blocks_per_seq,
         q_stride, kv_block_stride, kv_head_stride,
-        head_size, block_size
+        head_size, block_size, nullptr, nullptr
     );
 }
 
@@ -908,6 +923,7 @@ extern "C" __global__ void fused_layernorm_linear_bf16(
     );
 }
 
+// Unused: FP8 KV is not supported (requires sm_89+); see Phase 13. Kept for a future Ada/Hopper path.
 // ─── FP8 E4M3 KV Cache Quantize/Dequantize ──────────────────────────────
 //
 // FP8 E4M3 format: 1 sign bit, 4 exponent bits (bias 7), 3 mantissa bits.
@@ -1361,3 +1377,192 @@ extern "C" __global__ void gather_kv_bf16(
     gather_kv_kernel<__nv_bfloat16>(k_out, v_out, key_cache, value_cache, block_table, bt_stride,
                                     tok_seq, tok_pos, num_kv_heads, head_size, block_size, x);
 }
+
+// ─── int8 KV cache (13-04) ────────────────────────────────────────────────
+//
+// Symmetric int8 per (token, kv_head), matching kv_quant_ref.rs:
+//   v' = sanitize(v)          (NaN -> 0, clamp to +-65504)
+//   s  = absmax(v') / 127     (0 if subnormal/zero, then all codes 0)
+//   q  = clamp(rint(v' / s), -127, 127)
+// Planes: K [N, H, D/16, B, 16] and V [N, H, D, B] as int8 bytes, scales
+// f32 [N, H, B]. Divisions use __fdiv_rn so -use_fast_math does not change
+// the codes relative to the CPU reference.
+
+#define KVQ_FINITE_MAX 65504.0f
+#define KVQ_FLT_MIN 1.17549435e-38f
+#define KVQ_THREADS 128
+
+__device__ __forceinline__ float kvq_sanitize(float v) {
+    if (v != v) return 0.0f;
+    return fminf(fmaxf(v, -KVQ_FINITE_MAX), KVQ_FINITE_MAX);
+}
+
+__device__ __forceinline__ signed char kvq_quantize(float v, float inv) {
+    int q = __float2int_rn(__fmul_rn(v, inv));
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    return (signed char)q;
+}
+
+// Block-wide max over KVQ_THREADS threads (4 warps). All threads get the result.
+__device__ __forceinline__ float kvq_block_max(float v, float* smem4) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFF, v, o));
+    const int warp = threadIdx.x / 32;
+    if ((threadIdx.x & 31) == 0) smem4[warp] = v;
+    __syncthreads();
+    const float r = fmaxf(fmaxf(smem4[0], smem4[1]), fmaxf(smem4[2], smem4[3]));
+    return r;
+}
+
+// Grid: (num_tokens, num_kv_heads). Block: KVQ_THREADS.
+template <typename scalar_t>
+__device__ __forceinline__ void reshape_and_cache_int8_impl(
+    const scalar_t* __restrict__ key,       // [num_tokens, H * D] (row stride key_stride)
+    const scalar_t* __restrict__ value,
+    signed char* __restrict__ key_cache,    // [N, H, D/16, B, 16]
+    signed char* __restrict__ value_cache,  // [N, H, D, B]
+    float* __restrict__ k_scale,            // [N, H, B]
+    float* __restrict__ v_scale,            // [N, H, B]
+    const int* __restrict__ slot_mapping,
+    int key_stride,
+    int value_stride,
+    int num_heads,
+    int head_size,
+    int block_size
+) {
+    __shared__ float s_kmax[4];
+    __shared__ float s_vmax[4];
+    const int token = blockIdx.x;
+    const int head = blockIdx.y;
+    const int slot = slot_mapping[token];
+    if (slot < 0) return;  // padding; uniform across the block
+    const long long blk = slot / block_size;
+    const int off = slot % block_size;
+    const scalar_t* k_src = key + (long long)token * key_stride + head * head_size;
+    const scalar_t* v_src = value + (long long)token * value_stride + head * head_size;
+
+    float kmax = 0.0f, vmax = 0.0f;
+    for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
+        kmax = fmaxf(kmax, fabsf(kvq_sanitize((float)k_src[d])));
+        vmax = fmaxf(vmax, fabsf(kvq_sanitize((float)v_src[d])));
+    }
+    kmax = kvq_block_max(kmax, s_kmax);
+    vmax = kvq_block_max(vmax, s_vmax);
+
+    float ks = __fdiv_rn(kmax, 127.0f);
+    float vs = __fdiv_rn(vmax, 127.0f);
+    if (!(ks >= KVQ_FLT_MIN)) ks = 0.0f;
+    if (!(vs >= KVQ_FLT_MIN)) vs = 0.0f;
+    const float kinv = ks > 0.0f ? __fdiv_rn(1.0f, ks) : 0.0f;
+    const float vinv = vs > 0.0f ? __fdiv_rn(1.0f, vs) : 0.0f;
+
+    const long long head_stride = (long long)head_size * block_size;
+    const long long base = (blk * num_heads + head) * head_stride;
+    for (int d = threadIdx.x; d < head_size; d += blockDim.x) {
+        key_cache[base + (long long)(d / 16) * block_size * 16 + off * 16 + (d % 16)] =
+            kvq_quantize(kvq_sanitize((float)k_src[d]), kinv);
+        value_cache[base + (long long)d * block_size + off] =
+            kvq_quantize(kvq_sanitize((float)v_src[d]), vinv);
+    }
+    if (threadIdx.x == 0) {
+        const long long si = (blk * num_heads + head) * block_size + off;
+        k_scale[si] = ks;
+        v_scale[si] = vs;
+    }
+}
+
+#define KVQ_RESHAPE_INT8(suffix, T)                                                   \
+extern "C" __global__ void reshape_and_cache_int8_##suffix(                           \
+    const T* key, const T* value,                                                     \
+    unsigned char* key_cache, unsigned char* value_cache,                             \
+    float* k_scale, float* v_scale, const int* slot_mapping,                          \
+    int key_stride, int value_stride, int num_heads, int head_size, int block_size    \
+) {                                                                                   \
+    reshape_and_cache_int8_impl<T>(                                                   \
+        key, value, (signed char*)key_cache, (signed char*)value_cache,               \
+        k_scale, v_scale, slot_mapping, key_stride, value_stride,                     \
+        num_heads, head_size, block_size);                                            \
+}
+
+KVQ_RESHAPE_INT8(f32, float)
+KVQ_RESHAPE_INT8(f16, __half)
+KVQ_RESHAPE_INT8(bf16, __nv_bfloat16)
+
+// Decode attention over int8 pages: MODE 1 instantiation of
+// paged_attention_v1_kernel (same launch config as the float kernels).
+#define KVQ_PAGED_ATTN_INT8(suffix, T)                                                \
+extern "C" __global__ void paged_attention_v1_int8_##suffix(                          \
+    T* output, const T* query,                                                        \
+    const unsigned char* key_cache, const unsigned char* value_cache,                 \
+    const float* k_scale, const float* v_scale,                                       \
+    const int* block_tables, const int* context_lens,                                 \
+    int num_kv_heads, float scale, int max_blocks_per_seq,                            \
+    int q_stride, int kv_block_stride, int kv_head_stride,                            \
+    int head_size, int block_size                                                     \
+) {                                                                                   \
+    paged_attention_v1_kernel<T, signed char, 1>(                                     \
+        output, query,                                                                \
+        (const signed char*)key_cache, (const signed char*)value_cache,               \
+        block_tables, context_lens,                                                   \
+        num_kv_heads, scale, max_blocks_per_seq,                                      \
+        q_stride, kv_block_stride, kv_head_stride,                                    \
+        head_size, block_size, k_scale, v_scale);                                     \
+}
+
+KVQ_PAGED_ATTN_INT8(f32, float)
+KVQ_PAGED_ATTN_INT8(f16, __half)
+KVQ_PAGED_ATTN_INT8(bf16, __nv_bfloat16)
+
+// Dequantizing gather (13-01's gather_kv structure). Suffix = output dtype.
+// One block per gathered token; out = (T)((float)q * scale).
+template <typename out_t>
+__device__ __forceinline__ void gather_kv_int8_impl(
+    out_t* __restrict__ k_out,
+    out_t* __restrict__ v_out,
+    const signed char* __restrict__ key_cache,
+    const signed char* __restrict__ value_cache,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const int* __restrict__ block_table,
+    int bt_stride,
+    const int* __restrict__ tok_seq,
+    const int* __restrict__ tok_pos,
+    int num_kv_heads,
+    int head_size,
+    int block_size
+) {
+    const long long t = blockIdx.x;
+    const int seq = tok_seq[t];
+    const int pos = tok_pos[t];
+    const long long blk = block_table[(long long)seq * bt_stride + pos / block_size];
+    const int off = pos % block_size;
+    const int n = num_kv_heads * head_size;
+    const long long head_stride = (long long)head_size * block_size;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int h = i / head_size;
+        const int d = i % head_size;
+        const long long base = (blk * num_kv_heads + h) * head_stride;
+        const long long si = (blk * num_kv_heads + h) * block_size + off;
+        const float k = __fmul_rn((float)key_cache[base + (long long)(d / 16) * block_size * 16 + off * 16 + d % 16], k_scale[si]);
+        const float v = __fmul_rn((float)value_cache[base + (long long)d * block_size + off], v_scale[si]);
+        k_out[t * n + i] = (out_t)k;
+        v_out[t * n + i] = (out_t)v;
+    }
+}
+
+#define KVQ_GATHER_INT8(suffix, T)                                                    \
+extern "C" __global__ void gather_kv_int8_##suffix(                                   \
+    T* k_out, T* v_out,                                                               \
+    const unsigned char* key_cache, const unsigned char* value_cache,                 \
+    const float* k_scale, const float* v_scale,                                       \
+    const int* block_table, int bt_stride, const int* tok_seq, const int* tok_pos,    \
+    int num_kv_heads, int head_size, int block_size                                   \
+) {                                                                                   \
+    gather_kv_int8_impl<T>(k_out, v_out,                                              \
+        (const signed char*)key_cache, (const signed char*)value_cache,               \
+        k_scale, v_scale, block_table, bt_stride, tok_seq, tok_pos,                   \
+        num_kv_heads, head_size, block_size);                                         \
+}
+
+KVQ_GATHER_INT8(f32, float)
+KVQ_GATHER_INT8(f16, __half)
+KVQ_GATHER_INT8(bf16, __nv_bfloat16)

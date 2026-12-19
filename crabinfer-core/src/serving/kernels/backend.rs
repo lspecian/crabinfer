@@ -6,6 +6,8 @@
 
 use candle_core::{DType, Device, Result, Tensor};
 
+use crate::serving::quantization::KvQuantMode;
+
 /// Abstract interface for the three core paged-attention kernel operations.
 ///
 /// Every GPU backend (Metal, CUDA) and the CPU fallback implement this trait.
@@ -307,6 +309,75 @@ pub trait KernelBackend: Send + Sync {
     ) -> Result<(Tensor, Tensor)> {
         candle_core::bail!("gather_kv not supported on {} backend", self.name())
     }
+
+    // ─── Quantized KV cache (13-04) ──────────────────────────────────────
+
+    /// Whether `reshape_and_cache_quant` / `paged_attention_quant` /
+    /// `gather_kv_quant` are implemented for `mode`.
+    fn supports_kv_quant(&self, _mode: KvQuantMode) -> bool {
+        false
+    }
+
+    /// Quantize-on-write: like [`KernelBackend::reshape_and_cache`] but into
+    /// U8 caches plus per-(token, head) f32 scale planes (layouts in
+    /// `KvCacheSpec::planes`). `slot_mapping[t] < 0` marks padding (skipped).
+    #[allow(clippy::too_many_arguments)]
+    fn reshape_and_cache_quant(
+        &self,
+        _key: &Tensor,
+        _value: &Tensor,
+        _key_cache: &Tensor,
+        _value_cache: &Tensor,
+        q: &KvQuantLayer,
+        _slot_mapping: &Tensor,
+    ) -> Result<()> {
+        candle_core::bail!("reshape_and_cache_quant ({}) not supported on {} backend", q.mode, self.name())
+    }
+
+    /// Decode attention over quantized pages; dequantization happens inside
+    /// the kernel. Query and output stay in the activation dtype.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_quant(
+        &self,
+        _output: &Tensor,
+        _query: &Tensor,
+        _key_cache: &Tensor,
+        _value_cache: &Tensor,
+        q: &KvQuantLayer,
+        _block_tables: &Tensor,
+        _context_lens: &Tensor,
+        _config: &PagedAttentionConfig,
+    ) -> Result<()> {
+        candle_core::bail!("paged_attention_quant ({}) not supported on {} backend", q.mode, self.name())
+    }
+
+    /// Dequantizing [`KernelBackend::gather_kv`]: returns float `(K, V)`
+    /// `[sum(ctx_lens), num_kv_heads, head_size]` in `out_dtype`.
+    #[allow(clippy::too_many_arguments)]
+    fn gather_kv_quant(
+        &self,
+        _key_cache: &Tensor,
+        _value_cache: &Tensor,
+        q: &KvQuantLayer,
+        _block_table: &Tensor,
+        _ctx_lens: &[usize],
+        _num_kv_heads: usize,
+        _head_size: usize,
+        _block_size: usize,
+        _out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        candle_core::bail!("gather_kv_quant ({}) not supported on {} backend", q.mode, self.name())
+    }
+}
+
+/// Scale planes and mode of one layer's quantized KV cache.
+///
+/// Int8: `k_scale` / `v_scale` are F32 `[num_blocks, num_kv_heads, block_size]`.
+#[derive(Clone, Copy)]
+pub struct KvQuantLayer<'a> {
+    pub mode: KvQuantMode,
+    pub k_scale: &'a Tensor,
+    pub v_scale: &'a Tensor,
 }
 
 /// Feature pairing used by rotary position embeddings.

@@ -11,6 +11,7 @@
 
 pub mod backend;
 pub mod cpu_backend;
+pub mod kv_quant_ref;
 
 #[cfg(feature = "metal")]
 pub(crate) mod metal_dispatch;
