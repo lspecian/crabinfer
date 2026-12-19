@@ -278,7 +278,10 @@ const ARCH_RULES: &[ArchRule] = {
         rule(ModelTypeEquals("qwen3_moe"), Arch(M::Qwen3Moe)),
         rule(ModelTypeEquals("qwen2_moe"), Arch(M::Qwen2Moe)),
         rule(ModelTypeEquals("olmoe"), Arch(M::Olmoe)),
-        // Phase 15: MiMo (MiMoForCausalLM / "mimo") rule goes here, before the qwen2 rules.
+        // MiMo (MiMoForCausalLM / "mimo") is Qwen2 + MTP layers (Phase 15-02);
+        // the Qwen2 loader builds the MTP layers.
+        rule(ArchContains("mimo"), Arch(M::Qwen2)),
+        rule(ModelTypeEquals("mimo"), Arch(M::Qwen2)),
         // ── Existing rules, original order ──
         // NomicBert before Bert (more specific).
         rule(ArchContains("nomicbert"), Arch(M::NomicBert)),
@@ -338,10 +341,6 @@ impl ModelArchitecture {
                     return decide(arch, r.then);
                 }
             }
-            // MiMo (MiMoForCausalLM) is Qwen2 + MTP layers (Phase 15-02).
-            if arch_lower.contains("mimo") {
-                return Self::Qwen2;
-            }
         }
         if let Some(mt) = model_type {
             let lower = mt.to_lowercase();
@@ -354,10 +353,6 @@ impl ModelArchitecture {
                 if hit {
                     return decide(mt, r.then);
                 }
-            }
-            // MiMo: Qwen2 + MTP layers (Phase 15-02).
-            if mt_lower == "mimo" {
-                return Self::Qwen2;
             }
         }
         Ok(Self::Llama)
