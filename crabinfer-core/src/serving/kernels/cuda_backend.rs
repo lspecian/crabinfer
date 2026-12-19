@@ -3022,11 +3022,12 @@ mod tests {
 
     use crate::serving::kernels::kv_quant_ref::tests::{pseudo_random, Int8Planes};
 
-    /// Serializes the int8 kernel tests (they share the device with the
-    /// graph-capture tests; the command itself runs under the GPU flock).
-    static INT8_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Serializes the int8 kernel tests with every other graph-capturing
+    /// CUDA test (one process-wide lock: a capture is invalidated by
+    /// concurrent work from another test thread). The command itself runs
+    /// under the GPU flock.
     fn int8_lock() -> std::sync::MutexGuard<'static, ()> {
-        INT8_GPU.lock().unwrap_or_else(|e| e.into_inner())
+        crate::serving::testing::gpu_test_lock()
     }
 
     fn host_f32(t: &Tensor) -> Vec<f32> {

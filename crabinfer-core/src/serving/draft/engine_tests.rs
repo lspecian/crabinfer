@@ -990,13 +990,20 @@ fn auto_switches_to_ngram_on_cycle() {
 // ─── CUDA: verify through padded decode graphs (15-06) ───────────────────
 
 /// GPU-only engine tests (always CUDA, independent of the suite device).
-/// Skipped with a message when no CUDA device is present.
+/// They capture CUDA graphs, and a capture is context-wide: any CUDA work
+/// from another test thread can invalidate it. So they run only in GPU
+/// suite mode (`CRABINFER_TEST_DEVICE=cuda ... -- --test-threads=1`) and
+/// skip with a message otherwise or when no CUDA device is present.
 #[cfg(feature = "cuda")]
 mod cuda_graph_tests {
     use super::*;
     use crate::serving::testing::{cuda_test_device, gpu_test_lock};
 
     fn cuda() -> Option<Device> {
+        if !std::env::var("CRABINFER_TEST_DEVICE").is_ok_and(|v| v == "cuda") {
+            eprintln!("skipping: graph-capture test; run with CRABINFER_TEST_DEVICE=cuda --test-threads=1");
+            return None;
+        }
         let d = cuda_test_device();
         if d.is_none() {
             eprintln!("skipping: no CUDA device");
