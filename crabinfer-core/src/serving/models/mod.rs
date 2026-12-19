@@ -16,6 +16,7 @@ pub mod deepseek;
 pub mod llama;
 pub mod mistral;
 pub mod moe;
+pub mod mtp;
 pub(crate) mod moe_fused;
 pub(crate) mod moe_w4a16;
 pub mod phi3;
@@ -173,6 +174,49 @@ pub trait ModelRunner: Send + Sync {
     /// Executor kind of each MoE layer, in layer order. Default: empty.
     fn moe_executor_kinds(&self) -> Vec<moe::ExecutorKind> {
         Vec::new()
+    }
+
+    /// Forward that also returns the residual stream BEFORE the final norm
+    /// (`[T, H]`), which MTP heads consume. Logits are identical to
+    /// [`ModelRunner::forward`]. Default: no hidden state.
+    fn forward_with_hidden(
+        &self,
+        input_ids: &Tensor,
+        ctx: &ForwardContext,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        Ok((self.forward(input_ids, ctx)?, None))
+    }
+
+    /// Number of multi-token-prediction (nextn) layers the model carries.
+    fn num_mtp_layers(&self) -> usize {
+        0
+    }
+
+    /// Number of KV cache layers the engine must allocate (target layers plus
+    /// any MTP layers, which write KV at `num_layers() + mtp_idx`).
+    fn num_kv_layers(&self) -> usize {
+        self.num_layers()
+    }
+
+    /// One MTP layer step.
+    ///
+    /// - `hidden`: `[R, H]` previous-stage hidden (the target's pre-norm hidden
+    ///   for `mtp_idx == 0`, the previous MTP output when chaining).
+    /// - `next_ids`: `[R]` the token that FOLLOWS each row's position.
+    /// - `ctx`: the rows' positions/slots (same as the target's for those positions).
+    ///
+    /// Writes KV at cache layer `num_layers() + mtp_idx` and computes lm_head only
+    /// for `logits_rows` (indices into R). Returns
+    /// `(logits [len(logits_rows), V], out_hidden [R, H])`.
+    fn mtp_forward(
+        &self,
+        _hidden: &Tensor,
+        _next_ids: &Tensor,
+        _ctx: &ForwardContext,
+        _mtp_idx: usize,
+        _logits_rows: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        Err(candle_core::Error::Msg("model has no MTP layers".into()))
     }
 }
 
