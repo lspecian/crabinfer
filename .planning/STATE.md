@@ -2,13 +2,14 @@
 gsd_state_version: 1.0
 milestone: v1.1
 milestone_name: MoE & Local Efficiency
-status: ready_to_plan
-stopped_at: Roadmap created (phases 11-17)
-last_updated: "2026-11-24T00:00:00.000Z"
+status: planning
+stopped_at: Completed 11-04-PLAN.md
+last_updated: "2026-12-19T00:55:38.233Z"
+last_activity: 2026-11-24 - v1.1 roadmap created (7 phases, 47/47 requirements mapped)
 progress:
   total_phases: 7
   completed_phases: 0
-  total_plans: 0
+  total_plans: 7
   completed_plans: 0
   percent: 0
 ---
@@ -25,8 +26,8 @@ See: .planning/PROJECT.md (updated 2026-11-24)
 ## Current Position
 
 Phase: 11 of 17 (Foundations, Debt & Harness)
-Plan: Not started
-Status: Ready to plan
+Plan: 11-01..11-04 complete (fixture+harness; pinned gauge; MemoryBudget; Anthropic normalization)
+Status: In progress
 Last activity: 2026-11-24 - v1.1 roadmap created (7 phases, 47/47 requirements mapped)
 
 Progress: [..........] 0% (v1.1)
@@ -34,7 +35,7 @@ Progress: [..........] 0% (v1.1)
 ## Performance Metrics
 
 **Velocity (v1.1):**
-- Total plans completed: 0
+- Total plans completed: 1 (11-01: 25min, 2 tasks, 8 files)
 
 *v1.0 per-plan history archived in milestones/v1.0-ROADMAP.md*
 
@@ -93,6 +94,10 @@ Recent decisions affecting current work:
 - [Phase 09-cache-salt-engine-bridge]: PCCH-01 (storage) and PCCH-02 (routing) use same from_tokens_salted with same cache_salt — both hash domains align
 - [Phase 10-multi-arch-marlin-activation]: activate_marlin placed in per-model files (not safetensors_loader.rs) because DeepSeek MoeLayer fields and Phi3 qkv_proj are private to their modules
 - [Phase 10-multi-arch-marlin-activation]: Activation block copied verbatim from Qwen reference — identical guard structure ensures consistency across all 5 architectures
+- [Phase 11]: Tiny-MoE fixture: DeepSeekV2 format, char-level WordLevel tokenizer, vocab 128, max_pos 1024; build_state() split from run_server
+
+- [Phase 11-01]: Tiny-MoE fixture is DeepSeekV2 format, char-level tokenizer (vocab 128); build_state() split from run_server for in-process HTTP tests
+- [Phase 11-01]: detect_backend returns CpuBackend for CPU devices even in cuda builds
 
 ### Pending Todos
 
@@ -113,6 +118,10 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-11-24
-Stopped at: v1.1 roadmap created
+Last session: 2026-12-19T00:55:38.231Z
+Stopped at: Completed 11-06-PLAN.md (marlin 3060 check FAIL, see deferred-items.md)
 Resume file: None
+
+### Carry-forward for Phase 12 (found in 11-01)
+- DeepSeek `sdpa_attention` (deepseek.rs MLA) attends only within the current chunk and never reads the paged KV cache → decode steps attend only to themselves; logits finite but semantically wrong. MUST be fixed in Phase 12 alongside MOE-02 routing correctness (add a greedy-vs-reference test).
+- (11-02) `--swap-space` is a no-op in the server: SwapManager::new has no callers outside swap.rs. Phase 16 (host KV tier) must wire the real pinned path; PinnedAccountant is ready.

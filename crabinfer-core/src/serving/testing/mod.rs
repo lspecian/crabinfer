@@ -4,3 +4,5 @@
 pub mod tiny_moe;
 pub mod tiny_llama;
 pub mod qwen2_real;
+pub mod tiny_qwen_moe;
+pub mod golden;

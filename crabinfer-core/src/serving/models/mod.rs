@@ -15,6 +15,9 @@ pub mod bert;
 pub mod deepseek;
 pub mod llama;
 pub mod mistral;
+pub mod moe;
+pub(crate) mod moe_fused;
+pub(crate) mod moe_w4a16;
 pub mod phi3;
 pub mod vision;
 
@@ -159,6 +162,17 @@ pub trait ModelRunner: Send + Sync {
     fn head_size(&self) -> usize;
     fn num_heads(&self) -> usize;
     fn config(&self) -> &ModelConfig;
+
+    /// MoE statistics accumulated since the last call (one D2H per step).
+    /// Default: `None` (dense models).
+    fn take_moe_step_stats(&self) -> Option<moe::MoeStepStats> {
+        None
+    }
+
+    /// Executor kind of each MoE layer, in layer order. Default: empty.
+    fn moe_executor_kinds(&self) -> Vec<moe::ExecutorKind> {
+        Vec::new()
+    }
 }
 
 // ─── Architecture registry ───────────────────────────────────────────────
