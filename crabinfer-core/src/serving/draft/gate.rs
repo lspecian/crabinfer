@@ -3,8 +3,8 @@
 //! v1.1 MTP and n-gram speculation is greedy-only: the verify step accepts a
 //! draft token when it equals the target argmax, which is exact only for
 //! greedy decoding without logit processors. Requests that sample
-//! (`temperature > 0`), use nucleus/top-k filtering or a repetition penalty
-//! therefore decode with k = 0 for those sources (counted as
+//! (`temperature > 0`, with or without nucleus/top-k filtering) or use a
+//! repetition penalty therefore decode with k = 0 for those sources (counted as
 //! `skipped{reason="sampling"}`).
 //!
 //! The draft-model source (`DraftKind::Model`) keeps its pre-Phase-15
@@ -59,11 +59,14 @@ impl SkipReason {
 }
 
 /// True when the request decodes greedily with no logit processors.
+///
+/// `top_p` / `top_k` do not matter at temperature 0: the engine's
+/// `sample_token` returns the argmax before any filtering, so a temperature-0
+/// request with the OpenAI chat default `top_p = 0.9` is plain greedy too
+/// (15-04: otherwise every chat request was skipped as `sampling`). A
+/// repetition penalty would change the argmax, so it still disqualifies.
 pub fn is_plain_greedy(params: &SamplingParams) -> bool {
-    params.temperature < 1e-7
-        && params.top_p >= 1.0
-        && params.top_k == 0
-        && (params.repetition_penalty - 1.0).abs() < 1e-6
+    params.temperature < 1e-7 && (params.repetition_penalty - 1.0).abs() < 1e-6
 }
 
 /// `None` when `kind` may draft for a request with these parameters,
@@ -142,8 +145,8 @@ mod tests {
     fn sampling_skips_ngram_mtp_but_not_model() {
         let variants = [
             SamplingParams { temperature: 0.8, ..greedy() },
-            SamplingParams { top_p: 0.9, ..greedy() },
-            SamplingParams { top_k: 5, ..greedy() },
+            SamplingParams { temperature: 0.8, top_p: 0.9, ..greedy() },
+            SamplingParams { temperature: 0.8, top_k: 5, ..greedy() },
             SamplingParams { repetition_penalty: 1.1, ..greedy() },
         ];
         for p in &variants {
@@ -151,5 +154,16 @@ mod tests {
             assert_eq!(eligibility(DraftKind::Mtp, p, false), Some(SkipReason::Sampling));
         }
         assert_eq!(eligibility(DraftKind::Model, &variants[0], false), None);
+    }
+
+    /// Temperature 0 ignores top_p / top_k (argmax first): still eligible.
+    #[test]
+    fn greedy_with_top_p_or_top_k_is_eligible() {
+        for p in [SamplingParams { top_p: 0.9, ..greedy() }, SamplingParams { top_k: 5, ..greedy() }] {
+            for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
+                assert_eq!(eligibility(k, &p, false), None, "{k:?}");
+                assert_eq!(eligibility(k, &p, true), None, "{k:?} guided");
+            }
+        }
     }
 }
