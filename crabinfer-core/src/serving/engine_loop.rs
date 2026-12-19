@@ -254,6 +254,10 @@ pub struct EngineHandle {
     kv_hash_tag: u64,
     /// KV cache layout (None for embedding-only handles).
     kv_cache_spec: Option<Arc<super::quantization::KvCacheSpec>>,
+    /// Engine liveness (17-01): dead once `ServingEngineInner` dropped.
+    live: std::sync::Weak<super::lifecycle::LiveToken>,
+    /// Engine thread handle (17-01), shared by clones; None without a thread.
+    join_slot: super::lifecycle::JoinSlot,
 }
 
 /// Speculative decoding setup for [`EngineHandle::start_with_spec`].
@@ -414,6 +418,8 @@ impl Clone for EngineHandle {
             moe_metrics: self.moe_metrics.clone(),
             kv_hash_tag: self.kv_hash_tag,
             kv_cache_spec: self.kv_cache_spec.clone(),
+            live: self.live.clone(),
+            join_slot: self.join_slot.clone(),
         }
     }
 }
@@ -485,12 +491,13 @@ impl EngineHandle {
         spec: Option<SpecSetup>,
     ) -> CandleResult<Self> {
         let (mut engine, handle) = Self::build_engine(model, tokenizer, eos_token_id, device, config, spec)?;
-        std::thread::Builder::new()
+        let jh = std::thread::Builder::new()
             .name("crabinfer-engine".into())
             .spawn(move || engine.run())
             .map_err(|e| {
                 candle_core::Error::Msg(format!("failed to spawn engine thread: {e}"))
             })?;
+        *handle.join_slot.lock().unwrap() = Some(jh);
         Ok(handle)
     }
 
@@ -749,6 +756,7 @@ impl EngineHandle {
             }
         };
 
+        let live = super::lifecycle::LiveToken::new();
         let engine = ServingEngineInner {
             scheduler,
             model,
@@ -785,6 +793,7 @@ impl EngineHandle {
             guided_cache_size: guided_cache_size.clone(),
             moe_metrics: moe_metrics.clone(),
             poisoned: std::collections::HashSet::new(),
+            _live: live.clone(),
         };
 
         let handle = Self {
@@ -816,6 +825,8 @@ impl EngineHandle {
             moe_metrics,
             kv_hash_tag,
             kv_cache_spec: Some(Arc::new(kv_spec)),
+            live: Arc::downgrade(&live),
+            join_slot: Arc::new(Mutex::new(None)),
         };
         Ok((engine, handle))
     }
@@ -871,6 +882,8 @@ impl EngineHandle {
             moe_metrics: Arc::new(MoeMetrics::default()),
             kv_hash_tag: 0,
             kv_cache_spec: None,
+            live: std::sync::Weak::new(),
+            join_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1072,6 +1085,18 @@ impl EngineHandle {
     /// Signal the engine loop to shut down gracefully.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Engine thread join slot, shared by all clones (17-01). `None` inside
+    /// when no thread was spawned (`build_engine`, embedding-only) or after a join.
+    pub fn join_slot(&self) -> super::lifecycle::JoinSlot {
+        self.join_slot.clone()
+    }
+
+    /// Weak ref to the engine's live token: `strong_count() == 0` once the
+    /// `ServingEngineInner` (model, KV caches, backend) has been dropped.
+    pub fn live_token(&self) -> std::sync::Weak<super::lifecycle::LiveToken> {
+        self.live.clone()
     }
 
     /// Compute embeddings for the given texts.
@@ -1397,6 +1422,8 @@ pub(crate) struct ServingEngineInner {
     /// forward (filled by `forward_target`, consumed by sampling and by
     /// `register_completed_blocks_guarded`).
     poisoned: std::collections::HashSet<SeqId>,
+    /// Counts this engine in `lifecycle::engines_live()` (17-01).
+    _live: Arc<super::lifecycle::LiveToken>,
 }
 
 impl ServingEngineInner {
