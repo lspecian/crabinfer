@@ -1170,10 +1170,31 @@ pub(crate) fn reference_moe(
     Ok(out)
 }
 
+/// Run `f` with a CPU ForwardContext (MoE code only uses `backend`). Single
+/// construction site for tests in moe.rs and deepseek.rs.
+#[cfg(test)]
+pub(crate) fn with_cpu_ctx<R>(f: impl FnOnce(&ForwardContext) -> R) -> R {
+    let dev = Device::Cpu;
+    let z = Tensor::zeros(1, DType::U32, &dev).unwrap();
+    let backend = crate::serving::kernels::cpu_backend::CpuBackend::new();
+    let ctx = ForwardContext {
+        positions: &z,
+        block_table: &z,
+        slot_mapping: &z,
+        context_lens: &z,
+        query_start_loc: &[0, 1],
+        seq_lens: &[1],
+        kv_caches: &[],
+        max_context_len: 1,
+        is_all_decode: false,
+        backend: &backend,
+    };
+    f(&ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serving::kernels::cpu_backend::CpuBackend;
     use candle_core::quantized::QMatMul;
 
     struct Rng(u64);
@@ -1198,25 +1219,7 @@ mod tests {
         MaybeQuantizedLinear::QMatMul(QMatMul::Tensor(t))
     }
 
-    /// Run `f` with a CPU ForwardContext (only `backend` is used by MoE code).
-    fn with_ctx<R>(f: impl FnOnce(&ForwardContext) -> R) -> R {
-        let dev = Device::Cpu;
-        let z = Tensor::zeros(1, DType::U32, &dev).unwrap();
-        let backend = CpuBackend::new();
-        let ctx = ForwardContext {
-            positions: &z,
-            block_table: &z,
-            slot_mapping: &z,
-            context_lens: &z,
-            query_start_loc: &[0, 1],
-            seq_lens: &[1],
-            kv_caches: &[],
-            max_context_len: 1,
-            is_all_decode: false,
-            backend: &backend,
-        };
-        f(&ctx)
-    }
+    use super::with_cpu_ctx as with_ctx;
 
     fn max_abs(a: &Tensor, b: &Tensor) -> f32 {
         (a - b).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar().unwrap()
