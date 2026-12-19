@@ -622,18 +622,30 @@ impl EngineHandle {
             kv_spec.allocate(num_blocks, &device)?;
         // Static per-channel K smoothing planes (13-06b), uploaded once next
         // to the scale planes; fixed pointers for CUDA graphs.
+        let smooth_cfg = super::kv_smooth::KSmoothConfig::from_env();
+        let calib_tokens = if smooth_cfg.needs_calibration(kv_spec.mode) {
+            tokenizer
+                .encode(super::kv_smooth::CALIB_TEXT, false)
+                .map(|e| e.get_ids().to_vec())
+                .map_err(|e| tracing::warn!("kv_smooth: tokenizing the warmup text failed: {e}"))
+                .ok()
+        } else {
+            None
+        };
         let (kv_k_smooth, smooth_stats) = super::kv_smooth::build_k_smooth(
             model.as_ref(),
             kv_spec.mode,
             num_kv_layers,
             &device,
-            super::kv_smooth::alpha_from_env(),
+            &smooth_cfg,
+            calib_tokens.as_deref(),
         )?;
         if kv_spec.mode != super::quantization::KvQuantMode::None {
             tracing::info!(
-                "KV K smoothing: {}/{} layers (alpha {}, max factor {:.1})",
+                "KV K smoothing: {}/{} layers (source {:?}, alpha {}, max factor {:.1})",
                 smooth_stats.layers,
                 smooth_stats.num_kv_layers,
+                smooth_stats.source,
                 smooth_stats.alpha,
                 smooth_stats.max_factor,
             );
@@ -3979,6 +3991,36 @@ mod kv_quant_engine_tests {
     fn tiny_llama_model(dir: &std::path::Path) -> Box<dyn ModelRunner> {
         tiny_llama::write_tiny_llama(dir).unwrap();
         load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    }
+
+    /// 13-06b: a model with a K bias gets one calibrated smoothing plane per
+    /// layer at int8 startup (default source Calib: they differ from the
+    /// bias-derived planes); float KV gets none.
+    #[test]
+    fn kv_quant_engine_k_bias_gets_calib_planes() {
+        let d = tempfile::tempdir().unwrap();
+        tiny_llama::write_tiny_llama_k_bias(d.path()).unwrap();
+        let load = || load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap();
+        let (eng, _h) = build(load(), KVCacheDType::Int8).unwrap();
+        assert_eq!(eng.kv_k_smooth.len(), tiny_llama::NUM_LAYERS);
+        let m = load();
+        let (bias_planes, _) = crate::serving::kv_smooth::build_k_smooth(
+            m.as_ref(),
+            KvQuantMode::Int8,
+            tiny_llama::NUM_LAYERS,
+            &Device::Cpu,
+            &crate::serving::kv_smooth::KSmoothConfig::bias(),
+            None,
+        )
+        .unwrap();
+        let host = |t: &Option<Tensor>| -> Vec<f32> { t.as_ref().unwrap().flatten_all().unwrap().to_vec1().unwrap() };
+        for (a, b) in eng.kv_k_smooth.iter().zip(&bias_planes) {
+            let (a, b) = (host(a), host(b));
+            assert!(a.iter().all(|&s| s >= 1.0));
+            assert_ne!(a, b, "engine planes must come from the warmup calibration");
+        }
+        let (eng_f, _h2) = build(load(), KVCacheDType::Auto).unwrap();
+        assert!(eng_f.kv_k_smooth.is_empty());
     }
 
     #[test]

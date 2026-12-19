@@ -141,6 +141,11 @@ impl PagedAttentionLayer {
             &k, ctx.positions, &self.cos, &self.sin,
             self.num_kv_heads, self.head_size, self.cos.dims()[1] * 2, self.rope_style,
         )?;
+        // K smoothing warmup calibration (13-06b): only during the startup
+        // calibration prefill on this thread; never during serving or capture.
+        if crate::serving::kv_smooth::calibrating() {
+            crate::serving::kv_smooth::record_k(layer_idx, &k)?;
+        }
 
         // Write K, V to paged cache via backend.
         //

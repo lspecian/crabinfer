@@ -1437,7 +1437,8 @@ pub(crate) mod int8 {
             spec.mode,
             model.num_kv_layers(),
             dev,
-            crate::serving::kv_smooth::DEFAULT_ALPHA,
+            &crate::serving::kv_smooth::KSmoothConfig::bias(),
+            None,
         )
         .unwrap();
         Kv { planes: spec.allocate(NUM_BLOCKS, dev).unwrap(), mode: spec.mode, k_smooth }
@@ -1760,6 +1761,49 @@ mod int8_cpu_tests {
         );
         assert!(ws * 2.0 < wp, "smoothing must at least halve the logit error ({ws} vs {wp})");
         assert!(min_cos(&smooth) >= 0.999);
+    }
+
+    /// 13-06b Calib source: the warmup prefill records per-channel max |K|
+    /// for every layer (the outlier channels dominate, as the bias predicts),
+    /// the collector is off afterwards, and the planes it yields smooth the
+    /// K-bias model at least as well as the bias heuristic.
+    #[test]
+    fn tiny_llama_int8_k_smoothing_calib_cpu() {
+        use crate::serving::kv_smooth::{self, KSmoothConfig, KSmoothSource};
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let (_d, model) = load_k_bias(&dev, DType::F32);
+        let toks = prompt_ids(40);
+        let m = kv_smooth::calibrate_k_absmax(model.as_ref(), &dev, &toks, NUM_LAYERS).unwrap();
+        assert!(!kv_smooth::calibrating(), "collector must be off after calibration");
+        assert_eq!(m.len(), NUM_LAYERS);
+        for (l, ml) in m.iter().enumerate() {
+            let ml = ml.as_ref().expect("every layer recorded");
+            assert_eq!(ml.len(), NUM_KV_HEADS * HEAD_SIZE);
+            let b: Vec<f32> = model.k_proj_bias(l).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let top = (0..ml.len()).max_by(|&a, &c| ml[a].total_cmp(&ml[c])).unwrap();
+            assert!(b[top].abs() >= 20.0, "layer {l}: max |K| channel {top} is not a bias outlier");
+        }
+        let cfg = KSmoothConfig { source: KSmoothSource::Calib, alpha: Some(0.5) };
+        let (planes, stats) =
+            kv_smooth::build_k_smooth(model.as_ref(), crate::serving::quantization::KvQuantMode::Int8, NUM_LAYERS, &dev, &cfg, Some(&toks))
+                .unwrap();
+        assert_eq!(stats.source, KSmoothSource::Calib);
+        assert_eq!((stats.layers, stats.calib_tokens), (NUM_LAYERS, 40));
+        // Without tokens Calib falls back to the bias.
+        let (_, fb) =
+            kv_smooth::build_k_smooth(model.as_ref(), crate::serving::quantization::KvQuantMode::Int8, NUM_LAYERS, &dev, &cfg, None).unwrap();
+        assert_eq!(fb.source, KSmoothSource::Bias);
+        let kv_f = alloc(model.as_ref(), KVCacheDType::Auto, DType::F32, &dev);
+        let mut kv_c = alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        kv_c.k_smooth = planes;
+        let mut kv_p = alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        kv_p.k_smooth.clear();
+        let worst = |rows: &[(Vec<f32>, Vec<f32>)]| rows.iter().map(|(f, q)| max_abs_diff(f, q)).fold(0f32, f32::max);
+        let wc = worst(&lockstep_decode(model.as_ref(), backend.as_ref(), &kv_f, &kv_c, 8, &dev));
+        let wp = worst(&lockstep_decode(model.as_ref(), backend.as_ref(), &kv_f, &kv_p, 8, &dev));
+        eprintln!("int8 k smoothing calib cpu: max|dlogit| calib {wc:.4e} vs plain {wp:.4e}");
+        assert!(wc * 2.0 < wp, "{wc} vs {wp}");
     }
 
     #[test]
