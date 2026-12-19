@@ -708,6 +708,29 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 /// Context window used under `--expert-offload` when `--max-model-len` is unset.
 pub const OFFLOAD_DEFAULT_MAX_MODEL_LEN: usize = 8192;
 
+/// Prefill chunk cap (`--max-num-batched-tokens`) under `--expert-offload`.
+/// The expert cache fills VRAM down to the floor, so a prefill chunk's
+/// transients (MoE intermediates, SDPA K/V repeats and score tiles over the
+/// whole context) must fit what is left. 2048-token chunks over a 4K context
+/// OOMed Qwen3-30B-A3B on a 6 GB RTX 3060; 512 did not, at the same prompt
+/// tok/s, because offloaded prefill is bound by the CPU expert misses (14-09).
+pub const OFFLOAD_MAX_BATCHED_TOKENS: usize = 512;
+
+/// `max_num_batched_tokens` clamped to [`OFFLOAD_MAX_BATCHED_TOKENS`], with a
+/// log line when it changed. Pure.
+pub fn offload_batched_tokens(max_num_batched_tokens: usize) -> (usize, Option<String>) {
+    if max_num_batched_tokens > OFFLOAD_MAX_BATCHED_TOKENS {
+        (
+            OFFLOAD_MAX_BATCHED_TOKENS,
+            Some(format!(
+                "--max-num-batched-tokens {max_num_batched_tokens} clamped to {OFFLOAD_MAX_BATCHED_TOKENS} under --expert-offload (prefill chunk transients must fit the VRAM the expert cache leaves)"
+            )),
+        )
+    } else {
+        (max_num_batched_tokens.max(1), None)
+    }
+}
+
 /// The [`OffloadConfig`](crabinfer_core::serving::expert_offload::OffloadConfig)
 /// for `config`, or `None` when `--expert-offload` is off.
 pub fn offload_config(config: &ServerConfig) -> Option<crabinfer_core::serving::expert_offload::OffloadConfig> {
@@ -785,6 +808,14 @@ pub fn apply_offload_limits(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offload_batched_tokens_clamps_to_cap() {
+        assert_eq!(super::offload_batched_tokens(2048).0, super::OFFLOAD_MAX_BATCHED_TOKENS);
+        assert!(super::offload_batched_tokens(2048).1.is_some());
+        assert_eq!(super::offload_batched_tokens(256), (256, None));
+        assert_eq!(super::offload_batched_tokens(512), (512, None));
+    }
+
     use super::*;
 
     #[test]
