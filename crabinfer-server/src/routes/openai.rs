@@ -8,14 +8,12 @@ use axum::response::IntoResponse;
 use axum::Json;
 use crabinfer_core::serving::guided::GuidedConstraint;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use super::timeout::{openai_stream_error, Deadline, TimedOut};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
 
 /// Hard cap on max_tokens to prevent runaway generation.
 const MAX_TOKENS_CAP: usize = 16384;
-
-/// Per-request timeout for token generation (seconds).
-const REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// GET /v1/models
 pub async fn list_models(
@@ -170,11 +168,11 @@ async fn serving_chat_completions(
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut token_logprobs: Vec<TokenLogprobInfo> = Vec::new();
     let mut finish_reason_str = "stop".to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+    let deadline = Deadline::start(state.request_timeout);
     let mut ttft_recorded = false;
 
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        match deadline.recv(&mut rx).await {
             Ok(Some(tok)) => {
                 // Record time to first token
                 if !ttft_recorded {
@@ -210,15 +208,10 @@ async fn serving_chat_completions(
                 }
             }
             Ok(None) => break, // Channel closed
-            Err(_) => {
-                // Timeout — drop rx to signal cancellation to engine
-                finish_reason_str = "length".to_string();
-                tracing::warn!(
-                    "Request timed out after {}s ({} tokens generated)",
-                    REQUEST_TIMEOUT_SECS,
-                    generated_ids.len(),
-                );
-                break;
+            Err(TimedOut) => {
+                // Dropping rx cancels the sequence on the engine's next step.
+                drop(rx);
+                return Err(timed_out(&state, deadline, prompt_token_count, generated_ids.len()));
             }
         }
     }
@@ -517,13 +510,14 @@ async fn serving_chat_completions_stream(
         }
 
         // Stream tokens with timeout
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+        let deadline = Deadline::start(state.request_timeout);
+        let mut timed_out = false;
         let mut finish_reason_str = None;
         let mut completion_tokens: u32 = 0;
         let mut ttft_recorded = false;
         let mut last_token_time = request_start;
         loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
+            match deadline.recv(&mut rx).await {
                 Ok(Some(tok)) => {
                     let now_inst = Instant::now();
                     completion_tokens += 1;
@@ -601,12 +595,25 @@ async fn serving_chat_completions_stream(
                     }
                 }
                 Ok(None) => break, // Channel closed
-                Err(_) => {
-                    tracing::warn!("Streaming request timed out after {REQUEST_TIMEOUT_SECS}s");
-                    finish_reason_str = Some("length".to_string());
+                Err(TimedOut) => {
+                    timed_out = true;
                     break;
                 }
             }
+        }
+        // Cancel the engine-side sequence now (timeout or client gone).
+        drop(rx);
+
+        if timed_out {
+            tracing::warn!(
+                "Streaming request timed out after {:?} ({completion_tokens} tokens generated)",
+                deadline.timeout()
+            );
+            state.metrics.inc_error();
+            state.metrics.dec_running();
+            let _ = tx.send(Ok(openai_stream_error(deadline.timeout(), prompt_token_count, completion_tokens))).await;
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
         }
 
         // Update metrics
@@ -726,11 +733,11 @@ pub async fn completions(
     // Collect generated tokens with timeout (mirrors chat path, simpler — no logprobs/tools)
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut finish_reason_str = "stop".to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+    let deadline = Deadline::start(state.request_timeout);
     let mut ttft_recorded = false;
 
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        match deadline.recv(&mut rx).await {
             Ok(Some(tok)) => {
                 if !ttft_recorded {
                     state.metrics.ttft.observe(request_start.elapsed().as_secs_f64());
@@ -748,9 +755,9 @@ pub async fn completions(
                 }
             }
             Ok(None) => break,
-            Err(_) => {
-                finish_reason_str = "length".to_string();
-                break;
+            Err(TimedOut) => {
+                drop(rx);
+                return Err(timed_out(&state, deadline, prompt_token_count, generated_ids.len()));
             }
         }
     }
@@ -784,6 +791,18 @@ pub async fn completions(
     };
 
     Ok(Json(response).into_response())
+}
+
+/// Account for and build the HTTP 504 of a non-streaming request whose
+/// deadline passed (the caller has dropped the engine receiver).
+pub(crate) fn timed_out(state: &AppState, deadline: Deadline, prompt_tokens: u32, completion_tokens: usize) -> ServerError {
+    tracing::warn!(
+        "Request timed out after {:?} ({completion_tokens} tokens generated)",
+        deadline.timeout()
+    );
+    state.metrics.inc_error();
+    state.metrics.dec_running();
+    ServerError::request_timeout(deadline.timeout(), prompt_tokens, completion_tokens as u32)
 }
 
 /// Map FinishReason to OpenAI finish_reason string.

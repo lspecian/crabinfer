@@ -102,6 +102,10 @@ pub struct ServerConfig {
     /// Strip volatile agent billing header lines from system prompts so
     /// identical agent prompts share a KV prefix (default: true).
     pub normalize_agent_headers: bool,
+    /// Per-request generation timeout in seconds (`--request-timeout-secs`,
+    /// default 120; 0 = no timeout). On expiry the engine-side sequence is
+    /// cancelled and the client gets HTTP 504 (or a stream error event).
+    pub request_timeout_secs: u64,
     /// Expert offload (`--expert-offload`): keep the routed experts of a
     /// symmetric GPTQ MoE checkpoint in host RAM (Q4_0 arena) with a VRAM slot
     /// cache; misses run on the CPU. Serving engine only; runs single-worker.
@@ -308,6 +312,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         kv_budget,
         normalize_agent_headers: config.normalize_agent_headers,
         offload,
+        request_timeout: (config.request_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.request_timeout_secs)),
     }))
 }
 
@@ -368,6 +374,7 @@ impl Default for ServerConfig {
             tensor_parallel_size: 1,
             pipeline_parallel_stages: 1,
             normalize_agent_headers: true,
+            request_timeout_secs: config::DEFAULT_REQUEST_TIMEOUT_SECS,
             expert_offload: false,
             n_cpu_moe: 0,
             expert_cache_slots: None,

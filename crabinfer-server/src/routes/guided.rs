@@ -15,14 +15,13 @@ use axum::Json;
 use crabinfer_core::serving::guided::GuidedConstraint;
 use crabinfer_core::serving::sequence::SamplingParams;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use super::timeout::{openai_stream_error, Deadline, TimedOut};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
 
 /// Hard cap on max_tokens to prevent runaway generation.
 const MAX_TOKENS_CAP: usize = 16384;
 
-/// Per-request timeout for token generation (seconds).
-const REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// Convert a `GuidedConstraintSpec` (API type) to `GuidedConstraint` (core type).
 fn to_core_constraint(spec: &GuidedConstraintSpec) -> GuidedConstraint {
@@ -132,12 +131,11 @@ pub async fn guided_completions(
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut token_logprobs: Vec<TokenLogprobInfo> = Vec::new();
     let mut finish_reason_str = "stop".to_string();
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+    let deadline = Deadline::start(state.request_timeout);
     let mut ttft_recorded = false;
 
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        match deadline.recv(&mut rx).await {
             Ok(Some(tok)) => {
                 if !ttft_recorded {
                     state
@@ -176,14 +174,9 @@ pub async fn guided_completions(
                 }
             }
             Ok(None) => break,
-            Err(_) => {
-                finish_reason_str = "length".to_string();
-                tracing::warn!(
-                    "Guided request timed out after {}s ({} tokens generated)",
-                    REQUEST_TIMEOUT_SECS,
-                    generated_ids.len(),
-                );
-                break;
+            Err(TimedOut) => {
+                drop(rx);
+                return Err(super::openai::timed_out(&state, deadline, prompt_token_count, generated_ids.len()));
             }
         }
     }
@@ -326,15 +319,15 @@ async fn guided_completions_stream(
             let _ = tx.send(Ok(Event::default().data(json))).await;
         }
 
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+        let deadline = Deadline::start(state.request_timeout);
+        let mut timed_out = false;
         let mut finish_reason_str = None;
         let mut completion_tokens: u32 = 0;
         let mut ttft_recorded = false;
         let mut last_token_time = request_start;
 
         loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
+            match deadline.recv(&mut rx).await {
                 Ok(Some(tok)) => {
                     let now_inst = Instant::now();
                     completion_tokens += 1;
@@ -416,14 +409,25 @@ async fn guided_completions_stream(
                     }
                 }
                 Ok(None) => break,
-                Err(_) => {
-                    tracing::warn!(
-                        "Streaming guided request timed out after {REQUEST_TIMEOUT_SECS}s"
-                    );
-                    finish_reason_str = Some("length".to_string());
+                Err(TimedOut) => {
+                    timed_out = true;
                     break;
                 }
             }
+        }
+        // Cancel the engine-side sequence now (timeout or client gone).
+        drop(rx);
+
+        if timed_out {
+            tracing::warn!(
+                "Streaming guided request timed out after {:?} ({completion_tokens} tokens generated)",
+                deadline.timeout()
+            );
+            state.metrics.inc_error();
+            state.metrics.dec_running();
+            let _ = tx.send(Ok(openai_stream_error(deadline.timeout(), prompt_token_count, completion_tokens))).await;
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
         }
 
         state.metrics.inc_success();
