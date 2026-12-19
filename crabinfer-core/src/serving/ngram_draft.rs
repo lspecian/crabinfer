@@ -140,9 +140,15 @@ impl NgramIndex {
                     continue;
                 }
 
-                // Return continuation tokens
-                let end = (continuation_pos + max_draft).min(tokens.len());
-                return tokens[continuation_pos..end].to_vec();
+                // Return continuation tokens. When the match overlaps the
+                // suffix (a repeat with period p = suffix_start - match_start
+                // shorter than max_draft), the continuation runs into the end
+                // of the history; extend it periodically instead of
+                // truncating: position len + j repeats len + j - p, so draft
+                // token j is tokens[continuation_pos + j % p] (always < len,
+                // since continuation_pos + p == len).
+                let period = suffix_start - match_start;
+                return (0..max_draft).map(|j| tokens[continuation_pos + j % period]).collect();
             }
             Vec::new()
         } else {
@@ -320,6 +326,21 @@ mod tests {
     }
 
     #[test]
+    fn test_ngram_index_periodic_extension() {
+        // Period-1 cycle: the most recent match continues for 1 token only;
+        // the draft extends periodically to max_draft.
+        let mut index = NgramIndex::new(3);
+        let tokens = vec![7, 8, 9, 5, 5, 5, 5];
+        index.update(&tokens);
+        assert_eq!(index.draft_tokens(&tokens, 5), vec![5, 5, 5, 5, 5]);
+        // Period 2.
+        let tokens = vec![9, 1, 2, 1, 2, 1];
+        let mut index = NgramIndex::new(3);
+        index.update(&tokens);
+        assert_eq!(index.draft_tokens(&tokens, 4), vec![2, 1, 2, 1]);
+    }
+
+    #[test]
     fn test_ngram_index_no_match() {
         let mut index = NgramIndex::new(3);
         let tokens = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -352,9 +373,10 @@ mod tests {
 
         // Now [10, 20] appears again at pos 3-4, continuation at pos 5 (OOB)
         // But draft_tokens looks for last 2: [10, 20]
-        // Match at pos 0, continuation at pos 2 → [30, 10, 20]
+        // Match at pos 0, continuation at pos 2 → [30, 10, 20], then the
+        // period-3 repeat continues: [30, 10]
         let draft = index.draft_tokens(&tokens, 5);
-        assert_eq!(draft, vec![30, 10, 20]);
+        assert_eq!(draft, vec![30, 10, 20, 30, 10]);
     }
 
     #[test]

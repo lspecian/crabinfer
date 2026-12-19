@@ -16,6 +16,7 @@ pub mod metrics;
 pub mod model_draft;
 pub mod mtp;
 pub mod ngram;
+pub mod selector;
 pub mod verify;
 
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use super::sequence::{Sequence, SeqId};
 
 pub use gate::SkipReason;
 pub use metrics::{SpecMetrics, SpecMetricsSnapshot};
+pub use selector::{DraftSelector, SelectorConfig};
 
 // ─── Kinds and modes ─────────────────────────────────────────────────────
 
@@ -100,6 +102,8 @@ pub struct SpecConfig {
     pub max_verify_rows: usize,
     /// Token budget; draft catch-up chunks and verify rows stay within it.
     pub max_num_batched_tokens: usize,
+    /// Adaptive selector constants (`SpecMode::Auto`, 15-05).
+    pub selector: SelectorConfig,
 }
 
 impl Default for SpecConfig {
@@ -111,6 +115,7 @@ impl Default for SpecConfig {
             ngram: NgramDraftConfig::default(),
             max_verify_rows: 32,
             max_num_batched_tokens: 2048,
+            selector: SelectorConfig::default(),
         }
     }
 }
@@ -317,6 +322,13 @@ pub trait DraftSource: Send {
 // ─── Policies ────────────────────────────────────────────────────────────
 
 /// Cost sample for adaptive policies (15-05).
+///
+/// - `kind == None`: a target forward. `is_verify == false` is a plain
+///   all-decode step of `rows` sequences (`t_decode`). `is_verify == true` is
+///   a verify forward over `rows` expanded rows (`t_verify`). Both use
+///   `forward_nanos`.
+/// - `kind != None`: one source's propose time this step (`draft_nanos`) for
+///   `rows` sequences; `forward_nanos` is 0.
 #[derive(Clone, Copy, Debug)]
 pub struct CostSample {
     pub kind: DraftKind,
@@ -336,6 +348,34 @@ pub trait SourcePolicy: Send {
     /// choice for the same request. The first choice is never a switch.
     fn last_switch(&mut self, _seq_id: SeqId) -> Option<DraftKind> {
         None
+    }
+    /// Called once per speculative step before `choose`, with the number of
+    /// sequences in the decode batch.
+    fn begin_step(&mut self, _batch_rows: usize) {}
+    /// The chosen source offered 0 tokens (n-gram no-match): the arm to use
+    /// for this step only. `available` excludes gated sources.
+    fn fallback(&mut self, _seq_id: SeqId, _failed: DraftKind, _available: &[DraftKind]) -> (DraftKind, usize) {
+        (DraftKind::None, 0)
+    }
+    /// Batch-cap order: lower values shrink first. `None` (any sequence) means
+    /// "later sequences first".
+    fn cap_priority(&self, _seq_id: SeqId) -> Option<f64> {
+        None
+    }
+    /// `Some(k)`: the policy wants a free n-gram shadow of depth k for this
+    /// request when n-gram is not the selected source.
+    fn shadow_k(&self, _seq_id: SeqId) -> Option<usize> {
+        None
+    }
+    /// Result of a resolved n-gram shadow (never verified).
+    fn record_shadow(&mut self, _seq_id: SeqId, _offered: usize, _accepted: usize) {}
+    /// A registered source and its `max_k`.
+    fn set_source_max_k(&mut self, _kind: DraftKind, _max_k: usize) {}
+    /// `true`: `choose` gets only the sources the request is eligible for, and
+    /// a skip is counted only when every source is gated. `false` (fixed
+    /// policies): `choose` sees every source and the chosen one is gated.
+    fn filters_eligible(&self) -> bool {
+        false
     }
 }
 
@@ -366,10 +406,22 @@ impl SourcePolicy for FixedPolicy {
 /// `max_verify_rows` and `max_num_batched_tokens`. Returns the indices whose
 /// k was reduced (each counts one `skipped{batch_cap}`). Shared with 15-05.
 pub fn apply_batch_cap(ks: &mut [usize], max_verify_rows: usize, max_num_batched_tokens: usize) -> Vec<usize> {
+    let order: Vec<usize> = (0..ks.len()).rev().collect();
+    apply_batch_cap_ordered(ks, &order, max_verify_rows, max_num_batched_tokens)
+}
+
+/// [`apply_batch_cap`] with an explicit shrink order (first index shrinks
+/// first). Returns the shrunk indices in ascending order.
+pub fn apply_batch_cap_ordered(
+    ks: &mut [usize],
+    order: &[usize],
+    max_verify_rows: usize,
+    max_num_batched_tokens: usize,
+) -> Vec<usize> {
     let cap = max_verify_rows.min(max_num_batched_tokens);
     let mut total: usize = ks.iter().map(|k| k + 1).sum();
     let mut shrunk = Vec::new();
-    for i in (0..ks.len()).rev() {
+    for &i in order {
         if total <= cap {
             break;
         }
@@ -381,8 +433,29 @@ pub fn apply_batch_cap(ks: &mut [usize], max_verify_rows: usize, max_num_batched
         total -= cut;
         shrunk.push(i);
     }
-    shrunk.reverse();
+    shrunk.sort_unstable();
     shrunk
+}
+
+/// A pending n-gram shadow: what n-gram would have drafted when the request
+/// had `anchor` tokens. Resolved against the tokens committed after `anchor`.
+#[derive(Clone, Debug)]
+struct Shadow {
+    anchor: usize,
+    tokens: Vec<u32>,
+}
+
+/// `Some(accepted)` once a shadow can be scored with `accept_greedy`
+/// semantics against `got` (the tokens committed since its anchor): at the
+/// first mismatch, or once every shadow token is covered.
+pub fn resolve_shadow(shadow: &[u32], got: &[u32]) -> Option<usize> {
+    let n = shadow.len().min(got.len());
+    let m = shadow.iter().zip(got).take_while(|(a, b)| a == b).count();
+    if m < n || got.len() >= shadow.len() {
+        Some(m)
+    } else {
+        None
+    }
 }
 
 /// Runtime that owns the sources, the policy and the metrics handle.
@@ -391,25 +464,19 @@ pub struct SpecRuntime {
     pub(crate) sources: Vec<Box<dyn DraftSource>>,
     pub(crate) policy: Box<dyn SourcePolicy>,
     pub(crate) metrics: Arc<SpecMetrics>,
+    shadows: std::collections::HashMap<SeqId, Shadow>,
 }
 
 impl SpecRuntime {
-    /// `Fixed(kind)` -> `FixedPolicy(kind)`; `Auto` -> `FixedPolicy` over the
-    /// best available source (MTP > Model > Ngram) until 15-05; `Off` ->
-    /// a policy that never drafts.
+    /// `Fixed(kind)` -> `FixedPolicy(kind)`; `Auto` -> [`DraftSelector`]
+    /// (adaptive per-request source and depth); `Off` -> a policy that never
+    /// drafts.
     pub fn new(config: SpecConfig, sources: Vec<Box<dyn DraftSource>>, metrics: Arc<SpecMetrics>) -> Self {
-        let kind = match config.mode {
-            SpecMode::Off => DraftKind::None,
-            SpecMode::Fixed(k) => k,
-            SpecMode::Auto => {
-                let avail: Vec<DraftKind> = sources.iter().map(|s| s.kind()).collect();
-                [DraftKind::Mtp, DraftKind::Model, DraftKind::Ngram]
-                    .into_iter()
-                    .find(|k| avail.contains(k))
-                    .unwrap_or(DraftKind::None)
-            }
+        let policy: Box<dyn SourcePolicy> = match config.mode {
+            SpecMode::Off => Box::new(FixedPolicy::new(DraftKind::None, 0)),
+            SpecMode::Fixed(k) => Box::new(FixedPolicy::new(k, config.num_draft_tokens)),
+            SpecMode::Auto => Box::new(DraftSelector::new(config.selector.clone(), config.num_draft_tokens)),
         };
-        let policy = Box::new(FixedPolicy::new(kind, config.num_draft_tokens));
         Self::with_policy(config, sources, policy, metrics)
     }
 
@@ -419,12 +486,22 @@ impl SpecRuntime {
         policy: Box<dyn SourcePolicy>,
         metrics: Arc<SpecMetrics>,
     ) -> Self {
-        Self { config, sources, policy, metrics }
+        let mut policy = policy;
+        for s in &sources {
+            policy.set_source_max_k(s.kind(), s.max_k());
+        }
+        Self { config, sources, policy, metrics, shadows: Default::default() }
     }
 
     pub fn add_source(&mut self, s: Box<dyn DraftSource>) {
         self.sources.retain(|x| x.kind() != s.kind());
+        self.policy.set_source_max_k(s.kind(), s.max_k());
         self.sources.push(s);
+    }
+
+    /// The active source policy.
+    pub fn policy(&self) -> &dyn SourcePolicy {
+        self.policy.as_ref()
     }
 
     pub fn needs_hidden(&self) -> bool {
@@ -458,16 +535,57 @@ impl SpecRuntime {
 
     /// Policy choice per sequence, clamped to the source's `max_k`, gated by
     /// `skip` (counted as `skipped{reason}`), then the batch cap (counted as
-    /// `skipped{batch_cap}`).
+    /// `skipped{batch_cap}`). Selector switches are counted here
+    /// (`source_switches_total{to}`).
+    ///
+    /// With a policy that `filters_eligible` (Auto), `choose` only sees the
+    /// sources the request may use, and a skip is counted only when every
+    /// source is gated for it.
     pub fn choose_ks(
         &mut self,
         seq_ids: &[SeqId],
         skip: &dyn Fn(SeqId, DraftKind) -> Option<SkipReason>,
     ) -> Vec<(DraftKind, usize)> {
         let available = self.available();
+        let filters = self.policy.filters_eligible();
+        self.policy.begin_step(seq_ids.len());
         let mut out: Vec<(DraftKind, usize)> = Vec::with_capacity(seq_ids.len());
         for &id in seq_ids {
+            if filters {
+                let mut gated = None;
+                let eligible: Vec<DraftKind> = available
+                    .iter()
+                    .copied()
+                    .filter(|&k| match skip(id, k) {
+                        Some(r) => {
+                            gated.get_or_insert(r);
+                            false
+                        }
+                        None => true,
+                    })
+                    .collect();
+                if eligible.is_empty() {
+                    if let Some(r) = gated {
+                        self.metrics.record_skip(r);
+                    }
+                    out.push((DraftKind::None, 0));
+                    continue;
+                }
+                let (kind, k) = self.policy.choose(id, &eligible);
+                if self.policy.last_switch(id).is_some() {
+                    self.metrics.record_switch(kind);
+                }
+                if kind == DraftKind::None || k == 0 {
+                    out.push((DraftKind::None, 0));
+                } else {
+                    out.push((kind, k.min(self.max_k_for(kind))));
+                }
+                continue;
+            }
             let (kind, k) = self.policy.choose(id, &available);
+            if self.policy.last_switch(id).is_some() {
+                self.metrics.record_switch(kind);
+            }
             if kind == DraftKind::None || k == 0 {
                 out.push((DraftKind::None, 0));
                 continue;
@@ -480,7 +598,17 @@ impl SpecRuntime {
             out.push((kind, k.min(self.max_k_for(kind))));
         }
         let mut ks: Vec<usize> = out.iter().map(|x| x.1).collect();
-        for _ in apply_batch_cap(&mut ks, self.config.max_verify_rows, self.config.max_num_batched_tokens) {
+        let prios: Option<Vec<f64>> = seq_ids.iter().map(|&id| self.policy.cap_priority(id)).collect();
+        let order: Vec<usize> = match prios {
+            // Lowest score first; ties: later sequences first.
+            Some(p) => {
+                let mut o: Vec<usize> = (0..ks.len()).rev().collect();
+                o.sort_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap_or(std::cmp::Ordering::Equal));
+                o
+            }
+            None => (0..ks.len()).rev().collect(),
+        };
+        for _ in apply_batch_cap_ordered(&mut ks, &order, self.config.max_verify_rows, self.config.max_num_batched_tokens) {
             self.metrics.record_skip(SkipReason::BatchCap);
         }
         for (o, k) in out.iter_mut().zip(ks) {
@@ -554,6 +682,63 @@ impl SpecRuntime {
             s.on_remove(seq_id);
         }
         self.policy.on_remove(seq_id);
+        self.shadows.remove(&seq_id);
+    }
+
+    /// What the n-gram source would propose now for each `(seq, k)`, without
+    /// verifying it (the selector's free shadow). Empty without an n-gram
+    /// source.
+    pub(crate) fn ngram_shadow(&mut self, eng: &dyn SpecEngineCx, req: &[(SeqId, usize)]) -> Vec<Vec<u32>> {
+        let mbt = self.config.max_num_batched_tokens;
+        let Some(src) = self.sources.iter_mut().find(|s| s.kind() == DraftKind::Ngram) else {
+            return vec![Vec::new(); req.len()];
+        };
+        let mut cx = eng.draft_cx(mbt);
+        match src.propose(&mut cx, req) {
+            Ok(props) => {
+                let mut out: Vec<Vec<u32>> = props.into_iter().map(|p| p.tokens).collect();
+                out.resize(req.len(), Vec::new());
+                for (o, &(_, k)) in out.iter_mut().zip(req) {
+                    o.truncate(k);
+                }
+                out
+            }
+            Err(_) => vec![Vec::new(); req.len()],
+        }
+    }
+
+    /// Score pending n-gram shadows against what was committed.
+    fn resolve_shadows(&mut self, eng: &dyn SpecEngineCx, obs: &StepObservation) {
+        if self.shadows.is_empty() {
+            return;
+        }
+        for o in obs.committed {
+            let Some(sh) = self.shadows.get(&o.seq_id).cloned() else { continue };
+            let Some(seq) = eng.scheduler().get_sequence(o.seq_id) else {
+                self.shadows.remove(&o.seq_id);
+                continue;
+            };
+            let p = seq.prompt_tokens.len();
+            let got: &[u32] = if sh.anchor >= p {
+                seq.output_tokens.get(sh.anchor - p..).unwrap_or(&[])
+            } else {
+                // Defensive: a shadow anchored inside the prompt is dropped.
+                self.shadows.remove(&o.seq_id);
+                continue;
+            };
+            let finished = !seq.is_running();
+            match resolve_shadow(&sh.tokens, got) {
+                Some(acc) => {
+                    let offered = sh.tokens.len();
+                    self.policy.record_shadow(o.seq_id, offered, acc);
+                    self.shadows.remove(&o.seq_id);
+                }
+                None if finished => {
+                    self.shadows.remove(&o.seq_id);
+                }
+                None => {}
+            }
+        }
     }
 
     pub fn debug_check(&self, seq: &Sequence) -> std::result::Result<(), String> {
@@ -572,7 +757,8 @@ impl SpecRuntime {
                 tracing::warn!("draft source {:?} observe failed: {e}", s.kind());
             }
         }
-        if !obs.is_verify {
+        self.resolve_shadows(eng, obs);
+        if !obs.is_verify && obs.batch.is_all_decode && obs.rows > 0 {
             self.policy.record_cost(CostSample {
                 kind: DraftKind::None,
                 rows: obs.rows,
@@ -580,6 +766,67 @@ impl SpecRuntime {
                 forward_nanos: obs.forward_nanos,
                 is_verify: false,
             });
+        }
+    }
+
+    /// Request a free n-gram shadow for every sequence the policy wants one
+    /// for, that is not on n-gram this step, is n-gram eligible and has no
+    /// pending shadow.
+    fn take_shadows(&mut self, eng: &dyn SpecEngineCx, ids: &[SeqId], plan: &[(DraftKind, usize)]) {
+        if !self.available().contains(&DraftKind::Ngram) {
+            return;
+        }
+        let mut req: Vec<(SeqId, usize)> = Vec::new();
+        let mut anchors: Vec<usize> = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            if plan[i].0 == DraftKind::Ngram || self.shadows.contains_key(&id) {
+                continue;
+            }
+            let Some(k) = self.policy.shadow_k(id) else { continue };
+            let Some(seq) = eng.scheduler().get_sequence(id) else { continue };
+            if gate::eligibility(DraftKind::Ngram, &seq.sampling_params, eng.is_guided(id)).is_some() {
+                continue;
+            }
+            req.push((id, k.max(1)));
+            anchors.push(seq.num_tokens());
+        }
+        if req.is_empty() {
+            return;
+        }
+        let props = self.ngram_shadow(eng, &req);
+        for ((&(id, _), anchor), tokens) in req.iter().zip(anchors).zip(props) {
+            if !tokens.is_empty() {
+                self.shadows.insert(id, Shadow { anchor, tokens });
+            }
+        }
+    }
+
+    /// N-gram offered 0 tokens for sequence `i`: ask the policy for this
+    /// step's next-best source, with k bounded by the allocated lookahead.
+    fn ngram_fallthrough(
+        &mut self,
+        eng: &dyn SpecEngineCx,
+        ids: &[SeqId],
+        idxs: &[usize],
+        plan: &mut [(DraftKind, usize)],
+        budget: &[usize],
+    ) {
+        let available = self.available();
+        for &i in idxs {
+            if plan[i].1 > 0 {
+                continue;
+            }
+            let id = ids[i];
+            let Some(seq) = eng.scheduler().get_sequence(id) else { continue };
+            let guided = eng.is_guided(id);
+            let eligible: Vec<DraftKind> = available
+                .iter()
+                .copied()
+                .filter(|&k| k != DraftKind::Ngram && gate::eligibility(k, &seq.sampling_params, guided).is_none())
+                .collect();
+            let (kind, k) = self.policy.fallback(id, DraftKind::Ngram, &eligible);
+            let k = k.min(budget[i]).min(self.max_k_for(kind));
+            plan[i] = if kind == DraftKind::None || k == 0 { (DraftKind::None, 0) } else { (kind, k) };
         }
     }
 
@@ -599,8 +846,12 @@ impl SpecRuntime {
             self.choose_ks(&ids, &skip)
         };
 
+        // a2. Free n-gram shadows for requests on another source.
+        self.take_shadows(eng, &ids, &plan);
+
         // b. Lookahead slots for k+1 tokens, before any forward. Never fall
-        //    back mid-step: a failure means k = 0 for that sequence.
+        //    back mid-step: a failure means k = 0 for that sequence. A later
+        //    n-gram fall-through uses at most the k allocated here.
         for (i, &id) in ids.iter().enumerate() {
             let k = plan[i].1;
             if k > 0 && eng.scheduler_mut().allocate_kv_slots(id, k + 1).is_none() {
@@ -608,12 +859,16 @@ impl SpecRuntime {
                 self.metrics.record_skip(SkipReason::LookaheadAlloc);
             }
         }
+        let budget: Vec<usize> = plan.iter().map(|p| p.1).collect();
 
-        // c. Propose, once per source, timed.
+        // c. Propose, once per source, timed. N-gram is CPU-only and runs first
+        //    so a no-match can fall through to another source this step.
         let mut proposals: Vec<DraftProposal> = vec![DraftProposal::default(); n];
-        let mut src_nanos: Vec<(DraftKind, u64)> = Vec::new();
+        let mut src_nanos: Vec<(DraftKind, u64, usize)> = Vec::new();
         let mbt = self.config.max_num_batched_tokens;
-        for si in 0..self.sources.len() {
+        let mut order: Vec<usize> = (0..self.sources.len()).collect();
+        order.sort_by_key(|&si| self.sources[si].kind() != DraftKind::Ngram);
+        for si in order {
             let kind = self.sources[si].kind();
             let idxs: Vec<usize> = (0..n).filter(|&i| plan[i].0 == kind && plan[i].1 > 0).collect();
             if idxs.is_empty() {
@@ -627,7 +882,7 @@ impl SpecRuntime {
             };
             let nanos = t.elapsed().as_nanos() as u64;
             self.metrics.record_draft_nanos(kind, nanos);
-            src_nanos.push((kind, nanos));
+            src_nanos.push((kind, nanos, idxs.len()));
             match res {
                 Ok(props) => {
                     for (j, &i) in idxs.iter().enumerate() {
@@ -649,6 +904,9 @@ impl SpecRuntime {
                         plan[i].1 = 0;
                     }
                 }
+            }
+            if kind == DraftKind::Ngram {
+                self.ngram_fallthrough(eng, &ids, &idxs, &mut plan, &budget);
             }
         }
 
@@ -698,14 +956,15 @@ impl SpecRuntime {
             rows: meta.num_rows(),
         };
         self.observe(eng, &obs);
-        for (kind, draft_nanos) in src_nanos {
-            self.policy.record_cost(CostSample {
-                kind,
-                rows: meta.num_rows(),
-                draft_nanos,
-                forward_nanos,
-                is_verify: true,
-            });
+        self.policy.record_cost(CostSample {
+            kind: DraftKind::None,
+            rows: meta.num_rows(),
+            draft_nanos: 0,
+            forward_nanos,
+            is_verify: true,
+        });
+        for (kind, draft_nanos, nseq) in src_nanos {
+            self.policy.record_cost(CostSample { kind, rows: nseq, draft_nanos, forward_nanos: 0, is_verify: true });
         }
 
         // i. Invariants.
@@ -864,5 +1123,55 @@ mod tests {
         assert!(rt.source_mut(DraftKind::Ngram).is_some());
         assert!(rt.source_mut(DraftKind::Mtp).is_none());
         assert!(!rt.needs_hidden());
+    }
+
+    #[test]
+    fn resolve_shadow_cases() {
+        assert_eq!(resolve_shadow(&[1, 2, 3], &[]), None);
+        assert_eq!(resolve_shadow(&[1, 2, 3], &[1]), None);
+        assert_eq!(resolve_shadow(&[1, 2, 3], &[1, 9]), Some(1));
+        assert_eq!(resolve_shadow(&[1, 2, 3], &[5]), Some(0));
+        assert_eq!(resolve_shadow(&[1, 2, 3], &[1, 2, 3]), Some(3));
+        assert_eq!(resolve_shadow(&[1, 2, 3], &[1, 2, 3, 4]), Some(3));
+    }
+
+    #[test]
+    fn auto_uses_selector_and_caps_lowest_score_first() {
+        let metrics = Arc::new(SpecMetrics::new());
+        let cfg = SpecConfig { mode: SpecMode::Auto, num_draft_tokens: 5, max_verify_rows: 8, ..SpecConfig::default() };
+        let mut rt = SpecRuntime::new(cfg, vec![Box::new(Fake(DraftKind::Model, 8))], metrics.clone());
+        assert!(rt.policy().filters_eligible());
+        // Equal priors: later sequences shrink first.
+        let ks = rt.choose_ks(&[1, 2, 3], &|_, _| None);
+        assert_eq!(ks, vec![(DraftKind::Model, 5), (DraftKind::Model, 0), (DraftKind::Model, 0)]);
+        assert_eq!(metrics.snapshot().skipped(SkipReason::BatchCap), 2);
+        // Acceptance (depth unchanged, all in [0.5, 0.8]): 2 > 3 > 1.
+        rt.policy.record(1, DraftKind::Model, 10, 5);
+        rt.policy.record(2, DraftKind::Model, 10, 8);
+        rt.policy.record(3, DraftKind::Model, 10, 6);
+        rt.choose_ks(&[1, 2, 3], &|_, _| None); // refresh scores
+        let ks = rt.choose_ks(&[1, 2, 3], &|_, _| None);
+        assert_eq!(ks.iter().map(|x| x.1).collect::<Vec<_>>(), vec![0, 5, 0], "{ks:?}");
+        assert!(ks.iter().map(|(_, k)| k + 1).sum::<usize>() <= 8);
+        assert_eq!(metrics.snapshot().skipped(SkipReason::BatchCap), 6);
+        // No switches were counted (initial picks only).
+        assert_eq!(metrics.snapshot().switches_to(DraftKind::Model), 0);
+        rt.on_remove(1);
+    }
+
+    #[test]
+    fn auto_gating_counts_skip_only_when_all_gated() {
+        let metrics = Arc::new(SpecMetrics::new());
+        let cfg = SpecConfig { mode: SpecMode::Auto, ..SpecConfig::default() };
+        let srcs: Vec<Box<dyn DraftSource>> = vec![Box::new(Fake(DraftKind::Model, 4)), Box::new(Fake(DraftKind::Mtp, 1))];
+        let mut rt = SpecRuntime::new(cfg, srcs, metrics.clone());
+        // Sampled request: MTP gated, Model eligible -> Model, no skip.
+        let gate = |_: SeqId, k: DraftKind| (k == DraftKind::Mtp).then_some(SkipReason::Sampling);
+        assert_eq!(rt.choose_ks(&[1], &gate)[0].0, DraftKind::Model);
+        assert_eq!(metrics.snapshot().skipped(SkipReason::Sampling), 0);
+        // Everything gated -> skip counted.
+        let all = |_: SeqId, _: DraftKind| Some(SkipReason::Logprobs);
+        assert_eq!(rt.choose_ks(&[2], &all), vec![(DraftKind::None, 0)]);
+        assert_eq!(metrics.snapshot().skipped(SkipReason::Logprobs), 1);
     }
 }
