@@ -828,30 +828,42 @@ mod tests {
     }
 
     /// Phase 14 target: every tensor the Qwen3-MoE loader reads exists in
-    /// Qwen/Qwen3-30B-A3B-GPTQ-Int4's index, and every expert/attention shape
-    /// implied by its config is Marlin-aligned and group-divisible (so Auto
-    /// picks IndexedW4A16 for its experts). Downloads two small JSON files.
+    /// Qwen/Qwen3-30B-A3B-GPTQ-Int4 (a single `model.safetensors`, no index:
+    /// the header is read with two HTTP range requests, ~9 MB), with the packed
+    /// GPTQ shapes the loader and IndexedW4A16 expect, and every expert /
+    /// attention shape is Marlin-aligned and group-divisible.
     #[cfg(feature = "providers")]
     #[test]
-    #[ignore = "network: downloads config.json + model.safetensors.index.json of Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
+    #[ignore = "network: reads config.json and the safetensors header of Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
     fn qwen3_30b_a3b_gptq_keys_resolve() {
-        const REPO: &str = "Qwen/Qwen3-30B-A3B-GPTQ-Int4";
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (cfg_path, idx_path) = rt.block_on(async {
-            let api = hf_hub::api::tokio::ApiBuilder::new().build().unwrap();
-            let repo = api.model(REPO.to_string());
-            (repo.get("config.json").await.unwrap(), repo.get("model.safetensors.index.json").await.unwrap())
-        });
-        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        const BASE: &str = "https://huggingface.co/Qwen/Qwen3-30B-A3B-GPTQ-Int4/resolve/main";
+        let http = reqwest::blocking::Client::new();
+        let range = |from: u64, to: u64| -> Vec<u8> {
+            let r = http
+                .get(format!("{BASE}/model.safetensors"))
+                .header("Range", format!("bytes={from}-{to}"))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            r.bytes().unwrap().to_vec()
+        };
+        let raw: serde_json::Value =
+            http.get(format!("{BASE}/config.json")).send().unwrap().error_for_status().unwrap().json().unwrap();
         let cfg: QwenMoeConfig = serde_json::from_value(raw.clone()).unwrap();
-        let idx: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&idx_path).unwrap()).unwrap();
-        let keys: std::collections::HashSet<&str> =
-            idx["weight_map"].as_object().expect("weight_map").keys().map(|k| k.as_str()).collect();
+        let len = u64::from_le_bytes(range(0, 7)[..8].try_into().unwrap());
+        let header: serde_json::Value = serde_json::from_slice(&range(8, 8 + len - 1)).unwrap();
+        let tensors = header.as_object().unwrap();
+        let shape = |name: &str| -> (Vec<usize>, String) {
+            let t = &tensors[name];
+            let dims = t["shape"].as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as usize).collect();
+            (dims, t["dtype"].as_str().unwrap().to_string())
+        };
         let want = required_tensor_names(QwenMoeVariant::Qwen3Moe, &cfg, true);
-        let missing: Vec<&String> = want.iter().filter(|k| !keys.contains(k.as_str())).collect();
+        let missing: Vec<&String> = want.iter().filter(|k| !tensors.contains_key(k.as_str())).collect();
         eprintln!(
-            "{REPO}: {} index keys, {} required, {} missing; layers {} experts {} top_k {} hidden {} moe_inter {:?}",
-            keys.len(),
+            "Qwen3-30B-A3B-GPTQ-Int4: header {len} bytes, {} tensors, {} required, {} missing; layers {} experts {} top_k {} hidden {} moe_inter {:?}",
+            tensors.len() - usize::from(tensors.contains_key("__metadata__")),
             want.len(),
             missing.len(),
             cfg.num_hidden_layers,
@@ -880,6 +892,28 @@ mod tests {
         for (name, k, n) in shapes {
             assert!(n % 64 == 0 && k % 16 == 0, "{name}: K={k} N={n} not Marlin-aligned");
             assert!(k % group == 0 && group % 16 == 0, "{name}: K={k} group {group}");
+        }
+        // Stored packed shapes/dtypes match what load_gptq_linear and
+        // IndexedW4A16 expect, for every layer.
+        let packed = |p: &str, k: usize, n: usize| {
+            assert_eq!(shape(&format!("{p}.qweight")), (vec![k / 8, n], "I32".to_string()), "{p}.qweight");
+            assert_eq!(shape(&format!("{p}.qzeros")), (vec![k / group, n / 8], "I32".to_string()), "{p}.qzeros");
+            assert_eq!(shape(&format!("{p}.scales")), (vec![k / group, n], "F16".to_string()), "{p}.scales");
+        };
+        for i in 0..cfg.num_hidden_layers {
+            let l = format!("model.layers.{i}");
+            for e in 0..cfg.num_experts {
+                packed(&format!("{l}.mlp.experts.{e}.gate_proj"), h, inter);
+                packed(&format!("{l}.mlp.experts.{e}.up_proj"), h, inter);
+                packed(&format!("{l}.mlp.experts.{e}.down_proj"), inter, h);
+            }
+            packed(&format!("{l}.self_attn.q_proj"), h, nh * hd);
+            packed(&format!("{l}.self_attn.k_proj"), h, nkv * hd);
+            packed(&format!("{l}.self_attn.v_proj"), h, nkv * hd);
+            packed(&format!("{l}.self_attn.o_proj"), nh * hd, h);
+            let (router, _) = shape(&format!("{l}.mlp.gate.weight"));
+            assert_eq!(router, vec![cfg.num_experts, h], "{l} router is dense [E, H]");
+            assert_eq!(shape(&format!("{l}.self_attn.q_norm.weight")).0, vec![hd], "{l} per-head q_norm");
         }
     }
 
