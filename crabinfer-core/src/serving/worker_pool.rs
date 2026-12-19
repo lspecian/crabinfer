@@ -249,6 +249,21 @@ impl WorkerPool {
     }
 
     /// Average prefix cache hit rate across all workers.
+    /// Prefix cache hits summed across workers.
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.workers.iter().map(|w| w.prefix_cache_hits()).sum()
+    }
+
+    /// Prefix cache misses summed across workers.
+    pub fn prefix_cache_misses(&self) -> u64 {
+        self.workers.iter().map(|w| w.prefix_cache_misses()).sum()
+    }
+
+    /// Prefix-cache hit tokens summed across workers.
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.workers.iter().map(|w| w.prefix_cache_hit_tokens()).sum()
+    }
+
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         let sum: f64 = self.workers.iter().map(|w| w.prefix_cache_hit_rate()).sum();
         sum / self.workers.len() as f64

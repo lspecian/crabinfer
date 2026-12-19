@@ -192,6 +192,12 @@ pub struct EngineHandle {
     kv_blocks_total: Arc<std::sync::atomic::AtomicUsize>,
     /// Prefix cache hit rate × 10000 (for atomic storage as integer).
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    /// Admissions that reused prefix-cached blocks (scheduler total).
+    prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    /// Admissions that reused nothing (scheduler total).
+    prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
+    /// Prompt tokens served from the prefix cache (scheduler total).
+    prefix_cache_hit_tokens: Arc<std::sync::atomic::AtomicU64>,
     /// Whether CUDA graphs are enabled for this engine (model capability and flags).
     cuda_graphs_enabled: bool,
     /// Number of captured CUDA graphs (published by the engine thread).
@@ -252,6 +258,9 @@ impl Clone for EngineHandle {
             kv_blocks_used: self.kv_blocks_used.clone(),
             kv_blocks_total: self.kv_blocks_total.clone(),
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
+            prefix_cache_hits: self.prefix_cache_hits.clone(),
+            prefix_cache_misses: self.prefix_cache_misses.clone(),
+            prefix_cache_hit_tokens: self.prefix_cache_hit_tokens.clone(),
             cuda_graphs_enabled: self.cuda_graphs_enabled,
             cuda_graphs_captured: self.cuda_graphs_captured.clone(),
             cuda_graph_replays: self.cuda_graph_replays.clone(),
@@ -429,6 +438,9 @@ impl EngineHandle {
         let kv_blocks_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let kv_blocks_total = Arc::new(std::sync::atomic::AtomicUsize::new(num_blocks));
         let prefix_cache_hit_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prefix_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prefix_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prefix_cache_hit_tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let cuda_graphs_captured = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let cuda_graph_replays = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let num_waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -536,6 +548,9 @@ impl EngineHandle {
             kv_blocks_used: kv_blocks_used.clone(),
             num_waiting: num_waiting.clone(),
             prefix_cache_hit_rate_bps: prefix_cache_hit_rate_bps.clone(),
+            prefix_cache_hits: prefix_cache_hits.clone(),
+            prefix_cache_misses: prefix_cache_misses.clone(),
+            prefix_cache_hit_tokens: prefix_cache_hit_tokens.clone(),
             cuda_graphs_captured: cuda_graphs_captured.clone(),
             cuda_graph_replays: cuda_graph_replays.clone(),
             cuda_graph_cache,
@@ -567,6 +582,9 @@ impl EngineHandle {
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_rate_bps,
+            prefix_cache_hits,
+            prefix_cache_misses,
+            prefix_cache_hit_tokens,
             cuda_graphs_enabled: graphs_enabled,
             cuda_graphs_captured,
             cuda_graph_replays,
@@ -613,6 +631,9 @@ impl EngineHandle {
             kv_blocks_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             kv_blocks_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefix_cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefix_cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefix_cache_hit_tokens: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cuda_graphs_enabled: false,
             cuda_graphs_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cuda_graph_replays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -735,6 +756,21 @@ impl EngineHandle {
 
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         self.prefix_cache_hit_rate_bps.load(Ordering::Relaxed) as f64 / 10000.0
+    }
+
+    /// Admissions that reused prefix-cached KV blocks (monotonic).
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.prefix_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Admissions that reused no cached blocks (monotonic).
+    pub fn prefix_cache_misses(&self) -> u64 {
+        self.prefix_cache_misses.load(Ordering::Relaxed)
+    }
+
+    /// Prompt tokens served from the prefix cache instead of prefill (monotonic).
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.prefix_cache_hit_tokens.load(Ordering::Relaxed)
     }
 
     /// Number of sequences waiting in the scheduler queue.
@@ -1011,6 +1047,10 @@ struct ServingEngineInner {
     num_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Prefix cache hit rate in basis points (read by EngineHandle).
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    /// Prefix cache hit/miss/hit-token totals (read by EngineHandle).
+    prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
+    prefix_cache_hit_tokens: Arc<std::sync::atomic::AtomicU64>,
     /// Captured CUDA graph count (read by EngineHandle).
     cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
     /// Decode steps served by graph replay (read by EngineHandle).
@@ -1087,6 +1127,12 @@ impl ServingEngineInner {
             // Update prefix cache hit rate metric
             let hit_rate_bps = (self.scheduler.prefix_cache_hit_rate() * 10000.0) as u64;
             self.prefix_cache_hit_rate_bps.store(hit_rate_bps, Ordering::Relaxed);
+            self.prefix_cache_hits
+                .store(self.scheduler.prefix_cache_hits(), Ordering::Relaxed);
+            self.prefix_cache_misses
+                .store(self.scheduler.prefix_cache_misses(), Ordering::Relaxed);
+            self.prefix_cache_hit_tokens
+                .store(self.scheduler.prefix_cache_hit_tokens(), Ordering::Relaxed);
 
             // Update block hash snapshot for cache-aware routing
             let active_hashes = self.scheduler.active_block_hashes();

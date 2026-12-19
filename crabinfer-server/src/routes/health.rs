@@ -162,11 +162,23 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
             engine.cuda_graph_replays()
         ));
         let prefix_hit_rate = engine.prefix_cache_hit_rate();
+        let prefix_hits = engine.prefix_cache_hits();
+        let prefix_misses = engine.prefix_cache_misses();
+        let prefix_hit_tokens = engine.prefix_cache_hit_tokens();
         let num_waiting = engine.num_waiting();
         out.push_str(&format!(
             "# HELP crabinfer_prefix_cache_hit_rate Prefix cache hit rate (0.0-1.0).\n\
              # TYPE crabinfer_prefix_cache_hit_rate gauge\n\
              crabinfer_prefix_cache_hit_rate {prefix_hit_rate:.4}\n\
+             # HELP crabinfer_prefix_cache_hits_total Admitted sequences that reused prefix-cached KV blocks.\n\
+             # TYPE crabinfer_prefix_cache_hits_total counter\n\
+             crabinfer_prefix_cache_hits_total {prefix_hits}\n\
+             # HELP crabinfer_prefix_cache_misses_total Admitted sequences that reused no cached blocks.\n\
+             # TYPE crabinfer_prefix_cache_misses_total counter\n\
+             crabinfer_prefix_cache_misses_total {prefix_misses}\n\
+             # HELP crabinfer_prefix_cache_hit_tokens_total Prompt tokens served from the prefix cache instead of prefill.\n\
+             # TYPE crabinfer_prefix_cache_hit_tokens_total counter\n\
+             crabinfer_prefix_cache_hit_tokens_total {prefix_hit_tokens}\n\
              # HELP crabinfer_requests_waiting Number of requests waiting in scheduler queue.\n\
              # TYPE crabinfer_requests_waiting gauge\n\
              crabinfer_requests_waiting {num_waiting}\n"
