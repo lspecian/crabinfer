@@ -521,3 +521,195 @@ async fn cuda_hkv01_pinned_bytes() {
 }
 
 // ── HKV-04 auto-pin (16-06) ──
+
+fn sys_prompt(seed: &str) -> String {
+    text(seed, 120)
+}
+
+fn chat_msgs(system: &str, user: &str) -> Vec<crabinfer_server::types::common::ChatMessage> {
+    let m = |role: &str, c: &str| crabinfer_server::types::common::ChatMessage {
+        role: role.into(),
+        content: Some(c.into()),
+        tool_call_id: None,
+        tool_calls: None,
+        name: None,
+    };
+    vec![m("system", system), m("user", user)]
+}
+
+/// The route's own hint for (system, user): same template, same encoder,
+/// same SystemPrefixCache call.
+fn route_hint(state: &Arc<AppState>, system: &str, user: &str) -> usize {
+    let arch = crabinfer_server::routes::openai::resolve_architecture(state);
+    let msgs = chat_msgs(system, user);
+    let pool = state.serving_engine.as_ref().unwrap();
+    let prompt = crabinfer_server::chat_template::apply_chat_template(&arch, &msgs);
+    let toks = pool.encode(&prompt).unwrap();
+    state
+        .system_prefix
+        .hint(&arch, &msgs, &toks, |t| pool.encode(t).map_err(|e| e.to_string()))
+        .expect("route would send no hint")
+}
+
+/// Greedy chat with optional cache_salt; max_tokens 4.
+async fn chat_salted(state: &Arc<AppState>, system: &str, user: &str, salt: Option<&str>) {
+    let mut body = json!({
+        "model": "x",
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "max_tokens": 4,
+        "temperature": 0
+    });
+    if let Some(s) = salt {
+        body["cache_salt"] = json!(s);
+    }
+    let (status, v) = post_json(state, "/v1/chat/completions", body).await;
+    assert_eq!(status, StatusCode::OK, "chat: {v}");
+}
+
+/// Three distinct 180-token completions that evict unpinned GPU blocks.
+async fn flood(state: &Arc<AppState>) {
+    for seed in ["flood one jumps the queue", "flood two packs the boxes", "flood three judges vows"] {
+        complete(state, &text(seed, 180), None).await;
+    }
+}
+
+const PIN_TOKENS: &str = "crabinfer_prefix_pinned_tokens";
+const PIN_EVENTS: &str = "crabinfer_prefix_pin_events_total";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_pin_after_two_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |_| {});
+    let s = sys_prompt("you are the build agent for the crab project");
+    let lcp = route_hint(&st, &s, "first task");
+    let p = (lcp as u64 / BLOCK * BLOCK) as f64;
+    chat_salted(&st, &s, "first task", None).await;
+    let t1 = scrape(&st).await;
+    assert_eq!(metric(&t1, PIN_EVENTS), 0.0, "first sighting never pins");
+    chat_salted(&st, &s, "second task", None).await;
+    let t = scrape(&st).await;
+    println!("hkv04_pin: lcp={lcp} P={p} pinned={} events={}", metric(&t, PIN_TOKENS), metric(&t, PIN_EVENTS));
+    assert!(metric(&t, PIN_EVENTS) >= 1.0, "{t}");
+    assert!(p > 0.0 && p <= 32768.0);
+    assert_eq!(metric(&t, PIN_TOKENS), p, "{t}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_new_conversation_starts_after_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |_| {});
+    let s = sys_prompt("you are the review agent for the crab project");
+    let p = (route_hint(&st, &s, "u1") as u64 / BLOCK * BLOCK) as f64;
+    chat_salted(&st, &s, "u1", None).await;
+    chat_salted(&st, &s, "u2", None).await;
+    let before_flood = scrape(&st).await;
+    flood(&st).await;
+    let before = scrape(&st).await;
+    assert!(metric(&before, DEMOTED) > metric(&before_flood, DEMOTED), "flood evicted nothing");
+    chat_salted(&st, &s, "u3", None).await;
+    let after = scrape(&st).await;
+    let hit = metric(&after, HIT_TOKENS) - metric(&before, HIT_TOKENS);
+    println!("hkv04_new: P={p} hit={hit} restored={}", metric(&after, RESTORED) - metric(&before, RESTORED));
+    assert!(hit >= p, "new conversation hit {hit} < pinned {p}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_subagent_messages_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |_| {});
+    let s = sys_prompt("you are the orchestrator agent for the crab project");
+    let p = (route_hint(&st, &s, "u1") as u64 / BLOCK * BLOCK) as f64;
+    // Two conversations through /v1/messages pin S.
+    for u in ["plan the work", "split the work"] {
+        let (status, v) = post_json(
+            &st,
+            "/v1/messages",
+            json!({"model": "x", "max_tokens": 4, "temperature": 0, "system": s, "messages": [{"role": "user", "content": u}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    assert!(metric(&scrape(&st).await, PIN_EVENTS) >= 1.0);
+    flood(&st).await;
+    let before = scrape(&st).await;
+    let (status, v) = post_json(
+        &st,
+        "/v1/messages",
+        json!({"model": "x", "max_tokens": 4, "temperature": 0, "system": s, "messages": [{"role": "user", "content": "sub-agent: run the tests"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let after = scrape(&st).await;
+    let hit = metric(&after, HIT_TOKENS) - metric(&before, HIT_TOKENS);
+    println!("hkv04_subagent: P={p} hit={hit}");
+    assert!(hit >= p, "sub-agent hit {hit} < pinned {p}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_bound_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |c| c.pin_prefix_max_tokens = 32);
+    let s = sys_prompt("you are the docs agent for the crab project");
+    chat_salted(&st, &s, "u1", None).await;
+    chat_salted(&st, &s, "u2", None).await;
+    let t = scrape(&st).await;
+    assert_eq!(metric(&t, PIN_TOKENS), 32.0, "{t}");
+    for i in 0..5 {
+        chat_salted(&st, &s, &format!("more {i}"), None).await;
+        assert!(metric(&scrape(&st).await, PIN_TOKENS) <= 32.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_entries_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |_| {});
+    let systems: Vec<String> = ["first tenant agent prompt", "second tenant agent prompt", "third tenant agent prompt"]
+        .iter()
+        .map(|s| sys_prompt(s))
+        .collect();
+    let mut ps: Vec<f64> = Vec::new();
+    for s in &systems {
+        ps.push((route_hint(&st, s, "a") as u64 / BLOCK * BLOCK) as f64);
+        chat_salted(&st, s, "a", None).await;
+        chat_salted(&st, s, "b", None).await;
+        let t = scrape(&st).await;
+        ps.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let two: f64 = ps.iter().take(2).sum();
+        assert!(metric(&t, PIN_TOKENS) <= two, "more than 2 live pins: {} > {two}", metric(&t, PIN_TOKENS));
+    }
+    let t = scrape(&st).await;
+    println!("hkv04_entries: pinned={} events={}", metric(&t, PIN_TOKENS), metric(&t, PIN_EVENTS));
+    assert!(metric(&t, PIN_EVENTS) >= 2.0, "{t}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_salt_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |_| {});
+    let s = sys_prompt("you are the tenant agent for the crab project");
+    chat_salted(&st, &s, "u1", Some("t1")).await;
+    chat_salted(&st, &s, "u2", Some("t1")).await;
+    assert!(metric(&scrape(&st).await, PIN_EVENTS) >= 1.0);
+    flood(&st).await;
+    let before = scrape(&st).await;
+    chat_salted(&st, &s, "u3", Some("t2")).await;
+    let after = scrape(&st).await;
+    let hit = metric(&after, HIT_TOKENS) - metric(&before, HIT_TOKENS);
+    assert_eq!(hit, 0.0, "tenant t2 reused t1's pinned prefix");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hkv04_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = host_state(dir.path(), |c| c.auto_pin_prefix = false);
+    assert!(!st.system_prefix.enabled());
+    let s = sys_prompt("you are the build agent for the crab project");
+    chat_salted(&st, &s, "u1", None).await;
+    chat_salted(&st, &s, "u2", None).await;
+    flood(&st).await;
+    chat_salted(&st, &s, "u3", None).await;
+    let t = scrape(&st).await;
+    assert_eq!(metric(&t, PIN_EVENTS), 0.0, "{t}");
+    assert_eq!(metric(&t, PIN_TOKENS), 0.0);
+}
