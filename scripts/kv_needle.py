@@ -19,6 +19,7 @@ Stdlib only. Exit code 0 when the run completed (pass/fail is in the JSON),
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -171,7 +172,8 @@ def main():
         p = per_length.setdefault(str(c["length"]), {"pass": 0, "total": 0})
         p["total"] += 1
         p["pass"] += int(c["pass"])
-    result = {"label": a.label, "url": a.url, "max_tokens": a.max_tokens, "cases": cases,
+    result = {"label": a.label, "url": a.url,
+              "corpus_sha16": hashlib.sha256(corpus.encode("utf-8")).hexdigest()[:16], "max_tokens": a.max_tokens, "cases": cases,
               "pass_count": sum(int(c["pass"]) for c in cases), "total": len(cases),
               "per_length": per_length, "elapsed_s": round(time.time() - t0, 1)}
     print(f"\n{'length':>8} {'pass':>6}")

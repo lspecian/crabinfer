@@ -112,15 +112,17 @@ if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then
   echo "GPU lock held"
 fi
 
-# ── Corpus snapshot (shared by harness and needle) ──
-CORPUS="$OUT_DIR/corpus.txt"
+# ── Corpus snapshot, shared by every mode run under the same parent dir (the cached
+# fp16 needle baseline must see the same haystacks as the mode under test) ──
+CORPUS="${KVQ_CORPUS:-$OUT_DIR/../corpus.txt}"
 [[ -f "$CORPUS" ]] || python3 "$ROOT/scripts/kv_needle.py" --write-corpus "$CORPUS" >/dev/null
 sha256sum "$CORPUS" | cut -c1-16 > "$OUT_DIR/corpus.sha256"
 
 # ── Server lifecycle (one at a time; always killed on exit) ──
 SERVER_PID=""
 cleanup() { if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM   # a signal must end the run, not resume it without its server
 
 start_server() {  # start_server LOG MODEL KV EXTRA...
   local log="$1" model="$2" kv="$3"; shift 3
@@ -414,6 +416,8 @@ for m in models:
             pass  # needle not run for this gate invocation
         elif not fp or "error" in fp or not nm or "error" in nm:
             add("needle", False, (fp or {}).get("error") or (nm or {}).get("error") or "missing", None)
+        elif fp.get("corpus_sha16") and nm.get("corpus_sha16") and fp["corpus_sha16"] != nm["corpus_sha16"]:
+            add("needle", False, "corpus mismatch vs cached fp16 needle (delete it and rerun)", None)
         else:
             key = lambda c: (c["length"], c["depth"], c["seed"])
             fpc = {key(c): c["pass"] for c in fp["cases"] if str(c["length"]) == L}
