@@ -152,6 +152,19 @@ impl Default for ServingEngineConfig {
     }
 }
 
+/// Refuse a `--max-model-len` longer than the model's native context
+/// (`native` = `ModelConfig::max_seq_len`, the RoPE table length).
+pub(crate) fn check_max_model_len(requested: usize, native: usize) -> CandleResult<()> {
+    if requested > native {
+        candle_core::bail!(
+            "--max-model-len {requested} exceeds the model's maximum context length of {native} \
+             tokens (max_position_embeddings / GGUF context_length, including any rope_scaling): \
+             RoPE tables only cover {native} positions. Use --max-model-len {native} or less."
+        );
+    }
+    Ok(())
+}
+
 /// Errors from the serving engine.
 #[derive(Debug)]
 pub enum EngineError {
@@ -517,8 +530,12 @@ impl EngineHandle {
 
         let mut model_config = model.config().clone();
 
-        // Apply max_model_len override if specified
+        // Apply max_model_len override if specified. Every runner precomputes
+        // RoPE tables for exactly `max_seq_len` positions (max_position_embeddings
+        // / GGUF context_length; the scaled window for rope_scaling models), so
+        // a longer window would index past the tables: refuse it.
         if let Some(max_len) = config.max_model_len {
+            check_max_model_len(max_len, model_config.max_seq_len)?;
             tracing::info!(
                 "Overriding model max_seq_len: {} → {}",
                 model_config.max_seq_len,
@@ -2007,11 +2024,12 @@ impl ServingEngineInner {
         self.sample_and_distribute(output, &logits)
     }
 
-    /// Record a failed capture attempt (bounds lazy retries).
+    /// Record a failed capture: the bucket becomes non-capturable and its
+    /// batches run eager from now on.
     #[cfg(feature = "cuda")]
     fn note_capture_failure(&mut self, batch_size: usize) {
         if let Some(g) = self.cuda_graph_cache.get_mut(batch_size) {
-            g.capture_failures += 1;
+            g.capture_failures = super::cuda_graphs::MAX_CAPTURE_ATTEMPTS;
         }
     }
 
@@ -2206,11 +2224,19 @@ impl ServingEngineInner {
                 entry.graph_exec = Some(graph);
                 Ok(())
             }
-            (Err(e), _) => {
+            (Err(e), graph) => {
                 tracing::warn!("Forward pass failed during graph capture: {e}");
+                drop(graph);
+                super::cuda_graphs::reset_after_failed_capture(&stream);
                 Err(e)
             }
-            (Ok(_), Err(e)) => Err(e),
+            (Ok(output), Err(e)) => {
+                // The output was allocated inside the failed capture: free it,
+                // then drain the error its free defers (else the next forward fails).
+                drop(output);
+                super::cuda_graphs::reset_after_failed_capture(&stream);
+                Err(e)
+            }
         }
     }
 

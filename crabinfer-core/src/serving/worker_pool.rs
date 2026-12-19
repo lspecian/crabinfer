@@ -119,10 +119,23 @@ impl WorkerPool {
     /// The workers' KV-mode tag is mixed in the same way the schedulers do, so
     /// routing hashes equal registered hashes under quantized KV.
     fn compute_prompt_hashes(&self, prompt_tokens: &[u32], salt: Option<&str>) -> Vec<BlockHash> {
+        self.compute_prompt_hashes_lora(prompt_tokens, salt, None)
+    }
+
+    /// [`compute_prompt_hashes`](Self::compute_prompt_hashes) with the request's
+    /// LoRA adapter folded into the tag (`block::prefix_hash_tag`), as the
+    /// schedulers do.
+    fn compute_prompt_hashes_lora(
+        &self,
+        prompt_tokens: &[u32],
+        salt: Option<&str>,
+        lora: Option<&str>,
+    ) -> Vec<BlockHash> {
+        let tag = super::block::prefix_hash_tag(self.kv_hash_tag, lora);
         let mut hashes = Vec::new();
         let mut prev_hash = None;
         for chunk in prompt_tokens.chunks(self.block_size) {
-            let h = BlockHash::from_tokens_keyed(chunk, prev_hash, salt, self.kv_hash_tag);
+            let h = BlockHash::from_tokens_keyed(chunk, prev_hash, salt, tag);
             hashes.push(h);
             prev_hash = Some(h);
         }
@@ -144,8 +157,8 @@ impl WorkerPool {
     /// `salt` must match the salt used when the engine registered its blocks
     /// (i.e., the request's `sampling_params.cache_salt`). Passing `None` retains
     /// the pre-PCCH-02 unsalted routing behavior.
-    fn best_prefix_worker(&self, prompt_tokens: &[u32], salt: Option<&str>) -> usize {
-        let prompt_hashes = self.compute_prompt_hashes(prompt_tokens, salt);
+    fn best_prefix_worker(&self, prompt_tokens: &[u32], salt: Option<&str>, lora: Option<&str>) -> usize {
+        let prompt_hashes = self.compute_prompt_hashes_lora(prompt_tokens, salt, lora);
         if prompt_hashes.is_empty() {
             return self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         }
@@ -190,6 +203,7 @@ impl WorkerPool {
                     self.best_prefix_worker(
                         &prompt_tokens,
                         sampling_params.cache_salt.as_deref(),
+                        sampling_params.lora_adapter.as_deref(),
                     )
                 }
             }
@@ -615,7 +629,13 @@ mod tests {
         use crate::serving::scheduler::{Scheduler, SchedulerConfig};
 
         let prompt: Vec<u32> = (100u32..148).collect(); // 3 full blocks
-        for (tag, salt) in [(KV_TAG_INT8_V1, Some("tenant")), (KV_TAG_INT8_V1, None), (0, None)] {
+        for (tag, salt, lora) in [
+            (KV_TAG_INT8_V1, Some("tenant"), None),
+            (KV_TAG_INT8_V1, None, None),
+            (0, None, None),
+            (0, None, Some("adapter-x")),
+            (KV_TAG_INT8_V1, Some("tenant"), Some("adapter-x")),
+        ] {
             let pool = WorkerPool {
                 workers: vec![],
                 next_worker: AtomicUsize::new(0),
@@ -623,7 +643,12 @@ mod tests {
                 block_size: 16,
                 kv_hash_tag: tag,
             };
-            let routed = pool.compute_prompt_hashes(&prompt, salt);
+            let routed = pool.compute_prompt_hashes_lora(&prompt, salt, lora);
+            if lora.is_none() {
+                assert_eq!(routed, pool.compute_prompt_hashes(&prompt, salt));
+            } else {
+                assert_ne!(routed, pool.compute_prompt_hashes(&prompt, salt));
+            }
 
             let mut sched = Scheduler::new(SchedulerConfig {
                 max_num_batched_tokens: 256,
@@ -643,6 +668,7 @@ mod tests {
             sched.set_kv_hash_tag(tag);
             let mut params = SamplingParams::default();
             params.cache_salt = salt.map(str::to_string);
+            params.lora_adapter = lora.map(str::to_string);
             let id = sched.add_request(prompt.clone(), params);
             let out = sched.schedule();
             let n = out.scheduled.iter().find(|s| s.seq_id == id).unwrap().num_tokens;
@@ -650,7 +676,7 @@ mod tests {
             sched.register_completed_blocks(id);
             let registered = &sched.get_sequence(id).unwrap().block_hashes;
             assert_eq!(registered.len(), 3);
-            assert_eq!(&routed, registered, "tag {tag:#x} salt {salt:?}");
+            assert_eq!(&routed, registered, "tag {tag:#x} salt {salt:?} lora {lora:?}");
         }
     }
 }

@@ -96,3 +96,40 @@ async fn default_limit_is_model_context_length() {
     let (s, b) = post_json(&st, "/v1/completions", json!({"model": "x", "prompt": long, "max_tokens": 1})).await;
     assert_too_long(s, &b, max, "default limit");
 }
+
+/// `--max-model-len` beyond the model's native context (the RoPE table length)
+/// is refused at startup with a clear error, not accepted and then served past
+/// the RoPE tables.
+#[test]
+fn max_model_len_beyond_native_context_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    write_tiny_moe(dir.path()).expect("write fixture");
+    let native = crabinfer_core::serving::testing::tiny_moe::MAX_POS;
+    let err = match common::try_spec_state(dir.path(), |c| c.max_model_len = Some(4 * native)) {
+        Ok(_) => panic!("--max-model-len {} > native {native} was accepted", 4 * native),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains(&format!("--max-model-len {}", 4 * native))
+            && err.contains(&format!("maximum context length of {native} tokens")),
+        "unclear startup error: {err}"
+    );
+    // The native length itself is fine.
+    let st = common::try_spec_state(dir.path(), |c| c.max_model_len = Some(native));
+    assert!(st.is_ok(), "native max_model_len refused: {:?}", st.err());
+}
+
+/// With YaRN rope_scaling the scaled window (max_position_embeddings, here 8x
+/// the original 128) is allowed; one past it is refused.
+#[test]
+fn max_model_len_with_yarn_allows_scaled_window() {
+    use crabinfer_core::serving::testing::tiny_moe::{ds_v2_yarn_params, write_tiny_moe_with, MAX_POS};
+    let dir = tempfile::tempdir().unwrap();
+    write_tiny_moe_with(dir.path(), &ds_v2_yarn_params()).expect("write yarn fixture");
+    let st = common::try_spec_state(dir.path(), |c| c.max_model_len = Some(MAX_POS));
+    assert!(st.is_ok(), "YaRN scaled window {MAX_POS} (> original 128) refused: {:?}", st.err());
+    let err = common::try_spec_state(dir.path(), |c| c.max_model_len = Some(MAX_POS + 1))
+        .err()
+        .expect("one past the scaled window must be refused");
+    assert!(err.contains(&format!("maximum context length of {MAX_POS} tokens")), "{err}");
+}
