@@ -79,6 +79,10 @@ pub struct CrabInferConfig {
     pub vram_reserve_mib: Option<u64>,
     pub expert_profile: Option<std::path::PathBuf>,
     pub expert_profile_save_secs: Option<u64>,
+    /// `expert_adapt = true` (14-08, OFFL-06). Default false.
+    pub expert_adapt: Option<bool>,
+    /// `expert_prefetch = true` (14-08, OFFL-07). Default false.
+    pub expert_prefetch: Option<bool>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -149,6 +153,10 @@ pub struct CliOverrides {
     pub expert_profile: Option<std::path::PathBuf>,
     /// `--expert-profile-save-secs N`.
     pub expert_profile_save_secs: Option<u64>,
+    /// `--expert-adapt on|off`.
+    pub expert_adapt: Option<bool>,
+    /// `--expert-prefetch on|off`.
+    pub expert_prefetch: Option<bool>,
 }
 
 impl CrabInferConfig {
@@ -208,6 +216,8 @@ impl CrabInferConfig {
         merge!(vram_reserve_mib);
         merge!(expert_profile);
         merge!(expert_profile_save_secs);
+        merge!(expert_adapt);
+        merge!(expert_prefetch);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -261,6 +271,9 @@ impl CrabInferConfig {
             vram_reserve_mib: self.vram_reserve_mib.unwrap_or(0),
             expert_profile: self.expert_profile.clone(),
             expert_profile_save_secs: self.expert_profile_save_secs.unwrap_or(DEFAULT_PROFILE_SAVE_SECS),
+            // 14-08: adaptive swaps and next-layer prefetch ship default off.
+            expert_adapt: self.expert_adapt.unwrap_or(false),
+            expert_prefetch: self.expert_prefetch.unwrap_or(false),
         }
     }
 }
@@ -607,6 +620,12 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     if let Some(v) = overrides.expert_profile_save_secs {
         config.expert_profile_save_secs = v;
     }
+    if let Some(v) = overrides.expert_adapt {
+        config.expert_adapt = v;
+    }
+    if let Some(v) = overrides.expert_prefetch {
+        config.expert_prefetch = v;
+    }
 }
 
 // ─── Expert offload (Phase 14) ────────────────────────────────────────────
@@ -680,8 +699,19 @@ pub fn offload_config(config: &ServerConfig) -> Option<crabinfer_core::serving::
         pin_gib: config.expert_pin_gib,
         dump_routing: config.dump_routing.clone(),
         staging_tokens: config.max_num_batched_tokens.max(1),
+        adapt: config.expert_adapt,
+        prefetch: config.expert_prefetch,
         ..Default::default()
     })
+}
+
+/// `on|off` (also `true|false`, `1|0`) for `--expert-adapt` / `--expert-prefetch`.
+pub fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => Err(format!("expected on|off, got {other:?}")),
+    }
 }
 
 /// Effective serving limits under expert offload.
@@ -1197,6 +1227,30 @@ routing_policy = "cache-aware"
         cfg.merge_cli_overrides(&CliOverrides { n_cpu_moe: Some(1), expert_cache_slots: Some(8), ..Default::default() });
         let merged = cfg.to_server_config();
         assert_eq!((merged.n_cpu_moe, merged.expert_cache_slots, merged.offload_max_batch), (1, Some(8), 2));
+    }
+
+    /// 14-08: --expert-adapt / --expert-prefetch parse on|off, default false
+    /// everywhere, and reach the OffloadConfig.
+    #[test]
+    fn offload_adapt_prefetch_flags() {
+        assert_eq!(parse_on_off("on"), Ok(true));
+        assert_eq!(parse_on_off("OFF"), Ok(false));
+        assert_eq!(parse_on_off("true"), Ok(true));
+        assert!(parse_on_off("maybe").is_err());
+        let sc = CrabInferConfig::default().to_server_config();
+        assert!(!sc.expert_adapt && !sc.expert_prefetch, "both default off");
+        let d = ServerConfig::default();
+        assert!(!d.expert_adapt && !d.expert_prefetch);
+        let mut on = ServerConfig { expert_offload: true, ..ServerConfig::default() };
+        let oc = offload_config(&on).unwrap();
+        assert!(!oc.adapt && !oc.prefetch);
+        apply_cli_overrides(&mut on, &CliOverrides { expert_adapt: Some(true), expert_prefetch: Some(true), ..Default::default() });
+        let oc = offload_config(&on).unwrap();
+        assert!(oc.adapt && oc.prefetch);
+        let t: CrabInferConfig = toml::from_str("expert_adapt = true
+").unwrap();
+        let sc = t.to_server_config();
+        assert!(sc.expert_adapt && !sc.expert_prefetch);
     }
 
     #[test]

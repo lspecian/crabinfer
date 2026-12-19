@@ -129,6 +129,10 @@ pub struct ServerConfig {
     pub expert_profile: Option<std::path::PathBuf>,
     /// `--expert-profile-save-secs N` (default 300; 0 = only on shutdown).
     pub expert_profile_save_secs: u64,
+    /// `--expert-adapt on|off` (default off): adaptive swaps between steps (OFFL-06).
+    pub expert_adapt: bool,
+    /// `--expert-prefetch on|off` (default off): next-layer prefetch (OFFL-07).
+    pub expert_prefetch: bool,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -250,6 +254,9 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         .unwrap_or_default()
         .as_secs();
 
+    if (config.expert_adapt || config.expert_prefetch) && !config.expert_offload {
+        return Err("--expert-adapt / --expert-prefetch require --expert-offload".into());
+    }
     if config.dump_routing.is_some() && !config.expert_offload {
         return Err("--dump-routing requires --expert-offload (it traces the offloaded MoE layers)".into());
     }
@@ -372,6 +379,8 @@ impl Default for ServerConfig {
             vram_reserve_mib: 0,
             expert_profile: None,
             expert_profile_save_secs: config::DEFAULT_PROFILE_SAVE_SECS,
+            expert_adapt: false,
+            expert_prefetch: false,
         }
     }
 }
@@ -740,6 +749,14 @@ fn load_serving_engine(
                 offload_cfg.max_batch,
                 offload_cfg.cpu_threads,
                 offload_cfg.pin_gib,
+            );
+            tracing::info!(
+                "expert adapt: {}",
+                if offload_cfg.adapt { "on" } else { "off (default; enable with --expert-adapt on)" }
+            );
+            tracing::info!(
+                "expert prefetch: {}",
+                if offload_cfg.prefetch { "on" } else { "off (default; enable with --expert-prefetch on)" }
             );
             crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_options(
                 model_path,

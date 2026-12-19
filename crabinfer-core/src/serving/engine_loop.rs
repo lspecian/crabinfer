@@ -1718,6 +1718,10 @@ impl ServingEngineInner {
                 }
             }
         }
+        // Expert offload (14-08, OFFL-06): adaptive swaps between steps only.
+        if let Some(store) = self.model.expert_store() {
+            store.end_step();
+        }
         StepControl::Worked
     }
 

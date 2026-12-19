@@ -214,6 +214,16 @@ struct Cli {
     /// Expert offload: save the expert profile every N seconds (default 300; 0 = only on shutdown)
     #[arg(long, value_name = "N")]
     expert_profile_save_secs: Option<u64>,
+
+    /// Expert offload: adaptive expert swaps between steps from short-horizon
+    /// routing counts (default off)
+    #[arg(long, value_name = "on|off", value_parser = config::parse_on_off)]
+    expert_adapt: Option<bool>,
+
+    /// Expert offload: predict the next MoE layer's experts and prefetch them
+    /// into the transient ring during the current layer (default off)
+    #[arg(long, value_name = "on|off", value_parser = config::parse_on_off)]
+    expert_prefetch: Option<bool>,
 }
 
 #[tokio::main]
@@ -294,6 +304,8 @@ async fn main() {
         vram_reserve_mib: cli.vram_reserve_mib,
         expert_profile: cli.expert_profile.clone(),
         expert_profile_save_secs: cli.expert_profile_save_secs,
+        expert_adapt: cli.expert_adapt,
+        expert_prefetch: cli.expert_prefetch,
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 
