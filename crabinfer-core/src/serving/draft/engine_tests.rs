@@ -28,6 +28,10 @@ use crate::serving::testing::tiny_llama::{self, write_tiny_llama, EOS_TOKEN_ID};
 struct Counts {
     total: Arc<AtomicUsize>,
     prefill: Arc<AtomicUsize>,
+    /// `forward_with_hidden` calls (also counted in `total`).
+    hidden: Arc<AtomicUsize>,
+    /// `mtp_forward` calls (NOT target forwards).
+    mtp: Arc<AtomicUsize>,
 }
 
 impl Counts {
@@ -55,6 +59,31 @@ impl ModelRunner for CountingModel {
             self.c.prefill.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.forward(input_ids, ctx)
+    }
+    fn forward_with_hidden(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<(Tensor, Option<Tensor>)> {
+        self.c.total.fetch_add(1, Ordering::SeqCst);
+        self.c.hidden.fetch_add(1, Ordering::SeqCst);
+        if !ctx.is_all_decode {
+            self.c.prefill.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.forward_with_hidden(input_ids, ctx)
+    }
+    fn num_mtp_layers(&self) -> usize {
+        self.inner.num_mtp_layers()
+    }
+    fn num_kv_layers(&self) -> usize {
+        self.inner.num_kv_layers()
+    }
+    fn mtp_forward(
+        &self,
+        hidden: &Tensor,
+        next_ids: &Tensor,
+        ctx: &ForwardContext,
+        mtp_idx: usize,
+        logits_rows: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        self.c.mtp.fetch_add(1, Ordering::SeqCst);
+        self.inner.mtp_forward(hidden, next_ids, ctx, mtp_idx, logits_rows)
     }
     fn embedding_table(&self) -> Option<&Tensor> {
         self.inner.embedding_table()
@@ -619,4 +648,289 @@ fn ngram_engine_greedy_equals_off() {
     eprintln!("ngram: offered={} accepted={} verify={}", m.offered(DraftKind::Ngram), m.accepted(DraftKind::Ngram), m.verify_steps);
     assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
     assert_eq!(counts.total(), steps, "one target forward per engine step");
+}
+
+// ─── MTP source (15-03) ──────────────────────────────────────────────────
+
+use super::mtp::{MtpDraft, MtpProbe};
+use crate::serving::testing::tiny_mimo::{self, write_tiny_mimo, TinyMimoVariant};
+
+struct MimoFx {
+    _tmp: tempfile::TempDir,
+    dir: std::path::PathBuf,
+}
+
+fn mimo(variant: TinyMimoVariant) -> MimoFx {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("mimo");
+    write_tiny_mimo(&dir, variant).unwrap();
+    MimoFx { _tmp: tmp, dir }
+}
+
+fn build_dir(
+    dir: &Path,
+    target: Box<dyn ModelRunner>,
+    spec: Option<SpecSetup>,
+    cfg: ServingEngineConfig,
+) -> (ServingEngineInner, EngineHandle) {
+    let tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    EngineHandle::build_engine(target, tok, tiny_mimo::EOS_TOKEN_ID, Device::Cpu, cfg, spec).unwrap()
+}
+
+fn spec_only(mode: SpecMode, k: usize, depth: usize) -> SpecSetup {
+    SpecSetup {
+        config: SpecConfig { mode, num_draft_tokens: k, mtp_depth: depth, ..SpecConfig::default() },
+        draft: None,
+    }
+}
+
+/// Swap in an MtpDraft whose state the test can read.
+fn mtp_probe(eng: &mut ServingEngineInner, depth: usize) -> MtpProbe {
+    let rt = eng.spec_runtime.as_mut().unwrap();
+    let md = MtpDraft::new(depth, rt.metrics());
+    let p = md.probe();
+    rt.add_source(Box::new(md));
+    p
+}
+
+fn mimo_reference(dir: &Path, prompts: &[Vec<u32>], params: &SamplingParams, cfg: ServingEngineConfig) -> Vec<Vec<u32>> {
+    let (mut eng, h) = build_dir(dir, load(dir), None, cfg);
+    drive(&mut eng, &h, prompts, params, |_| {}).0
+}
+
+/// Prompt tokens in 1..VOCAB (never EOS = 0).
+fn mimo_prompt(seed: u32, len: usize) -> Vec<u32> {
+    (0..len as u32).map(|i| 1 + (i * 37 + seed * 11 + (i * i) % 13) % (tiny_mimo::VOCAB as u32 - 1)).collect()
+}
+
+/// Fresh prefill of the committed tokens (`all[..n-1]`, spec off, identity
+/// slots) then MTP over every position: returns (argmax draft for the
+/// frontier, kv caches) for comparison with the engine's pending draft.
+fn fresh_mtp(dir: &Path, all: &[u32]) -> (u32, Vec<(Tensor, Tensor)>) {
+    let m = load(dir);
+    let dev = Device::Cpu;
+    let backend = detect_backend(Some(&dev));
+    let kv = tiny_mimo::kv_caches(m.num_kv_layers(), DType::F32, &dev).unwrap();
+    let n = all.len();
+    assert!(n <= tiny_mimo::NUM_BLOCKS * 16, "fixture cache too small for {n} tokens");
+    let b = tiny_mimo::rows_ctx(&all[..n - 1], 0, &dev).unwrap();
+    let (_, hidden) = m.forward_with_hidden(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+    let mb = tiny_mimo::rows_ctx(&all[1..], 0, &dev).unwrap();
+    let (logits, _) = m
+        .mtp_forward(&hidden.unwrap(), &mb.input_ids, &mb.forward_context(&kv, backend.as_ref()), 0, &[n - 2])
+        .unwrap();
+    let d = logits.get(0).unwrap().argmax(0).unwrap().to_scalar::<u32>().unwrap();
+    (d, kv)
+}
+
+/// MTP K and V entries of cache layer `layer` at physical `slot`, flattened.
+fn kv_entry(kv: &[(Tensor, Tensor)], layer: usize, slot: usize) -> Vec<f32> {
+    let (k, v) = &kv[layer];
+    let (b, o) = (slot / 16, slot % 16);
+    let kk: Vec<f32> = k.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let vv: Vec<f32> = v.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    [kk, vv].concat()
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn mtp_kv_layer_allocated() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let (eng, _h) = build_dir(&fx.dir, load(&fx.dir), None, engine_cfg(16, 256));
+    assert_eq!(eng.kv_caches_for_test().len(), tiny_mimo::NUM_LAYERS + 1);
+    let lf = fixture();
+    let (eng, _h) = build(&lf, load(&lf.dir), None, engine_cfg(16, 256));
+    assert_eq!(eng.kv_caches_for_test().len(), tiny_llama::NUM_LAYERS);
+}
+
+/// BigramIdentity: the MTP layer predicts exactly the target's next token.
+#[test]
+fn mtp_identity_accepts() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let prompts = vec![mimo_prompt(1, 12), mimo_prompt(2, 20)];
+    let params = greedy(32);
+    let want = mimo_reference(&fx.dir, &prompts, &params, engine_cfg(32, 256));
+    let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 1, 1)), engine_cfg(32, 256));
+    let (got, _) = drive(&mut eng, &h, &prompts, &params, |_| {});
+    assert_eq!(got, want, "spec mtp output differs from spec off");
+    let m = h.spec_metrics();
+    let (off, acc) = (m.offered(DraftKind::Mtp), m.accepted(DraftKind::Mtp));
+    eprintln!("mtp identity: offered={off} accepted={acc} verify={}", m.verify_steps);
+    assert!(off > 0, "{m:?}");
+    assert!(acc as f64 / off as f64 > 0.9, "acceptance {acc}/{off}");
+    assert!(m.mtp_enabled);
+}
+
+/// HARD: one target forward per step with MTP active; mtp_forward separate.
+#[test]
+fn mtp_single_forward_per_step() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let (target, c) = counting(&fx.dir);
+    let (mut eng, h) = build_dir(&fx.dir, target, Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 1, 1)), engine_cfg(32, 256));
+    let (outs, steps) = drive(&mut eng, &h, &[mimo_prompt(3, 16)], &greedy(24), |_| {});
+    let m = h.spec_metrics();
+    assert!(m.verify_steps > 0);
+    assert_eq!(c.total(), steps, "exactly one target forward per engine step");
+    assert_eq!(c.hidden.load(Ordering::SeqCst), steps, "every target forward carries the hidden (MTP model)");
+    assert_eq!(c.mtp.load(Ordering::SeqCst), steps, "one MTP catch-up per target forward (depth 1)");
+    assert!(c.total() < outs[0].len(), "MTP must save target forwards");
+}
+
+/// After spec steps with rollbacks, the pending MTP draft equals the one a
+/// fresh prefill of the same committed tokens computes.
+#[test]
+fn mtp_pending_matches_fresh_prefill() {
+    let fx = mimo(TinyMimoVariant::AttnNoisy);
+    let prompt = mimo_prompt(4, 14);
+    let params = greedy(40);
+    let want = mimo_reference(&fx.dir, &[prompt.clone()], &params, engine_cfg(32, 256));
+    let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 1, 1)), engine_cfg(32, 256));
+    let probe = mtp_probe(&mut eng, 1);
+    let mut snaps: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+    let (got, _) = drive(&mut eng, &h, &[prompt], &params, |e| {
+        if let Some(seq) = SpecEngineCx::scheduler(e).get_sequence(1) {
+            if seq.is_running() && !seq.is_prefill() {
+                snaps.push((seq.all_tokens(), probe.pending(1).expect("pending draft")));
+            }
+        }
+    });
+    assert_eq!(got, want);
+    let m = h.spec_metrics();
+    eprintln!("mtp noisy: offered={} accepted={}", m.offered(DraftKind::Mtp), m.accepted(DraftKind::Mtp));
+    assert!(m.offered(DraftKind::Mtp) > 0);
+    assert!(snaps.len() >= 3);
+    // Check the last snapshot plus a middle one (after mixed accept/reject).
+    for (all, pending) in [&snaps[snaps.len() / 2], snaps.last().unwrap()] {
+        let (d, _) = fresh_mtp(&fx.dir, all);
+        assert_eq!(pending[0], d, "pending draft != fresh-prefill draft after {} tokens", all.len());
+    }
+}
+
+/// Prefix-cache hit: B's catch-up starts at H from A's cached blocks.
+///
+/// Documented exception: the MTP KV entry at position H-1 encodes the
+/// ORIGINATING sequence's x_H. When A and B share x_H (case 1) the pending
+/// draft equals the fresh-prefill draft exactly. When they differ (case 2)
+/// only draft quality may change: the MTP K/V at positions >= H (computed
+/// row-locally from B's own hidden and tokens) still equal a fresh prefill,
+/// and B's output equals spec off.
+#[test]
+fn mtp_prefix_hit_pending_matches_fresh() {
+    let fx = mimo(TinyMimoVariant::AttnNoisy);
+    let base = mimo_prompt(5, 60);
+    let b_prompt: Vec<u32> = base[..50].to_vec();
+    for (case, a_prompt) in [
+        (1, [base[..50].to_vec(), vec![3, 4, 5]].concat()),
+        (2, [base[..48].to_vec(), vec![(base[48] % 100) + 1, 9, 9]].concat()),
+    ] {
+        let params = greedy(6);
+        let mut cfg = engine_cfg(32, 256);
+        cfg.enable_prefix_cache = true;
+        let want_b = mimo_reference(&fx.dir, &[b_prompt.clone()], &params, cfg.clone()).remove(0);
+        let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 1, 1)), cfg);
+        let probe = mtp_probe(&mut eng, 1);
+        drive(&mut eng, &h, &[a_prompt], &params, |_| {});
+        let hits_before = h.prefix_cache_hit_tokens();
+        // B (seq id 2): capture its first pending draft and its MTP KV.
+        let mut first: Option<(Vec<u32>, u32, Vec<Vec<f32>>)> = None;
+        let (got, _) = drive(&mut eng, &h, &[b_prompt.clone()], &params, |e| {
+            if first.is_some() {
+                return;
+            }
+            let s = SpecEngineCx::scheduler(e);
+            let Some(seq) = s.get_sequence(2) else { return };
+            if seq.is_running() && !seq.is_prefill() {
+                let kv = s.kv_cache();
+                let entries = (48..seq.num_computed_tokens())
+                    .map(|q| kv_entry(e.kv_caches_for_test(), tiny_mimo::NUM_LAYERS, kv.compute_slot(&seq.blocks, q).unwrap()))
+                    .collect();
+                first = Some((seq.all_tokens(), probe.pending(2).expect("pending")[0], entries));
+            }
+        });
+        let hit = h.prefix_cache_hit_tokens() - hits_before;
+        assert_eq!(hit, 48, "case {case}: B must hit the 3-block prefix");
+        assert_eq!(got[0], want_b, "case {case}: output != spec off");
+        let (all, pending, entries) = first.expect("B never decoded");
+        let (d, fresh_kv) = fresh_mtp(&fx.dir, &all);
+        for (i, e) in entries.iter().enumerate() {
+            let q = 48 + i;
+            let f = kv_entry(&fresh_kv, tiny_mimo::NUM_LAYERS, q);
+            assert!(max_diff(e, &f) < 1e-4, "case {case}: MTP KV at position {q} differs");
+        }
+        if case == 1 {
+            assert_eq!(pending, d, "case 1: pending draft != fresh-prefill draft");
+        }
+    }
+}
+
+/// --spec ngram on an MTP model: MTP catch-up still runs every step.
+#[test]
+fn mtp_catchup_runs_when_other_source_selected() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let (target, c) = counting(&fx.dir);
+    let (mut eng, h) = build_dir(&fx.dir, target, Some(spec_only(SpecMode::Fixed(DraftKind::Ngram), 4, 1)), engine_cfg(32, 256));
+    let probe = mtp_probe(&mut eng, 1);
+    let prompt = repeated(&[10, 11, 12, 13, 14, 15], 24);
+    let mut last_rows = 0u64;
+    let mut last_computed = 0usize;
+    let (_, steps) = drive(&mut eng, &h, &[prompt], &greedy(24), |e| {
+        // spec_invariants (MtpDraft::debug_check: pending exists) ran already.
+        let rows = probe.catchup_rows();
+        if let Some(seq) = SpecEngineCx::scheduler(e).get_sequence(1) {
+            let computed = seq.num_computed_tokens();
+            if computed > last_computed && seq.is_running() {
+                // Every committed position got its MTP catch-up row.
+                assert_eq!(rows - last_rows, (computed - last_computed) as u64, "catch-up rows != committed positions");
+            }
+            last_computed = computed;
+        }
+        last_rows = rows;
+    });
+    let m = h.spec_metrics();
+    assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
+    assert_eq!(m.offered(DraftKind::Mtp), 0);
+    assert_eq!(c.mtp.load(Ordering::SeqCst), steps, "one catch-up per target forward");
+}
+
+/// Preemption drops the pending draft; re-prefill rebuilds it.
+#[test]
+fn mtp_preempt_clears_pending() {
+    let fx = mimo(TinyMimoVariant::AttnNoisy);
+    let prompts = vec![mimo_prompt(6, 15), mimo_prompt(7, 15)];
+    let params = greedy(30);
+    let want = mimo_reference(&fx.dir, &prompts, &params, engine_cfg(64, 256));
+    let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 1, 1)), engine_cfg(3, 256));
+    let probe = mtp_probe(&mut eng, 1);
+    let mut saw_waiting = false;
+    let (got, _) = drive(&mut eng, &h, &prompts, &params, |e| {
+        for id in [1, 2] {
+            if let Some(seq) = SpecEngineCx::scheduler(e).get_sequence(id) {
+                if !seq.is_running() && !seq.is_finished() && seq.num_tokens() > seq.prompt_tokens.len() {
+                    saw_waiting = true;
+                    assert!(probe.pending(id).is_none(), "preempted seq {id} kept its pending draft");
+                }
+            }
+        }
+    });
+    assert!(saw_waiting, "no preemption happened");
+    assert_eq!(got, want, "output after preemption differs from spec off");
+}
+
+/// --mtp-depth 2: chained drafts (up to 2 per step); output == spec off.
+#[test]
+fn mtp_depth_2_flag() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let prompts = vec![mimo_prompt(8, 13)];
+    let params = greedy(30);
+    let want = mimo_reference(&fx.dir, &prompts, &params, engine_cfg(32, 256));
+    let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(spec_only(SpecMode::Fixed(DraftKind::Mtp), 2, 2)), engine_cfg(32, 256));
+    let (got, _) = drive(&mut eng, &h, &prompts, &params, |_| {});
+    assert_eq!(got, want);
+    let m = h.spec_metrics();
+    eprintln!("mtp depth 2: offered={} accepted={} verify={}", m.offered(DraftKind::Mtp), m.accepted(DraftKind::Mtp), m.verify_steps);
+    assert!(m.offered(DraftKind::Mtp) > m.verify_steps, "depth 2 must offer more than one token per step: {m:?}");
 }

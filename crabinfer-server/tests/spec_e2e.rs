@@ -192,3 +192,37 @@ async fn ngram_accepts_on_repetition() {
     assert!(emitted > verify, "ngram must emit more than one token per verify step on average");
     assert_eq!(metric(&text, r#"crabinfer_spec_draft_tokens_offered_total{source="model"}"#), 0.0);
 }
+
+// ─── MTP source (15-03) ──────────────────────────────────────────────────
+
+/// DRAFT-03 (CI): tiny MiMo BigramIdentity's MTP layer predicts the target's
+/// next token, so `--spec mtp` accepts > 90% through the server, with greedy
+/// output identical to spec off and `crabinfer_spec_mtp_enabled` 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mtp_identity_accepts_http() {
+    use crabinfer_core::serving::testing::tiny_mimo::{write_tiny_mimo, TinyMimoVariant};
+    let target = tempfile::tempdir().unwrap();
+    write_tiny_mimo(target.path(), TinyMimoVariant::BigramIdentity).unwrap();
+    let prompt = "the quick brown fox";
+    const N: u32 = 32;
+
+    let off = spec_state(target.path(), |c| c.spec = Some("off".to_string()));
+    let off_text = complete_greedy(&off, prompt, N).await;
+    let (_, off_metrics) = get_text(&off, "/metrics").await;
+    assert_eq!(metric(&off_metrics, "crabinfer_spec_mtp_enabled"), 0.0);
+    drop(off);
+
+    let spec = spec_state(target.path(), |c| c.spec = Some("mtp".to_string()));
+    let spec_text = complete_greedy(&spec, prompt, N).await;
+    assert!(!off_text.is_empty(), "empty reference completion");
+    assert_eq!(spec_text, off_text, "spec mtp output differs from spec off");
+
+    let (_, text) = get_text(&spec, "/metrics").await;
+    let offered = metric(&text, r#"crabinfer_spec_draft_tokens_offered_total{source="mtp"}"#);
+    let accepted = metric(&text, r#"crabinfer_spec_draft_tokens_accepted_total{source="mtp"}"#);
+    let verify = metric(&text, "crabinfer_spec_verify_steps_total");
+    eprintln!("spec mtp: offered={offered} accepted={accepted} verify_steps={verify}");
+    assert!(offered > 0.0, "no MTP drafts offered\n{text}");
+    assert!(accepted / offered > 0.9, "MTP acceptance {accepted}/{offered}\n{text}");
+    assert_eq!(metric(&text, "crabinfer_spec_mtp_enabled"), 1.0);
+}
