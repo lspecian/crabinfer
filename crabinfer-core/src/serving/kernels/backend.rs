@@ -142,6 +142,36 @@ pub trait KernelBackend: Send + Sync {
         candle_core::bail!("marlin_gemm not supported on {} backend", self.name())
     }
 
+    /// Expert-indexed W4A16 GEMM for batched MoE (12-07, `IndexedW4A16`).
+    ///
+    /// Output row `r` is `row_w[r] * (input[r / in_div] @ dequant(W_e)^T)` with
+    /// `e = expert_of_row[r]`, for every expert's GPTQ weights stacked in the
+    /// Marlin tile layout. No host reads: every argument stays on the device.
+    ///
+    /// - `input`: `[R / in_div, K]` f32/f16/bf16 activations
+    /// - `qweight_marlin`: `[E, K/16, N/64, 128]` u32
+    /// - `scales`: `[E, K/group_size, N]` f16
+    /// - `qzeros`: `[E, K/group_size, N/8]` u32 (true zeros)
+    /// - `expert_of_row`: `[R]` u32
+    /// - `row_w`: optional `[R]` f32 per-row multiplier (routing weights)
+    /// - `in_div`: input row divisor (`top_k` for gate/up, 1 for down)
+    ///
+    /// Returns `[R, N]` in `input`'s dtype.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_w4a16_indexed(
+        &self,
+        _input: &Tensor,
+        _qweight_marlin: &Tensor,
+        _scales: &Tensor,
+        _qzeros: &Tensor,
+        _expert_of_row: &Tensor,
+        _row_w: Option<&Tensor>,
+        _in_div: usize,
+        _group_size: usize,
+    ) -> Result<Tensor> {
+        candle_core::bail!("moe_w4a16_indexed not supported on {} backend", self.name())
+    }
+
     /// Token embedding lookup: `table[ids]` along dim 0.
     ///
     /// - `table`: `[vocab_size, hidden_size]`

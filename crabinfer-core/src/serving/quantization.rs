@@ -1132,6 +1132,53 @@ impl Module for AwqLinear {
     }
 }
 
+// ─── AutoAWQ packing (12-07) ──────────────────────────────────────────────
+
+/// AutoAWQ GEMM nibble order: nibble `i` of a packed int32 holds column
+/// `8 * c + AWQ_PACK_ORDER[i]` (AutoAWQ `WQLinear_GEMM.from_linear`
+/// `order_map`; transformers/vLLM unpack with the inverse `[0,4,1,5,2,6,3,7]`).
+pub(crate) const AWQ_PACK_ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+
+/// Convert AutoAWQ GEMM packing to the GPTQ layout `GptqLinear` uses.
+///
+/// AutoAWQ: `qweight [K, N/8]` and `qzeros [G, N/8]`, both packed along the
+/// output dim in `AWQ_PACK_ORDER`, true (not offset) zeros, `scales [G, N]`.
+/// GPTQ: `qweight [K/8, N]` packed along K (nibble `b` = row `8p + b`) and
+/// `qzeros [G, N/8]` packed along N in sequential order. Scales are unchanged.
+/// Runs on the host; results go back to `qweight`'s device.
+pub(crate) fn awq_to_gptq_layout(qweight: &Tensor, qzeros: &Tensor) -> Result<(Tensor, Tensor)> {
+    let (k, n8) = qweight.dims2()?;
+    let (g, zn8) = qzeros.dims2()?;
+    if k % 8 != 0 || zn8 != n8 {
+        candle_core::bail!("awq_to_gptq_layout: qweight [{k}, {n8}] / qzeros [{g}, {zn8}] are not AutoAWQ GEMM shapes");
+    }
+    let n = n8 * 8;
+    let dev = qweight.device().clone();
+    let qw: Vec<u32> = qweight.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
+    let qz: Vec<u32> = qzeros.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
+    let mut out_w = vec![0u32; k / 8 * n];
+    for row in 0..k {
+        let (pr, shift) = (row / 8, 4 * (row % 8) as u32);
+        for c in 0..n8 {
+            let packed = qw[row * n8 + c];
+            for (i, &o) in AWQ_PACK_ORDER.iter().enumerate() {
+                let v = (packed >> (4 * i as u32)) & 0xF;
+                out_w[pr * n + 8 * c + o] |= v << shift;
+            }
+        }
+    }
+    let mut out_z = vec![0u32; g * n8];
+    for (dst, &packed) in out_z.iter_mut().zip(&qz) {
+        for (i, &o) in AWQ_PACK_ORDER.iter().enumerate() {
+            *dst |= ((packed >> (4 * i as u32)) & 0xF) << (4 * o as u32);
+        }
+    }
+    Ok((
+        Tensor::from_vec(out_w, (k / 8, n), &Device::Cpu)?.to_device(&dev)?,
+        Tensor::from_vec(out_z, (g, n8), &Device::Cpu)?.to_device(&dev)?,
+    ))
+}
+
 // ─── Marlin tile layout reformatting ──────────────────────────────────────
 
 /// Reformat GPTQ packed INT4 weights into Marlin tile layout.
@@ -1144,7 +1191,7 @@ impl Module for AwqLinear {
 ///   linear_idx = row * 64 + col
 ///   u32_idx = linear_idx / 8
 ///   bit_pos = linear_idx % 8
-fn reformat_gptq_to_marlin(qw: &[u32], k: usize, n: usize) -> Vec<u32> {
+pub(crate) fn reformat_gptq_to_marlin(qw: &[u32], k: usize, n: usize) -> Vec<u32> {
     let num_k_tiles = k / 16;
     let num_n_tiles = n / 64;
     let total_u32 = num_k_tiles * num_n_tiles * 128;

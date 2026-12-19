@@ -82,7 +82,13 @@ fn metric(text: &str, name: &str) -> f64 {
 async fn serves_golden(name: &str) {
     let dir = tempfile::tempdir().unwrap();
     let g = write_fixture(name, dir.path());
-    let state = build_state(&server_config(dir.path())).expect("build_state");
+    serves_golden_in(name, dir.path(), &g).await;
+}
+
+/// Serve `dir` and require the golden continuation of `g` over HTTP. Returns
+/// the state for further /metrics checks.
+async fn serves_golden_in(name: &str, dir: &std::path::Path, g: &Golden) -> Arc<AppState> {
+    let state = build_state(&server_config(dir)).expect("build_state");
     let before = metric(&get_text(&state, "/metrics").await, "crabinfer_requests_total");
 
     let cont = &g.input_ids[g.num_prompt..];
@@ -105,7 +111,7 @@ async fn serves_golden(name: &str) {
     // The fixture vocab has special/PAD ids that do not round-trip through
     // text, so compare against the golden ids decoded exactly the way the
     // server decodes (`skip_special_tokens = true`), plus the token count.
-    let tok = tokenizers::Tokenizer::from_file(dir.path().join("tokenizer.json")).unwrap();
+    let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
     let want_text = tok.decode(want_ids, true).unwrap();
     assert_eq!(text, want_text, "{name}: HTTP greedy text != HF golden continuation {want_ids:?}");
     assert_eq!(
@@ -116,6 +122,65 @@ async fn serves_golden(name: &str) {
 
     let after = metric(&get_text(&state, "/metrics").await, "crabinfer_requests_total");
     assert!(after > before, "{name}: crabinfer_requests_total {before} -> {after}");
+    state
+}
+
+fn executor_calls(text: &str, label: &str) -> f64 {
+    metric(text, &format!("crabinfer_moe_executor_calls_total{{executor=\"{label}\"}}"))
+}
+
+/// GPTQ Qwen3-MoE (the Phase 14 quantization shape: sym, g128, desc_act false,
+/// v1 zeros) serves the dense twin's golden continuation. On CUDA every MoE
+/// layer runs the IndexedW4A16 executor with zero host syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qwen3_moe_gptq_serves_golden() {
+    use crabinfer_core::serving::testing::tiny_qwen_moe::{qwen3_moe_gptq_params, write_tiny_qwen_moe};
+    let dir = tempfile::tempdir().unwrap();
+    write_tiny_qwen_moe(dir.path(), &qwen3_moe_gptq_params()).unwrap();
+    let g = load_golden("qwen3_moe_gptq_dense_twin");
+    let state = serves_golden_in("qwen3_moe_gptq", dir.path(), &g).await;
+    let m = get_text(&state, "/metrics").await;
+    let (w4, grouped) = (executor_calls(&m, "indexed_w4a16"), executor_calls(&m, "grouped"));
+    let syncs = metric(&m, "crabinfer_moe_host_syncs_total");
+    eprintln!("qwen3_moe_gptq: executor calls indexed_w4a16={w4} grouped={grouped}, host_syncs={syncs}");
+    if cfg!(feature = "cuda") {
+        assert!(w4 > 0.0, "indexed_w4a16 must run on CUDA:\n{m}");
+        assert_eq!(grouped, 0.0, "{m}");
+        assert_eq!(syncs, 0.0, "IndexedW4A16 does no host syncs:\n{m}");
+    } else {
+        assert!(grouped > 0.0 && w4 == 0.0, "{m}");
+    }
+}
+
+/// Same 40-char prompt, max_tokens 1 (the measured step is a prefill, where
+/// distinct experts can exceed k): the skewed router touches fewer distinct
+/// experts per MoE layer than an unskewed fixture with the same top_k 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qwen3_moe_skew_visible() {
+    use crabinfer_core::serving::testing::tiny_qwen_moe::{
+        qwen3_moe_params, qwen3_moe_skewed_params, write_tiny_qwen_moe, QwenMoeParams,
+    };
+    const PROMPT: &str = "the capital is the capital of the city a";
+    assert_eq!(PROMPT.len(), 40);
+    let mut distinct = Vec::new();
+    for p in [QwenMoeParams { top_k: 2, ..qwen3_moe_params() }, qwen3_moe_skewed_params()] {
+        assert_eq!(p.top_k, 2);
+        let dir = tempfile::tempdir().unwrap();
+        write_tiny_qwen_moe(dir.path(), &p).unwrap();
+        let state = build_state(&server_config(dir.path())).expect("build_state");
+        let (status, body) = post_json(
+            &state,
+            "/v1/completions",
+            json!({"model": "x", "prompt": PROMPT, "max_tokens": 1, "temperature": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m = get_text(&state, "/metrics").await;
+        assert_eq!(metric(&m, "crabinfer_moe_steps_total"), 1.0, "one prefill step:\n{m}");
+        distinct.push(metric(&m, "crabinfer_moe_distinct_experts_per_step"));
+    }
+    eprintln!("distinct experts per step: unskewed {} skewed {}", distinct[0], distinct[1]);
+    assert!(distinct[1] < distinct[0], "skewed {} must be < unskewed {}", distinct[1], distinct[0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

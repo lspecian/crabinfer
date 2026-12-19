@@ -1928,6 +1928,32 @@ mod tests {
         assert_eq!(count, expected, "expected {expected} GPTQ layers reformatted, got {count}");
     }
 
+    /// Routed experts owned by a stacked executor (IndexedW4A16 on a real CUDA
+    /// device) are skipped: only attention, router and shared expert count.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn deepseek_activate_marlin_skips_executor_experts() {
+        let Ok(dev) = candle_core::Device::new_cuda_with_stream(0) else {
+            eprintln!("no CUDA device; skipping");
+            return;
+        };
+        let parts = make_moe_parts();
+        let mut model = make_test_deepseek_model_moe_from(&parts);
+        let exec = super::super::moe_w4a16::try_build(
+            &moe::ExpertWeights::Quantized(parts.1.clone()),
+            &RouterConfig::softmax_greedy(MOE_TEST_EXPERTS, 2, false),
+            &dev,
+        )
+        .expect("GPTQ experts are w4a16-eligible");
+        let DeepSeekMlp::Moe(moe) = &mut model.layers[0].mlp else { panic!("MoE layer expected") };
+        moe.replace_executor(exec);
+        assert_eq!(moe.executor_kind(), ExecutorKind::IndexedW4A16);
+        let backend: std::sync::Arc<dyn crate::serving::kernels::backend::KernelBackend> =
+            std::sync::Arc::new(MockCudaBackend);
+        let count = model.activate_marlin(&backend).unwrap();
+        assert_eq!(count, 4 + 1 + 3, "4 attention + router + 3 shared; routed experts excluded");
+    }
+
     #[test]
     fn test_deepseek_activate_marlin_cpu_skips() {
         let mut model = make_test_deepseek_model_dense_gptq();

@@ -132,6 +132,66 @@ impl QwenMoeConfig {
     }
 }
 
+/// Every tensor name `from_safetensors` reads for `variant`/`cfg`, with
+/// `packed` = GPTQ/AWQ checkpoints (attention, expert and dense-MLP
+/// projections as `.qweight/.qzeros/.scales`; router and shared-expert gate
+/// dense). Optional tensors (`g_idx`, biases of packed layers) are not listed.
+/// Phase 14 checks the real Qwen3-30B-A3B-GPTQ-Int4 index against it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn required_tensor_names(variant: QwenMoeVariant, cfg: &QwenMoeConfig, packed: bool) -> Vec<String> {
+    let proj = |out: &mut Vec<String>, prefix: String| {
+        if packed {
+            for s in ["qweight", "qzeros", "scales"] {
+                out.push(format!("{prefix}.{s}"));
+            }
+        } else {
+            out.push(format!("{prefix}.weight"));
+        }
+    };
+    let mut n = vec!["model.embed_tokens.weight".to_string(), "model.norm.weight".to_string()];
+    if !cfg.tie_word_embeddings {
+        n.push("lm_head.weight".into());
+    }
+    for i in 0..cfg.num_hidden_layers {
+        let p = format!("model.layers.{i}");
+        let a = format!("{p}.self_attn");
+        for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            proj(&mut n, format!("{a}.{name}"));
+        }
+        if variant == QwenMoeVariant::Qwen2Moe && !packed {
+            for name in ["q_proj", "k_proj", "v_proj"] {
+                n.push(format!("{a}.{name}.bias"));
+            }
+        }
+        if variant != QwenMoeVariant::Qwen2Moe {
+            n.push(format!("{a}.q_norm.weight"));
+            n.push(format!("{a}.k_norm.weight"));
+        }
+        n.push(format!("{p}.input_layernorm.weight"));
+        n.push(format!("{p}.post_attention_layernorm.weight"));
+        let m = format!("{p}.mlp");
+        if cfg.is_moe_layer(i) {
+            n.push(format!("{m}.gate.weight"));
+            for e in 0..cfg.num_experts {
+                for name in ["gate_proj", "up_proj", "down_proj"] {
+                    proj(&mut n, format!("{m}.experts.{e}.{name}"));
+                }
+            }
+            if cfg.shared_expert_intermediate_size.unwrap_or(0) > 0 {
+                for name in ["gate_proj", "up_proj", "down_proj"] {
+                    proj(&mut n, format!("{m}.shared_expert.{name}"));
+                }
+                n.push(format!("{m}.shared_expert_gate.weight"));
+            }
+        } else {
+            for name in ["gate_proj", "up_proj", "down_proj"] {
+                proj(&mut n, format!("{m}.{name}"));
+            }
+        }
+    }
+    n
+}
+
 // ─── Layers ──────────────────────────────────────────────────────────────
 
 /// Q/K normalization flavour.
@@ -468,8 +528,10 @@ impl SafetensorsQwenMoeModel {
     }
 
     /// Marlin for attention, dense-MLP, shared-expert and router GPTQ/AWQ
-    /// layers. Routed experts are left to the MoE executors (12-07 adds the
-    /// quantized stacked executor), so they keep the naive GPTQ path here.
+    /// layers, and for routed experts held per expert by a Grouped/PerToken
+    /// executor (forced, or AWQ). Stacked executors (IndexedW4A16) return None
+    /// from `experts_mut` and own their Marlin layout, so their experts are
+    /// skipped here (no second copy).
     pub(crate) fn activate_marlin(&mut self, backend: &Arc<dyn KernelBackend>) -> Result<usize> {
         let mut count = 0usize;
         let mut process = |l: &mut MaybeQuantizedLinear| -> Result<()> {
@@ -503,6 +565,13 @@ impl SafetensorsQwenMoeModel {
                 }
                 QwenMlp::Moe(b) => {
                     process(b.router_mut())?;
+                    if let Some(experts) = b.experts_mut() {
+                        for e in experts {
+                            process(&mut e.gate)?;
+                            process(&mut e.down)?;
+                            process(&mut e.up)?;
+                        }
+                    }
                     if let Some(s) = b.shared_mut() {
                         process(&mut s.mlp.gate)?;
                         process(&mut s.mlp.down)?;
@@ -695,25 +764,156 @@ mod tests {
         golden_cpu("olmoe");
     }
 
-    /// GPTQ Qwen3-MoE (GPTQ attention + experts, dense F16 router) through the
-    /// real loader on CPU vs its dense twin's golden. Exact dequant up to F16
-    /// rounding of the twin, so the tolerance is loose-ish.
-    #[test]
-    fn gptq_qwen3_moe_cpu_matches_dense_twin_golden() {
-        let g = load_golden("qwen3_moe_gptq_dense_twin");
+    fn write_gptq_fixture() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         crate::serving::testing::tiny_qwen_moe::write_tiny_qwen_moe(
             d.path(),
             &crate::serving::testing::tiny_qwen_moe::qwen3_moe_gptq_params(),
         )
         .unwrap();
-        let model = load(d.path(), &Device::Cpu, DType::F32, Some(ExecutorChoice::Force(ExecutorKind::Grouped)));
+        d
+    }
+
+    /// Worst |got - want| over all golden rows; asserts top-1 on every row.
+    fn gptq_vs_twin(rows: &[Vec<f32>], g: &Golden, max_abs: f32, ctx: &str) -> f32 {
+        assert_eq!(rows.len(), g.logits.len(), "{ctx}");
+        let mut worst = 0f32;
+        for (i, (got, want)) in rows.iter().zip(&g.logits).enumerate() {
+            assert_logits_close(got, want, max_abs, &format!("{ctx} row {i}"));
+            worst = got.iter().zip(want).fold(worst, |m, (a, b)| m.max((a - b).abs()));
+            assert_eq!(top1(got), top1(want), "{ctx} row {i}: top-1 (margin {})", g.margins[i]);
+        }
+        worst
+    }
+
+    /// GPTQ Qwen3-MoE (GPTQ attention + experts, dense F16 router; sym g128,
+    /// desc_act false, v1 zeros) through the real loader on CPU F32 vs the
+    /// golden of its dense twin (the exact dequantization).
+    #[test]
+    fn cpu_qwen3_moe_gptq_golden() {
+        let g = load_golden("qwen3_moe_gptq_dense_twin");
+        let d = write_gptq_fixture();
+        let model = load(d.path(), &Device::Cpu, DType::F32, None);
+        assert_eq!(model.moe_executor_kinds(), vec![ExecutorKind::Grouped; 3], "Auto on CPU is Grouped");
         let rows = paged_rows(model.as_ref(), &Device::Cpu, DType::F32, &g.input_ids, g.num_prompt);
-        for i in 0..rows.len() {
-            assert_logits_close(&rows[i], &g.logits[i], 2e-2, &format!("gptq row {i}"));
-            if g.margins[i] >= 0.1 {
-                assert_eq!(top1(&rows[i]), top1(&g.logits[i]), "gptq row {i}");
+        let worst = gptq_vs_twin(&rows, &g, 2e-3, "gptq cpu f32");
+        eprintln!("cpu_qwen3_moe_gptq_golden: max_abs {worst:e} over {} rows", rows.len());
+    }
+
+    /// `required_tensor_names` agrees with what the fixture writers emit, in
+    /// both directions (modulo optional g_idx), for dense and GPTQ checkpoints.
+    #[test]
+    fn required_tensor_names_match_fixtures() {
+        use std::collections::BTreeSet;
+        let check = |dir: &std::path::Path, packed: bool| {
+            let cfg = read_cfg(dir);
+            let variant = match cfg.model_type.as_deref() {
+                Some("qwen2_moe") => QwenMoeVariant::Qwen2Moe,
+                Some("olmoe") => QwenMoeVariant::Olmoe,
+                _ => QwenMoeVariant::Qwen3Moe,
+            };
+            let want: BTreeSet<String> = required_tensor_names(variant, &cfg, packed).into_iter().collect();
+            let have: BTreeSet<String> =
+                read_weights(dir).into_keys().filter(|k| !k.ends_with(".g_idx")).collect();
+            let missing: Vec<_> = want.difference(&have).collect();
+            let extra: Vec<_> = have.difference(&want).collect();
+            assert!(missing.is_empty(), "{variant:?}: required but absent: {missing:?}");
+            assert!(extra.is_empty(), "{variant:?}: present but not required: {extra:?}");
+        };
+        for name in ["qwen2_moe", "qwen3_moe", "olmoe"] {
+            let (d, _) = write_fixture(name);
+            check(d.path(), false);
+        }
+        check(write_gptq_fixture().path(), true);
+    }
+
+    /// Phase 14 target: every tensor the Qwen3-MoE loader reads exists in
+    /// Qwen/Qwen3-30B-A3B-GPTQ-Int4 (a single `model.safetensors`, no index:
+    /// the header is read with two HTTP range requests, ~9 MB), with the packed
+    /// GPTQ shapes the loader and IndexedW4A16 expect, and every expert /
+    /// attention shape is Marlin-aligned and group-divisible.
+    #[cfg(feature = "providers")]
+    #[test]
+    #[ignore = "network: reads config.json and the safetensors header of Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
+    fn qwen3_30b_a3b_gptq_keys_resolve() {
+        const BASE: &str = "https://huggingface.co/Qwen/Qwen3-30B-A3B-GPTQ-Int4/resolve/main";
+        let http = reqwest::blocking::Client::new();
+        let range = |from: u64, to: u64| -> Vec<u8> {
+            let r = http
+                .get(format!("{BASE}/model.safetensors"))
+                .header("Range", format!("bytes={from}-{to}"))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            r.bytes().unwrap().to_vec()
+        };
+        let raw: serde_json::Value =
+            http.get(format!("{BASE}/config.json")).send().unwrap().error_for_status().unwrap().json().unwrap();
+        let cfg: QwenMoeConfig = serde_json::from_value(raw.clone()).unwrap();
+        let len = u64::from_le_bytes(range(0, 7)[..8].try_into().unwrap());
+        let header: serde_json::Value = serde_json::from_slice(&range(8, 8 + len - 1)).unwrap();
+        let tensors = header.as_object().unwrap();
+        let shape = |name: &str| -> (Vec<usize>, String) {
+            let t = &tensors[name];
+            let dims = t["shape"].as_array().unwrap().iter().map(|d| d.as_u64().unwrap() as usize).collect();
+            (dims, t["dtype"].as_str().unwrap().to_string())
+        };
+        let want = required_tensor_names(QwenMoeVariant::Qwen3Moe, &cfg, true);
+        let missing: Vec<&String> = want.iter().filter(|k| !tensors.contains_key(k.as_str())).collect();
+        eprintln!(
+            "Qwen3-30B-A3B-GPTQ-Int4: header {len} bytes, {} tensors, {} required, {} missing; layers {} experts {} top_k {} hidden {} moe_inter {:?}",
+            tensors.len() - usize::from(tensors.contains_key("__metadata__")),
+            want.len(),
+            missing.len(),
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            cfg.num_experts_per_tok,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size
+        );
+        assert!(missing.is_empty(), "missing {} keys, e.g. {:?}", missing.len(), &missing[..missing.len().min(10)]);
+
+        let q = &raw["quantization_config"];
+        assert_eq!(q["quant_method"].as_str(), Some("gptq"), "{q}");
+        assert_eq!(q["bits"].as_u64(), Some(4), "{q}");
+        assert_eq!(q["desc_act"].as_bool(), Some(false), "{q}");
+        let group = q["group_size"].as_u64().unwrap() as usize;
+        let (h, inter) = (cfg.hidden_size, cfg.moe_intermediate_size.unwrap());
+        let (hd, nh, nkv) = (cfg.head_size(), cfg.num_attention_heads, cfg.num_kv_heads());
+        // (name, K = in_features, N = out_features)
+        let shapes = [
+            ("experts gate/up", h, inter),
+            ("experts down", inter, h),
+            ("q_proj", h, nh * hd),
+            ("k/v_proj", h, nkv * hd),
+            ("o_proj", nh * hd, h),
+        ];
+        for (name, k, n) in shapes {
+            assert!(n % 64 == 0 && k % 16 == 0, "{name}: K={k} N={n} not Marlin-aligned");
+            assert!(k % group == 0 && group % 16 == 0, "{name}: K={k} group {group}");
+        }
+        // Stored packed shapes/dtypes match what load_gptq_linear and
+        // IndexedW4A16 expect, for every layer.
+        let packed = |p: &str, k: usize, n: usize| {
+            assert_eq!(shape(&format!("{p}.qweight")), (vec![k / 8, n], "I32".to_string()), "{p}.qweight");
+            assert_eq!(shape(&format!("{p}.qzeros")), (vec![k / group, n / 8], "I32".to_string()), "{p}.qzeros");
+            assert_eq!(shape(&format!("{p}.scales")), (vec![k / group, n], "F16".to_string()), "{p}.scales");
+        };
+        for i in 0..cfg.num_hidden_layers {
+            let l = format!("model.layers.{i}");
+            for e in 0..cfg.num_experts {
+                packed(&format!("{l}.mlp.experts.{e}.gate_proj"), h, inter);
+                packed(&format!("{l}.mlp.experts.{e}.up_proj"), h, inter);
+                packed(&format!("{l}.mlp.experts.{e}.down_proj"), inter, h);
             }
+            packed(&format!("{l}.self_attn.q_proj"), h, nh * hd);
+            packed(&format!("{l}.self_attn.k_proj"), h, nkv * hd);
+            packed(&format!("{l}.self_attn.v_proj"), h, nkv * hd);
+            packed(&format!("{l}.self_attn.o_proj"), nh * hd, h);
+            let (router, _) = shape(&format!("{l}.mlp.gate.weight"));
+            assert_eq!(router, vec![cfg.num_experts, h], "{l} router is dense [E, H]");
+            assert_eq!(shape(&format!("{l}.self_attn.q_norm.weight")).0, vec![hd], "{l} per-head q_norm");
         }
     }
 
@@ -892,6 +1092,67 @@ mod tests {
     #[test]
     fn cuda_golden_olmoe_bf16() {
         cuda_golden_bf16("olmoe");
+    }
+
+    /// GPTQ Qwen3-MoE on CUDA served with dtype BF16 (GPTQ models keep the
+    /// residual stream in F32): Auto picks IndexedW4A16 in every MoE layer,
+    /// no host syncs, and logits match the dense-twin golden.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_qwen3_moe_gptq_golden() {
+        let Some(dev) = cuda_dev() else { return };
+        let g = load_golden("qwen3_moe_gptq_dense_twin");
+        let d = write_gptq_fixture();
+        let model = load(d.path(), &dev, DType::BF16, Some(ExecutorChoice::Auto));
+        assert_eq!(model.moe_executor_kinds(), vec![ExecutorKind::IndexedW4A16; 3]);
+        let rows = paged_rows(model.as_ref(), &dev, DType::F32, &g.input_ids, g.num_prompt);
+        let s = model.take_moe_step_stats().expect("MoE stats");
+        assert_eq!(s.host_syncs, 0, "IndexedW4A16 forwards must not sync: {s:?}");
+        let calls = s.executor_calls.iter().find(|(k, _)| *k == ExecutorKind::IndexedW4A16).map(|c| c.1).unwrap_or(0);
+        assert!(calls > 0, "{s:?}");
+        assert_bf16_agreement(&rows, &g, BF16_REL_MAX_ABS, "gptq cuda w4a16");
+        let worst = gptq_vs_twin(&rows, &g, 2e-3, "gptq cuda w4a16");
+        eprintln!("cuda_qwen3_moe_gptq_golden: max_abs {worst:e} over {} rows", rows.len());
+    }
+
+    /// Forced Grouped on CUDA: routed GPTQ experts are activated for Marlin by
+    /// `activate_marlin`; under IndexedW4A16 they are skipped (no second copy).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_qwen3_moe_gptq_marlin_activation() {
+        let Some(dev) = cuda_dev() else { return };
+        let d = write_gptq_fixture();
+        let backend: Arc<dyn KernelBackend> = Arc::from(detect_backend(Some(&dev)));
+        let count = |choice| {
+            let w = read_weights(d.path());
+            let w: HashMap<String, Tensor> = w
+                .into_iter()
+                .map(|(k, t)| {
+                    let t = crate::serving::safetensors_loader::packed_to_u32(t).unwrap();
+                    let t = if k.ends_with(".qzeros") {
+                        crate::serving::safetensors_loader::gptq_zeros_add_one(&t).unwrap()
+                    } else {
+                        t
+                    };
+                    let t = if k.contains(".mlp.experts.") { t } else { t.to_device(&dev).unwrap() };
+                    (k, t)
+                })
+                .collect();
+            let mut m = SafetensorsQwenMoeModel::from_safetensors_with_choice(
+                QwenMoeVariant::Qwen3Moe,
+                &read_cfg(d.path()),
+                &w,
+                &dev,
+                QuantizationMethod::Gptq,
+                DType::F32,
+                choice,
+            )
+            .unwrap();
+            m.activate_marlin(&backend).unwrap()
+        };
+        // 3 layers x 4 attention projections; 16 experts x 3 projections x 3 layers.
+        assert_eq!(count(ExecutorChoice::Auto), 12);
+        assert_eq!(count(ExecutorChoice::Force(ExecutorKind::Grouped)), 12 + 16 * 3 * 3);
     }
 
     #[cfg(feature = "cuda")]
