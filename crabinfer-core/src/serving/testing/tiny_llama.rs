@@ -2,6 +2,8 @@
 //! disk at test time.
 //!
 //! 2 layers, GQA (4 query heads / 2 KV heads, head size 16), SwiGLU MLP.
+//! [`TinyLlamaSpec`] / [`write_tiny_llama_with`] write other shapes (e.g.
+//! [`TinyLlamaSpec::head64`] for k8v4, which needs head_size % 32 == 0).
 //! Weights come from a seeded xorshift so writes are byte-identical. Reuses
 //! the character-level tokenizer of [`super::tiny_moe`]. Used by the dtype
 //! (BF16/F16 forward) and CUDA graph regression tests.
@@ -43,16 +45,45 @@ impl Xorshift {
     }
 }
 
-fn config_json(qwen2: bool) -> String {
+/// Shape of a tiny_llama fixture. `hidden = num_heads * head_size`; the MLP
+/// width (`INTER`), vocab and RoPE settings are shared by every spec.
+/// [`Default`] is the original fixture (head 16, 4q/2kv heads, 2 layers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TinyLlamaSpec {
+    pub head_size: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub num_layers: usize,
+}
+
+impl Default for TinyLlamaSpec {
+    fn default() -> Self {
+        Self { head_size: HEAD_SIZE, num_heads: NUM_HEADS, num_kv_heads: NUM_KV_HEADS, num_layers: NUM_LAYERS }
+    }
+}
+
+impl TinyLlamaSpec {
+    /// Head size 64 (4q/2kv, 2 layers, hidden 256): the smallest fixture
+    /// k8v4 accepts (head_size % 32 == 0).
+    pub fn head64() -> Self {
+        Self { head_size: 64, ..Self::default() }
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.num_heads * self.head_size
+    }
+}
+
+fn config_json(spec: &TinyLlamaSpec, qwen2: bool) -> String {
     let (arch, model_type) = if qwen2 { ("Qwen2ForCausalLM", "qwen2") } else { ("LlamaForCausalLM", "llama") };
     serde_json::json!({
         "architectures": [arch],
         "model_type": model_type,
-        "hidden_size": HIDDEN,
+        "hidden_size": spec.hidden(),
         "intermediate_size": INTER,
-        "num_attention_heads": NUM_HEADS,
-        "num_key_value_heads": NUM_KV_HEADS,
-        "num_hidden_layers": NUM_LAYERS,
+        "num_attention_heads": spec.num_heads,
+        "num_key_value_heads": spec.num_kv_heads,
+        "num_hidden_layers": spec.num_layers,
         "vocab_size": VOCAB,
         "rms_norm_eps": 1e-5,
         "rope_theta": 10000.0,
@@ -66,7 +97,14 @@ fn config_json(qwen2: bool) -> String {
 
 /// Write `config.json`, `model.safetensors` and `tokenizer.json` into `dir`.
 pub fn write_tiny_llama(dir: &Path) -> Result<()> {
-    write_tiny_llama_opts(dir, false)
+    write_tiny_llama_with(dir, &TinyLlamaSpec::default())
+}
+
+/// [`write_tiny_llama`] with a custom shape. Weights come from the same
+/// seeded stream, so each spec is deterministic (the default spec is
+/// byte-identical to [`write_tiny_llama`]).
+pub fn write_tiny_llama_with(dir: &Path, spec: &TinyLlamaSpec) -> Result<()> {
+    write_tiny_llama_opts(dir, spec, false)
 }
 
 /// [`write_tiny_llama`] as a `Qwen2ForCausalLM` (the safetensors Llama
@@ -75,10 +113,20 @@ pub fn write_tiny_llama(dir: &Path) -> Result<()> {
 /// median) in the slowest-rotating RoPE dims. All other weights are
 /// byte-identical to [`write_tiny_llama`] (13-06b K smoothing tests).
 pub fn write_tiny_llama_k_bias(dir: &Path) -> Result<()> {
-    write_tiny_llama_opts(dir, true)
+    write_tiny_llama_opts(dir, &TinyLlamaSpec::default(), true)
 }
 
-fn write_tiny_llama_opts(dir: &Path, k_bias: bool) -> Result<()> {
+/// [`write_tiny_llama_k_bias`] with a custom shape (e.g. head 64 for k8v4
+/// with K smoothing).
+pub fn write_tiny_llama_k_bias_with(dir: &Path, spec: &TinyLlamaSpec) -> Result<()> {
+    write_tiny_llama_opts(dir, spec, true)
+}
+
+fn write_tiny_llama_opts(dir: &Path, spec: &TinyLlamaSpec, k_bias: bool) -> Result<()> {
+    if spec.num_heads == 0 || spec.num_kv_heads == 0 || spec.num_heads % spec.num_kv_heads != 0 || spec.head_size % 2 != 0 {
+        candle_core::bail!("tiny_llama: invalid spec {spec:?}");
+    }
+    let (hidden, head_size, num_kv_heads) = (spec.hidden(), spec.head_size, spec.num_kv_heads);
     std::fs::create_dir_all(dir)?;
     let dev = Device::Cpu;
     let mut rng = Xorshift(0x2545F4914F6CDD1D);
@@ -97,31 +145,34 @@ fn write_tiny_llama_opts(dir: &Path, k_bias: bool) -> Result<()> {
         Ok(())
     };
 
-    let kv = NUM_KV_HEADS * HEAD_SIZE;
-    rand("model.embed_tokens.weight", &[VOCAB, HIDDEN], 1.0, &mut w)?;
-    ones("model.norm.weight", HIDDEN, &mut w)?;
-    rand("lm_head.weight", &[VOCAB, HIDDEN], 0.5, &mut w)?;
-    for i in 0..NUM_LAYERS {
+    let kv = num_kv_heads * head_size;
+    // Fan-in correction so wider specs keep the default's activation scale
+    // (exactly 1.0 for the default spec, so its bytes are unchanged).
+    let f = if hidden == HIDDEN { 1.0 } else { (HIDDEN as f32 / hidden as f32).sqrt() };
+    rand("model.embed_tokens.weight", &[VOCAB, hidden], 1.0, &mut w)?;
+    ones("model.norm.weight", hidden, &mut w)?;
+    rand("lm_head.weight", &[VOCAB, hidden], 0.5 * f, &mut w)?;
+    for i in 0..spec.num_layers {
         let p = format!("model.layers.{i}");
-        ones(&format!("{p}.input_layernorm.weight"), HIDDEN, &mut w)?;
-        ones(&format!("{p}.post_attention_layernorm.weight"), HIDDEN, &mut w)?;
-        rand(&format!("{p}.self_attn.q_proj.weight"), &[HIDDEN, HIDDEN], 0.3, &mut w)?;
-        rand(&format!("{p}.self_attn.k_proj.weight"), &[kv, HIDDEN], 0.3, &mut w)?;
-        rand(&format!("{p}.self_attn.v_proj.weight"), &[kv, HIDDEN], 0.3, &mut w)?;
-        rand(&format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, HIDDEN], 0.2, &mut w)?;
-        rand(&format!("{p}.mlp.gate_proj.weight"), &[INTER, HIDDEN], 0.2, &mut w)?;
-        rand(&format!("{p}.mlp.up_proj.weight"), &[INTER, HIDDEN], 0.2, &mut w)?;
-        rand(&format!("{p}.mlp.down_proj.weight"), &[HIDDEN, INTER], 0.2, &mut w)?;
+        ones(&format!("{p}.input_layernorm.weight"), hidden, &mut w)?;
+        ones(&format!("{p}.post_attention_layernorm.weight"), hidden, &mut w)?;
+        rand(&format!("{p}.self_attn.q_proj.weight"), &[hidden, hidden], 0.3 * f, &mut w)?;
+        rand(&format!("{p}.self_attn.k_proj.weight"), &[kv, hidden], 0.3 * f, &mut w)?;
+        rand(&format!("{p}.self_attn.v_proj.weight"), &[kv, hidden], 0.3 * f, &mut w)?;
+        rand(&format!("{p}.self_attn.o_proj.weight"), &[hidden, hidden], 0.2 * f, &mut w)?;
+        rand(&format!("{p}.mlp.gate_proj.weight"), &[INTER, hidden], 0.2 * f, &mut w)?;
+        rand(&format!("{p}.mlp.up_proj.weight"), &[INTER, hidden], 0.2 * f, &mut w)?;
+        rand(&format!("{p}.mlp.down_proj.weight"), &[hidden, INTER], 0.2, &mut w)?;
     }
     if k_bias {
         // Separate stream so the shared weights above are unchanged.
         let mut brng = Xorshift(0x51A5_0D3B_77E1_C2F9);
-        let half = HEAD_SIZE / 2;
-        for i in 0..NUM_LAYERS {
+        let half = head_size / 2;
+        for i in 0..spec.num_layers {
             let mut b = brng.vec(kv, 1.0);
-            for h in 0..NUM_KV_HEADS {
-                b[h * HEAD_SIZE + HEAD_SIZE - 1] = 40.0 - 8.0 * h as f32;
-                b[h * HEAD_SIZE + half - 1] = -30.0;
+            for h in 0..num_kv_heads {
+                b[h * head_size + head_size - 1] = 40.0 - 8.0 * h as f32;
+                b[h * head_size + half - 1] = -30.0;
             }
             let t = Tensor::from_vec(b, kv, &dev)?;
             w.insert(format!("model.layers.{i}.self_attn.k_proj.bias"), t);
@@ -129,7 +180,7 @@ fn write_tiny_llama_opts(dir: &Path, k_bias: bool) -> Result<()> {
     }
 
     candle_core::safetensors::save(&w, dir.join("model.safetensors"))?;
-    std::fs::write(dir.join("config.json"), config_json(k_bias))?;
+    std::fs::write(dir.join("config.json"), config_json(spec, k_bias))?;
     std::fs::write(dir.join("tokenizer.json"), super::tiny_moe::tokenizer_json())?;
     Ok(())
 }
@@ -150,6 +201,68 @@ mod tests {
         assert_eq!(m.config().num_layers, NUM_LAYERS);
         assert_eq!(m.num_kv_heads(), NUM_KV_HEADS);
         assert_eq!(m.head_size(), HEAD_SIZE);
+    }
+
+    /// FNV-1a 64 (stable across toolchains, unlike `DefaultHasher`).
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    fn fixture_hash(dir: &Path) -> (u64, u64) {
+        (
+            fnv1a(&std::fs::read(dir.join("config.json")).unwrap()),
+            fnv1a(&std::fs::read(dir.join("model.safetensors")).unwrap()),
+        )
+    }
+
+    #[test]
+    fn tiny_llama_spec_default_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let h = fixture_hash(d.path());
+        eprintln!("tiny_llama default fixture hash {:#018x} {:#018x}", h.0, h.1);
+        // Recorded from the pre-13-08 writer (constants only, no spec).
+        assert_eq!(h, (0xfb64_2fae_3ab5_f75c, 0xd634_7d40_72a3_e966));
+        let kb = tempfile::tempdir().unwrap();
+        write_tiny_llama_k_bias(kb.path()).unwrap();
+        let hb = fixture_hash(kb.path());
+        eprintln!("tiny_llama k_bias fixture hash {:#018x} {:#018x}", hb.0, hb.1);
+        assert_eq!(hb, (0x71f6_6e03_c171_0380, 0x23d7_cd7e_554c_d8ce));
+    }
+
+    /// The head-64 spec (for k8v4) loads and runs a CPU forward with float
+    /// and k8v4 caches; its logits stay in the default fixture's range.
+    #[test]
+    fn tiny_llama_spec_head64_runs_cpu_k8v4() {
+        use crate::serving::kernels::detect_backend;
+        use crate::serving::quantization::KVCacheDType;
+        let spec = TinyLlamaSpec::head64();
+        assert_ne!(spec, TinyLlamaSpec::default());
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama_with(d.path(), &spec).unwrap();
+        let h1 = fixture_hash(d.path());
+        let d2 = tempfile::tempdir().unwrap();
+        write_tiny_llama_with(d2.path(), &spec).unwrap();
+        assert_eq!(h1, fixture_hash(d2.path()), "head-64 fixture must be deterministic");
+        let dev = Device::Cpu;
+        let m = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        assert_eq!(m.head_size(), 64);
+        assert_eq!(m.num_heads(), 4);
+        assert_eq!(m.num_kv_heads(), 2);
+        assert_eq!(m.config().hidden_size, 256);
+        let backend = detect_backend(Some(&dev));
+        let kv_f = super::int8::alloc(m.as_ref(), KVCacheDType::Auto, DType::F32, &dev);
+        let kv_q = super::int8::alloc(m.as_ref(), KVCacheDType::K8V4, DType::F32, &dev);
+        assert_eq!(kv_q.planes.caches[0].1.dims()[3], 32, "k8v4 V plane is [N, H, B, D/2]");
+        let rows = super::int8::lockstep_decode(m.as_ref(), backend.as_ref(), &kv_f, &kv_q, 4, &dev);
+        for (i, (f, q)) in rows.iter().enumerate() {
+            assert!(f.iter().chain(q).all(|x| x.is_finite()));
+            let cos = super::int8::cosine(f, q);
+            let mag = super::int8::max_abs(f);
+            eprintln!("tiny_llama head64 k8v4 step {i}: cos {cos:.5} (max|logit| {mag:.3})");
+            assert!(mag > 0.1 && mag < 1e3, "head-64 logits out of range: {mag}");
+            assert!(cos > 0.98, "step {i}: cosine {cos}");
+        }
     }
 }
 

@@ -4138,8 +4138,8 @@ mod kv_quant_engine_tests {
         let cpu = CpuBackend::new();
         assert!(check_kv_quant_backend(&int8, &cpu).is_ok());
         assert!(check_kv_quant_backend(&none, &cpu).is_ok());
-        let e = check_kv_quant_backend(&k8v4, &cpu).unwrap_err();
-        assert!(e.contains("k8v4") && e.contains("cpu backend"), "{e}");
+        // 13-08: the CPU backend implements k8v4.
+        assert!(check_kv_quant_backend(&k8v4, &cpu).is_ok());
     }
 
     #[test]
