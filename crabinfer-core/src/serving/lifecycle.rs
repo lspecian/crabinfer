@@ -12,7 +12,13 @@
 //!    on its own thread, where the context is current;
 //! 2. drop every surviving `EngineHandle` clone (`embed_table` is a GPU tensor);
 //! 3. `teardown_on_device(device, rest)` with the last `Device` moved in by value;
-//! 4. verify `cuda_primary_ctx_active(0) == Some(false)` ([`RELEASE_GATE`]); if the
+//! 4. [`release_primary_context`]: cuBLAS / cuRAND (created by every candle
+//!    `CudaDevice`) go through cudart, which keeps its own retain on the primary
+//!    context for the life of the process, so dropping every cudarc object never
+//!    makes the context inactive (17-01 bisect on the RTX 3060). With no engine
+//!    and no pinned host memory left, a primary-context reset destroys it and
+//!    later loads re-create it normally;
+//! 5. verify `cuda_primary_ctx_active(0) == Some(false)` ([`RELEASE_GATE`]); if the
 //!    context survived, [`trim_device_memory`]; then [`malloc_trim_host`].
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,6 +90,7 @@ pub(crate) fn join_slot_with_timeout(slot: &Mutex<Option<JoinHandle<()>>>, t: Du
 
 /// Join `j` with a timeout. On timeout the handle is dropped (the thread is
 /// detached and leaked) and an Err containing "did not exit" is returned.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn join_with_timeout(j: JoinHandle<()>, t: Duration) -> Result<(), String> {
     join_slot_with_timeout(&Mutex::new(Some(j)), t)
 }
@@ -199,6 +206,49 @@ pub fn trim_device_memory(_ordinal: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// Destroy the primary context of device `ordinal` once nothing in the process
+/// uses it (`cuDevicePrimaryCtxReset_v2`). Needed because cudart (used by
+/// cuBLAS and cuRAND inside every candle `CudaDevice`) holds its own retain
+/// that no Rust drop releases.
+///
+/// Call it only after `shutdown_and_join` and `teardown_on_device`, when the
+/// caller knows that no `Device`, tensor, backend or model on this device is
+/// alive anywhere in the process (another subsystem's GPU objects would be
+/// invalidated). Refuses with Err while `engines_live() > 0` or pinned host
+/// memory is still registered. Returns Ok(true) if an active context was
+/// destroyed, Ok(false) if none was active.
+#[cfg(feature = "cuda")]
+pub fn release_primary_context(ordinal: i32) -> Result<bool, String> {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    if cuda_primary_ctx_active(ordinal) != Some(true) {
+        return Ok(false);
+    }
+    let live = engines_live();
+    if live > 0 {
+        return Err(format!("{live} engine(s) still live; refusing to reset the CUDA context"));
+    }
+    let pinned = crate::serving::swap::PinnedAccountant::global().bytes();
+    if pinned > 0 {
+        return Err(format!("{pinned} pinned host bytes still registered; refusing to reset the CUDA context"));
+    }
+    let dev = cuda_dev(ordinal).ok_or("CUDA device unavailable")?;
+    // SAFETY: the caller guarantees no CUDA object of this device is alive.
+    let r = unsafe {
+        let _ = sys::cuCtxSetCurrent(std::ptr::null_mut());
+        sys::cuDevicePrimaryCtxReset_v2(dev)
+    };
+    if r != sys::CUresult::CUDA_SUCCESS {
+        return Err(format!("cuDevicePrimaryCtxReset: {r:?}"));
+    }
+    Ok(cuda_primary_ctx_active(ordinal) == Some(false))
+}
+
+/// Non-CUDA builds have no context to release.
+#[cfg(not(feature = "cuda"))]
+pub fn release_primary_context(_ordinal: i32) -> Result<bool, String> {
+    Ok(false)
+}
+
 /// Drop `value` and then `device` on the calling thread, with the device's CUDA
 /// context bound to it.
 ///
@@ -244,6 +294,10 @@ pub fn teardown_on_device<T>(device: candle_core::Device, value: T) -> Result<()
 /// The VRAM-release gate in force for Phase 17 (set from the 17-01 probe on the
 /// RTX 3060; 17-04 and 17-05 read it).
 ///
+/// Gate A is reached with the full order in the module docs (join, teardown_on_device,
+/// release_primary_context); without the release step the cudart retain keeps
+/// the context active (~118 MiB per process on the 3060).
+///
 /// - **Gate A (context_inactive):** after every unload `cuda_primary_ctx_active(0) == Some(false)` and pinned bytes == B0 (the pre-first-load PinnedAccountant value). The server PID is absent from `nvidia-smi --query-compute-apps`.
 /// - **Gate B (fallback):** `B_ctx` = per-process VRAM (nvidia-smi `--query-compute-apps=pid,used_memory` for this PID, MiB) measured after the FIRST unload. For cycles 2..N: per-process VRAM <= B_ctx + 64 MiB, the least-squares slope of per-process VRAM over cycles 2..N < 16 MiB/cycle, and pinned bytes == B0 after every unload. Gate B is reported as `OPS-02 partial` (VRAM is stable but not back to the pre-load baseline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +319,8 @@ impl ReleaseGate {
 }
 
 /// Gate in force: the 17-01 probe (tests/lifecycle_cuda.rs) reached an inactive
-/// primary context after every teardown cycle on the RTX 3060 (`GATE: A`).
+/// primary context after every teardown + `release_primary_context` cycle on the
+/// RTX 3060, eager and graph-captured (`GATE: A`).
 pub const RELEASE_GATE: ReleaseGate = ReleaseGate::ContextInactive;
 
 /// Gate B tolerance over B_ctx (MiB).
@@ -431,6 +486,7 @@ mod tests {
     fn cpu_build_has_no_context_probe() {
         assert_eq!(cuda_primary_ctx_active(0), None);
         trim_device_memory(0).unwrap();
+        assert_eq!(release_primary_context(0), Ok(false));
     }
 
     // ── release gate (pure) ──
