@@ -452,12 +452,25 @@ preflight() {
     row c "MemAvailable >= ${MIN_AVAIL_GIB} GiB" PASS "${avail_gib} GiB"
   else row c "MemAvailable >= ${MIN_AVAIL_GIB} GiB" FAIL "${avail_gib} GiB"; fi
 
-  # d. swap activity over 10 s
-  local sw
-  sw="$(vmstat 1 11 2>/dev/null | vmstat_swap_kib || echo ERR)"
+  # d. swap activity over 10 s. After a 17 GiB server exits, other processes page
+  # their swapped-out memory back in for a while (one 16 MiB si burst aborted an A/B),
+  # so up to HEADLINE_SWAP_TRIES samples are taken (default 4: about 40 s); the row
+  # passes on the first quiet 10 s window and reports every sample. Sustained
+  # swapping (a competing job) still fails every sample.
+  local sw tries=0 samples=()
+  while :; do
+    tries=$((tries + 1))
+    sw="$(vmstat 1 11 2>/dev/null | vmstat_swap_kib || echo ERR)"
+    samples+=("$sw")
+    [[ "$sw" == ERR || -z "$sw" ]] && break
+    [[ "$sw" -lt "$SWAP_MAX_KIB" ]] && break
+    [[ "$tries" -ge "${HEADLINE_SWAP_TRIES:-4}" ]] && break
+  done
+  local swd="${sw} KiB"
+  [[ "${#samples[@]}" -gt 1 ]] && swd="${sw} KiB (samples: ${samples[*]} KiB)"
   if [[ "$sw" == ERR || -z "$sw" ]]; then row d "swap in+out < 10 MiB over 10 s (vmstat)" FAIL "vmstat unreadable"
-  elif [[ "$sw" -lt "$SWAP_MAX_KIB" ]]; then row d "swap in+out < 10 MiB over 10 s (vmstat)" PASS "${sw} KiB"
-  else row d "swap in+out < 10 MiB over 10 s (vmstat)" FAIL "${sw} KiB"; fi
+  elif [[ "$sw" -lt "$SWAP_MAX_KIB" ]]; then row d "swap in+out < 10 MiB over 10 s (vmstat)" PASS "$swd"
+  else row d "swap in+out < 10 MiB over 10 s (vmstat)" FAIL "$swd"; fi
 
   # e. GPU lock
   if [[ "$lock_held" -eq 1 ]]; then row e "GPU lock $LOCK acquirable in 5 s" PASS "held by this run"
