@@ -1674,3 +1674,12 @@ extern "C" __global__ void gather_kv_int8_##suffix(                             
 KVQ_GATHER_INT8(f32, float)
 KVQ_GATHER_INT8(f16, __half)
 KVQ_GATHER_INT8(bf16, __nv_bfloat16)
+
+// ─── copy_blocks for quantized (U8) data planes (13-06) ──────────────────
+// Scale planes reuse copy_blocks_f32 with their own elements per block.
+extern "C" __global__ void copy_blocks_u8(
+    unsigned char* key_cache, unsigned char* value_cache,
+    const int* block_mapping, int numel_per_block
+) {
+    copy_blocks_kernel<unsigned char>(key_cache, value_cache, block_mapping, numel_per_block);
+}

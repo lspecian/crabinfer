@@ -1181,6 +1181,7 @@ mod tests {
             max_context_len: 0,
             is_all_decode: false,
             backend,
+            kv_quant: None,
         }
     }
 }

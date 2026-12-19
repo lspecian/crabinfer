@@ -10,7 +10,7 @@
 use candle_core::{DType, Device, Result, Tensor};
 
 use super::ForwardContext;
-use crate::serving::kernels::backend::{PagedAttentionConfig, RopeStyle};
+use crate::serving::kernels::backend::{KvQuantLayer, PagedAttentionConfig, RopeStyle};
 
 /// Maximum query rows per SDPA score tile: peak score memory per sequence is
 /// `[num_heads, SDPA_QUERY_TILE, ctx_len]` instead of `[num_heads, q_len, ctx_len]`.
@@ -18,6 +18,13 @@ pub(crate) const SDPA_QUERY_TILE: usize = 256;
 
 /// Number of `flash_attn_varlen` prefill calls (fresh and context-aware).
 pub static FA2_VARLEN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Quantized-KV layer calls with more than one query row over cached
+/// context: decode batches of several rows (including speculative verify,
+/// whose k+1 rows per sequence are expanded into decode rows) through
+/// `paged_attention_quant`, and context prefill (chunked prefill, prefix-hit
+/// suffix, mixed batches) through `gather_kv_quant`. Test/diagnostic counter.
+pub static KV_QUANT_MULTI_ROW_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // ─── PagedAttentionLayer ──────────────────────────────────────────────────
 
@@ -144,6 +151,24 @@ impl PagedAttentionLayer {
         // typed on a single scalar type, so cast K/V (and Q for decode) to the
         // cache dtype at this boundary and cast the attention output back.
         let (key_cache, value_cache) = &ctx.kv_caches[layer_idx];
+        // Quantized KV (13-06): quantize-on-write, fused-dequant decode and
+        // dequantizing context gather. K/V/Q stay in the activation dtype;
+        // nothing is ever cast to the U8 cache dtype.
+        if let Some(view) = ctx.kv_quant.as_ref() {
+            let (k_scale, v_scale) = view.scales.get(layer_idx).ok_or_else(|| {
+                candle_core::Error::Msg(format!(
+                    "kv_quant: no scale planes for layer {layer_idx} ({} layers)",
+                    view.scales.len()
+                ))
+            })?;
+            let kq = KvQuantLayer { mode: view.mode, k_scale, v_scale };
+            return self.forward_quant(&q, &k, &v, key_cache, value_cache, &kq, ctx, allow_fa2);
+        }
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!(
+                "layer {layer_idx}: quantized (U8) KV cache but ForwardContext.kv_quant is None"
+            );
+        }
         let cache_dtype = key_cache.dtype();
         let needs_cast = cache_dtype != k.dtype() && cache_dtype.is_float();
         if needs_cast {
@@ -171,7 +196,63 @@ impl PagedAttentionLayer {
             // cache hit, chunked prefill continuation, decode rows of a mixed
             // batch) also attend to the earlier K/V, gathered from the paged
             // cache (which already holds this step's K/V as well).
-            self.prefill_attention(&q, &k, &v, key_cache, value_cache, ctx, allow_fa2)
+            self.prefill_attention(&q, &k, &v, key_cache, value_cache, ctx, allow_fa2, None)
+        }
+    }
+
+    /// [`Self::forward_impl`] over a quantized KV cache (after RoPE).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_quant(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        kq: &KvQuantLayer,
+        ctx: &ForwardContext,
+        allow_fa2: bool,
+    ) -> Result<Tensor> {
+        if key_cache.dtype() != DType::U8 || value_cache.dtype() != DType::U8 {
+            candle_core::bail!(
+                "kv_quant ({}) set but the KV cache dtype is {:?}",
+                kq.mode,
+                key_cache.dtype()
+            );
+        }
+        let k = k.contiguous()?;
+        let v = v.contiguous()?;
+        ctx.backend
+            .reshape_and_cache_quant(&k, &v, key_cache, value_cache, kq, ctx.slot_mapping)?;
+        if ctx.is_all_decode {
+            let q = q.contiguous()?;
+            let num_seqs = ctx.seq_lens.len();
+            if num_seqs > 1 {
+                KV_QUANT_MULTI_ROW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let output = Tensor::zeros((num_seqs, self.num_heads, self.head_size), q.dtype(), q.device())?;
+            let config = PagedAttentionConfig {
+                head_size: self.head_size,
+                num_kv_heads: self.num_kv_heads,
+                scale: self.scale,
+                max_context_len: ctx.max_context_len,
+            };
+            ctx.backend.paged_attention_quant(
+                &output,
+                &q,
+                key_cache,
+                value_cache,
+                kq,
+                ctx.block_table,
+                ctx.context_lens,
+                &config,
+            )?;
+            output.reshape((num_seqs, self.num_heads * self.head_size))
+        } else {
+            if has_cached_context(ctx) {
+                KV_QUANT_MULTI_ROW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.prefill_attention(q, &k, &v, key_cache, value_cache, ctx, allow_fa2, Some(kq))
         }
     }
 
@@ -232,14 +313,19 @@ impl PagedAttentionLayer {
         value_cache: &Tensor,
         ctx: &ForwardContext,
         allow_fa2: bool,
+        quant: Option<&KvQuantLayer>,
     ) -> Result<Tensor> {
         let cached = has_cached_context(ctx);
+        // FA2 eligibility / dtype treat a quantized cache like an F16 cache
+        // (its dequantized values are gathered in a half dtype).
+        #[cfg(feature = "flash-attn")]
+        let logical_cache_dtype = if quant.is_some() { DType::F16 } else { key_cache.dtype() };
         #[cfg(feature = "flash-attn")]
         {
-            if allow_fa2 && self.fa2_supported(query, key_cache.dtype()) {
+            if allow_fa2 && self.fa2_supported(query, logical_cache_dtype) {
                 return if cached {
-                    let half = fa2_dtype(query.dtype(), key_cache.dtype());
-                    let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, half)?;
+                    let half = fa2_dtype(query.dtype(), logical_cache_dtype);
+                    let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, half, quant)?;
                     let seqlens_k = cumsum(ctx.seq_lens);
                     self.flash_attn_prefill(query, &k_ctx, &v_ctx, ctx.query_start_loc, &seqlens_k, ctx.seq_lens)
                 } else {
@@ -250,7 +336,7 @@ impl PagedAttentionLayer {
         }
         let _ = allow_fa2;
         if cached {
-            let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, query.dtype())?;
+            let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, query.dtype(), quant)?;
             self.sdpa_prefill(query, &k_ctx, &v_ctx, ctx, true)
         } else {
             self.sdpa_prefill(query, key, value, ctx, false)
@@ -268,8 +354,23 @@ impl PagedAttentionLayer {
         value_cache: &Tensor,
         ctx: &ForwardContext,
         out_dtype: DType,
+        quant: Option<&KvQuantLayer>,
     ) -> Result<(Tensor, Tensor)> {
         let block_size = key_cache.dims()[3];
+        if let Some(kq) = quant {
+            // Dequantizing gather (no fallback: quantized KV is CPU/CUDA only).
+            return ctx.backend.gather_kv_quant(
+                key_cache,
+                value_cache,
+                kq,
+                ctx.block_table,
+                ctx.seq_lens,
+                self.num_kv_heads,
+                self.head_size,
+                block_size,
+                out_dtype,
+            );
+        }
         match ctx.backend.gather_kv(
             key_cache,
             value_cache,
@@ -813,6 +914,7 @@ mod tests {
             max_context_len: ctx_len,
             is_all_decode: false,
             backend: &backend,
+            kv_quant: None,
         };
         layer
             .forward(
@@ -1002,6 +1104,7 @@ mod tests {
             max_context_len: *seq_lens.iter().max().unwrap(),
             is_all_decode: false,
             backend: &backend,
+            kv_quant: None,
         };
         let got = layer
             .forward(

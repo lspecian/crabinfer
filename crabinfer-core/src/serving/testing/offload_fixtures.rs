@@ -150,6 +150,7 @@ pub(crate) mod run {
         let qsl = [0, n];
         let seq_lens = [start + n];
         let ctx = ForwardContext {
+            kv_quant: None,
             positions: &positions,
             block_table: &block_table,
             slot_mapping: &slot_mapping,

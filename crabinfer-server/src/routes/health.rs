@@ -77,6 +77,15 @@ pub fn kv_mode_gauge_text(kv_mode: &str, bytes_per_block: u64) -> String {
     )
 }
 
+/// Prometheus text for `crabinfer_attention_fa2_varlen_calls_total`.
+pub fn fa2_varlen_gauge_text(calls: u64) -> String {
+    format!(
+        "# HELP crabinfer_attention_fa2_varlen_calls_total FlashAttention-2 varlen prefill calls (per layer; 0 without flash-attn).\n\
+         # TYPE crabinfer_attention_fa2_varlen_calls_total counter\n\
+         crabinfer_attention_fa2_varlen_calls_total {calls}\n"
+    )
+}
+
 pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let m = &state.metrics;
     let requests_total = m.requests_total.load(Ordering::Relaxed);
@@ -201,6 +210,11 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
              # HELP crabinfer_requests_waiting Number of requests waiting in scheduler queue.\n\
              # TYPE crabinfer_requests_waiting gauge\n\
              crabinfer_requests_waiting {num_waiting}\n"
+        ));
+        // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
+        out.push_str(&fa2_varlen_gauge_text(
+            crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS
+                .load(std::sync::atomic::Ordering::Relaxed),
         ));
 
         // Guided decoding index cache metrics

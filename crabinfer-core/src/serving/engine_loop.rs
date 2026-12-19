@@ -696,6 +696,7 @@ impl EngineHandle {
 
         // Detect kernel backend (CUDA > Metal > CPU), sharing the model's device context
         let backend = super::kernels::detect_backend(Some(&device));
+        check_kv_quant_backend(&kv_spec, backend.as_ref()).map_err(candle_core::Error::Msg)?;
 
         // Initialize CUDA graph cache
         #[allow(unused_mut)]
@@ -802,6 +803,7 @@ impl EngineHandle {
             model,
             kv_caches,
             kv_scales,
+            kv_quant_mode: kv_spec.mode,
             device,
             eos_token_id,
             token_senders: HashMap::new(),
@@ -1351,6 +1353,7 @@ impl BatchInput {
             max_context_len: self.max_context_len,
             is_all_decode: self.is_all_decode,
             backend,
+            kv_quant: None,
         }
     }
 }
@@ -1407,9 +1410,10 @@ pub(crate) struct ServingEngineInner {
     model: Box<dyn ModelRunner>,
     kv_caches: Vec<(Tensor, Tensor)>,
     /// Per-layer `(k_scale, v_scale)` for quantized KV (None for float KV).
-    /// 13-06 passes these into ForwardContext.
-    #[allow(dead_code)]
+    /// Passed into every target-model ForwardContext (`target_kv_quant`).
     kv_scales: Option<Vec<(Tensor, Tensor)>>,
+    /// KV quantization mode of `kv_caches` (None for float KV).
+    kv_quant_mode: super::quantization::KvQuantMode,
     device: Device,
     eos_token_id: u32,
     /// Per-sequence request state (sender + in-flight counter).
@@ -2318,6 +2322,7 @@ impl ServingEngineInner {
             max_context_len: 1,
             is_all_decode: true,
             backend: self.backend.as_ref(),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales),
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
@@ -2399,6 +2404,7 @@ impl ServingEngineInner {
             max_context_len: 1,
             is_all_decode: true,
             backend: self.backend.as_ref(),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales),
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
@@ -2589,7 +2595,9 @@ impl ServingEngineInner {
     fn forward_target(&mut self, batch: &BatchInput, owners: RowOwners<'_>) -> CandleResult<Tensor> {
         self.poisoned.clear();
         let result = {
-            let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+            let ctx = batch
+                .forward_context(&self.kv_caches, self.backend.as_ref())
+                .with_kv_quant(target_kv_quant(self.kv_quant_mode, &self.kv_scales));
             if self.capture_hidden {
                 // MTP: pre-final-norm hidden for the draft catch-up.
                 self.model.forward_with_hidden(&batch.input_ids, &ctx).map(|(logits, hidden)| {
@@ -2771,6 +2779,7 @@ impl spec_draft::SpecEngineCx for ServingEngineInner {
             backend: self.backend.as_ref(),
             target: self.model.as_ref(),
             kv_caches: &self.kv_caches,
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales),
             scheduler: &self.scheduler,
             max_num_batched_tokens,
         }
@@ -3052,7 +3061,33 @@ pub(crate) fn check_kv_quant_supported(
             c.num_layers, c.num_kv_heads, c.head_size,
         ));
     }
-    Err(format!("--kv {mode}: quantized KV kernels are not wired yet (plan 13-06)"))
+    let _ = mode;
+    Ok(())
+}
+
+/// Refuse a quantized KV mode the kernel backend does not implement.
+pub(crate) fn check_kv_quant_backend(
+    spec: &super::quantization::KvCacheSpec,
+    backend: &dyn KernelBackend,
+) -> std::result::Result<(), String> {
+    if spec.is_quantized() && !backend.supports_kv_quant(spec.mode) {
+        return Err(format!(
+            "quantized KV mode {} is not supported by the {} backend",
+            spec.mode,
+            backend.name()
+        ));
+    }
+    Ok(())
+}
+
+/// The `kv_quant` of a target-model (or MTP, which shares the target KV)
+/// ForwardContext: Some iff the cache is quantized. Never used for a draft
+/// model, whose KV stays in the float serving dtype.
+fn target_kv_quant<'a>(
+    mode: super::quantization::KvQuantMode,
+    scales: &'a Option<Vec<(Tensor, Tensor)>>,
+) -> Option<super::quantization::KvQuantView<'a>> {
+    scales.as_deref().map(|s| super::quantization::KvQuantView { mode, scales: s })
 }
 
 /// Allocate per-layer KV cache tensor pairs.
@@ -3957,11 +3992,34 @@ mod kv_quant_engine_tests {
     }
 
     #[test]
-    fn kv_quant_engine_int8_gated_until_13_06() {
-        // Temporary gate: 13-06 must update this test deliberately.
+    fn kv_quant_engine_int8_starts_cpu() {
+        // 13-06 replaced the temporary "plan 13-06" gate: int8 starts on CPU
+        // with U8 data planes, F32 scale planes and the int8 hash tag.
         let d = tempfile::tempdir().unwrap();
-        let e = build(tiny_llama_model(d.path()), KVCacheDType::Int8).err().unwrap();
-        assert!(e.contains("plan 13-06"), "{e}");
+        let (eng, handle) = build(tiny_llama_model(d.path()), KVCacheDType::Int8).unwrap();
+        assert_eq!(eng.kv_quant_mode, KvQuantMode::Int8);
+        assert_eq!(eng.kv_caches[0].0.dtype(), DType::U8);
+        let scales = eng.kv_scales.as_ref().expect("int8 has scale planes");
+        assert_eq!(scales.len(), eng.kv_caches.len());
+        assert_eq!(scales[0].0.dtype(), DType::F32);
+        assert_ne!(handle.kv_hash_tag(), 0);
+        let q = target_kv_quant(eng.kv_quant_mode, &eng.kv_scales).unwrap();
+        assert_eq!(q.mode, KvQuantMode::Int8);
+        assert!(target_kv_quant(KvQuantMode::None, &None).is_none());
+    }
+
+    #[test]
+    fn kv_quant_backend_gate() {
+        use crate::serving::kernels::CpuBackend;
+        let c = ShapeModel::new(64, 0, true).config.clone();
+        let int8 = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, &c, 2, 16).unwrap();
+        let k8v4 = KvCacheSpec::new(KVCacheDType::K8V4, DType::F32, &c, 2, 16).unwrap();
+        let none = KvCacheSpec::new(KVCacheDType::Auto, DType::F32, &c, 2, 16).unwrap();
+        let cpu = CpuBackend::new();
+        assert!(check_kv_quant_backend(&int8, &cpu).is_ok());
+        assert!(check_kv_quant_backend(&none, &cpu).is_ok());
+        let e = check_kv_quant_backend(&k8v4, &cpu).unwrap_err();
+        assert!(e.contains("k8v4") && e.contains("cpu backend"), "{e}");
     }
 
     #[test]
@@ -3997,8 +4055,7 @@ mod kv_quant_engine_tests {
         assert!(check_kv_quant_supported(&none, &no, &Device::Cpu).is_ok());
         let e = check_kv_quant_supported(&spec, &no, &Device::Cpu).unwrap_err();
         assert!(e.contains("PagedAttentionLayer"), "{e}");
-        let e = check_kv_quant_supported(&spec, &ShapeModel::new(64, 0, true), &Device::Cpu).unwrap_err();
-        assert!(e.contains("plan 13-06"), "{e}");
+        assert!(check_kv_quant_supported(&spec, &ShapeModel::new(64, 0, true), &Device::Cpu).is_ok());
     }
 
     #[test]

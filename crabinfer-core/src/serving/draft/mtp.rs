@@ -215,7 +215,7 @@ impl DraftSource for MtpDraft {
 
         let dev = cx.device;
         let batch = meta.upload(dev)?;
-        let ctx = batch.forward_context(cx.kv_caches, cx.backend);
+        let ctx = batch.forward_context(cx.kv_caches, cx.backend).with_kv_quant(cx.kv_quant);
         let idx = Tensor::new(src_rows.as_slice(), hidden.device())?;
         let h = hidden.index_select(&idx, 0)?;
         let next = ids_tensor(&next_ids, dev)?;
@@ -253,7 +253,7 @@ impl DraftSource for MtpDraft {
                 let h2 = prev_hidden.index_select(&sel, 0)?;
                 let toks: Vec<u32> = m2.input_ids.clone();
                 let b2 = m2.upload(dev)?;
-                let ctx2 = b2.forward_context(cx.kv_caches, cx.backend);
+                let ctx2 = b2.forward_context(cx.kv_caches, cx.backend).with_kv_quant(cx.kv_quant);
                 let all: Vec<usize> = (0..keep.len()).collect();
                 let (l2, o2) = cx.target.mtp_forward(&h2, &ids_tensor(&toks, dev)?, &ctx2, 0, &all)?;
                 let d: Vec<u32> = l2.argmax(D::Minus1)?.to_vec1()?;

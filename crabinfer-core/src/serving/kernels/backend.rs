@@ -398,6 +398,19 @@ pub trait KernelBackend: Send + Sync {
     ) -> Result<(Tensor, Tensor)> {
         candle_core::bail!("gather_kv_quant ({}) not supported on {} backend", q.mode, self.name())
     }
+
+    /// [`KernelBackend::copy_blocks`] for a quantized layer: copies the U8
+    /// K/V data planes and both F32 scale planes of each `[src, dst]` pair in
+    /// `block_mapping` (flat i32). Elements per block are derived per plane.
+    fn copy_blocks_quant(
+        &self,
+        _key_cache: &Tensor,
+        _value_cache: &Tensor,
+        q: &KvQuantLayer,
+        _block_mapping: &Tensor,
+    ) -> Result<()> {
+        candle_core::bail!("copy_blocks_quant ({}) not supported on {} backend", q.mode, self.name())
+    }
 }
 
 /// Scale planes and mode of one layer's quantized KV cache.

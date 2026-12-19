@@ -2338,6 +2338,7 @@ mod tests {
             max_context_len: seq_lens.iter().copied().max().unwrap_or(0),
             is_all_decode: seqs.iter().all(|&(start, n)| n == 1 && start > 0),
             backend,
+            kv_quant: None,
         };
         f(&ctx)
     }

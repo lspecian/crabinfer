@@ -292,6 +292,9 @@ pub struct DraftCx<'a> {
     pub backend: &'a dyn KernelBackend,
     pub target: &'a dyn ModelRunner,
     pub kv_caches: &'a [(Tensor, Tensor)],
+    /// Quantized-KV view of `kv_caches` (Some under `--kv int8`). Only for
+    /// forwards over the target KV (MTP); draft-model KV stays float.
+    pub kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>,
     pub scheduler: &'a Scheduler,
     pub max_num_batched_tokens: usize,
 }

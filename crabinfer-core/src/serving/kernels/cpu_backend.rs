@@ -446,6 +446,40 @@ impl KernelBackend for CpuBackend {
         let v = Tensor::from_vec(v, (total, g.h, g.d), dev)?.to_dtype(out_dtype)?;
         Ok((k, v))
     }
+
+    fn copy_blocks_quant(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_mapping: &Tensor,
+    ) -> Result<()> {
+        let _ = Int8Planes::check(self, "copy_blocks_quant", key_cache, value_cache, q)?;
+        let mapping: Vec<i32> = block_mapping.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let num_blocks = key_cache.dims()[0];
+        let data_per_block = key_cache.elem_count() / num_blocks;
+        let scale_per_block = q.k_scale.elem_count() / num_blocks;
+        // SAFETY: single-threaded engine loop (same contract as `cpu_f32_mut`).
+        let (kc, vc, ks, vs) = unsafe {
+            (
+                cpu_slice_mut::<u8>(key_cache)?,
+                cpu_slice_mut::<u8>(value_cache)?,
+                cpu_slice_mut::<f32>(q.k_scale)?,
+                cpu_slice_mut::<f32>(q.v_scale)?,
+            )
+        };
+        for pair in mapping.chunks_exact(2) {
+            let (src, dst) = (pair[0] as usize, pair[1] as usize);
+            if src >= num_blocks || dst >= num_blocks {
+                candle_core::bail!("copy_blocks_quant: block pair ({src}, {dst}) out of range ({num_blocks})");
+            }
+            kc.copy_within(src * data_per_block..(src + 1) * data_per_block, dst * data_per_block);
+            vc.copy_within(src * data_per_block..(src + 1) * data_per_block, dst * data_per_block);
+            ks.copy_within(src * scale_per_block..(src + 1) * scale_per_block, dst * scale_per_block);
+            vs.copy_within(src * scale_per_block..(src + 1) * scale_per_block, dst * scale_per_block);
+        }
+        Ok(())
+    }
 }
 
 /// Host-side description of a `gather_kv` request.

@@ -390,6 +390,7 @@ pub(super) mod gpu {
     fn with_ctx<R>(dev: &Device, be: &dyn KernelBackend, f: impl FnOnce(&ForwardContext) -> R) -> R {
         let z = Tensor::zeros(1, DType::U32, dev).unwrap();
         let ctx = ForwardContext {
+            kv_quant: None,
             positions: &z,
             block_table: &z,
             slot_mapping: &z,
