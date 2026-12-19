@@ -5,7 +5,9 @@
 
 use candle_core::{DType, Device, Result, Tensor};
 
-use super::backend::{KernelBackend, PagedAttentionConfig};
+use super::backend::{KernelBackend, KvQuantLayer, PagedAttentionConfig};
+use super::kv_quant_ref;
+use crate::serving::quantization::KvQuantMode;
 use super::BLOCK_SIZE;
 
 /// CPU fallback implementing `KernelBackend` with scalar loops.
@@ -57,6 +59,9 @@ impl KernelBackend for CpuBackend {
         context_lens: &Tensor,
         config: &PagedAttentionConfig,
     ) -> Result<()> {
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!("quantized cache passed to float kernel ({}); use the *_quant methods", self.name())
+        }
         let num_seqs = query.dims()[0];
         let num_heads = query.dims()[1];
         let head_size = config.head_size;
@@ -159,6 +164,9 @@ impl KernelBackend for CpuBackend {
         value_cache: &Tensor,
         slot_mapping: &Tensor,
     ) -> Result<()> {
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!("quantized cache passed to float kernel ({}); use the *_quant methods", self.name())
+        }
         let dims = key.dims();
         let num_tokens = dims[0];
         let num_heads = dims[1];
@@ -288,6 +296,9 @@ impl KernelBackend for CpuBackend {
         block_size: usize,
         out_dtype: DType,
     ) -> Result<(Tensor, Tensor)> {
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!("quantized cache passed to float kernel ({}); use the *_quant methods", self.name())
+        }
         let bt: Vec<i32> = block_table.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
         let bt_stride = if block_table.rank() == 2 { block_table.dims()[1] } else { bt.len() };
         let spec = GatherSpec {
@@ -306,6 +317,134 @@ impl KernelBackend for CpuBackend {
             d => candle_core::bail!("gather_kv: unsupported cache dtype {d:?}"),
         };
         Ok((k.to_dtype(out_dtype)?, v.to_dtype(out_dtype)?))
+    }
+
+    fn supports_kv_quant(&self, mode: KvQuantMode) -> bool {
+        mode == KvQuantMode::Int8
+    }
+
+    fn reshape_and_cache_quant(
+        &self,
+        key: &Tensor,
+        value: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        slot_mapping: &Tensor,
+    ) -> Result<()> {
+        let g = Int8Planes::check(self, "reshape_and_cache_quant", key_cache, value_cache, q)?;
+        let (_, num_heads, head_size) = key.dims3()?;
+        if num_heads != g.h || head_size != g.d {
+            candle_core::bail!(
+                "reshape_and_cache_quant: key [_, {num_heads}, {head_size}] does not match cache [_, {}, {}]",
+                g.h, g.d
+            );
+        }
+        let slots: Vec<i32> = slot_mapping.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let k: Vec<f32> = key.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+        let v: Vec<f32> = value.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+        // SAFETY: single-threaded engine loop; the caches are only accessed here
+        // (same contract as `cpu_f32_mut`).
+        let (kc, vc, ks, vs) = unsafe {
+            (
+                cpu_slice_mut::<u8>(key_cache)?,
+                cpu_slice_mut::<u8>(value_cache)?,
+                cpu_slice_mut::<f32>(q.k_scale)?,
+                cpu_slice_mut::<f32>(q.v_scale)?,
+            )
+        };
+        kv_quant_ref::reshape_and_cache_int8(&k, &v, kc, vc, ks, vs, &slots, g.h, g.d, g.b);
+        Ok(())
+    }
+
+    fn paged_attention_quant(
+        &self,
+        output: &Tensor,
+        query: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        config: &PagedAttentionConfig,
+    ) -> Result<()> {
+        let g = Int8Planes::check(self, "paged_attention_quant", key_cache, value_cache, q)?;
+        let (num_seqs, num_heads, head_size) = query.dims3()?;
+        if head_size != g.d || config.num_kv_heads != g.h {
+            candle_core::bail!("paged_attention_quant: query/config do not match the cache geometry");
+        }
+        let qv: Vec<f32> = query.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+        let bt: Vec<i32> = block_tables.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let cl: Vec<i32> = context_lens.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let geom = kv_quant_ref::Int8DecodeGeom {
+            num_heads,
+            num_kv_heads: g.h,
+            head_size,
+            block_size: g.b,
+            bt_stride: block_tables.dims()[1],
+            scale: config.scale,
+        };
+        let mut out = vec![0f32; num_seqs * num_heads * head_size];
+        {
+            let kc = cpu_slice::<u8>(key_cache)?;
+            let vc = cpu_slice::<u8>(value_cache)?;
+            let ks = cpu_slice::<f32>(q.k_scale)?;
+            let vs = cpu_slice::<f32>(q.v_scale)?;
+            kv_quant_ref::paged_attention_int8(&mut out, &qv, &kc, &vc, &ks, &vs, &bt, &cl, &geom);
+        }
+        // SAFETY: output is freshly allocated by the caller (as in paged_attention).
+        unsafe {
+            match output.dtype() {
+                DType::F32 => cpu_slice_mut::<f32>(output)?[..out.len()].copy_from_slice(&out),
+                DType::F16 => {
+                    let o = cpu_slice_mut::<half::f16>(output)?;
+                    for (d, s) in o.iter_mut().zip(&out) {
+                        *d = half::f16::from_f32(*s);
+                    }
+                }
+                DType::BF16 => {
+                    let o = cpu_slice_mut::<half::bf16>(output)?;
+                    for (d, s) in o.iter_mut().zip(&out) {
+                        *d = half::bf16::from_f32(*s);
+                    }
+                }
+                d => candle_core::bail!("paged_attention_quant: unsupported output dtype {d:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn gather_kv_quant(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_table: &Tensor,
+        ctx_lens: &[usize],
+        num_kv_heads: usize,
+        head_size: usize,
+        block_size: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let g = Int8Planes::check(self, "gather_kv_quant", key_cache, value_cache, q)?;
+        if (num_kv_heads, head_size, block_size) != (g.h, g.d, g.b) {
+            candle_core::bail!("gather_kv_quant: arguments do not match the cache geometry");
+        }
+        let bt: Vec<i32> = block_table.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let bt_stride = if block_table.rank() == 2 { block_table.dims()[1] } else { bt.len() };
+        let total: usize = ctx_lens.iter().sum();
+        let (k, v) = {
+            let kc = cpu_slice::<u8>(key_cache)?;
+            let vc = cpu_slice::<u8>(value_cache)?;
+            let ks = cpu_slice::<f32>(q.k_scale)?;
+            let vs = cpu_slice::<f32>(q.v_scale)?;
+            kv_quant_ref::gather_int8(&kc, &vc, &ks, &vs, &bt, bt_stride, ctx_lens, g.h, g.d, g.b)
+        };
+        let dev = key_cache.device();
+        // Casts below act on dequantized f32 values, never on the int8 cache.
+        let k = Tensor::from_vec(k, (total, g.h, g.d), dev)?.to_dtype(out_dtype)?;
+        let v = Tensor::from_vec(v, (total, g.h, g.d), dev)?.to_dtype(out_dtype)?;
+        Ok((k, v))
     }
 }
 
@@ -368,6 +507,72 @@ fn gather_kv_typed<T: candle_core::WithDType>(
         Tensor::from_vec(k_out, (total, hkv, d), dev)?,
         Tensor::from_vec(v_out, (total, hkv, d), dev)?,
     ))
+}
+
+// ─── Int8 KV helpers (13-04) ──────────────────────────────────────────────
+
+/// Validated geometry of an int8 cache layer: `(H, D, B)`.
+struct Int8Planes {
+    h: usize,
+    d: usize,
+    b: usize,
+}
+
+impl Int8Planes {
+    fn check(
+        be: &CpuBackend,
+        op: &str,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+    ) -> Result<Self> {
+        if q.mode != KvQuantMode::Int8 {
+            candle_core::bail!("{op} ({}) not supported on {} backend", q.mode, be.name());
+        }
+        if key_cache.dtype() != DType::U8 || value_cache.dtype() != DType::U8 {
+            candle_core::bail!("{op}: int8 caches must be U8");
+        }
+        if q.k_scale.dtype() != DType::F32 || q.v_scale.dtype() != DType::F32 {
+            candle_core::bail!("{op}: int8 scale planes must be F32");
+        }
+        for t in [key_cache, value_cache, q.k_scale, q.v_scale] {
+            if !t.is_contiguous() {
+                candle_core::bail!("{op}: caches and scales must be contiguous");
+            }
+        }
+        let (n, h, d, b) = value_cache.dims4()?;
+        if key_cache.dims() != [n, h, d / 16, b, 16] || q.k_scale.dims() != [n, h, b] || q.v_scale.dims() != [n, h, b] {
+            candle_core::bail!(
+                "{op}: int8 plane shapes k {:?} v {:?} ks {:?} vs {:?} are inconsistent",
+                key_cache.dims(), value_cache.dims(), q.k_scale.dims(), q.v_scale.dims()
+            );
+        }
+        Ok(Self { h, d, b })
+    }
+}
+
+/// Host copy of a CPU tensor's elements (no dtype conversion; the CPU path
+/// favours simplicity over speed).
+fn cpu_slice<T: candle_core::WithDType>(tensor: &Tensor) -> Result<Vec<T>> {
+    tensor.flatten_all()?.to_vec1::<T>()
+}
+
+/// Mutable view of a CPU tensor's storage of element type `T`.
+///
+/// # Safety
+/// Same contract as [`cpu_f32_mut`]: exclusive access, single-threaded loop.
+unsafe fn cpu_slice_mut<T: candle_core::WithDType>(tensor: &Tensor) -> Result<&mut [T]> {
+    let (storage, layout) = tensor.storage_and_layout();
+    let offset = layout.start_offset();
+    match &*storage {
+        candle_core::Storage::Cpu(cpu_storage) => {
+            let data = cpu_storage.as_slice::<T>()?;
+            let ptr = data.as_ptr() as *mut T;
+            let len = data.len() - offset;
+            Ok(std::slice::from_raw_parts_mut(ptr.add(offset), len))
+        }
+        _ => candle_core::bail!("expected CPU tensor"),
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────
