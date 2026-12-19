@@ -260,7 +260,7 @@ impl OffloadedExperts {
         if let Some(r) = ring_guard.as_mut() {
             r.release_prefetch(l)?;
             let backend = super::adapt::SlotBackendKind::Host;
-            if let Some(pred) = super::prefetch::NextLayerPredictor::for_layer(store, l, ctx.is_all_decode, backend) {
+            if let Some(pred) = super::prefetch::NextLayerPredictor::for_layer(store, &cache, l, ctx.is_all_decode, backend) {
                 let logits: Vec<f32> = pred.logits(x)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
                 let e_total = store.spec.num_experts;
                 let resident: Vec<bool> = (0..e_total as u32).map(|e| cache.slot_of(pred.target, e).is_some()).collect();
@@ -543,8 +543,10 @@ mod cuda_impl {
             let w_d = fresh(&plan.topk_w.flatten_all()?.to_dtype(DType::F32)?)?;
             let x32 = fresh(&x.to_dtype(DType::F32)?)?;
             let pred = if ring.as_ref().is_some_and(|r| r.prefetch_slots() > 0) {
+                // `cache` is the write guard held for the whole layer.
                 super::super::prefetch::NextLayerPredictor::for_layer(
                     store,
+                    &cache,
                     l,
                     ctx.is_all_decode,
                     super::super::adapt::SlotBackendKind::Cuda,
@@ -659,7 +661,8 @@ mod cuda_impl {
                     Some(a) => (a + r)?,
                 }))
             };
-            if hits > 0 {
+            // Decode-cache hits only (prefetch hits run over the ring below).
+            if hits > pf_hits {
                 let (sorted, eids, wt) = upload_routing(h2d, 0, &slot_ids, w, |a| hit[a], dev, s0)?;
                 let r = run_slot_experts_routed(&cache, l, &x32, &sorted, &eids, &wt, k, is_prefill_kernel, dt)?;
                 cache.mark_layer_used(l)?;
@@ -1209,7 +1212,8 @@ mod tests {
     fn check_prefetch_hit_accounting(dev: &Device) {
         let (d, info) = fixture(OffloadFixture::Skewed);
         let prompt = random_ids(0x0FF1_0B02, 12, VOCAB);
-        let forced = random_ids(0x0FF1_0B03, 12, VOCAB);
+        // 48 positions: one GPU-vs-CPU numerics flip (Pitfall 11) is 2%, not 8%.
+        let forced = random_ids(0x0FF1_0B03, 48, VOCAB);
         let run = |prefetch: bool| {
             let m = load_offloaded(d.path(), dev, OffloadConfig { prefetch, ..cfg(0) });
             let s = m.expert_store().unwrap();

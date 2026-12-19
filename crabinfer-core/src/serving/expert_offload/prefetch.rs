@@ -29,6 +29,7 @@
 use candle_core::{DType, Result, Tensor};
 
 use super::adapt::SlotBackendKind;
+use super::cache::VramExpertCache;
 use super::{ExpertStore, LayerPlacement};
 
 /// Cap on experts prefetched per layer on CUDA (and the partition size there).
@@ -114,8 +115,15 @@ pub struct NextLayerPredictor {
 impl NextLayerPredictor {
     /// A predictor for MoE layer `l`'s call, or `None` when prefetch is off,
     /// the forward is not all-decode, `l + 1` does not exist, is CPU-only, is
-    /// fully resident, or has no dense router.
-    pub fn for_layer(store: &ExpertStore, l: usize, all_decode: bool, backend: SlotBackendKind) -> Option<Self> {
+    /// fully resident, or has no dense router. `cache` is the slot cache the
+    /// caller already holds (a read or write guard; this takes no lock).
+    pub fn for_layer(
+        store: &ExpertStore,
+        cache: &VramExpertCache,
+        l: usize,
+        all_decode: bool,
+        backend: SlotBackendKind,
+    ) -> Option<Self> {
         if !store.prefetch_on() || !all_decode {
             return None;
         }
@@ -124,8 +132,7 @@ impl NextLayerPredictor {
             return None;
         }
         let router = store.router(target)?;
-        let cap = store.cache().read().unwrap_or_else(|e| e.into_inner()).capacity(target);
-        if cap >= store.spec.num_experts {
+        if cache.capacity(target) >= store.spec.num_experts {
             return None;
         }
         let budget = match backend {
