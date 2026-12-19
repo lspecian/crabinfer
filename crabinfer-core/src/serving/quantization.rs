@@ -1144,7 +1144,7 @@ impl Module for AwqLinear {
 ///   linear_idx = row * 64 + col
 ///   u32_idx = linear_idx / 8
 ///   bit_pos = linear_idx % 8
-fn reformat_gptq_to_marlin(qw: &[u32], k: usize, n: usize) -> Vec<u32> {
+pub(crate) fn reformat_gptq_to_marlin(qw: &[u32], k: usize, n: usize) -> Vec<u32> {
     let num_k_tiles = k / 16;
     let num_n_tiles = n / 64;
     let total_u32 = num_k_tiles * num_n_tiles * 128;

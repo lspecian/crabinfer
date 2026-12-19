@@ -548,6 +548,20 @@ impl KernelBackend for CudaBackend {
         self.marlin_gemm_impl(input, qweight_marlin, scales, qzeros, group_size)
     }
 
+    fn moe_w4a16_indexed(
+        &self,
+        input: &Tensor,
+        qweight_marlin: &Tensor,
+        scales: &Tensor,
+        qzeros: &Tensor,
+        expert_of_row: &Tensor,
+        row_w: Option<&Tensor>,
+        in_div: usize,
+        group_size: usize,
+    ) -> Result<Tensor> {
+        self.moe_w4a16_indexed_impl(input, qweight_marlin, scales, qzeros, expert_of_row, row_w, in_div, group_size)
+    }
+
     fn embedding(&self, table: &Tensor, ids: &Tensor) -> Result<Tensor> {
         let (vocab, hidden) = table.dims2()?;
         let fallback = ids.dtype() != DType::I64
@@ -1626,32 +1640,29 @@ impl CudaBackend {
         qzeros: &Tensor,
         group_size: usize,
     ) -> Result<Tensor> {
-        let dims = input.dims();
-        let m = dims[0]; // batch size
-        let k = dims[1]; // in_features
+        let (m, k) = input.dims2()?;
 
         // Infer N from qweight_marlin shape: [K/16, N/64, 128]
         let qw_dims = qweight_marlin.dims();
+        if qw_dims.len() != 3 || qw_dims[0] * 16 != k || qw_dims[2] != 128 {
+            candle_core::bail!("marlin_gemm: qweight_marlin {qw_dims:?} does not match input K={k}");
+        }
         let n = qw_dims[1] * 64; // out_features
 
         let device = input.device().clone();
 
         // Allocate output: [M, N] as F16
         let output = Tensor::zeros((m, n), DType::F16, &device)?;
+        if m == 0 {
+            return Ok(output);
+        }
 
-        // Ensure input is F16
-        let input_f16 = if input.dtype() != DType::F16 {
-            input.to_dtype(DType::F16)?
-        } else {
-            input.contiguous()?
-        };
-
-        // Ensure scales are F16
-        let scales_f16 = if scales.dtype() != DType::F16 {
-            scales.to_dtype(DType::F16)?
-        } else {
-            scales.contiguous()?
-        };
+        // Ensure input is F16 (contiguous; a narrow()ed view keeps its start
+        // offset, which the slices below honor).
+        let input_f16 = dense_layout(&input.to_dtype(DType::F16)?)?;
+        let scales_f16 = dense_layout(&scales.to_dtype(DType::F16)?)?;
+        let qweight_marlin = dense_layout(qweight_marlin)?;
+        let qzeros = dense_layout(qzeros)?;
 
         let func = self.get_func("marlin_gemm_f16")?;
 
@@ -1664,16 +1675,21 @@ impl CudaBackend {
 
         {
             let (o_st, _) = output.storage_and_layout();
-            let (i_st, _) = input_f16.storage_and_layout();
-            let (qw_st, _) = qweight_marlin.storage_and_layout();
-            let (sc_st, _) = scales_f16.storage_and_layout();
-            let (qz_st, _) = qzeros.storage_and_layout();
+            let (i_st, i_lay) = input_f16.storage_and_layout();
+            let (qw_st, qw_lay) = qweight_marlin.storage_and_layout();
+            let (sc_st, sc_lay) = scales_f16.storage_and_layout();
+            let (qz_st, qz_lay) = qzeros.storage_and_layout();
 
             let o_cuda = as_cuda(&o_st)?;
             let i_cuda = as_cuda(&i_st)?;
             let qw_cuda = as_cuda(&qw_st)?;
             let sc_cuda = as_cuda(&sc_st)?;
             let qz_cuda = as_cuda(&qz_st)?;
+
+            let i_view = i_cuda.as_cuda_slice::<f16>()?.slice(i_lay.start_offset()..);
+            let qw_view = qw_cuda.as_cuda_slice::<u32>()?.slice(qw_lay.start_offset()..);
+            let sc_view = sc_cuda.as_cuda_slice::<f16>()?.slice(sc_lay.start_offset()..);
+            let qz_view = qz_cuda.as_cuda_slice::<u32>()?.slice(qz_lay.start_offset()..);
 
             let arg_m = m as i32;
             let arg_n = n as i32;
@@ -1682,10 +1698,10 @@ impl CudaBackend {
 
             let mut builder = func.builder();
             builder.arg(o_cuda.as_cuda_slice::<f16>()?);
-            builder.arg(i_cuda.as_cuda_slice::<f16>()?);
-            builder.arg(qw_cuda.as_cuda_slice::<u32>()?);
-            builder.arg(sc_cuda.as_cuda_slice::<f16>()?);
-            builder.arg(qz_cuda.as_cuda_slice::<u32>()?);
+            builder.arg(&i_view);
+            builder.arg(&qw_view);
+            builder.arg(&sc_view);
+            builder.arg(&qz_view);
             builder.arg(&arg_m);
             builder.arg(&arg_n);
             builder.arg(&arg_k);
@@ -1700,7 +1716,148 @@ impl CudaBackend {
 
         Ok(output)
     }
+
+    // ─── Expert-indexed W4A16 GEMM (12-07) ──────────────────────────────────
+
+    /// Batched MoE W4A16 GEMM over stacked Marlin-layout experts (see
+    /// `KernelBackend::moe_w4a16_indexed`). Every pointer argument is sliced at
+    /// its layout's start offset; non-contiguous inputs are copied first.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_w4a16_indexed_impl(
+        &self,
+        input: &Tensor,
+        qweight_marlin: &Tensor,
+        scales: &Tensor,
+        qzeros: &Tensor,
+        expert_of_row: &Tensor,
+        row_w: Option<&Tensor>,
+        in_div: usize,
+        group_size: usize,
+    ) -> Result<Tensor> {
+        const OP: &str = "moe_w4a16_indexed";
+        let (rows_in, k) = input.dims2()?;
+        let (e, k16, n64, tile) = qweight_marlin.dims4()?;
+        let n = n64 * 64;
+        if tile != 128 || k16 * 16 != k {
+            candle_core::bail!("{OP}: qweight_marlin {:?} does not match input K={k}", qweight_marlin.dims());
+        }
+        if group_size == 0 || group_size % 16 != 0 || k % group_size != 0 {
+            candle_core::bail!("{OP}: group_size {group_size} must be a multiple of 16 dividing K={k}");
+        }
+        let groups = k / group_size;
+        if scales.dims() != [e, groups, n] || scales.dtype() != DType::F16 {
+            candle_core::bail!("{OP}: scales {:?} {:?}, expected [{e}, {groups}, {n}] F16", scales.dims(), scales.dtype());
+        }
+        if qzeros.dims() != [e, groups, n / 8] || qzeros.dtype() != DType::U32 {
+            candle_core::bail!("{OP}: qzeros {:?} {:?}, expected [{e}, {groups}, {}] U32", qzeros.dims(), qzeros.dtype(), n / 8);
+        }
+        if qweight_marlin.dtype() != DType::U32 {
+            candle_core::bail!("{OP}: qweight_marlin must be U32, got {:?}", qweight_marlin.dtype());
+        }
+        let r = expert_of_row.dims1()?;
+        if expert_of_row.dtype() != DType::U32 {
+            candle_core::bail!("{OP}: expert_of_row must be U32, got {:?}", expert_of_row.dtype());
+        }
+        if in_div == 0 || rows_in * in_div != r {
+            candle_core::bail!("{OP}: {r} rows but input has {rows_in} rows with in_div {in_div}");
+        }
+        if let Some(w) = row_w {
+            if w.dims() != [r] || w.dtype() != DType::F32 {
+                candle_core::bail!("{OP}: row_w {:?} {:?}, expected [{r}] F32", w.dims(), w.dtype());
+            }
+        }
+        let dtype = input.dtype();
+        let func_name = match dtype {
+            DType::F32 => "moe_w4a16_indexed_f32",
+            DType::F16 => "moe_w4a16_indexed_f16",
+            DType::BF16 => "moe_w4a16_indexed_bf16",
+            d => candle_core::bail!("{OP}: unsupported activation dtype {d:?}"),
+        };
+        let output = Tensor::zeros((r, n), dtype, input.device())?;
+        if r == 0 {
+            return Ok(output);
+        }
+        let input = dense_layout(input)?;
+        let qw = dense_layout(qweight_marlin)?;
+        let sc = dense_layout(scales)?;
+        let qz = dense_layout(qzeros)?;
+        let ids = dense_layout(expert_of_row)?;
+        let rw = row_w.map(dense_layout).transpose()?;
+
+        let func = self.get_func(func_name)?;
+        let cfg = LaunchConfig {
+            grid_dim: (n64 as u32, r.min(65535) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        {
+            let (o_st, _) = output.storage_and_layout();
+            let (x_st, x_lay) = input.storage_and_layout();
+            let (qw_st, qw_lay) = qw.storage_and_layout();
+            let (sc_st, sc_lay) = sc.storage_and_layout();
+            let (qz_st, qz_lay) = qz.storage_and_layout();
+            let (id_st, id_lay) = ids.storage_and_layout();
+            let rw_guard = rw.as_ref().map(|t| t.storage_and_layout());
+            let o_cuda = as_cuda(&o_st)?;
+            let x_cuda = as_cuda(&x_st)?;
+            let qw_view = as_cuda(&qw_st)?.as_cuda_slice::<u32>()?.slice(qw_lay.start_offset()..);
+            let sc_view = as_cuda(&sc_st)?.as_cuda_slice::<f16>()?.slice(sc_lay.start_offset()..);
+            let qz_view = as_cuda(&qz_st)?.as_cuda_slice::<u32>()?.slice(qz_lay.start_offset()..);
+            let id_view = as_cuda(&id_st)?.as_cuda_slice::<u32>()?.slice(id_lay.start_offset()..);
+            let rw_view = match &rw_guard {
+                Some((st, lay)) => Some(as_cuda(st)?.as_cuda_slice::<f32>()?.slice(lay.start_offset()..)),
+                None => None,
+            };
+            let null_ptr: u64 = 0;
+            let (arg_r, arg_n, arg_k) = (r as i32, n as i32, k as i32);
+            let (arg_g, arg_div, arg_e) = (group_size as i32, in_div as i32, e as i32);
+            macro_rules! launch {
+                ($t:ty) => {{
+                    let x_view = x_cuda.as_cuda_slice::<$t>()?.slice(x_lay.start_offset()..);
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<$t>()?);
+                    builder.arg(&x_view);
+                    builder.arg(&qw_view);
+                    builder.arg(&sc_view);
+                    builder.arg(&qz_view);
+                    builder.arg(&id_view);
+                    match &rw_view {
+                        Some(v) => builder.arg(v),
+                        None => builder.arg(&null_ptr),
+                    };
+                    builder.arg(&arg_r);
+                    builder.arg(&arg_n);
+                    builder.arg(&arg_k);
+                    builder.arg(&arg_g);
+                    builder.arg(&arg_div);
+                    builder.arg(&arg_e);
+                    unsafe { builder.launch(cfg) }
+                        .map_err(|e| candle_core::Error::Msg(format!("{func_name} launch: {e}")))?;
+                }};
+            }
+            match dtype {
+                DType::F32 => launch!(f32),
+                DType::F16 => launch!(f16),
+                DType::BF16 => launch!(bf16),
+                _ => unreachable!(),
+            }
+        }
+        Ok(output)
+    }
 }
+
+/// `t` itself when contiguous (its start offset is honored by the caller's
+/// slice), otherwise a dense copy. Raw-pointer kernels must never read a view
+/// from storage offset 0 (Pitfall 1).
+fn dense_layout(t: &Tensor) -> Result<Tensor> {
+    if t.is_contiguous() {
+        Ok(t.clone())
+    } else {
+        t.force_contiguous()
+    }
+}
+
+// ─── end of expert-indexed W4A16 GEMM (12-07) ───────────────────────────────
 
 // ─── GPTQ dequantization via CUDA kernel ──────────────────────────────────
 

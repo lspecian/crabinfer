@@ -828,6 +828,114 @@ extern "C" __global__ void marlin_gemm_f16(
     }
 }
 
+// ─── Expert-indexed W4A16 GEMM (12-07, MoE IndexedW4A16 executor) ─────────
+//
+// Batched MoE over GPTQ experts with no host sync: output row `r` uses expert
+// `e = expert_of_row[r]` and input row `r / in_div`:
+//
+//   out[r, :] = row_w[r] * (in[r / in_div, :] @ dequant(W_e)^T)     (row_w optional)
+//
+// Weights are stacked per expert in the same Marlin tile layout as
+// marlin_gemm_f16: qw [E, K/16, N/64, 128], scales [E, K/g, N] (f16),
+// qzeros [E, K/g, N/8] (true zeros, GPTQ v1 +1 already applied at load).
+// gate/up use in_div = top_k (row r = slot t*k+j reads token t, so x is never
+// replicated); down uses in_div = 1 with row_w = routing weights.
+//
+// Same inner body as marlin_gemm_f16 (4 K-workers per column, f32 accumulate),
+// except that group_size % 16 == 0 is required so scale/zero are hoisted out
+// of the 16-row tile loop. Activations are read and written as T (f32, f16,
+// bf16); there is no F16 activation boundary.
+//
+// Grid: (N/64, min(R, 65535)); blocks stride over rows by gridDim.y.
+// Block: (256, 1, 1).
+
+template <typename T>
+__device__ __forceinline__ void moe_w4a16_indexed_impl(
+    T* __restrict__ output,                   // [R, N]
+    const T* __restrict__ input,              // [R / in_div, K]
+    const unsigned int* __restrict__ qw,      // [E, K/16, N/64, 128]
+    const __half* __restrict__ scales,        // [E, K/g, N]
+    const unsigned int* __restrict__ qzeros,  // [E, K/g, N/8]
+    const unsigned int* __restrict__ expert_of_row, // [R]
+    const float* __restrict__ row_w,          // [R] or nullptr
+    int R, int N, int K, int group_size, int in_div, int num_experts
+) {
+    const int tile_col = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int col_in_tile = tid % 64;
+    const int k_worker = tid / 64;
+    const int num_k_workers = 4;
+    const int out_col = tile_col * 64 + col_in_tile;
+    const int num_k_tiles = K / 16;
+    const int n_tiles = N / 64;
+    const int num_groups = K / group_size;
+    const size_t qw_per_expert = (size_t)num_k_tiles * n_tiles * 128;
+    const size_t sc_per_expert = (size_t)num_groups * N;
+    const size_t qz_per_expert = (size_t)num_groups * (N / 8);
+
+    __shared__ float smem[256];
+
+    for (int row = blockIdx.y; row < R; row += gridDim.y) {
+        const unsigned int e = expert_of_row[row];
+        float acc = 0.0f;
+        if (e < (unsigned int)num_experts) {
+            const T* x = input + (size_t)(row / in_div) * K;
+            const unsigned int* qw_e = qw + (size_t)e * qw_per_expert;
+            const __half* sc_e = scales + (size_t)e * sc_per_expert;
+            const unsigned int* qz_e = qzeros + (size_t)e * qz_per_expert;
+            const int zero_pack_col = out_col / 8;
+            const int zero_bit = out_col % 8;
+            for (int kt = k_worker; kt < num_k_tiles; kt += num_k_workers) {
+                const int k_base = kt * 16;
+                const int group_idx = k_base / group_size;
+                const float scale = __half2float(sc_e[(size_t)group_idx * N + out_col]);
+                const unsigned int zp = qz_e[(size_t)group_idx * (N / 8) + zero_pack_col];
+                const int zero = (zp >> (zero_bit * 4)) & 0xF;
+                const unsigned int* tile = qw_e + ((size_t)kt * n_tiles + tile_col) * 128;
+                float part = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 16; r++) {
+                    const int linear_idx = r * 64 + col_in_tile;
+                    const unsigned int packed = tile[linear_idx / 8];
+                    const int w_int4 = (packed >> ((linear_idx % 8) * 4)) & 0xF;
+                    part += (float)(w_int4 - zero) * (float)x[k_base + r];
+                }
+                acc += part * scale;
+            }
+        }
+        // Out-of-range expert ids (never produced by the router) give zeros.
+        smem[tid] = acc;
+        __syncthreads();
+        if (k_worker == 0) {
+            float total = smem[col_in_tile];
+            for (int w = 1; w < num_k_workers; w++) {
+                total += smem[col_in_tile + w * 64];
+            }
+            if (row_w != nullptr) {
+                total *= row_w[row];
+            }
+            output[(size_t)row * N + out_col] = (T)total;
+        }
+        __syncthreads();
+    }
+}
+
+#define MOE_W4A16_INDEXED(suffix, T)                                                   \
+extern "C" __global__ void moe_w4a16_indexed_##suffix(                                 \
+    T* output, const T* input, const unsigned int* qw, const __half* scales,          \
+    const unsigned int* qzeros, const unsigned int* expert_of_row, const float* row_w, \
+    int R, int N, int K, int group_size, int in_div, int num_experts                   \
+) {                                                                                    \
+    moe_w4a16_indexed_impl<T>(output, input, qw, scales, qzeros, expert_of_row, row_w, \
+                              R, N, K, group_size, in_div, num_experts);               \
+}
+
+MOE_W4A16_INDEXED(f32, float)
+MOE_W4A16_INDEXED(f16, __half)
+MOE_W4A16_INDEXED(bf16, __nv_bfloat16)
+
+// ─── end of expert-indexed W4A16 GEMM (12-07) ─────────────────────────────
+
 // ─── Fused LayerNorm + Linear Kernel ────────────────────────────────────
 //
 // Computes: output = rmsnorm(x, norm_weight, eps) @ linear_weight^T
