@@ -161,6 +161,7 @@ mod cuda_impl {
             let gate_up = gate_up.to_device(device).map_err(|e| format!("upload gate_up: {e}"))?;
             let downs = down.iter().map(to_cpu).collect::<std::result::Result<Vec<_>, _>>()?;
             let down = stack_cpu(downs)?.to_device(device).map_err(|e| format!("upload down: {e}"))?;
+            warm_up(&gate_up, h, dtype, device).map_err(|e| format!("moe_gemm warm-up: {e}"))?;
             Ok(Self { gate_up, down, num_experts: e, hidden: h, inter: i, dtype })
         }
 
@@ -168,6 +169,19 @@ mod cuda_impl {
         pub(crate) fn stacked_shapes(&self) -> (Vec<usize>, Vec<usize>) {
             (self.gate_up.dims().to_vec(), self.down.dims().to_vec())
         }
+    }
+
+    /// One 1-token `moe_gemm` at load time. `moe_gemm_wmma` launches through
+    /// the CUDA runtime API; its one-time cudart init / lazy fatbin load is
+    /// context-wide and invalidates CUDA graph captures running concurrently
+    /// on other streams (e.g. another model's engine in a multi-model server).
+    /// Doing it here keeps that event out of the serving loop. It also surfaces
+    /// a broken kernel build as a load-time `try_build` error.
+    fn warm_up(gate_up: &Tensor, h: usize, dtype: DType, device: &Device) -> Result<()> {
+        let x = Tensor::zeros((1, h), dtype, device)?;
+        let zero = Tensor::zeros(1, DType::U32, device)?;
+        moe_gemm(&x, gate_up, &None, &zero, &zero, 1, false)?;
+        Ok(())
     }
 
     fn bail<T>(msg: String) -> Result<T> {
@@ -276,6 +290,36 @@ mod tests {
 
     /// Serializes this module's GPU tests (the memory test needs quiet VRAM).
     static GPU: Mutex<()> = Mutex::new(());
+
+    /// Number of `#[ignore]`d GPU tests the child process must run.
+    const GPU_TESTS: usize = 20;
+
+    /// Runs every `cuda_*` test of this module in a child process.
+    ///
+    /// `moe_gemm` is the only code in the crate that launches through the CUDA
+    /// runtime API; its one-time cudart init / lazy fatbin load is context-wide
+    /// and invalidates CUDA graph captures that other tests run concurrently in
+    /// the same process (seen as `CUBLAS_STATUS_INTERNAL_ERROR` during capture
+    /// in tiny_llama_engine_graphs_match_eager). A child process has its own
+    /// context. The child also gives the VRAM accounting test a quiet pool.
+    /// Run one directly with `cargo test ... moe_fused::tests::<name> -- --ignored`.
+    #[test]
+    fn cuda_fused_gpu_suite() {
+        if Device::new_cuda_with_stream(0).is_err() {
+            eprintln!("no CUDA device; skipping");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["serving::models::moe_fused::tests::cuda_", "--ignored", "--test-threads=1", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{stdout}\n{stderr}");
+        assert!(out.status.success(), "GPU child failed:\n{stdout}\n{stderr}");
+        let ok = stdout.lines().filter(|l| l.starts_with("test ") && l.ends_with("... ok")).count();
+        assert_eq!(ok, GPU_TESTS, "GPU child ran {ok} tests, expected {GPU_TESTS}:\n{stdout}");
+    }
 
     /// A CUDA device on its own (non-legacy) stream. Work on the legacy NULL
     /// stream (`Device::new_cuda`) implicitly synchronizes with other blocking
@@ -452,43 +496,53 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t1_k4() {
         parity(1, 4);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t7_k4() {
         parity(7, 4);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t64_k4() {
         parity(64, 4);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t1024_k4() {
         parity(1024, 4);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t2048_k4() {
         parity(2048, 4);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t1_k8() {
         parity(1, 8);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t7_k8() {
         parity(7, 8);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t64_k8() {
         parity(64, 8);
     }
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t1024_k8() {
         parity(1024, 8);
     }
     /// 2048 * 8 = 16384 slots: two routing chunks (argsort limit), no error.
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_matches_grouped_t2048_k8() {
         parity(2048, 8);
     }
@@ -521,6 +575,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_all_to_one() {
         skewed_parity(&[(5, 3.0), (1, 2.0), (2, 1.5), (3, 1.0)], |c| {
             assert_eq!(c[5], 33, "every token routes to expert 5: {c:?}");
@@ -529,6 +584,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_empty_expert() {
         skewed_parity(&[(0, -5.0), (15, -5.0)], |c| {
             assert_eq!(c[0], 0, "{c:?}");
@@ -537,6 +593,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_kind_and_zero_syncs() {
         let Some((_g, dev)) = gpu() else { return };
         let f = fx(7, 4);
@@ -559,6 +616,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_rejects_unaligned() {
         let Some((_g, dev)) = gpu() else { return };
         let (h, i) = (36, 128);
@@ -591,6 +649,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_rejects_f32() {
         let Some((_g, dev)) = gpu() else { return };
         let cfg = RouterConfig::softmax_greedy(E, 4, true);
@@ -608,6 +667,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_f16_matches_grouped() {
         let Some((_g, dev)) = gpu() else { return };
         let mut f = fx(55, 4);
@@ -621,6 +681,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_offset_view_guard() {
         let Some((_g, dev)) = gpu() else { return };
         let f = fx(13, 4);
@@ -667,38 +728,9 @@ mod tests {
         (free, used)
     }
 
-    const MEM_CHILD_ENV: &str = "CRABINFER_FUSED_MEM_CHILD";
-
-    /// Runs [`fused_bf16_single_upload_child`] in a child process. The
-    /// measurement's large alloc/free + sync cycles (pool trims) invalidate
-    /// CUDA graph captures that parallel tests in the same process run (seen as
-    /// tiny_llama_engine_graphs_match_eager flakes); a separate process has its
-    /// own context, and the pool counters only see the child's allocations.
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_bf16_single_upload() {
-        if Device::new_cuda_with_stream(0).is_err() {
-            eprintln!("no CUDA device; skipping");
-            return;
-        }
-        let name = "serving::models::moe_fused::tests::fused_bf16_single_upload_child";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
-            .env(MEM_CHILD_ENV, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        eprintln!("{stderr}");
-        assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
-        assert!(stdout.contains("1 passed"), "child did not run the test:\n{stdout}");
-    }
-
-    #[test]
-    #[ignore = "run by cuda_fused_bf16_single_upload in a child process"]
-    fn fused_bf16_single_upload_child() {
-        if std::env::var_os(MEM_CHILD_ENV).is_none() {
-            return;
-        }
         let Some((_g, dev)) = gpu() else { return };
         let (e, h, i) = (16usize, 512usize, 512usize);
         let w = experts(21, e, h, i, DType::BF16);
@@ -731,6 +763,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_fused_stacks_gpu_resident_experts() {
         let Some((_g, dev)) = gpu() else { return };
         let w = experts(31, E, 64, 32, DType::BF16);
@@ -763,6 +796,7 @@ mod tests {
     /// Fork bug regression: f16 `from_float` converted the raw f16 bits as an
     /// integer (64.0 came out as 21504.0 == 0x5400). Exact small sums.
     #[test]
+    #[ignore = "GPU: run in a child process by cuda_fused_gpu_suite"]
     fn cuda_moe_gemm_half_output_exact() {
         let Some((_g, dev)) = gpu() else { return };
         for dt in [DType::BF16, DType::F16] {
