@@ -392,6 +392,16 @@ impl ModelRunner for LlamaModel {
         Some(&self.embed_table)
     }
 
+    fn k_proj_bias(&self, kv_layer: usize) -> Option<Tensor> {
+        let l = self.layers.get(kv_layer)?;
+        // A K norm rescales channels after the bias, so the bias no longer
+        // predicts post-RoPE K magnitudes.
+        if l.attn_k_norm.is_some() {
+            return None;
+        }
+        l.attn_k_bias.clone()
+    }
+
     fn clone_model(&self) -> Box<dyn ModelRunner> {
         Box::new(LlamaModel {
             embed_table: self.embed_table.clone(),

@@ -17,6 +17,15 @@
 //! +-65504) so scales and dequantized values are always finite. `i8` is
 //! stored in `u8` buffers with `as` casts only, never through a candle dtype
 //! conversion.
+//!
+//! Static per-channel K smoothing (13-06b): an optional F32 `[H, D]` plane
+//! `ksm` (all entries >= 1) per layer. On write, K channel `d` of head `h`
+//! is stored as `quantize(sanitize(k[d]) / ksm[h, d])` with the usual
+//! per-(token, head) absmax scale; every read multiplies the channel back:
+//! gather dequantizes `(q * ks) * ksm[h, d]` and decode folds the factor
+//! into the query, `score = (sum_d (q[d] * ksm[h, d]) * k_i8[d]) * ks * scale`.
+//! The factor cancels exactly, so only quantization error changes. V is never
+//! smoothed. `ksm = None` is the pre-13-06b scheme, bit for bit.
 
 /// Values are clamped to the f16 finite range before quantization.
 pub const KV_FINITE_MAX: f32 = 65504.0;
@@ -84,7 +93,18 @@ pub fn scale_index(slot: usize, head: usize, h: usize, b: usize) -> usize {
     (blk * h + head) * b + off
 }
 
-/// Quantize and store one (token, head) K/V pair at `slot`.
+/// K smoothing factors of `head` from an optional `[H, D]` plane.
+pub fn smooth_row(ksm: Option<&[f32]>, head: usize, dim: usize) -> Option<&[f32]> {
+    ksm.map(|s| &s[head * dim..(head + 1) * dim])
+}
+
+/// `sanitize(k[d]) / s[d]` (the K vector actually quantized when smoothing).
+pub fn smooth_k(k: &[f32], s: &[f32]) -> Vec<f32> {
+    k.iter().zip(s).map(|(&v, &f)| sanitize(v) / f).collect()
+}
+
+/// Quantize and store one (token, head) K/V pair at `slot`. `ksm` is the
+/// optional `[H, D]` K smoothing plane (see the module docs).
 #[allow(clippy::too_many_arguments)]
 pub fn write_int8_token(
     k_cache: &mut [u8],
@@ -98,8 +118,12 @@ pub fn write_int8_token(
     h: usize,
     dim: usize,
     b: usize,
+    ksm: Option<&[f32]>,
 ) {
-    let (kq, ks) = quantize_int8(k);
+    let (kq, ks) = match smooth_row(ksm, head, dim) {
+        Some(s) => quantize_int8(&smooth_k(k, s)),
+        None => quantize_int8(k),
+    };
     let (vq, vs) = quantize_int8(v);
     for d in 0..dim {
         k_cache[k_index(slot, head, d, h, dim, b)] = kq[d] as u8;
@@ -128,7 +152,8 @@ pub fn read_int8_codes(
     (kq, k_scale[si], vq, v_scale[si])
 }
 
-/// Dequantized K and V of one (slot, head).
+/// Dequantized K and V of one (slot, head); K channels are multiplied by
+/// the smoothing factors (`(q * ks) * ksm[head, d]`) when `ksm` is Some.
 #[allow(clippy::too_many_arguments)]
 pub fn read_int8_token(
     k_cache: &[u8],
@@ -140,9 +165,14 @@ pub fn read_int8_token(
     h: usize,
     dim: usize,
     b: usize,
+    ksm: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
     let (kq, ks, vq, vs) = read_int8_codes(k_cache, v_cache, k_scale, v_scale, slot, head, h, dim, b);
-    (dequantize_int8(&kq, ks), dequantize_int8(&vq, vs))
+    let mut k = dequantize_int8(&kq, ks);
+    if let Some(s) = smooth_row(ksm, head, dim) {
+        k.iter_mut().zip(s).for_each(|(x, f)| *x *= f);
+    }
+    (k, dequantize_int8(&vq, vs))
 }
 
 /// Quantize-on-write for a batch: `key`/`value` are `[T, H, D]` row-major,
@@ -159,6 +189,7 @@ pub fn reshape_and_cache_int8(
     h: usize,
     dim: usize,
     b: usize,
+    ksm: Option<&[f32]>,
 ) {
     for (t, &slot) in slots.iter().enumerate() {
         if slot < 0 {
@@ -168,7 +199,7 @@ pub fn reshape_and_cache_int8(
             let o = (t * h + head) * dim;
             write_int8_token(
                 k_cache, v_cache, k_scale, v_scale, slot as usize, head,
-                &key[o..o + dim], &value[o..o + dim], h, dim, b,
+                &key[o..o + dim], &value[o..o + dim], h, dim, b, ksm,
             );
         }
     }
@@ -187,7 +218,8 @@ pub struct Int8DecodeGeom {
 }
 
 /// Decode attention over int8 pages, in the same order as the CUDA kernel:
-/// `score = (sum_d q[d] * k_i8[d]) * ks * scale`, `out = sum_t p_t * vs_t * v_i8`.
+/// `score = (sum_d q'[d] * k_i8[d]) * ks * scale`, `out = sum_t p_t * vs_t * v_i8`,
+/// where `q'[d] = q[d] * ksm[kv_head, d]` when K smoothing is on (else `q`).
 ///
 /// `q`/`out` are `[num_seqs, num_heads, head_size]`. Sequences with
 /// `context_lens[s] == 0` produce zeros.
@@ -202,6 +234,7 @@ pub fn paged_attention_int8(
     block_tables: &[i32],
     context_lens: &[i32],
     g: &Int8DecodeGeom,
+    ksm: Option<&[f32]>,
 ) {
     let (nh, hkv, dim, b) = (g.num_heads, g.num_kv_heads, g.head_size, g.block_size);
     let gqa = nh / hkv;
@@ -217,7 +250,10 @@ pub fn paged_attention_int8(
         for head in 0..nh {
             let kvh = head / gqa;
             let qo = (seq * nh + head) * dim;
-            let qv = &q[qo..qo + dim];
+            let qv: Vec<f32> = match smooth_row(ksm, kvh, dim) {
+                Some(s) => q[qo..qo + dim].iter().zip(s).map(|(a, f)| a * f).collect(),
+                None => q[qo..qo + dim].to_vec(),
+            };
             let mut scores = Vec::with_capacity(ctx);
             for t in 0..ctx {
                 let slot = slot_of(t);
@@ -262,6 +298,7 @@ pub fn gather_int8(
     h: usize,
     dim: usize,
     b: usize,
+    ksm: Option<&[f32]>,
 ) -> (Vec<f32>, Vec<f32>) {
     let total: usize = ctx_lens.iter().sum();
     let mut ko = Vec::with_capacity(total * h * dim);
@@ -270,7 +307,7 @@ pub fn gather_int8(
         for t in 0..n {
             let slot = block_table[s * bt_stride + t / b] as usize * b + t % b;
             for head in 0..h {
-                let (k, v) = read_int8_token(k_cache, v_cache, k_scale, v_scale, slot, head, h, dim, b);
+                let (k, v) = read_int8_token(k_cache, v_cache, k_scale, v_scale, slot, head, h, dim, b, ksm);
                 ko.extend(k);
                 vo.extend(v);
             }
@@ -370,6 +407,8 @@ pub(crate) mod tests {
         pub v: Tensor,
         pub ks: Tensor,
         pub vs: Tensor,
+        /// Optional K smoothing plane `[H, D]` (13-06b).
+        pub sm: Option<Tensor>,
     }
 
     impl Int8Planes {
@@ -379,10 +418,16 @@ pub(crate) mod tests {
                 v: Tensor::zeros((num_blocks, h, d, b), DType::U8, dev).unwrap(),
                 ks: Tensor::zeros((num_blocks, h, b), DType::F32, dev).unwrap(),
                 vs: Tensor::zeros((num_blocks, h, b), DType::F32, dev).unwrap(),
+                sm: None,
             }
         }
+        /// Same planes with a K smoothing plane (`[h * d]` factors).
+        pub fn with_smooth(mut self, s: Option<&[f32]>, h: usize, d: usize, dev: &Device) -> Self {
+            self.sm = s.map(|s| Tensor::from_vec(s.to_vec(), (h, d), dev).unwrap());
+            self
+        }
         pub fn layer(&self) -> KvQuantLayer<'_> {
-            KvQuantLayer { mode: KvQuantMode::Int8, k_scale: &self.ks, v_scale: &self.vs }
+            KvQuantLayer { mode: KvQuantMode::Int8, k_scale: &self.ks, v_scale: &self.vs, k_smooth: self.sm.as_ref() }
         }
         pub fn host(&self) -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<f32>) {
             (
@@ -491,6 +536,123 @@ pub(crate) mod tests {
         assert!(diff16 < 1e-2, "f16 path diff {diff16}");
     }
 
+    // ─── K smoothing (13-06b) ───────────────────────────────────────────
+
+    /// K with Qwen2.5-like outlier channels per head (bias up to ~110x the
+    /// median) and the factors derived from that bias (alpha 1).
+    pub(crate) fn outlier_k(n: usize, h: usize, d: usize, seed: u64) -> (Vec<f32>, Vec<f32>) {
+        let mut bias = pseudo_random(h * d, seed);
+        bias.iter_mut().for_each(|b| *b *= 2.7);
+        for head in 0..h {
+            bias[head * d + d - 1] = 147.0 - 20.0 * head as f32;
+            bias[head * d + d - 2] = -120.0;
+            bias[head * d + d / 2 - 4] = 40.0;
+        }
+        let s = crate::serving::kv_smooth::factors_from_bias(&bias, h, d, 1.0).unwrap();
+        let noise = pseudo_random(n * h * d, seed + 1);
+        let k = (0..n * h * d).map(|i| bias[i % (h * d)] + 1.5 * noise[i]).collect();
+        (k, s)
+    }
+
+    #[test]
+    fn cpu_int8_smooth_reshape_then_gather() {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        let (h, d, n) = (2usize, 64usize, 40usize);
+        let (k, s) = outlier_k(n, h, d, 900);
+        let v = pseudo_random(n * h * d, 901);
+        let slots: Vec<i32> = (0..n as i32).map(|t| [2, 0, 1][t as usize / B] * B as i32 + t % B as i32).collect();
+        let bt = Tensor::new(&[[2i32, 0, 1]], &dev).unwrap();
+        let kt = Tensor::from_vec(k.clone(), (n, h, d), &dev).unwrap();
+        let vt = Tensor::from_vec(v.clone(), (n, h, d), &dev).unwrap();
+        let sm = Tensor::new(slots.as_slice(), &dev).unwrap();
+        let plain = Int8Planes::new(3, h, d, B, &dev);
+        let smooth = Int8Planes::new(3, h, d, B, &dev).with_smooth(Some(&s), h, d, &dev);
+        let ones = Int8Planes::new(3, h, d, B, &dev).with_smooth(Some(&vec![1.0; h * d]), h, d, &dev);
+        for p in [&plain, &smooth, &ones] {
+            cpu.reshape_and_cache_quant(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+        }
+        // An all-ones plane is bit-identical to no plane.
+        assert!(plain.host() == ones.host());
+        let gather = |p: &Int8Planes| -> (Vec<f32>, Vec<f32>) {
+            let (k, v) = cpu.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[n], h, d, B, DType::F32).unwrap();
+            (k.flatten_all().unwrap().to_vec1().unwrap(), v.flatten_all().unwrap().to_vec1().unwrap())
+        };
+        let (kp, vp) = gather(&plain);
+        let (ks, vs) = gather(&smooth);
+        // V is never smoothed.
+        assert_eq!(vp, vs);
+        // Exact expected values: (q * scale) * s.
+        let mut want = Vec::new();
+        for t in 0..n * h {
+            let row = &s[(t % h) * d..(t % h + 1) * d];
+            let (q, sc) = quantize_int8(&smooth_k(&k[t * d..(t + 1) * d], row));
+            want.extend(dequantize_int8(&q, sc).iter().zip(row).map(|(x, f)| x * f));
+        }
+        assert_eq!(ks, want);
+        // Ordinary channels (factor 1) are reconstructed much better.
+        let (mut ep, mut es, mut m) = (0f64, 0f64, 0usize);
+        for i in 0..k.len() {
+            if s[i % (h * d)] == 1.0 {
+                ep += ((k[i] - kp[i]) as f64).powi(2);
+                es += ((k[i] - ks[i]) as f64).powi(2);
+                m += 1;
+            }
+        }
+        let (rp, rs) = ((ep / m as f64).sqrt(), (es / m as f64).sqrt());
+        eprintln!("kv_quant smooth gather: ordinary-channel RMS err plain {rp:.4} smoothed {rs:.4}");
+        assert!(rs * 10.0 < rp, "{rp} vs {rs}");
+        // Overall K error also drops.
+        let tot = |a: &[f32]| (k.iter().zip(a).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / k.len() as f64).sqrt();
+        assert!(tot(&ks) < tot(&kp), "overall {} vs {}", tot(&ks), tot(&kp));
+        // A wrong-shaped plane is refused.
+        let bad = Int8Planes::new(3, h, d, B, &dev).with_smooth(Some(&vec![1.0; d]), 1, d, &dev);
+        let e = cpu.reshape_and_cache_quant(&kt, &vt, &bad.k, &bad.v, &bad.layer(), &sm).unwrap_err().to_string();
+        assert!(e.contains("k_smooth"), "{e}");
+    }
+
+    #[test]
+    fn cpu_int8_smooth_decode_matches_float_on_dequant() {
+        let cpu = CpuBackend::new();
+        let dev = Device::Cpu;
+        let (nh, h, d, n) = (4usize, 2usize, 64usize, 40usize);
+        let (k, s) = outlier_k(n, h, d, 910);
+        let v = pseudo_random(n * h * d, 911);
+        let slots: Vec<i32> = (0..n as i32).map(|t| [2, 0, 1][t as usize / B] * B as i32 + t % B as i32).collect();
+        let bt = Tensor::new(&[[2i32, 0, 1]], &dev).unwrap();
+        let kt = Tensor::from_vec(k.clone(), (n, h, d), &dev).unwrap();
+        let vt = Tensor::from_vec(v.clone(), (n, h, d), &dev).unwrap();
+        let sm = Tensor::new(slots.as_slice(), &dev).unwrap();
+        let p = Int8Planes::new(3, h, d, B, &dev).with_smooth(Some(&s), h, d, &dev);
+        cpu.reshape_and_cache_quant(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+        // Float cache over the smoothed-back dequantized K/V.
+        let (kd, vd) = cpu.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[n], h, d, B, DType::F32).unwrap();
+        let (fk, fv) = cpu.allocate_kv_caches(1, 3, h, d, DType::F32, &dev).unwrap();
+        cpu.reshape_and_cache(&kd, &vd, &fk[0], &fv[0], &sm).unwrap();
+        let (exk, exv) = cpu.allocate_kv_caches(1, 3, h, d, DType::F32, &dev).unwrap();
+        cpu.reshape_and_cache(&kt, &vt, &exk[0], &exv[0], &sm).unwrap();
+        let q = Tensor::from_vec(pseudo_random(nh * d, 912), (1, nh, d), &dev).unwrap();
+        let cl = Tensor::new(&[n as i32], &dev).unwrap();
+        let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: h, scale: 1.0 / (d as f32).sqrt(), max_context_len: n };
+        let run = |f: &dyn Fn(&Tensor)| -> Vec<f32> {
+            let o = Tensor::zeros((1, nh, d), DType::F32, &dev).unwrap();
+            f(&o);
+            o.flatten_all().unwrap().to_vec1().unwrap()
+        };
+        let a = run(&|o| cpu.paged_attention_quant(o, &q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap());
+        let b = run(&|o| cpu.paged_attention(o, &q, &fk[0], &fv[0], &bt, &cl, &cfg).unwrap());
+        let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(diff < 1e-4, "smoothed int8 decode vs float-on-dequant max diff {diff}");
+        // And it is closer to exact float attention than unsmoothed int8.
+        let plain = Int8Planes::new(3, h, d, B, &dev);
+        cpu.reshape_and_cache_quant(&kt, &vt, &plain.k, &plain.v, &plain.layer(), &sm).unwrap();
+        let c = run(&|o| cpu.paged_attention_quant(o, &q, &plain.k, &plain.v, &plain.layer(), &bt, &cl, &cfg).unwrap());
+        let e = run(&|o| cpu.paged_attention(o, &q, &exk[0], &exv[0], &bt, &cl, &cfg).unwrap());
+        let err = |x: &[f32]| x.iter().zip(&e).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        eprintln!("kv_quant smooth decode: max err vs exact plain {:.4e} smoothed {:.4e}", err(&c), err(&a));
+        assert!(err(&a) < err(&c));
+    }
+
     struct NoQuant;
     impl KernelBackend for NoQuant {
         fn name(&self) -> &'static str { "noquant" }
@@ -515,7 +677,7 @@ pub(crate) mod tests {
         let err = nq.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &p.layer(), &sm).unwrap_err().to_string();
         assert!(err.contains("noquant") && err.contains("int8"), "{err}");
         // K8V4 is refused by the CPU backend until 13-08.
-        let k8 = KvQuantLayer { mode: KvQuantMode::K8V4, k_scale: &p.ks, v_scale: &p.vs };
+        let k8 = KvQuantLayer::new(KvQuantMode::K8V4, &p.ks, &p.vs);
         assert!(cpu.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &k8, &sm).is_err());
     }
 

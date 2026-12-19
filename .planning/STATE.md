@@ -125,3 +125,10 @@ Resume file: None
 ### Carry-forward for Phase 12 (found in 11-01)
 - DeepSeek `sdpa_attention` (deepseek.rs MLA) attends only within the current chunk and never reads the paged KV cache → decode steps attend only to themselves; logits finite but semantically wrong. MUST be fixed in Phase 12 alongside MOE-02 routing correctness (add a greedy-vs-reference test).
 - (11-02) `--swap-space` is a no-op in the server: SwapManager::new has no callers outside swap.rs. Phase 16 (host KV tier) must wire the real pinned path; PinnedAccountant is ready.
+
+## Progress log (2026-12-19)
+- Phase 11: code complete; VERIFICATION = human_needed (only FOUND-06 H100 run pending — bundle with 15-08/12-08 H100 items, needs Luis's cost approval).
+- Merged to v1.1-impl: 11-05 (prefix reuse + chunked prefill continuation), RopeStyle fix, Marlin server activation, Qwen bias-add graph capture, 12-01.
+- Execution model: per-phase worktrees crabinfer-wt-{12,13,15} on wt/{N}; plans start with `git merge v1.1-impl`; orchestrator merges each finished plan. GPU lock /tmp/crabinfer-gpu.lock.
+- Carry-forward for Phase 16: `--swap-space` still no-op in server; HKV must add a server e2e showing nonzero then zero pinned bytes.
+- Known gaps logged: AWQ packing likely wrong (12-07 adds AWQ grouped parity), Marlin under graph capture untested (GPTQ/AWQ run eager).

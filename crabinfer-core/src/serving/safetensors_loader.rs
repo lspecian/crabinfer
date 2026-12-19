@@ -829,6 +829,19 @@ impl ModelRunner for SafetensorsQwenModel {
         Some(&self.embed_table)
     }
 
+    fn k_proj_bias(&self, kv_layer: usize) -> Option<Tensor> {
+        // Main layers, then MTP layers (KV at `num_layers + i`).
+        if let Some(l) = self.layers.get(kv_layer) {
+            // A K norm (Qwen3) rescales channels after the bias.
+            if l.attn_k_norm.is_some() {
+                return None;
+            }
+            // GPTQ/AWQ projections apply their own bias.
+            return l.attn_k_bias.clone().or_else(|| l.attn_k.owned_bias().cloned());
+        }
+        self.mtp_layers.get(kv_layer.checked_sub(self.layers.len())?)?.k_bias.clone()
+    }
+
     fn clone_model(&self) -> Box<dyn ModelRunner> {
         Box::new(SafetensorsQwenModel {
             embed_table: self.embed_table.clone(),

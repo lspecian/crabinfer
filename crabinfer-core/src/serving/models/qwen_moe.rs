@@ -810,6 +810,14 @@ impl ModelRunner for SafetensorsQwenMoeModel {
         Box::new(self.clone_with_fresh_stats())
     }
 
+    fn k_proj_bias(&self, kv_layer: usize) -> Option<Tensor> {
+        let l = self.layers.get(kv_layer)?;
+        if !matches!(l.qk_norm, QkNorm::None) {
+            return None;
+        }
+        l.k_bias.clone().or_else(|| l.k.owned_bias().cloned())
+    }
+
     fn num_layers(&self) -> usize {
         self.config.num_layers
     }

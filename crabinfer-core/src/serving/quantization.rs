@@ -253,6 +253,22 @@ pub struct KvQuantView<'a> {
     pub mode: KvQuantMode,
     /// Per-layer `(k_scale, v_scale)`.
     pub scales: &'a [(Tensor, Tensor)],
+    /// Per-layer static K smoothing planes, F32 `[num_kv_heads, head_size]`
+    /// (13-06b, see `serving::kv_smooth`). Empty, shorter than the layer
+    /// count, or `None` for a layer means no smoothing for that layer.
+    pub k_smooth: &'a [Option<Tensor>],
+}
+
+impl<'a> KvQuantView<'a> {
+    /// A view without K smoothing.
+    pub fn new(mode: KvQuantMode, scales: &'a [(Tensor, Tensor)]) -> Self {
+        Self { mode, scales, k_smooth: &[] }
+    }
+
+    /// The K smoothing plane of `layer`, if any.
+    pub fn k_smooth_for(&self, layer: usize) -> Option<&'a Tensor> {
+        self.k_smooth.get(layer).and_then(|s| s.as_ref())
+    }
 }
 
 /// Single source of truth for the paged KV cache layout, byte budget and
@@ -1475,10 +1491,15 @@ impl MaybeQuantizedLinear {
     /// load `{prefix}.bias` alongside the packed weights). Callers that add a
     /// separately loaded bias must skip it in that case.
     pub fn owns_bias(&self) -> bool {
+        self.owned_bias().is_some()
+    }
+
+    /// The bias a GPTQ/AWQ layer applies itself (see [`Self::owns_bias`]).
+    pub fn owned_bias(&self) -> Option<&Tensor> {
         match self {
-            Self::Gptq(g) => g.bias.is_some(),
-            Self::Awq(a) => a.inner.bias.is_some(),
-            _ => false,
+            Self::Gptq(g) => g.bias.as_ref(),
+            Self::Awq(a) => a.inner.bias.as_ref(),
+            _ => None,
         }
     }
 

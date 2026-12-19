@@ -21,6 +21,7 @@ pub mod host_kv;
 pub mod hub_download;
 pub mod kernels;
 pub mod kv_cache;
+pub mod kv_smooth;
 pub mod lora;
 pub mod models;
 pub mod ngram_draft;

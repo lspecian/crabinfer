@@ -185,6 +185,8 @@ struct Loaded {
     /// Corpus tokens (N + 1: inputs and the target of the last input).
     tokens: Vec<u32>,
     model_label: String,
+    /// Token ids of `kv_smooth::CALIB_TEXT` (K smoothing warmup; None for fixtures).
+    calib_tokens: Option<Vec<u32>>,
     _tmp: Option<tempfile::TempDir>,
 }
 
@@ -291,7 +293,7 @@ fn load(args: &Args, device: &Device, act: DType) -> Res<Loaded> {
                     (1 + s % (tiny_llama::VOCAB as u64 - 1)) as u32
                 })
                 .collect();
-            return Ok(Loaded { model, tokens, model_label: "fixture:tiny-llama".into(), _tmp: Some(tmp) });
+            return Ok(Loaded { model, tokens, model_label: "fixture:tiny-llama".into(), calib_tokens: None, _tmp: Some(tmp) });
         }
         #[cfg(not(feature = "test-fixtures"))]
         {
@@ -312,7 +314,11 @@ fn load(args: &Args, device: &Device, act: DType) -> Res<Loaded> {
     };
     let tokens = corpus_tokens(&tok, &text, need)?;
     let model = load_model(&path, device, act)?;
-    Ok(Loaded { model, tokens, model_label: path.display().to_string(), _tmp: None })
+    let calib_tokens = tok
+        .encode(crabinfer_core::serving::kv_smooth::CALIB_TEXT, false)
+        .map(|e| e.get_ids().to_vec())
+        .ok();
+    Ok(Loaded { model, tokens, model_label: path.display().to_string(), calib_tokens, _tmp: None })
 }
 
 // ─── Lockstep forward ───────────────────────────────────────────────────────
@@ -322,6 +328,8 @@ struct ModeCache {
     name: String,
     planes: KvPlanes,
     mode: KvQuantMode,
+    /// Static K smoothing planes (13-06b), built exactly as the engine does.
+    k_smooth: Vec<Option<Tensor>>,
 }
 
 struct StepInputs {
@@ -372,7 +380,11 @@ fn ctx<'a>(
         max_context_len: inp.start + inp.n,
         is_all_decode: inp.n == 1 && inp.start > 0,
         backend,
-        kv_quant: cache.planes.scales.as_deref().map(|scales| KvQuantView { mode: cache.mode, scales }),
+        kv_quant: cache
+            .planes
+            .scales
+            .as_deref()
+            .map(|scales| KvQuantView { mode: cache.mode, scales, k_smooth: &cache.k_smooth }),
     }
 }
 
@@ -522,6 +534,8 @@ fn run(args: Args) -> Res<Value> {
     }
     let num_blocks = args.n.div_ceil(BLOCK_SIZE);
     let mut caches = Vec::new();
+    let mut k_smooth_stats = serde_json::Map::new();
+    let smooth_cfg = crabinfer_core::serving::kv_smooth::KSmoothConfig::from_env();
     for name in std::iter::once(&args.reference).chain(args.modes.iter()) {
         let (kv, sd) = kv_mode(name, act)?;
         let spec = KvCacheSpec::new(kv, sd, cfg, model.num_kv_layers(), BLOCK_SIZE)?;
@@ -535,7 +549,24 @@ fn run(args: Args) -> Res<Value> {
             num_blocks,
             (spec.bytes_per_block() * num_blocks) as f64 / (1 << 20) as f64
         );
-        caches.push(ModeCache { name: name.clone(), planes, mode: spec.mode });
+        let (k_smooth, ks_stats) = crabinfer_core::serving::kv_smooth::build_k_smooth(
+            model,
+            spec.mode,
+            model.num_kv_layers(),
+            &device,
+            &smooth_cfg,
+            loaded.calib_tokens.as_deref(),
+        )
+        .map_err(|e| format!("k smoothing {name}: {e}"))?;
+        if spec.mode != KvQuantMode::None {
+            eprintln!(
+                "kv mode {name}: K smoothing {}/{} layers, source {:?}, alpha {}, max factor {:.1}, {} warmup tokens",
+                ks_stats.layers, ks_stats.num_kv_layers, ks_stats.source, ks_stats.alpha, ks_stats.max_factor,
+                ks_stats.calib_tokens
+            );
+            k_smooth_stats.insert(name.clone(), serde_json::to_value(&ks_stats).map_err(|e| e.to_string())?);
+        }
+        caches.push(ModeCache { name: name.clone(), planes, mode: spec.mode, k_smooth });
     }
 
     let tokens = &loaded.tokens;
@@ -632,6 +663,8 @@ fn run(args: Args) -> Res<Value> {
         "scored": ref_stats.scored,
         "ref": {"mode": args.reference, "ppl": ref_ppl},
         "modes": Value::Object(modes),
+        // Static K smoothing per quantized mode (13-06b): alpha, layers with a plane, max factor.
+        "k_smooth": Value::Object(k_smooth_stats),
         // Context/fresh prefill calls that went through FA2 varlen (0 without flash-attn
         // or when the dtypes keep prefill on SDPA, e.g. F32 activations over an F32 cache).
         "fa2_varlen_calls": crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS
