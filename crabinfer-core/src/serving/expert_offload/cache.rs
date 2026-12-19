@@ -278,6 +278,13 @@ impl VramExpertCache {
         })
     }
 
+    /// (S0 serving stream, S1 copy stream) of a GPU cache (14-06: staging, ring
+    /// and probe share the protocol).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn streams(&self) -> Option<(&Arc<CudaStream>, &Arc<CudaStream>)> {
+        self.copy.as_ref().map(|c| (&c.s0, &c.s1))
+    }
+
     /// Stacked slot tensors (gate, up, down) of a GPU layer.
     #[cfg(feature = "cuda")]
     pub fn slot_tensors(&self, layer: usize) -> Option<(&QTensor, &QTensor, &QTensor)> {
