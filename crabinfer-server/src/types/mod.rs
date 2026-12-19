@@ -3,3 +3,4 @@ pub mod common;
 pub mod embeddings;
 pub mod guided;
 pub mod openai;
+pub mod responses;
