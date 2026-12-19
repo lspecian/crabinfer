@@ -2,3 +2,4 @@
 //! `test-fixtures` feature). Nothing here is used at runtime.
 
 pub mod tiny_moe;
+pub mod tiny_llama;

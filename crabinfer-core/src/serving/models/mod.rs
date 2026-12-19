@@ -234,6 +234,26 @@ pub fn supported_architectures() -> Vec<&'static str> {
 
 // ─── Shared building blocks ───────────────────────────────────────────────
 
+/// Look up token embeddings and cast them to the model's activation dtype.
+///
+/// Embedding tables are kept in FP32 (DTYPE-04) while projection weights
+/// follow the serving dtype (BF16/F16 on CUDA). The residual stream has to
+/// run in the projections' dtype, so this is the one place the hidden state
+/// changes dtype on the way in; the FP32 lm_head casts back on the way out
+/// (see `MaybeQuantizedLinear::forward`).
+pub(crate) fn embed_tokens(
+    table: &Tensor,
+    input_ids: &Tensor,
+    act_dtype: Option<candle_core::DType>,
+    backend: &dyn KernelBackend,
+) -> Result<Tensor> {
+    let h = backend.embedding(table, input_ids)?;
+    match act_dtype {
+        Some(dt) if dt != h.dtype() => h.to_dtype(dt),
+        _ => Ok(h),
+    }
+}
+
 /// RMS Layer Normalization.
 ///
 /// Dequantizes the GGUF weight at construction time and applies
@@ -255,6 +275,11 @@ impl RmsNorm {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if self.weight.dtype() != x.dtype() {
+            // Norm weights are kept in FP32 (DTYPE-04); candle's rms_norm
+            // wants matching dtypes.
+            return candle_nn::ops::rms_norm(x, &self.weight.to_dtype(x.dtype())?, self.eps);
+        }
         candle_nn::ops::rms_norm(x, &self.weight, self.eps)
     }
 
@@ -278,11 +303,14 @@ impl RmsNorm {
         // Only use fused path for dense (non-quantized) linear layers
         // because the fused kernel expects a dense weight matrix.
         match linear.weight_tensor() {
-            Some(weight) => {
+            // The fused kernel needs the weight in the activation dtype; a
+            // mismatched (e.g. FP32 lm_head behind BF16 layers) weight would be
+            // re-cast on every call, so take the unfused path instead.
+            Some(weight) if weight.dtype() == x.dtype() => {
                 backend.fused_layernorm_linear(x, &self.weight, self.eps, weight)
             }
-            None => {
-                // Quantized or GGUF linear: use unfused path
+            _ => {
+                // Quantized/GGUF or dtype-mismatched linear: unfused path
                 let normed = backend.fused_rmsnorm(x, &self.weight, self.eps)?;
                 linear.forward(&normed)
             }

@@ -109,14 +109,37 @@ impl PagedAttentionLayer {
             self.num_kv_heads, self.head_size, self.cos.dims()[1] * 2,
         )?;
 
-        // Write K, V to paged cache via backend
+        // Write K, V to paged cache via backend.
+        //
+        // The KV cache dtype can differ from the activation dtype: GGUF models
+        // compute in F32 (candle's quantized CUDA matmul requires F32 input)
+        // while the cache follows the serving dtype (BF16/F16 on Ampere+), and
+        // `--kv-cache-dtype` can override it explicitly. The cache kernels are
+        // typed on a single scalar type, so cast K/V (and Q for decode) to the
+        // cache dtype at this boundary and cast the attention output back.
         let (key_cache, value_cache) = &ctx.kv_caches[layer_idx];
-        ctx.backend
-            .reshape_and_cache(&k, &v, key_cache, value_cache, ctx.slot_mapping)?;
+        let cache_dtype = key_cache.dtype();
+        let needs_cast = cache_dtype != k.dtype() && cache_dtype.is_float();
+        if needs_cast {
+            let k_c = k.to_dtype(cache_dtype)?;
+            let v_c = v.to_dtype(cache_dtype)?;
+            ctx.backend
+                .reshape_and_cache(&k_c, &v_c, key_cache, value_cache, ctx.slot_mapping)?;
+        } else {
+            ctx.backend
+                .reshape_and_cache(&k, &v, key_cache, value_cache, ctx.slot_mapping)?;
+        }
 
         // Dispatch attention
         if ctx.is_all_decode {
-            self.decode_attention(&q, key_cache, value_cache, ctx)
+            if needs_cast {
+                let act_dtype = q.dtype();
+                let q_c = q.to_dtype(cache_dtype)?;
+                self.decode_attention(&q_c, key_cache, value_cache, ctx)?
+                    .to_dtype(act_dtype)
+            } else {
+                self.decode_attention(&q, key_cache, value_cache, ctx)
+            }
         } else {
             // TODO: For sequences with prefix cache hits, this only attends
             // to the new tokens, missing cross-attention with cached tokens.
@@ -361,7 +384,9 @@ fn causal_mask(seq_len: usize, device: &Device) -> Result<Tensor> {
 
 /// Apply mask: where mask == 1, fill with -infinity.
 fn masked_fill(tensor: &Tensor, mask: &Tensor) -> Result<Tensor> {
-    let neg_inf = Tensor::new(f32::NEG_INFINITY, tensor.device())?.broadcast_as(tensor.shape())?;
+    let neg_inf = Tensor::new(f32::NEG_INFINITY, tensor.device())?
+        .to_dtype(tensor.dtype())?
+        .broadcast_as(tensor.shape())?;
     let mask = mask.broadcast_as(tensor.shape())?;
     mask.where_cond(&neg_inf, tensor)
 }

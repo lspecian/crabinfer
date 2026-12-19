@@ -352,7 +352,9 @@ impl LlamaModel {
 impl ModelRunner for LlamaModel {
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         // Token embedding: [total_tokens] -> [total_tokens, hidden_size]
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
+        let mut hidden_states = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         // Transformer layers
         for (layer_idx, layer) in self.layers.iter().enumerate() {

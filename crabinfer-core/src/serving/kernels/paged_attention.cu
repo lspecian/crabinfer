@@ -11,6 +11,7 @@
 //   where x = 16 / sizeof(scalar_t)
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 // NVRTC doesn't bundle standard C headers, so define FLT_MAX directly.
 #ifndef FLT_MAX
@@ -98,6 +99,19 @@ extern "C" __global__ void reshape_and_cache_f16(
     );
 }
 
+extern "C" __global__ void reshape_and_cache_bf16(
+    const __nv_bfloat16* key, const __nv_bfloat16* value,
+    __nv_bfloat16* key_cache, __nv_bfloat16* value_cache,
+    const int* slot_mapping,
+    int key_stride, int value_stride,
+    int num_heads, int head_size, int block_size, int x
+) {
+    reshape_and_cache_kernel<__nv_bfloat16>(
+        key, value, key_cache, value_cache, slot_mapping,
+        key_stride, value_stride, num_heads, head_size, block_size, x
+    );
+}
+
 // ─── copy_blocks ──────────────────────────────────────────────────────────
 
 template <typename scalar_t>
@@ -132,6 +146,13 @@ extern "C" __global__ void copy_blocks_f16(
     const int* block_mapping, int numel_per_block
 ) {
     copy_blocks_kernel<__half>(key_cache, value_cache, block_mapping, numel_per_block);
+}
+
+extern "C" __global__ void copy_blocks_bf16(
+    __nv_bfloat16* key_cache, __nv_bfloat16* value_cache,
+    const int* block_mapping, int numel_per_block
+) {
+    copy_blocks_kernel<__nv_bfloat16>(key_cache, value_cache, block_mapping, numel_per_block);
 }
 
 // ─── paged_attention_v1 ───────────────────────────────────────────────────
@@ -325,6 +346,23 @@ extern "C" __global__ void paged_attention_v1_f16(
     );
 }
 
+extern "C" __global__ void paged_attention_v1_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* query,
+    const __nv_bfloat16* key_cache, const __nv_bfloat16* value_cache,
+    const int* block_tables, const int* context_lens,
+    int num_kv_heads, float scale, int max_blocks_per_seq,
+    int q_stride, int kv_block_stride, int kv_head_stride,
+    int head_size, int block_size
+) {
+    paged_attention_v1_kernel<__nv_bfloat16>(
+        output, query, key_cache, value_cache,
+        block_tables, context_lens,
+        num_kv_heads, scale, max_blocks_per_seq,
+        q_stride, kv_block_stride, kv_head_stride,
+        head_size, block_size
+    );
+}
+
 // ─── GPTQ INT4 Dequantization Kernel ────────────────────────────────────
 //
 // Dequantizes 4-bit packed weights to half-precision (F16) output.
@@ -427,6 +465,12 @@ extern "C" __global__ void fused_silu_mul_f16(
     fused_silu_mul_kernel<__half>(output, gate, up, total_elements);
 }
 
+extern "C" __global__ void fused_silu_mul_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* gate, const __nv_bfloat16* up, int total_elements
+) {
+    fused_silu_mul_kernel<__nv_bfloat16>(output, gate, up, total_elements);
+}
+
 // ─── Fused RoPE Kernel ──────────────────────────────────────────────────
 //
 // Applies rotary positional embeddings in-place on Q or K tensors
@@ -493,6 +537,14 @@ extern "C" __global__ void fused_rope_f16(
     int num_heads, int head_size, int rope_dim
 ) {
     fused_rope_kernel<__half>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim);
+}
+
+extern "C" __global__ void fused_rope_bf16(
+    __nv_bfloat16* x, const unsigned int* positions,
+    const float* cos_table, const float* sin_table,
+    int num_heads, int head_size, int rope_dim
+) {
+    fused_rope_kernel<__nv_bfloat16>(x, positions, cos_table, sin_table, num_heads, head_size, rope_dim);
 }
 
 // ─── Fused RMSNorm Kernel ────────────────────────────────────────────────
@@ -564,6 +616,13 @@ extern "C" __global__ void fused_rmsnorm_f16(
     fused_rmsnorm_kernel<__half>(output, input, weight, hidden_size, eps);
 }
 
+extern "C" __global__ void fused_rmsnorm_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* weight,
+    int hidden_size, float eps
+) {
+    fused_rmsnorm_kernel<__nv_bfloat16>(output, input, weight, hidden_size, eps);
+}
+
 // ─── Fused residual add + RMSNorm ──────────────────────────────────────
 //
 // Combines: x = x + residual; output = rmsnorm(x, weight, eps)
@@ -633,6 +692,13 @@ extern "C" __global__ void fused_add_rmsnorm_f16(
     int hidden_size, float eps
 ) {
     fused_add_rmsnorm_kernel<__half>(output, x, residual, weight, hidden_size, eps);
+}
+
+extern "C" __global__ void fused_add_rmsnorm_bf16(
+    __nv_bfloat16* output, __nv_bfloat16* x, const __nv_bfloat16* residual, const float* weight,
+    int hidden_size, float eps
+) {
+    fused_add_rmsnorm_kernel<__nv_bfloat16>(output, x, residual, weight, hidden_size, eps);
 }
 
 // ─── Marlin-style fused dequant+GEMM kernel ──────────────────────────────
@@ -817,6 +883,16 @@ extern "C" __global__ void fused_layernorm_linear_f16(
     const __half* linear_weight, int hidden_size, int out_features, float eps
 ) {
     fused_layernorm_linear_kernel<__half>(
+        output, input, norm_weight, linear_weight,
+        hidden_size, out_features, eps
+    );
+}
+
+extern "C" __global__ void fused_layernorm_linear_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* norm_weight,
+    const __nv_bfloat16* linear_weight, int hidden_size, int out_features, float eps
+) {
+    fused_layernorm_linear_kernel<__nv_bfloat16>(
         output, input, norm_weight, linear_weight,
         hidden_size, out_features, eps
     );

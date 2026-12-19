@@ -341,7 +341,9 @@ impl MlaLayer {
                 .flat_map(|i| (0..seq_len).map(move |j| u8::from(j > i)))
                 .collect();
             let mask = Tensor::from_slice(&mask, (seq_len, seq_len), query.device())?;
-            let neg_inf = Tensor::new(f32::NEG_INFINITY, query.device())?.broadcast_as(attn_weights.shape())?;
+            let neg_inf = Tensor::new(f32::NEG_INFINITY, query.device())?
+                .to_dtype(attn_weights.dtype())?
+                .broadcast_as(attn_weights.shape())?;
             let mask_broad = mask.broadcast_as(attn_weights.shape())?;
             let attn_weights = mask_broad.where_cond(&neg_inf, &attn_weights)?;
 
@@ -786,7 +788,9 @@ impl ModelRunner for SafetensorsDeepSeekModel {
     }
 
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.kv_a_proj.compute_dtype());
+        let mut hidden_states = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;

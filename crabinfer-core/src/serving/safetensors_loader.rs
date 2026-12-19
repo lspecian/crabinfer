@@ -419,7 +419,9 @@ pub struct SafetensorsLlamaModel {
 
 impl ModelRunner for SafetensorsLlamaModel {
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
+        let mut hidden_states = crate::serving::models::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
@@ -621,7 +623,9 @@ pub struct SafetensorsQwenModel {
 
 impl ModelRunner for SafetensorsQwenModel {
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
+        let mut hidden_states = crate::serving::models::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
@@ -1184,18 +1188,20 @@ pub fn load_model_from_safetensors_with_backend(
                 let attn_v = load_proj(&weights, &format!("{prefix}.self_attn.v_proj"))?;
                 let attn_output = load_proj(&weights, &format!("{prefix}.self_attn.o_proj"))?;
 
-                // QKV biases (Qwen2 and Qwen3 both use them) — always FP32
+                // QKV biases (Qwen2 and Qwen3 both use them) — stored in the
+                // projections' compute dtype so the bias add matches q/k/v.
+                let bias_dtype = attn_q.compute_dtype().unwrap_or(DType::F32);
                 let attn_q_bias = weights
                     .get(&format!("{prefix}.self_attn.q_proj.bias"))
-                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(DType::F32)))
+                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
                     .transpose()?;
                 let attn_k_bias = weights
                     .get(&format!("{prefix}.self_attn.k_proj.bias"))
-                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(DType::F32)))
+                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
                     .transpose()?;
                 let attn_v_bias = weights
                     .get(&format!("{prefix}.self_attn.v_proj.bias"))
-                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(DType::F32)))
+                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
                     .transpose()?;
 
                 // QK normalization (Qwen3 only) — always FP32

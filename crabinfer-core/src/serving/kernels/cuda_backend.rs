@@ -7,7 +7,7 @@
 
 use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 use candle_core::{DType, Device, Result, Tensor};
-use half::f16;
+use half::{bf16, f16};
 
 use super::backend::{KernelBackend, PagedAttentionConfig};
 use super::BLOCK_SIZE;
@@ -340,6 +340,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match query.dtype() {
             DType::F32 => "paged_attention_v1_f32",
             DType::F16 => "paged_attention_v1_f16",
+            DType::BF16 => "paged_attention_v1_bf16",
             d => candle_core::bail!("paged_attention: unsupported dtype {d:?}"),
         };
 
@@ -371,6 +372,11 @@ impl KernelBackend for CudaBackend {
                 arg_num_kv_heads, arg_scale, arg_max_blocks, arg_q_stride,
                 arg_kv_block_stride, arg_kv_head_stride, arg_head_size, arg_block_size,
             ),
+            DType::BF16 => launch_paged_attention::<bf16>(
+                func, cfg, output, query, key_cache, value_cache, block_tables, context_lens,
+                arg_num_kv_heads, arg_scale, arg_max_blocks, arg_q_stride,
+                arg_kv_block_stride, arg_kv_head_stride, arg_head_size, arg_block_size,
+            ),
             d => candle_core::bail!("paged_attention: unsupported dtype {d:?}"),
         }
     }
@@ -392,6 +398,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match key.dtype() {
             DType::F32 => "reshape_and_cache_f32",
             DType::F16 => "reshape_and_cache_f16",
+            DType::BF16 => "reshape_and_cache_bf16",
             d => candle_core::bail!("reshape_and_cache: unsupported dtype {d:?}"),
         };
 
@@ -422,6 +429,11 @@ impl KernelBackend for CudaBackend {
                 arg_key_stride, arg_value_stride, arg_num_heads, arg_head_size,
                 arg_block_size, arg_x,
             ),
+            DType::BF16 => launch_reshape_and_cache::<bf16>(
+                func, cfg, key, value, key_cache, value_cache, slot_mapping,
+                arg_key_stride, arg_value_stride, arg_num_heads, arg_head_size,
+                arg_block_size, arg_x,
+            ),
             d => candle_core::bail!("reshape_and_cache: unsupported dtype {d:?}"),
         }
     }
@@ -441,6 +453,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match key_cache.dtype() {
             DType::F32 => "copy_blocks_f32",
             DType::F16 => "copy_blocks_f16",
+            DType::BF16 => "copy_blocks_bf16",
             d => candle_core::bail!("copy_blocks: unsupported dtype {d:?}"),
         };
 
@@ -460,6 +473,9 @@ impl KernelBackend for CudaBackend {
                 func, cfg, key_cache, value_cache, block_mapping, arg_numel,
             ),
             DType::F16 => launch_copy_blocks::<f16>(
+                func, cfg, key_cache, value_cache, block_mapping, arg_numel,
+            ),
+            DType::BF16 => launch_copy_blocks::<bf16>(
                 func, cfg, key_cache, value_cache, block_mapping, arg_numel,
             ),
             d => candle_core::bail!("copy_blocks: unsupported dtype {d:?}"),
@@ -515,6 +531,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match gate.dtype() {
             DType::F32 => "fused_silu_mul_f32",
             DType::F16 => "fused_silu_mul_f16",
+            DType::BF16 => "fused_silu_mul_bf16",
             d => candle_core::bail!("fused_silu_mul: unsupported dtype {d:?}"),
         };
 
@@ -556,6 +573,15 @@ impl KernelBackend for CudaBackend {
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_silu_mul_f16 launch: {e}")))?;
                 }
+                DType::BF16 => {
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(g_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(u_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(&arg_total);
+                    unsafe { builder.launch(cfg) }
+                        .map_err(|e| candle_core::Error::Msg(format!("fused_silu_mul_bf16 launch: {e}")))?;
+                }
                 _ => unreachable!(),
             }
         }
@@ -582,6 +608,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match x.dtype() {
             DType::F32 => "fused_rope_f32",
             DType::F16 => "fused_rope_f16",
+            DType::BF16 => "fused_rope_bf16",
             d => candle_core::bail!("fused_rope: unsupported dtype {d:?}"),
         };
 
@@ -649,6 +676,19 @@ impl KernelBackend for CudaBackend {
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_rope_f16 launch: {e}")))?;
                 }
+                DType::BF16 => {
+                    let x_slice = o_cuda.as_cuda_slice::<bf16>()?;
+                    let mut builder = func.builder();
+                    builder.arg(x_slice);
+                    builder.arg(pos_slice);
+                    builder.arg(cos_slice);
+                    builder.arg(sin_slice);
+                    builder.arg(&arg_num_heads);
+                    builder.arg(&arg_head_size);
+                    builder.arg(&arg_rope_dim);
+                    unsafe { builder.launch(cfg) }
+                        .map_err(|e| candle_core::Error::Msg(format!("fused_rope_bf16 launch: {e}")))?;
+                }
                 _ => unreachable!(),
             }
         }
@@ -669,6 +709,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match x.dtype() {
             DType::F32 => "fused_rmsnorm_f32",
             DType::F16 => "fused_rmsnorm_f16",
+            DType::BF16 => "fused_rmsnorm_bf16",
             d => candle_core::bail!("fused_rmsnorm: unsupported dtype {d:?}"),
         };
 
@@ -717,6 +758,16 @@ impl KernelBackend for CudaBackend {
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_rmsnorm_f16 launch: {e}")))?;
                 }
+                DType::BF16 => {
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(x_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(w_cuda.as_cuda_slice::<f32>()?);
+                    builder.arg(&arg_hidden);
+                    builder.arg(&arg_eps);
+                    unsafe { builder.launch(cfg) }
+                        .map_err(|e| candle_core::Error::Msg(format!("fused_rmsnorm_bf16 launch: {e}")))?;
+                }
                 _ => unreachable!(),
             }
         }
@@ -746,6 +797,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match x.dtype() {
             DType::F32 => "fused_add_rmsnorm_f32",
             DType::F16 => "fused_add_rmsnorm_f16",
+            DType::BF16 => "fused_add_rmsnorm_bf16",
             d => candle_core::bail!("fused_add_rmsnorm: unsupported dtype {d:?}"),
         };
 
@@ -795,6 +847,17 @@ impl KernelBackend for CudaBackend {
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_add_rmsnorm_f16 launch: {e}")))?;
                 }
+                DType::BF16 => {
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(xb_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(r_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(w_cuda.as_cuda_slice::<f32>()?);
+                    builder.arg(&arg_hidden);
+                    builder.arg(&arg_eps);
+                    unsafe { builder.launch(cfg) }
+                        .map_err(|e| candle_core::Error::Msg(format!("fused_add_rmsnorm_bf16 launch: {e}")))?;
+                }
                 _ => unreachable!(),
             }
         }
@@ -828,7 +891,7 @@ impl KernelBackend for CudaBackend {
 
         // For large hidden_size or non-F16 weights, fall back to unfused path.
         // The fused kernel targets the common case of moderate hidden_size.
-        if hidden_size > 256 * 4 || !matches!(x.dtype(), DType::F32 | DType::F16) {
+        if hidden_size > 256 * 4 || !matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
             let normed = candle_nn::ops::rms_norm(x, norm_weight, eps)?;
             return normed.matmul(&linear_weight.t()?);
         }
@@ -838,6 +901,7 @@ impl KernelBackend for CudaBackend {
         let func_name = match x.dtype() {
             DType::F32 => "fused_layernorm_linear_f32",
             DType::F16 => "fused_layernorm_linear_f16",
+            DType::BF16 => "fused_layernorm_linear_bf16",
             d => candle_core::bail!("fused_layernorm_linear: unsupported dtype {d:?}"),
         };
 
@@ -892,6 +956,18 @@ impl KernelBackend for CudaBackend {
                     builder.arg(&arg_eps);
                     unsafe { builder.launch(cfg) }
                         .map_err(|e| candle_core::Error::Msg(format!("fused_layernorm_linear_f16 launch: {e}")))?;
+                }
+                DType::BF16 => {
+                    let mut builder = func.builder();
+                    builder.arg(o_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(x_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(nw_cuda.as_cuda_slice::<f32>()?);
+                    builder.arg(lw_cuda.as_cuda_slice::<bf16>()?);
+                    builder.arg(&arg_hidden);
+                    builder.arg(&arg_out);
+                    builder.arg(&arg_eps);
+                    unsafe { builder.launch(cfg) }
+                        .map_err(|e| candle_core::Error::Msg(format!("fused_layernorm_linear_bf16 launch: {e}")))?;
                 }
                 _ => unreachable!(),
             }

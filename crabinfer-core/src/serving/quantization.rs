@@ -1070,7 +1070,21 @@ pub enum MaybeQuantizedLinear {
 impl Module for MaybeQuantizedLinear {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::QMatMul(qmm) => qmm.forward(xs),
+            Self::QMatMul(qmm) => match qmm {
+                // candle's quantized (GGUF) matmul kernels only accept F32
+                // activations; keep the caller's dtype on the way out.
+                candle_core::quantized::QMatMul::QTensor(_) if xs.dtype() != DType::F32 => {
+                    qmm.forward(&xs.to_dtype(DType::F32)?)?.to_dtype(xs.dtype())
+                }
+                // Dense weights kept in a different precision than the
+                // activations (e.g. FP32 lm_head per DTYPE-04 behind BF16
+                // layers): compute in the weight's dtype. The output follows
+                // the weight dtype, so an FP32 lm_head yields FP32 logits.
+                candle_core::quantized::QMatMul::Tensor(w) if w.dtype() != xs.dtype() => {
+                    qmm.forward(&xs.to_dtype(w.dtype())?)
+                }
+                _ => qmm.forward(xs),
+            },
             Self::Int8(ql) => ql.forward(xs),
             Self::Gptq(gl) => gl.forward(xs),
             Self::Awq(al) => al.forward(xs),
@@ -1092,6 +1106,17 @@ fn dequant_qmatmul(
 }
 
 impl MaybeQuantizedLinear {
+    /// Activation dtype this layer computes in natively, if it is a dense
+    /// weight (`QMatMul::Tensor`). Quantized GGUF weights compute in F32;
+    /// INT8/FP8/GPTQ/AWQ adapt to the input dtype (`None`).
+    pub fn compute_dtype(&self) -> Option<DType> {
+        match self {
+            Self::QMatMul(candle_core::quantized::QMatMul::Tensor(t)) => Some(t.dtype()),
+            Self::QMatMul(candle_core::quantized::QMatMul::QTensor(_)) => Some(DType::F32),
+            _ => None,
+        }
+    }
+
     /// Return a reference to the dense weight tensor, if this linear is unquantized.
     ///
     /// Returns `Some(&Tensor)` for `QMatMul::Tensor` and `QMatMul::TensorF16` variants,

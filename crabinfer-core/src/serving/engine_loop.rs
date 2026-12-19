@@ -2533,7 +2533,7 @@ fn top_n_logprobs(log_probs: &[f32], n: usize) -> Vec<TokenLogprob> {
 /// V cache layout: `[num_blocks, num_kv_heads, head_size, block_size]`
 ///
 /// where `x = 16 / dtype_size` is the vectorization factor.
-fn allocate_kv_caches(
+pub(crate) fn allocate_kv_caches(
     num_layers: usize,
     num_blocks: usize,
     num_kv_heads: usize,

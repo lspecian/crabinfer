@@ -140,6 +140,19 @@ pub trait KernelBackend: Send + Sync {
         candle_core::bail!("marlin_gemm not supported on {} backend", self.name())
     }
 
+    /// Token embedding lookup: `table[ids]` along dim 0.
+    ///
+    /// - `table`: `[vocab_size, hidden_size]`
+    /// - `ids`: `[num_tokens]` token ids
+    ///
+    /// Returns `[num_tokens, hidden_size]`. The CUDA backend overrides this
+    /// with a gather kernel: candle's `index_select` uploads the ids layout
+    /// from host memory on every call, which cannot be captured in a CUDA
+    /// graph.
+    fn embedding(&self, table: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        table.index_select(ids, 0)
+    }
+
     /// Fused SiLU activation + element-wise multiply.
     ///
     /// Computes `output = silu(gate) * up` in a single kernel pass,

@@ -436,7 +436,9 @@ impl SafetensorsPhi3Model {
 
 impl ModelRunner for SafetensorsPhi3Model {
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.qkv_proj.compute_dtype());
+        let mut hidden_states = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;

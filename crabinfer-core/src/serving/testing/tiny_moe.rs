@@ -73,7 +73,7 @@ const SPECIALS: &[&str] = &[
 
 const CHARS: &str = "abcdefghijklmnopqrstuvwxyz0123456789 \n=;:-_.,/<>|[]{}()'\"!?#*+@";
 
-fn tokenizer_json() -> String {
+pub(crate) fn tokenizer_json() -> String {
     let mut vocab = serde_json::Map::new();
     let mut id = 0u64;
     for s in SPECIALS {
