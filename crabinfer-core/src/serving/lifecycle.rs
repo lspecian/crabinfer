@@ -88,6 +88,42 @@ pub(crate) fn join_slot_with_timeout(slot: &Mutex<Option<JoinHandle<()>>>, t: Du
     }
 }
 
+/// How long the last `EngineHandle` drop waits for its engine thread.
+pub const ENGINE_DROP_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Owned (through an `Arc`) by every clone of one `EngineHandle`. When the
+/// last clone drops, it sets the engine's shutdown flag and joins the engine
+/// thread (up to [`ENGINE_DROP_JOIN_TIMEOUT`]).
+///
+/// The engine thread drops `ServingEngineInner` (model, KV caches, CUDA
+/// graphs, cuBLAS handles) itself once it stops. Without this join, dropping
+/// the last handle returned while that GPU teardown was still running on a
+/// detached thread, and a process that exits right afterwards (a test binary
+/// after its last test, the server after `run_server`) ran the CUDA
+/// libraries' exit-time teardown concurrently with it: SIGSEGV at exit.
+#[derive(Debug)]
+pub struct EngineThreadGuard {
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    slot: JoinSlot,
+}
+
+impl EngineThreadGuard {
+    /// Guard for the engine whose stop flag is `shutdown` and whose thread is
+    /// (or will be) in `slot`.
+    pub fn new(shutdown: Arc<std::sync::atomic::AtomicBool>, slot: JoinSlot) -> Arc<Self> {
+        Arc::new(Self { shutdown, slot })
+    }
+}
+
+impl Drop for EngineThreadGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Err(e) = join_slot_with_timeout(&self.slot, ENGINE_DROP_JOIN_TIMEOUT) {
+            tracing::warn!("last EngineHandle dropped: {e}");
+        }
+    }
+}
+
 /// Join `j` with a timeout. On timeout the handle is dropped (the thread is
 /// detached and leaked) and an Err containing "did not exit" is returned.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -639,6 +675,31 @@ mod tests {
         assert_eq!(w.strong_count(), 0);
         assert!(c.join_slot().lock().unwrap().is_none(), "joined through the shared slot");
         drop(c);
+    }
+
+    /// Dropping the last handle stops and joins the engine thread, so the
+    /// engine (on GPU: model, KV, cuBLAS) is gone when the drop returns; a
+    /// process exiting right after must not race its teardown (dbg: SIGSEGV
+    /// in cublasDestroy vs libcudart __cxa_finalize). Earlier clones do not.
+    #[test]
+    fn last_handle_drop_joins_engine() {
+        let d = tempfile::tempdir().unwrap();
+        let handle = start(d.path());
+        let w = handle.live_token();
+        let slot = handle.join_slot();
+        let c = handle.clone();
+        drop(handle);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(w.strong_count(), 1, "a surviving clone keeps the engine running");
+        let mut rx = c.submit(vec![1, 2, 3], greedy(2)).unwrap();
+        while let Some(t) = rx.blocking_recv() {
+            if t.finish_reason.is_some() {
+                break;
+            }
+        }
+        drop(c);
+        assert_eq!(w.strong_count(), 0, "engine dropped before the last handle drop returned");
+        assert!(slot.lock().unwrap().is_none(), "engine thread joined");
     }
 
     #[test]

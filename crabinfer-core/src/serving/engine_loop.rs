@@ -275,6 +275,9 @@ pub struct EngineHandle {
     live: std::sync::Weak<super::lifecycle::LiveToken>,
     /// Engine thread handle (17-01), shared by clones; None without a thread.
     join_slot: super::lifecycle::JoinSlot,
+    /// Shared by clones; the last clone's drop stops and joins the engine
+    /// thread ([`super::lifecycle::EngineThreadGuard`]).
+    _thread_guard: Arc<super::lifecycle::EngineThreadGuard>,
 }
 
 /// Speculative decoding setup for [`EngineHandle::start_with_spec`].
@@ -437,6 +440,7 @@ impl Clone for EngineHandle {
             kv_cache_spec: self.kv_cache_spec.clone(),
             live: self.live.clone(),
             join_slot: self.join_slot.clone(),
+            _thread_guard: self._thread_guard.clone(),
         }
     }
 }
@@ -857,6 +861,8 @@ impl EngineHandle {
             _live: live.clone(),
         };
 
+        let join_slot: super::lifecycle::JoinSlot = Arc::new(Mutex::new(None));
+        let thread_guard = super::lifecycle::EngineThreadGuard::new(shutdown.clone(), join_slot.clone());
         let handle = Self {
             request_tx,
             tokenizer: Arc::new(CachedTokenizer::new(tokenizer, 2048)),
@@ -887,7 +893,8 @@ impl EngineHandle {
             kv_hash_tag,
             kv_cache_spec: Some(Arc::new(kv_spec)),
             live: Arc::downgrade(&live),
-            join_slot: Arc::new(Mutex::new(None)),
+            join_slot,
+            _thread_guard: thread_guard,
         };
         Ok((engine, handle))
     }
@@ -945,6 +952,11 @@ impl EngineHandle {
             kv_cache_spec: None,
             live: std::sync::Weak::new(),
             join_slot: Arc::new(Mutex::new(None)),
+            // No engine thread: the guard has nothing to join.
+            _thread_guard: super::lifecycle::EngineThreadGuard::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Mutex::new(None)),
+            ),
         }
     }
 
