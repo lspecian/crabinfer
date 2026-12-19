@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use candle_core::{Device, Result, Tensor};
 use candle_nn::Module;
-use crate::serving::kernels::KernelBackend;
+use crate::serving::kernels::{KernelBackend, RopeStyle};
 
 use super::attention::{precompute_rope, PagedAttentionLayer};
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
@@ -281,6 +281,7 @@ impl SafetensorsMistralModel {
                 head_size,
                 rope_cos.clone(),
                 rope_sin.clone(),
+                RopeStyle::Neox,
             );
 
             layers.push(MistralLayer {
@@ -650,7 +651,7 @@ mod tests {
 
         let rope_cos = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
         let rope_sin = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
-        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin);
+        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin, RopeStyle::Neox);
 
         let ffn_norm_w = candle_core::Tensor::ones(256usize, candle_core::DType::F32, dev).unwrap();
         let ffn_norm = RmsNorm { weight: ffn_norm_w, eps: 1e-5 };
@@ -702,7 +703,7 @@ mod tests {
 
         let rope_cos = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
         let rope_sin = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
-        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin);
+        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin, RopeStyle::Neox);
 
         let ffn_norm_w = candle_core::Tensor::ones(256usize, candle_core::DType::F32, dev).unwrap();
         let ffn_norm = RmsNorm { weight: ffn_norm_w, eps: 1e-5 };

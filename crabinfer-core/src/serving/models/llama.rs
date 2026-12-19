@@ -20,6 +20,7 @@ use candle_core::{Device, Result, Tensor};
 use candle_nn::Module;
 
 use super::attention::{precompute_rope, PagedAttentionLayer};
+use crate::serving::kernels::RopeStyle;
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 
@@ -149,6 +150,9 @@ impl LlamaModel {
             .and_then(|v| v.to_string().ok())
             .map(|s| s.to_string())
             .unwrap_or_else(|| "llama".to_string());
+        // llama.cpp permutes q/k for `llama` (interleaved RoPE) but not for
+        // NeoX-style architectures such as qwen2/qwen3/phi3.
+        let rope_style = RopeStyle::for_gguf_arch(&arch);
 
         // Helper to read u32 metadata with architecture prefix
         let get_u32 = |suffix: &str| -> Result<u32> {
@@ -296,6 +300,7 @@ impl LlamaModel {
                 head_size,
                 rope_cos.clone(),
                 rope_sin.clone(),
+                rope_style,
             );
 
             layers.push(LlamaLayer {

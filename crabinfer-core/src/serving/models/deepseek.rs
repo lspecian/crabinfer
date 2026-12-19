@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use candle_core::{Device, Result, Tensor};
 use candle_nn::Module;
-use crate::serving::kernels::KernelBackend;
+use crate::serving::kernels::{KernelBackend, RopeStyle};
 
 use super::attention::{precompute_rope, PagedAttentionLayer};
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
@@ -249,6 +249,7 @@ impl MlaLayer {
             self.num_heads,
             self.qk_rope_head_dim,
             self.qk_rope_head_dim,
+            self.attention.rope_style,
         )?;
         let k_rope = ctx.backend.fused_rope(
             &k_rope,
@@ -258,6 +259,7 @@ impl MlaLayer {
             self.num_heads,
             self.qk_rope_head_dim,
             self.qk_rope_head_dim,
+            self.attention.rope_style,
         )?;
 
         // Concatenate nope and rope portions for full Q and K
@@ -740,6 +742,7 @@ impl SafetensorsDeepSeekModel {
                 head_size,
                 rope_cos.clone(),
                 rope_sin.clone(),
+                RopeStyle::Interleaved,
             );
 
             layers.push(MlaLayer {
@@ -1231,7 +1234,7 @@ mod tests {
         let dev = &candle_core::Device::Cpu;
         let rope_cos = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
         let rope_sin = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
-        PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin)
+        PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin, RopeStyle::Interleaved)
     }
 
     /// Build a minimal SafetensorsDeepSeekModel with Dense MLP and no q_a_proj.

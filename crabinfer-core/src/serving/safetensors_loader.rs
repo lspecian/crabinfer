@@ -23,7 +23,7 @@ use candle_nn::Module;
 use super::models::{ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
 use super::models::attention::{precompute_rope, PagedAttentionLayer};
 use super::models::ForwardContext;
-use super::kernels::backend::KernelBackend;
+use super::kernels::backend::{KernelBackend, RopeStyle};
 use super::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 
 // ─── HuggingFace config.json ─────────────────────────────────────────────
@@ -1329,6 +1329,7 @@ pub fn load_model_from_safetensors_with_backend(
                     head_size,
                     rope_cos.clone(),
                     rope_sin.clone(),
+                    RopeStyle::Neox,
                 );
 
                 layers.push(SafetensorsQwenLayer {
@@ -1486,6 +1487,7 @@ pub fn load_model_from_safetensors_with_backend(
             head_size,
             rope_cos.clone(),
             rope_sin.clone(),
+            RopeStyle::Neox,
         );
 
         layers.push(SafetensorsLlamaLayer {

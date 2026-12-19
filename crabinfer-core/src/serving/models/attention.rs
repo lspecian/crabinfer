@@ -10,7 +10,7 @@
 use candle_core::{Device, Result, Tensor};
 
 use super::ForwardContext;
-use crate::serving::kernels::backend::PagedAttentionConfig;
+use crate::serving::kernels::backend::{PagedAttentionConfig, RopeStyle};
 
 // ─── PagedAttentionLayer ──────────────────────────────────────────────────
 
@@ -29,6 +29,8 @@ pub struct PagedAttentionLayer {
     pub(crate) cos: Tensor,
     /// Precomputed RoPE sines `[max_seq_len, rope_dim/2]`.
     pub(crate) sin: Tensor,
+    /// Feature pairing the checkpoint's q/k projections expect.
+    pub(crate) rope_style: RopeStyle,
 }
 
 impl PagedAttentionLayer {
@@ -40,10 +42,11 @@ impl PagedAttentionLayer {
         rope_theta: f32,
         rope_dim: usize,
         max_seq_len: usize,
+        rope_style: RopeStyle,
         device: &Device,
     ) -> Result<Self> {
         let (cos, sin) = precompute_rope(rope_dim, rope_theta, max_seq_len, device)?;
-        Ok(Self::with_rope(num_heads, num_kv_heads, head_size, cos, sin))
+        Ok(Self::with_rope(num_heads, num_kv_heads, head_size, cos, sin, rope_style))
     }
 
     /// Create a new layer with pre-computed RoPE tables (avoids recomputation).
@@ -53,6 +56,7 @@ impl PagedAttentionLayer {
         head_size: usize,
         cos: Tensor,
         sin: Tensor,
+        rope_style: RopeStyle,
     ) -> Self {
         let scale = 1.0 / (head_size as f32).sqrt();
         Self {
@@ -62,6 +66,7 @@ impl PagedAttentionLayer {
             scale,
             cos,
             sin,
+            rope_style,
         }
     }
 
@@ -102,11 +107,11 @@ impl PagedAttentionLayer {
         // Apply RoPE using fused kernel (CUDA) or unfused path (CPU/Metal)
         let q = ctx.backend.fused_rope(
             &q, ctx.positions, &self.cos, &self.sin,
-            self.num_heads, self.head_size, self.cos.dims()[1] * 2,
+            self.num_heads, self.head_size, self.cos.dims()[1] * 2, self.rope_style,
         )?;
         let k = ctx.backend.fused_rope(
             &k, ctx.positions, &self.cos, &self.sin,
-            self.num_kv_heads, self.head_size, self.cos.dims()[1] * 2,
+            self.num_kv_heads, self.head_size, self.cos.dims()[1] * 2, self.rope_style,
         )?;
 
         // Write K, V to paged cache via backend.
@@ -485,7 +490,7 @@ mod tests {
     #[test]
     fn test_paged_attention_layer_creation() {
         let layer =
-            PagedAttentionLayer::new(32, 8, 128, 10000.0, 128, 4096, &Device::Cpu).unwrap();
+            PagedAttentionLayer::new(32, 8, 128, 10000.0, 128, 4096, RopeStyle::Neox, &Device::Cpu).unwrap();
         assert_eq!(layer.num_heads, 32);
         assert_eq!(layer.num_kv_heads, 8);
         assert_eq!(layer.head_size, 128);
@@ -495,7 +500,7 @@ mod tests {
     #[test]
     fn test_paged_attention_layer_with_rope() {
         let (cos, sin) = precompute_rope(128, 10000.0, 2048, &Device::Cpu).unwrap();
-        let layer = PagedAttentionLayer::with_rope(32, 8, 128, cos.clone(), sin.clone());
+        let layer = PagedAttentionLayer::with_rope(32, 8, 128, cos.clone(), sin.clone(), RopeStyle::Neox);
         assert_eq!(layer.cos.dims(), cos.dims());
         assert_eq!(layer.sin.dims(), sin.dims());
     }

@@ -3,3 +3,4 @@
 
 pub mod tiny_moe;
 pub mod tiny_llama;
+pub mod qwen2_real;
