@@ -184,6 +184,10 @@ impl ModelRunner for BertEmbeddingRunner {
 pub fn masked_mean_pool(hidden_states: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
     let (_batch, _seq_len, hidden_size) = hidden_states.dims3()?;
 
+    // Pool in F32 regardless of serving dtype (BF16/F16 encoders would otherwise
+    // hit a dtype mismatch with the F32 mask and lose precision in the mean).
+    let hidden_states = &hidden_states.to_dtype(DType::F32)?;
+
     // Cast attention_mask to F32 and expand to [batch, seq_len, 1]
     let mask_f32 = attention_mask.to_dtype(DType::F32)?.unsqueeze(2)?;
 
@@ -268,10 +272,12 @@ struct NomicBertLayer {
     wqkv: Tensor,
     /// Attention output projection
     out_proj: candle_nn::Linear,
-    /// Pre-norm for MLP
+    /// norm2 (applied after the MLP residual; post-norm architecture)
     mlp_ln: candle_nn::LayerNorm,
-    /// fc1: [2*n_inner, n_embd] (gate + up combined)
-    fc1: Tensor,
+    /// fc11: [n_inner, n_embd] (value branch)
+    fc11: Tensor,
+    /// fc12: [n_inner, n_embd] (gate branch, passed through SiLU)
+    fc12: Tensor,
     /// fc2: [n_embd, n_inner]
     fc2: candle_nn::Linear,
     num_heads: usize,
@@ -300,14 +306,16 @@ impl NomicBertLayer {
         let attn_ln = candle_nn::layer_norm(hidden, config.layer_norm_epsilon, vb.pp("norm1"))?;
         let mlp_ln = candle_nn::layer_norm(hidden, config.layer_norm_epsilon, vb.pp("norm2"))?;
 
-        // Fused QKV: weight is [3*hidden, hidden]
-        let wqkv = vb.get((3 * hidden, hidden), "mixer.Wqkv.weight")?;
+        // Fused QKV: weight is [3*hidden, hidden] (real checkpoints: `attn.Wqkv.weight`)
+        let wqkv = vb.get((3 * hidden, hidden), "attn.Wqkv.weight")?;
 
-        // Output projection
-        let out_proj = candle_nn::linear(hidden, hidden, vb.pp("mixer.out_proj"))?;
+        // Output projection (no bias in nomic-embed checkpoints)
+        let out_proj = candle_nn::linear_no_bias(hidden, hidden, vb.pp("attn.out_proj"))?;
 
-        // SwiGLU MLP: fc1 is [2*n_inner, n_embd], fc2 is [n_embd, n_inner]
-        let fc1 = vb.get((2 * n_inner, hidden), "mlp.fc1.weight")?;
+        // Gated MLP (real checkpoints): fc11 = value branch, fc12 = gate branch,
+        // y = fc2(fc11(x) * silu(fc12(x))). Both are [n_inner, n_embd], no biases.
+        let fc11 = vb.get((n_inner, hidden), "mlp.fc11.weight")?;
+        let fc12 = vb.get((n_inner, hidden), "mlp.fc12.weight")?;
         let fc2 = candle_nn::linear_no_bias(n_inner, hidden, vb.pp("mlp.fc2"))?;
 
         Ok(Self {
@@ -315,7 +323,8 @@ impl NomicBertLayer {
             wqkv,
             out_proj,
             mlp_ln,
-            fc1,
+            fc11,
+            fc12,
             fc2,
             num_heads,
             head_dim,
@@ -328,8 +337,9 @@ impl NomicBertLayer {
     fn apply_rope(&self, x: &Tensor, seq_len: usize) -> Result<Tensor> {
         // x: [batch, num_heads, seq_len, head_dim]
         let rope_dim = self.rope_dim;
-        let cos = self.rope_cos.narrow(0, 0, seq_len)?; // [seq_len, rope_dim]
-        let sin = self.rope_sin.narrow(0, 0, seq_len)?; // [seq_len, rope_dim]
+        // Tables are F32; match the activation dtype (BF16/F16 serving).
+        let cos = self.rope_cos.narrow(0, 0, seq_len)?.to_dtype(x.dtype())?; // [seq_len, rope_dim]
+        let sin = self.rope_sin.narrow(0, 0, seq_len)?.to_dtype(x.dtype())?; // [seq_len, rope_dim]
 
         // Only rotate the first rope_dim dims
         let x_rot = x.narrow(candle_core::D::Minus1, 0, rope_dim)?;
@@ -350,7 +360,9 @@ impl NomicBertLayer {
         let sin1 = sin.narrow(candle_core::D::Minus1, 0, half)?;
         let sin2 = sin.narrow(candle_core::D::Minus1, half, half)?;
 
-        let rotated_x1 = (x1.broadcast_mul(&cos1)? - x2.broadcast_mul(&sin1)?)?;
+        // Standard (non-interleaved) rotation; `sin2` holds +sin(angle).
+        let _ = sin1;
+        let rotated_x1 = (x1.broadcast_mul(&cos1)? - x2.broadcast_mul(&sin2)?)?;
         let rotated_x2 = (x1.broadcast_mul(&sin2)? + x2.broadcast_mul(&cos2)?)?;
 
         let x_rot_out = Tensor::cat(&[&rotated_x1, &rotated_x2], candle_core::D::Minus1)?;
@@ -367,14 +379,12 @@ impl NomicBertLayer {
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
 
-        // ── Attention (pre-norm) ──
+        // ── Attention (post-norm: nomic-embed uses prenorm=false) ──
         let residual = x;
-        let x_norm = self.attn_ln.forward(x)?;
 
         // Fused QKV: [batch, seq_len, 3*hidden]
-        // Use broadcast_matmul to handle [batch, seq, hidden] @ [hidden, 3*hidden]
         let wqkv_t = self.wqkv.t()?.unsqueeze(0)?; // [1, hidden, 3*hidden]
-        let qkv = x_norm.broadcast_matmul(&wqkv_t)?;
+        let qkv = x.broadcast_matmul(&wqkv_t)?;
 
         // Split Q, K, V: each [batch, seq_len, hidden]
         let q = qkv.narrow(2, 0, hidden)?;
@@ -387,42 +397,31 @@ impl NomicBertLayer {
         let v = v.reshape((batch, seq_len, num_heads, head_dim))?.transpose(1, 2)?;
 
         // Apply RoPE to Q and K
-        let q = self.apply_rope(&q, seq_len)?;
-        let k = self.apply_rope(&k, seq_len)?;
+        let q = self.apply_rope(&q.contiguous()?, seq_len)?;
+        let k = self.apply_rope(&k.contiguous()?, seq_len)?;
 
         // Bidirectional attention: Q * K^T / sqrt(head_dim)
         let scale = (head_dim as f64).sqrt();
-        let attn_scores = (q.matmul(&k.transpose(2, 3)?)? / scale)?;
+        let attn_scores = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? / scale)?;
         let attn_probs = candle_nn::ops::softmax(&attn_scores, candle_core::D::Minus1)?;
 
         // Weighted sum of V: [batch, num_heads, seq_len, head_dim]
-        let attn_out = attn_probs.matmul(&v)?;
-
-        // Reshape back: [batch, seq_len, hidden]
+        let attn_out = attn_probs.matmul(&v.contiguous()?)?;
         let attn_out = attn_out.transpose(1, 2)?.contiguous()?.reshape((batch, seq_len, hidden))?;
 
-        // Output projection + residual
+        // Output projection, residual, then norm1
         let attn_proj = self.out_proj.forward(&attn_out)?;
-        let x = (residual + &attn_proj)?;
+        let x = self.attn_ln.forward(&(residual + &attn_proj)?)?;
 
-        // ── SwiGLU MLP (pre-norm) ──
-        let residual = &x;
-        let x_norm = self.mlp_ln.forward(&x)?;
-
-        // fc1: [2*n_inner, n_embd] — split into gate [n_inner] and up [n_inner]
-        let n_inner = self.fc1.dims()[0] / 2;
-        let fc1_t = self.fc1.t()?.unsqueeze(0)?; // [1, hidden, 2*n_inner]
-        let fc1_out = x_norm.broadcast_matmul(&fc1_t)?; // [batch, seq_len, 2*n_inner]
-        let gate = fc1_out.narrow(2, 0, n_inner)?;
-        let up = fc1_out.narrow(2, n_inner, n_inner)?;
-
-        // SwiGLU: silu(gate) * up
-        let gated = (candle_nn::ops::silu(&gate)? * up)?;
-
-        // fc2: [n_embd, n_inner]
+        // ── Gated MLP (post-norm) ──
+        let fc11_t = self.fc11.t()?.unsqueeze(0)?; // [1, hidden, n_inner]
+        let fc12_t = self.fc12.t()?.unsqueeze(0)?;
+        let value = x.broadcast_matmul(&fc11_t)?;
+        let gate = x.broadcast_matmul(&fc12_t)?;
+        let gated = (value * candle_nn::ops::silu(&gate)?)?;
         let mlp_out = self.fc2.forward(&gated)?;
 
-        residual + &mlp_out
+        self.mlp_ln.forward(&(&x + &mlp_out)?)
     }
 }
 
@@ -439,8 +438,11 @@ impl NomicBertLayer {
 /// - Final LayerNorm after all layers
 pub struct NomicBertRunner {
     word_embeddings: candle_nn::Embedding,
+    /// Token-type embedding row 0 (added to every token), if present.
+    token_type_row: Option<Tensor>,
     layers: Vec<NomicBertLayer>,
-    final_ln: candle_nn::LayerNorm,
+    /// Embedding LayerNorm (`emb_ln`), applied to embeddings BEFORE the layers.
+    emb_ln: candle_nn::LayerNorm,
     config: ModelConfig,
     model_dir: PathBuf,
     device: Device,
@@ -525,8 +527,12 @@ impl NomicBertRunner {
             VarBuilder::from_mmaped_safetensors(&st_files, serving_dtype, device)?
         };
 
-        // nomic-embed uses `model.` prefix
-        let vb = vb_root.pp("model");
+        // Real nomic-embed-text-v1.5 checkpoints have no prefix; some exports use `model.`.
+        let vb = if vb_root.contains_tensor("embeddings.word_embeddings.weight") {
+            vb_root
+        } else {
+            vb_root.pp("model")
+        };
 
         let hidden = nomic_config.n_embd;
         let num_heads = nomic_config.n_head;
@@ -561,8 +567,16 @@ impl NomicBertRunner {
             .collect();
         let layers = layers?;
 
-        // Final LayerNorm
-        let final_ln = candle_nn::layer_norm(hidden, nomic_config.layer_norm_epsilon, vb.pp("emb_ln"))?;
+        // Embedding LayerNorm (applied before the encoder layers)
+        let emb_ln = candle_nn::layer_norm(hidden, nomic_config.layer_norm_epsilon, vb.pp("emb_ln"))?;
+
+        // Token-type embeddings: single-segment input always uses row 0.
+        let token_type_row = if vb.contains_tensor("embeddings.token_type_embeddings.weight") {
+            let tt = vb.get((2, hidden), "embeddings.token_type_embeddings.weight")?;
+            Some(tt.narrow(0, 0, 1)?.reshape((1, 1, hidden))?)
+        } else {
+            None
+        };
 
         let config = ModelConfig {
             hidden_size: hidden,
@@ -580,8 +594,9 @@ impl NomicBertRunner {
 
         Ok(Self {
             word_embeddings,
+            token_type_row,
             layers,
-            final_ln,
+            emb_ln,
             config,
             model_dir: model_dir.to_path_buf(),
             device: device.clone(),
@@ -594,10 +609,14 @@ impl NomicBertRunner {
     /// Output: `[batch, seq_len, hidden_size]` hidden states.
     fn encoder_forward(&self, input_ids: &Tensor) -> Result<Tensor> {
         let mut hidden = self.word_embeddings.forward(input_ids)?;
+        if let Some(tt) = &self.token_type_row {
+            hidden = hidden.broadcast_add(tt)?;
+        }
+        let mut hidden = self.emb_ln.forward(&hidden)?;
         for layer in &self.layers {
             hidden = layer.forward(&hidden)?;
         }
-        self.final_ln.forward(&hidden)
+        Ok(hidden)
     }
 }
 
@@ -613,7 +632,11 @@ impl ModelRunner for NomicBertRunner {
 
         // Reshape to [1, seq_len]
         let seq_len = input_ids.dims()[0];
-        let input_ids_2d = input_ids.to_dtype(DType::U32)?.reshape((1, seq_len))?;
+        // (ids may arrive on CPU while weights live on the GPU)
+        let input_ids_2d = input_ids
+            .to_dtype(DType::U32)?
+            .reshape((1, seq_len))?
+            .to_device(device)?;
 
         // All-ones attention mask (no padding in single-sequence inference)
         let attention_mask = Tensor::ones((1, seq_len), DType::U32, device)?;
@@ -1051,35 +1074,40 @@ mod tests {
         };
 
         // Embeddings (under model. prefix, loaded via vb.pp("model"))
-        add_tensor(&mut tensors, "model.embeddings.word_embeddings.weight", &[vocab_size, hidden_size]);
+        add_tensor(&mut tensors, "embeddings.word_embeddings.weight", &[vocab_size, hidden_size]);
+        add_tensor(&mut tensors, "embeddings.token_type_embeddings.weight", &[2, hidden_size]);
 
         // Layer 0
         {
-            let p = "model.encoder.layers.0";
+            let p = "encoder.layers.0";
             // Attention norms
             add_ones(&mut tensors, &format!("{p}.norm1.weight"), &[hidden_size]);
             add_zeros(&mut tensors, &format!("{p}.norm1.bias"), &[hidden_size]);
             add_ones(&mut tensors, &format!("{p}.norm2.weight"), &[hidden_size]);
             add_zeros(&mut tensors, &format!("{p}.norm2.bias"), &[hidden_size]);
             // Fused QKV
-            add_tensor(&mut tensors, &format!("{p}.mixer.Wqkv.weight"), &[3 * hidden_size, hidden_size]);
-            // Out proj
-            add_tensor(&mut tensors, &format!("{p}.mixer.out_proj.weight"), &[hidden_size, hidden_size]);
-            add_zeros(&mut tensors, &format!("{p}.mixer.out_proj.bias"), &[hidden_size]);
-            // MLP
-            add_tensor(&mut tensors, &format!("{p}.mlp.fc1.weight"), &[2 * n_inner, hidden_size]);
+            add_tensor(&mut tensors, &format!("{p}.attn.Wqkv.weight"), &[3 * hidden_size, hidden_size]);
+            // Out proj (no bias)
+            add_tensor(&mut tensors, &format!("{p}.attn.out_proj.weight"), &[hidden_size, hidden_size]);
+            // Gated MLP
+            add_tensor(&mut tensors, &format!("{p}.mlp.fc11.weight"), &[n_inner, hidden_size]);
+            add_tensor(&mut tensors, &format!("{p}.mlp.fc12.weight"), &[n_inner, hidden_size]);
             add_tensor(&mut tensors, &format!("{p}.mlp.fc2.weight"), &[hidden_size, n_inner]);
         }
 
         // Final layer norm
-        add_ones(&mut tensors, "model.emb_ln.weight", &[hidden_size]);
-        add_zeros(&mut tensors, "model.emb_ln.bias", &[hidden_size]);
+        add_ones(&mut tensors, "emb_ln.weight", &[hidden_size]);
+        add_zeros(&mut tensors, "emb_ln.bias", &[hidden_size]);
 
         let vb_root = VarBuilder::from_tensors(tensors, DType::F32, dev);
-        let vb = vb_root.pp("model");
+        let vb = vb_root;
 
         // Word embeddings
         let word_embeddings = candle_nn::embedding(vocab_size, hidden_size, vb.pp("embeddings.word_embeddings")).unwrap();
+        let token_type_row = Some(
+            vb.get((2, hidden_size), "embeddings.token_type_embeddings.weight").unwrap()
+                .narrow(0, 0, 1).unwrap().reshape((1, 1, hidden_size)).unwrap(),
+        );
 
         // Layer
         let layer = NomicBertLayer::load(
@@ -1090,7 +1118,7 @@ mod tests {
         ).unwrap();
 
         // Final LN
-        let final_ln = candle_nn::layer_norm(hidden_size, ln_eps, vb.pp("emb_ln")).unwrap();
+        let emb_ln = candle_nn::layer_norm(hidden_size, ln_eps, vb.pp("emb_ln")).unwrap();
 
         let config = ModelConfig {
             hidden_size,
@@ -1108,8 +1136,9 @@ mod tests {
 
         NomicBertRunner {
             word_embeddings,
+            token_type_row,
             layers: vec![layer],
-            final_ln,
+            emb_ln,
             config,
             model_dir: PathBuf::from("/tmp"),
             device: dev.clone(),

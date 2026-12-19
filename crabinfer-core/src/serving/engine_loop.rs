@@ -824,7 +824,13 @@ impl EngineHandle {
     /// can fall back to `embed_hash_fallback`.
     fn embed_with_encoder(model: &dyn ModelRunner, token_ids: &[u32]) -> Option<Vec<f32>> {
         let ids_tensor = Tensor::new(token_ids, &candle_core::Device::Cpu).ok()?;
-        let output = model.embed(&ids_tensor).ok()?;
+        let output = match model.embed(&ids_tensor) {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!("encoder embed() failed, falling back to hash embedding: {e}");
+                return None;
+            }
+        };
         // output is [hidden_size] — convert to f32 Vec
         let vec: Vec<f32> = output.to_dtype(DType::F32).ok()?.to_vec1().ok()?;
         // L2 normalize (encoder may already normalize, but do it defensively)
