@@ -29,6 +29,20 @@ pub struct AppState {
     pub kv_budget: Option<KvBudgetReport>,
     /// Strip volatile agent billing header lines from system prompts.
     pub normalize_agent_headers: bool,
+    /// Expert offload state (`--expert-offload`), exposed via /metrics.
+    pub offload: Option<OffloadState>,
+}
+
+/// Expert offload facts captured at load (Phase 14). The store is shared with
+/// the model, so its counters are live.
+pub struct OffloadState {
+    pub store: Arc<crabinfer_core::serving::expert_offload::ExpertStore>,
+    /// Effective worker count (always 1 under offload).
+    pub workers: usize,
+    /// Effective max concurrent sequences (max_num_seqs after the --offload-max-batch cap).
+    pub max_batch: usize,
+    /// Effective context window (--max-model-len, or the offload default).
+    pub max_model_len: usize,
 }
 
 /// KV memory budget computed at startup, exposed via /metrics.

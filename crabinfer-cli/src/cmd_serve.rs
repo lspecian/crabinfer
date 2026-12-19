@@ -90,6 +90,7 @@ pub fn run(
         tensor_parallel_size,
         pipeline_parallel_stages,
         normalize_agent_headers: None,
+        ..Default::default()
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

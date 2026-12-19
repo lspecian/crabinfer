@@ -228,6 +228,17 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         out.push_str(&moe_metrics_text(&engine.moe_metrics()));
     }
 
+    // Expert offload (Phase 14): only when --expert-offload is on.
+    if let Some(ref o) = state.offload {
+        out.push_str(&offload_metrics_text(
+            &o.store.report(),
+            &o.store.stats(),
+            o.workers,
+            o.max_batch,
+            o.max_model_len,
+        ));
+    }
+
     // Tokens per second (computed gauge)
     let uptime_seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -335,6 +346,87 @@ mod spec_metrics_tests {
     }
 }
 
+
+/// Prometheus text for expert offload (14-05): arena/cache gauges from
+/// `ExpertStore::report()`, counters from `ExpertStore::stats()`, and the
+/// effective single-worker limits.
+pub fn offload_metrics_text(
+    r: &crabinfer_core::serving::expert_offload::OffloadReport,
+    s: &crabinfer_core::serving::expert_offload::OffloadStatsSnapshot,
+    workers: usize,
+    max_batch: usize,
+    max_model_len: usize,
+) -> String {
+    let slots: usize = r.cache_slots.iter().sum();
+    format!(
+        "# HELP crabinfer_expert_arena_bytes Host RAM held by the routed-expert arena (layout bytes).\n\
+         # TYPE crabinfer_expert_arena_bytes gauge\n\
+         crabinfer_expert_arena_bytes {}\n\
+         # HELP crabinfer_expert_arena_pinned_bytes Arena bytes that are page-locked (pinned) host memory.\n\
+         # TYPE crabinfer_expert_arena_pinned_bytes gauge\n\
+         crabinfer_expert_arena_pinned_bytes {}\n\
+         # HELP crabinfer_expert_cache_bytes Expert slot cache bytes (VRAM on CUDA, host on the CPU backend).\n\
+         # TYPE crabinfer_expert_cache_bytes gauge\n\
+         crabinfer_expert_cache_bytes {}\n\
+         # HELP crabinfer_expert_cache_slots Expert cache slots summed over MoE layers.\n\
+         # TYPE crabinfer_expert_cache_slots gauge\n\
+         crabinfer_expert_cache_slots {slots}\n\
+         # HELP crabinfer_expert_hits_total Routed expert assignments served from the slot cache.\n\
+         # TYPE crabinfer_expert_hits_total counter\n\
+         crabinfer_expert_hits_total {}\n\
+         # HELP crabinfer_expert_misses_total Routed expert assignments computed on the CPU pool.\n\
+         # TYPE crabinfer_expert_misses_total counter\n\
+         crabinfer_expert_misses_total {}\n\
+         # HELP crabinfer_expert_cpu_computed_total Distinct (layer, expert) evaluations run on the CPU pool.\n\
+         # TYPE crabinfer_expert_cpu_computed_total counter\n\
+         crabinfer_expert_cpu_computed_total {}\n\
+         # HELP crabinfer_offload_workers Serving workers under expert offload (always 1).\n\
+         # TYPE crabinfer_offload_workers gauge\n\
+         crabinfer_offload_workers {workers}\n\
+         # HELP crabinfer_offload_max_batch Max concurrent sequences under expert offload (after the --offload-max-batch cap).\n\
+         # TYPE crabinfer_offload_max_batch gauge\n\
+         crabinfer_offload_max_batch {max_batch}\n\
+         # HELP crabinfer_offload_max_model_len Context window under expert offload.\n\
+         # TYPE crabinfer_offload_max_model_len gauge\n\
+         crabinfer_offload_max_model_len {max_model_len}\n",
+        r.arena_bytes, r.pinned_bytes, r.cache_bytes, s.hits, s.misses, s.cpu_experts,
+    )
+}
+
+#[cfg(test)]
+mod offload_metrics_tests {
+    use super::offload_metrics_text;
+    use crabinfer_core::serving::expert_offload::{LayerPlacement, OffloadReport, OffloadStatsSnapshot};
+
+    #[test]
+    fn offload_metrics_text_shape() {
+        let r = OffloadReport {
+            arena_bytes: 1000,
+            pinned_bytes: 600,
+            cache_bytes: 300,
+            cache_slots: vec![0, 4, 4],
+            placement: vec![LayerPlacement::CpuOnly, LayerPlacement::Cached, LayerPlacement::Cached],
+        };
+        let s = OffloadStatsSnapshot { hits: 7, misses: 5, cpu_experts: 3, ..Default::default() };
+        let t = offload_metrics_text(&r, &s, 1, 4, 8192);
+        for (name, ty, v) in [
+            ("crabinfer_expert_arena_bytes", "gauge", "1000"),
+            ("crabinfer_expert_arena_pinned_bytes", "gauge", "600"),
+            ("crabinfer_expert_cache_bytes", "gauge", "300"),
+            ("crabinfer_expert_cache_slots", "gauge", "8"),
+            ("crabinfer_offload_workers", "gauge", "1"),
+            ("crabinfer_offload_max_batch", "gauge", "4"),
+            ("crabinfer_offload_max_model_len", "gauge", "8192"),
+            ("crabinfer_expert_hits_total", "counter", "7"),
+            ("crabinfer_expert_misses_total", "counter", "5"),
+            ("crabinfer_expert_cpu_computed_total", "counter", "3"),
+        ] {
+            assert!(t.contains(&format!("# HELP {name} ")), "{name} HELP\n{t}");
+            assert!(t.contains(&format!("# TYPE {name} {ty}\n")), "{name} TYPE\n{t}");
+            assert!(t.contains(&format!("\n{name} {v}\n")), "{name} = {v}\n{t}");
+        }
+    }
+}
 
 const MOE_EXECUTOR_LABELS: [&str; 5] = ["per_token", "grouped", "fused_half", "indexed_w4a16", "offloaded"];
 
