@@ -49,6 +49,7 @@ pub struct CrabInferConfig {
     pub routing_policy: Option<String>,
     pub tensor_parallel_size: Option<usize>,
     pub pipeline_parallel_stages: Option<usize>,
+    pub normalize_agent_headers: Option<bool>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -83,6 +84,7 @@ pub struct CliOverrides {
     pub routing_policy: Option<String>,
     pub tensor_parallel_size: Option<usize>,
     pub pipeline_parallel_stages: Option<usize>,
+    pub normalize_agent_headers: Option<bool>,
 }
 
 impl CrabInferConfig {
@@ -124,6 +126,7 @@ impl CrabInferConfig {
         merge!(routing_policy);
         merge!(tensor_parallel_size);
         merge!(pipeline_parallel_stages);
+        merge!(normalize_agent_headers);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -158,6 +161,7 @@ impl CrabInferConfig {
             routing_policy: self.routing_policy.clone(),
             tensor_parallel_size: self.tensor_parallel_size.unwrap_or(1),
             pipeline_parallel_stages: self.pipeline_parallel_stages.unwrap_or(1),
+            normalize_agent_headers: self.normalize_agent_headers.unwrap_or(true),
         }
     }
 }
@@ -209,6 +213,14 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_ROUTING_POLICY` -- request routing policy: round-robin or cache-aware
 pub fn apply_env_overrides(config: &mut ServerConfig) {
     use std::env;
+
+    if let Ok(v) = env::var("CRABINFER_NORMALIZE_AGENT_HEADERS") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => config.normalize_agent_headers = false,
+            "1" | "true" | "on" => config.normalize_agent_headers = true,
+            _ => {}
+        }
+    }
 
     if let Ok(v) = env::var("CRABINFER_HOST") {
         config.host = v;
@@ -288,6 +300,9 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
 /// Only fields where the user explicitly passed a CLI flag (`Some`) are
 /// overwritten. This is the final step and gives CLI the highest precedence.
 pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) {
+    if let Some(v) = overrides.normalize_agent_headers {
+        config.normalize_agent_headers = v;
+    }
     if let Some(ref v) = overrides.model {
         config.model_path = v.clone();
     }
@@ -619,5 +634,16 @@ routing_policy = "cache-aware"
         // Unchanged defaults
         assert_eq!(sc.context_length, 4096);
         assert!(!sc.cpu);
+    }
+
+    #[test]
+    fn test_normalize_agent_headers_env_and_default() {
+        let mut c = ServerConfig::default();
+        assert!(c.normalize_agent_headers);
+        std::env::set_var("CRABINFER_NORMALIZE_AGENT_HEADERS", "0");
+        apply_env_overrides(&mut c);
+        std::env::remove_var("CRABINFER_NORMALIZE_AGENT_HEADERS");
+        assert!(!c.normalize_agent_headers);
+        assert!(CrabInferConfig::default().to_server_config().normalize_agent_headers);
     }
 }

@@ -120,6 +120,10 @@ struct Cli {
     /// Number of pipeline parallel stages (default: 1 = disabled)
     #[arg(long)]
     pipeline_parallel_stages: Option<usize>,
+
+    /// Disable stripping of volatile agent billing header lines from system prompts
+    #[arg(long)]
+    no_normalize_agent_headers: bool,
 }
 
 #[tokio::main]
@@ -175,6 +179,7 @@ async fn main() {
         routing_policy: cli.routing_policy,
         tensor_parallel_size: cli.tensor_parallel_size,
         pipeline_parallel_stages: cli.pipeline_parallel_stages,
+        normalize_agent_headers: if cli.no_normalize_agent_headers { Some(false) } else { None },
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

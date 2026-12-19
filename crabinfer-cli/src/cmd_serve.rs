@@ -75,6 +75,7 @@ pub fn run(
         routing_policy: None,
         tensor_parallel_size,
         pipeline_parallel_stages,
+        normalize_agent_headers: None,
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

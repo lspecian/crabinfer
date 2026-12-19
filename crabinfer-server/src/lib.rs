@@ -1,5 +1,6 @@
 pub mod chat_template;
 pub mod config;
+pub mod prompt_normalize;
 pub mod error;
 pub mod routes;
 pub mod state;
@@ -75,6 +76,9 @@ pub struct ServerConfig {
     /// Number of pipeline parallel stages (default: 1 = disabled).
     /// Model layers are partitioned across stages for pipeline parallelism.
     pub pipeline_parallel_stages: usize,
+    /// Strip volatile agent billing header lines from system prompts so
+    /// identical agent prompts share a KV prefix (default: true).
+    pub normalize_agent_headers: bool,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -185,6 +189,7 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         metrics: state::ServerMetrics::new(),
         chat_template: config.chat_template.clone(),
         kv_budget,
+        normalize_agent_headers: config.normalize_agent_headers,
     }))
 }
 
@@ -219,6 +224,7 @@ impl Default for ServerConfig {
             routing_policy: None,
             tensor_parallel_size: 1,
             pipeline_parallel_stages: 1,
+            normalize_agent_headers: true,
         }
     }
 }
