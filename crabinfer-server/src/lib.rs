@@ -442,6 +442,73 @@ pub(crate) fn safetensors_chat_template(dir: &std::path::Path) -> Option<String>
     }
 }
 
+/// Vocab heuristic EOS, used only when the model metadata names none.
+fn heuristic_eos(vocab: impl Fn(&str) -> Option<u32>) -> Option<u32> {
+    ["<|endoftext|>", "<|end|>", "</s>", "<|eot_id|>", "<|end_of_text|>"]
+        .iter()
+        .find_map(|t| vocab(t))
+}
+
+fn push_unique(ids: &mut Vec<u32>, id: u32) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+/// `eos_token_id` of a HF config JSON: an int or a list of ints.
+fn json_eos_ids(v: Option<&serde_json::Value>) -> Vec<u32> {
+    let to_u32 = |x: &serde_json::Value| x.as_u64().and_then(|n| u32::try_from(n).ok());
+    match v.and_then(|v| v.get("eos_token_id")) {
+        Some(serde_json::Value::Array(list)) => list.iter().filter_map(to_u32).collect(),
+        Some(x) => to_u32(x).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Stop token ids of a safetensors model: the union of `eos_token_id` from
+/// generation_config.json and config.json (that order, deduplicated); the
+/// vocab heuristic (else 2) only when neither names any. First id = primary.
+pub(crate) fn resolve_safetensors_eos(
+    generation_config: Option<&serde_json::Value>,
+    config: Option<&serde_json::Value>,
+    heuristic: impl FnOnce() -> Option<u32>,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for id in json_eos_ids(generation_config).into_iter().chain(json_eos_ids(config)) {
+        push_unique(&mut ids, id);
+    }
+    if ids.is_empty() {
+        ids.push(heuristic().unwrap_or(2));
+    }
+    ids
+}
+
+/// [`resolve_safetensors_eos`] for a model directory.
+pub(crate) fn safetensors_eos_ids(dir: &std::path::Path, tokenizer: &tokenizers::Tokenizer) -> Vec<u32> {
+    let read = |f: &str| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(f)).ok()?).ok()
+    };
+    resolve_safetensors_eos(read("generation_config.json").as_ref(), read("config.json").as_ref(), || {
+        heuristic_eos(|t| tokenizer.token_to_id(t))
+    })
+}
+
+/// Stop token ids of a GGUF model: `tokenizer.ggml.eos_token_id` (else the
+/// vocab heuristic, else 2), plus the chat template's end-of-turn token when
+/// the vocab has it: `<|im_end|>` for ChatML families, `<|eot_id|>` for Llama 3.
+pub(crate) fn resolve_gguf_eos(gguf_eos: Option<u32>, chat_arch: &str, vocab: impl Fn(&str) -> Option<u32>) -> Vec<u32> {
+    let mut ids = vec![gguf_eos.or_else(|| heuristic_eos(&vocab)).unwrap_or(2)];
+    let end_of_turn = match chat_arch {
+        "chatml" | "qwen2" | "qwen3" => Some("<|im_end|>"),
+        "llama" | "llama3" => Some("<|eot_id|>"),
+        _ => None,
+    };
+    if let Some(id) = end_of_turn.and_then(&vocab) {
+        push_unique(&mut ids, id);
+    }
+    ids
+}
+
 /// GGUF `tokenizer.chat_template`, if present.
 pub(crate) fn gguf_chat_template(ct: &candle_core::quantized::gguf_file::Content) -> Option<String> {
     ct.metadata
@@ -548,7 +615,7 @@ fn load_serving_engine(
 
     // ── Load model + tokenizer + model info (branching on format) ──
     let mut gguf_chat_arch: Option<String> = None;
-    let (model, mut model_info, model_id, tokenizer, eos_token_id) = if is_safetensors {
+    let (model, mut model_info, model_id, tokenizer, eos_token_ids) = if is_safetensors {
         tracing::info!("Detected HuggingFace safetensors directory");
         tracing::info!("Loading paged-attention model from safetensors...");
 
@@ -649,13 +716,8 @@ fn load_serving_engine(
         };
 
 
-        // Detect EOS from tokenizer (no GGUF metadata available)
-        let eos = tokenizer.token_to_id("<|endoftext|>")
-            .or_else(|| tokenizer.token_to_id("<|end|>"))
-            .or_else(|| tokenizer.token_to_id("</s>"))
-            .or_else(|| tokenizer.token_to_id("<|eot_id|>"))
-            .or_else(|| tokenizer.token_to_id("<|end_of_text|>"))
-            .unwrap_or(2);
+        // EOS from generation_config.json / config.json (vocab heuristic fallback)
+        let eos = safetensors_eos_ids(model_path, &tokenizer);
 
         (model, model_info, model_name, tokenizer, eos)
     } else {
@@ -689,16 +751,11 @@ fn load_serving_engine(
         let tokenizer = load_tokenizer(model_path)?;
         // Chat template from the GGUF's own template (or vocab), applied after
         // arch_name below so error messages keep general.architecture.
-        gguf_chat_arch = Some(detect_chat_arch(&model_info.architecture, gguf_template.as_deref(), |t| {
+        let chat_arch = detect_chat_arch(&model_info.architecture, gguf_template.as_deref(), |t| {
             tokenizer.token_to_id(t).is_some()
-        }));
-
-        let eos = gguf_eos
-            .or_else(|| tokenizer.token_to_id("<|endoftext|>"))
-            .or_else(|| tokenizer.token_to_id("<|end|>"))
-            .or_else(|| tokenizer.token_to_id("</s>"))
-            .or_else(|| tokenizer.token_to_id("<|eot_id|>"))
-            .unwrap_or(2);
+        });
+        let eos = resolve_gguf_eos(gguf_eos, &chat_arch, |t| tokenizer.token_to_id(t));
+        gguf_chat_arch = Some(chat_arch);
 
         (model, model_info, model_id, tokenizer, eos)
     };
@@ -741,7 +798,8 @@ fn load_serving_engine(
     }
 
     let model_config = model.config().clone();
-    tracing::info!("EOS token ID: {eos_token_id}");
+    tracing::info!("EOS token IDs: {eos_token_ids:?}");
+    let eos_token_id = eos_token_ids[0];
 
     // ── Expert offload: single worker, batch cap, KV-friendly context ──
     // Applied before the KV budget so every downstream use (budget split,
@@ -954,6 +1012,7 @@ fn load_serving_engine(
         lora_modules,
         tensor_parallel_size: config.tensor_parallel_size,
         pipeline_parallel_stages: config.pipeline_parallel_stages,
+        extra_eos_token_ids: eos_token_ids[1..].to_vec(),
         ..ServingEngineConfig::default()
     };
 
@@ -1626,6 +1685,76 @@ mod tests {
             let tmpl = super::gguf_chat_template(&ct);
             assert!(tmpl.is_some());
             assert_eq!(super::detect_chat_arch(&arch, tmpl.as_deref(), |_| false), "chatml");
+        }
+    }
+
+    /// EOS from HF JSON: generation_config.json then config.json, int or list,
+    /// deduplicated in order; the vocab heuristic only when neither gives any.
+    #[test]
+    fn safetensors_eos_union_of_configs() {
+        use serde_json::json;
+        let heur = || Some(0u32);
+        let ids = |g: Option<serde_json::Value>, c: Option<serde_json::Value>| {
+            super::resolve_safetensors_eos(g.as_ref(), c.as_ref(), heur)
+        };
+        assert_eq!(ids(Some(json!({"eos_token_id": 2})), Some(json!({"eos_token_id": 2}))), vec![2]);
+        assert_eq!(
+            ids(Some(json!({"eos_token_id": [151645, 151643]})), Some(json!({"eos_token_id": 151645}))),
+            vec![151645, 151643]
+        );
+        assert_eq!(ids(None, Some(json!({"eos_token_id": [7, 9]}))), vec![7, 9]);
+        assert_eq!(ids(Some(json!({"eos_token_id": 5})), Some(json!({"eos_token_id": [6, 5]}))), vec![5, 6]);
+        // Neither file names an eos (absent, null, wrong type): heuristic.
+        assert_eq!(ids(None, None), vec![0]);
+        assert_eq!(ids(Some(json!({"eos_token_id": null})), Some(json!({"bos_token_id": 1}))), vec![0]);
+        assert_eq!(ids(Some(json!({"eos_token_id": "x"})), None), vec![0]);
+        assert_eq!(super::resolve_safetensors_eos(None, None, || None), vec![2]);
+    }
+
+    /// GGUF: tokenizer.ggml.eos_token_id plus the chat family's end-of-turn
+    /// token when the vocab has it.
+    #[test]
+    fn gguf_eos_adds_end_of_turn() {
+        let vocab = |t: &str| match t {
+            "<|im_end|>" => Some(2),
+            "<|eot_id|>" => Some(128009),
+            "<|endoftext|>" => Some(0),
+            _ => None,
+        };
+        assert_eq!(super::resolve_gguf_eos(Some(2), "chatml", vocab), vec![2]);
+        assert_eq!(super::resolve_gguf_eos(Some(0), "chatml", vocab), vec![0, 2]);
+        assert_eq!(super::resolve_gguf_eos(Some(151643), "qwen2", vocab), vec![151643, 2]);
+        assert_eq!(super::resolve_gguf_eos(Some(128001), "llama", vocab), vec![128001, 128009]);
+        assert_eq!(super::resolve_gguf_eos(Some(1), "gemma3", vocab), vec![1]);
+        assert_eq!(super::resolve_gguf_eos(Some(128001), "llama", |_| None), vec![128001]);
+        // No GGUF eos: vocab heuristic first.
+        assert_eq!(super::resolve_gguf_eos(None, "chatml", vocab), vec![0, 2]);
+    }
+
+    /// On-disk models (skipped when absent): SmolLM2 stops on <|im_end|> (2),
+    /// Qwen2.5 on both <|im_end|> and <|endoftext|>; SmolLM2 GGUF on 2.
+    #[test]
+    fn eos_on_disk_models() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let models = std::path::Path::new(&home).join(".crabinfer/models");
+        let st = |name: &str| -> Option<Vec<u32>> {
+            let dir = models.join(name);
+            let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).ok()?;
+            Some(super::safetensors_eos_ids(&dir, &tok))
+        };
+        if let Some(ids) = st("smollm2-360m-instruct-st") {
+            assert_eq!(ids, vec![2]);
+        }
+        if let Some(ids) = st("qwen2.5-0.5b-instruct") {
+            assert_eq!(ids, vec![151645, 151643]);
+        }
+        let gguf = models.join("smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf");
+        let tok = tokenizers::Tokenizer::from_file(models.join("smollm2-360m-q8/tokenizer.json"));
+        if let (Ok(mut f), Ok(tok)) = (std::fs::File::open(&gguf), tok) {
+            let ct = candle_core::quantized::gguf_file::Content::read(&mut f).unwrap();
+            let eos = ct.metadata.get("tokenizer.ggml.eos_token_id").and_then(|v| v.to_u32().ok());
+            let ids = super::resolve_gguf_eos(eos, "chatml", |t| tok.token_to_id(t));
+            assert!(ids.contains(&2), "{ids:?}");
         }
     }
 
