@@ -108,6 +108,8 @@ pub struct ServerConfig {
     pub expert_pin_gib: Option<f64>,
     /// `--expert-cpu-threads N`: CPU expert pool workers. None = physical cores - 1.
     pub expert_cpu_threads: Option<usize>,
+    /// `--dump-routing PATH`: JSONL routing trace under expert offload (14-06).
+    pub dump_routing: Option<std::path::PathBuf>,
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -209,6 +211,9 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         .unwrap_or_default()
         .as_secs();
 
+    if config.dump_routing.is_some() && !config.expert_offload {
+        return Err("--dump-routing requires --expert-offload (it traces the offloaded MoE layers)".into());
+    }
     if config.expert_offload && !config.serving {
         return Err("--expert-offload requires --serving (the PagedAttention serving engine)".into());
     }
@@ -282,6 +287,7 @@ impl Default for ServerConfig {
             offload_max_batch: config::DEFAULT_OFFLOAD_MAX_BATCH,
             expert_pin_gib: None,
             expert_cpu_threads: None,
+            dump_routing: None,
         }
     }
 }
