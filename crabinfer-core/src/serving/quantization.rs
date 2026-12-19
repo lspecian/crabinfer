@@ -899,6 +899,27 @@ impl GptqLinear {
         &mut self,
         backend: &dyn super::kernels::backend::KernelBackend,
     ) -> Result<bool> {
+        self.reformat_for_marlin_impl(backend, false)
+    }
+
+    /// [`reformat_for_marlin`](Self::reformat_for_marlin), then keep the
+    /// original packed `qweight` on the host (15-07, `--weights-via-host`).
+    /// The device copy is freed BEFORE the Marlin tile is uploaded, so the
+    /// repack reuses its memory (no per-layer fragmentation growth). The
+    /// Marlin forward never reads `qweight`; the host copy keeps the shape and
+    /// the naive dequant fallback.
+    pub fn reformat_for_marlin_parked(
+        &mut self,
+        backend: &dyn super::kernels::backend::KernelBackend,
+    ) -> Result<bool> {
+        self.reformat_for_marlin_impl(backend, true)
+    }
+
+    fn reformat_for_marlin_impl(
+        &mut self,
+        backend: &dyn super::kernels::backend::KernelBackend,
+        park: bool,
+    ) -> Result<bool> {
         // Only reformat on CUDA backend
         if backend.name() != "cuda" {
             return Ok(false);
@@ -916,8 +937,12 @@ impl GptqLinear {
         }
 
         // Reformat on CPU then transfer to device
+        let device = self.qweight.device().clone();
         let qw_cpu = self.qweight.to_device(&Device::Cpu)?;
         let qw_data: Vec<u32> = qw_cpu.flatten_all()?.to_vec1()?;
+        if park {
+            self.qweight = qw_cpu;
+        }
 
         let marlin_data = reformat_gptq_to_marlin(&qw_data, in_features, out_features);
         let marlin_tensor = Tensor::from_vec(
@@ -925,7 +950,7 @@ impl GptqLinear {
             (in_features / 16, out_features / 64, 128),
             &Device::Cpu,
         )?
-        .to_device(self.qweight.device())?;
+        .to_device(&device)?;
 
         self.qweight_marlin = Some(marlin_tensor);
         Ok(true)

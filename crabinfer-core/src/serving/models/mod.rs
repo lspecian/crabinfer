@@ -409,7 +409,15 @@ pub(crate) fn embed_tokens(
     act_dtype: Option<candle_core::DType>,
     backend: &dyn KernelBackend,
 ) -> Result<Tensor> {
-    let h = backend.embedding(table, input_ids)?;
+    // Host-resident table (`--embeddings-on-host`, 15-07): copy the ids to the
+    // host, gather there, upload `[n_tokens, H]`; the act-dtype cast runs on
+    // the device after the upload.
+    let h = if table.device().is_cpu() && !input_ids.device().is_cpu() {
+        let ids = input_ids.to_device(&candle_core::Device::Cpu)?;
+        table.index_select(&ids, 0)?.to_device(input_ids.device())?
+    } else {
+        backend.embedding(table, input_ids)?
+    };
     match act_dtype {
         Some(dt) if dt != h.dtype() => h.to_dtype(dt),
         _ => Ok(h),

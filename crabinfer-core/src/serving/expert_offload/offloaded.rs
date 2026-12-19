@@ -658,7 +658,7 @@ mod tests {
             QuantizationMethod::None,
             None,
             DType::F32,
-            &LoadOptions { offload: Some(c) },
+            &LoadOptions { offload: Some(c), ..Default::default() },
         )
         .unwrap()
     }
@@ -833,7 +833,7 @@ mod tests {
             &crate::serving::testing::tiny_qwen_moe::qwen3_moe_params(),
         )
         .unwrap();
-        let opts = LoadOptions { offload: Some(cfg(0)) };
+        let opts = LoadOptions { offload: Some(cfg(0)), ..Default::default() };
         let e = load_model_from_safetensors_with_options(d.path(), &Device::Cpu, QuantizationMethod::None, None, DType::F32, &opts)
             .err()
             .unwrap()

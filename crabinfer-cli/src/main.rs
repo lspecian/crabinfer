@@ -208,6 +208,22 @@ enum Commands {
         #[arg(long)]
         enforce_eager: bool,
 
+        /// Safetensors: stage weights on the host and upload them per tensor while
+        /// layers are built, so peak VRAM during load is about the final weight size
+        #[arg(long)]
+        weights_via_host: bool,
+
+        /// Safetensors: keep the embedding table in host RAM (token lookup on the
+        /// CPU, rows uploaded per step). Saves vocab*hidden*4 bytes of VRAM; disables
+        /// CUDA graphs
+        #[arg(long)]
+        embeddings_on_host: bool,
+
+        /// Safetensors: keep an untied F16/BF16 lm_head in half precision instead of
+        /// FP32 (saves vocab*hidden*2 bytes; half logits tie more often)
+        #[arg(long)]
+        half_lm_head: bool,
+
         /// Fraction of GPU memory to use for KV cache (0.0-1.0)
         #[arg(long)]
         gpu_memory_utilization: Option<f64>,
@@ -473,6 +489,9 @@ fn main() {
             spec,
             mtp_depth,
             enforce_eager,
+            weights_via_host,
+            embeddings_on_host,
+            half_lm_head,
             gpu_memory_utilization,
             max_num_seqs,
             max_num_batched_tokens,
@@ -505,6 +524,9 @@ fn main() {
             spec,
             mtp_depth,
             enforce_eager,
+            weights_via_host,
+            embeddings_on_host,
+            half_lm_head,
             gpu_memory_utilization,
             max_num_seqs,
             max_num_batched_tokens,
