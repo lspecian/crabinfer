@@ -15,6 +15,15 @@ Usage:
 
     python3 scripts/ab_bench.py --self-test
 
+Optional (Phase 14, additive; behavior is unchanged without them):
+    --prompts-file F     JSONL {"prompt": ...} or plain lines; request j of round r uses
+                         prompt (r * requests + j) % N, identical for every arm
+    --metrics A,B        /metrics counters scraped after warmup and after the requests;
+                         per-arm deltas (and hit_rate = X_hits_total / (hits + misses)
+                         for X_hits_total/X_misses_total pairs) in the report and --json-out
+    --pre-start-cmd CMD  run before EVERY server start; a non-zero exit aborts the run
+                         (exit 1, arm marked aborted)
+
 Stdlib only (no pip deps).
 """
 
@@ -97,6 +106,79 @@ def chat_request(port, prompt, max_tokens, timeout=300):
         data = json.loads(r.read())
     dt = time.perf_counter() - t0
     return int(data["usage"]["completion_tokens"]), dt
+
+
+def parse_metric(metrics_text, name):
+    """Sum of every sample of `name` (any label set), or None if absent."""
+    total, seen = 0.0, False
+    for line in metrics_text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        head = line.split()[0]
+        if head == name or head.startswith(name + "{"):
+            try:
+                total += float(line.split()[-1])
+                seen = True
+            except ValueError:
+                pass
+    return total if seen else None
+
+
+def derived_hit_rates(deltas):
+    """{prefix_hit_rate: hits / (hits + misses)} for each X_hits_total/X_misses_total pair."""
+    out = {}
+    for name, hits in deltas.items():
+        if not name.endswith("_hits_total") or hits is None:
+            continue
+        prefix = name[: -len("_hits_total")]
+        misses = deltas.get(prefix + "_misses_total")
+        if misses is None or hits + misses <= 0:
+            continue
+        key = "hit_rate" if prefix == "crabinfer_expert" else prefix + "_hit_rate"
+        out[key] = hits / (hits + misses)
+    return out
+
+
+def load_prompts(path):
+    """JSONL {"prompt": "..."} lines or plain text lines (blank lines skipped)."""
+    prompts = []
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("prompt"), str):
+                prompts.append(obj["prompt"])
+            else:
+                prompts.append(line)
+    if not prompts:
+        raise ValueError(f"no prompts in {path}")
+    return prompts
+
+
+def prompt_for(cfg, rnd, j):
+    """Prompt for request j (-1 = warmup) of round rnd; same for every arm."""
+    prompts = cfg.get("prompts")
+    if not prompts:
+        return cfg["prompt"]
+    j = max(j, 0)
+    return prompts[(rnd * cfg["requests"] + j) % len(prompts)]
+
+
+def run_pre_start(cmd):
+    """Run the pre-start hook. Returns (ok, detail)."""
+    try:
+        r = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"could not run: {e}"
+    if r.returncode != 0:
+        tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
+        return False, f"exit {r.returncode}" + (f": {' | '.join(tail)}" if tail else "")
+    return True, "ok"
 
 
 def parse_pinned(metrics_text):
@@ -226,23 +308,44 @@ def run(cfg, vram_reader=read_vram_mib, ram_reader=read_ram_avail_mib, out=print
     rates = {n: [[] for _ in range(cfg["rounds"])] for n in arms}
     pinned = {n: [] for n in arms}
     errors = []
+    metric_names = list(cfg.get("metrics") or [])
+    metric_rounds = {n: [] for n in arms}
+    pre_start = cfg.get("pre_start_cmd")
+    aborted = None
 
     for r, name in order:
         tag = f"arm {name} round {r}"
+        if pre_start:
+            ok, detail = run_pre_start(pre_start)
+            if not ok:
+                aborted = {"arm": name, "round": r, "cmd": pre_start, "detail": detail}
+                errors.append(f"ABORTED {tag}: pre-start command {pre_start!r} failed ({detail})")
+                out(f"ABORT: pre-start command {pre_start!r} failed before {tag} ({detail})")
+                break
         proc, logpath = start_server(arms[name], cfg["port"])
         try:
             if not wait_healthy(proc, cfg["port"], cfg["health_timeout"]):
                 errors.append(f"{tag}: server not healthy (log {logpath})")
                 continue
             try:
-                chat_request(cfg["port"], cfg["prompt"], cfg["max_tokens"])  # warmup
-                for _ in range(cfg["requests"]):
-                    toks, dt = chat_request(cfg["port"], cfg["prompt"], cfg["max_tokens"])
+                chat_request(cfg["port"], prompt_for(cfg, r, -1), cfg["max_tokens"])  # warmup
+                if metric_names:
+                    _, before_text = http_get(f"http://127.0.0.1:{cfg['port']}/metrics")
+                for j in range(cfg["requests"]):
+                    toks, dt = chat_request(cfg["port"], prompt_for(cfg, r, j), cfg["max_tokens"])
                     rates[name][r].append(toks / dt if dt > 0 else 0.0)
                 _, mtext = http_get(f"http://127.0.0.1:{cfg['port']}/metrics")
             except (URLError, OSError, KeyError, ValueError) as e:
                 errors.append(f"{tag}: request failed: {e} (log {logpath})")
                 continue
+            if metric_names:
+                deltas = {}
+                for m in metric_names:
+                    a, b = parse_metric(before_text, m), parse_metric(mtext, m)
+                    deltas[m] = None if a is None or b is None else b - a
+                    if deltas[m] is None:
+                        out(f"note: {tag}: metric {m} missing from /metrics")
+                metric_rounds[name].append({"round": r, "deltas": deltas})
             p = parse_pinned(mtext)
             if p is None:
                 errors.append(f"{tag}: {PINNED_METRIC} missing from /metrics")
@@ -275,23 +378,44 @@ def run(cfg, vram_reader=read_vram_mib, ram_reader=read_ram_avail_mib, out=print
     delta, noise, verdict = noise_verdict(summaries["A"], summaries["B"], summaries.get("A'"))
     report = format_report(summaries, pinned, delta, noise, verdict)
     out(report)
+    metrics_summary = None
+    if metric_names:
+        metrics_summary = {}
+        for n in arms:
+            tot = {}
+            for m in metric_names:
+                vals = [x["deltas"][m] for x in metric_rounds[n] if x["deltas"][m] is not None]
+                tot[m] = sum(vals) if vals else None
+            metrics_summary[n] = {"deltas": tot, "per_round": metric_rounds[n], **derived_hit_rates(tot)}
+            parts = [f"{m}={'n/a' if v is None else f'{v:g}'}" for m, v in tot.items()]
+            parts += [f"{k}={v:.3f}" for k, v in derived_hit_rates(tot).items()]
+            out(f"metrics arm {n}: " + "  ".join(parts))
     if vram_base is None:
         out("note: nvidia-smi unavailable; VRAM baseline not checked")
     for e in errors:
         out("ERROR: " + e)
     if cfg.get("json_out"):
+        doc = {
+            "rates": rates, "pinned": pinned, "errors": errors,
+            "summaries": summaries, "delta_pct": delta,
+            "noise_pct": noise, "verdict": verdict,
+        }
+        if metrics_summary is not None:
+            doc["metrics"] = metrics_summary
+        if cfg.get("prompts"):
+            doc["prompts"] = {"file": cfg.get("prompts_file"), "count": len(cfg["prompts"])}
+        if aborted is not None:
+            doc["aborted"] = aborted
         with open(cfg["json_out"], "w") as f:
-            json.dump({
-                "rates": rates, "pinned": pinned, "errors": errors,
-                "summaries": summaries, "delta_pct": delta,
-                "noise_pct": noise, "verdict": verdict,
-            }, f, indent=2)
+            json.dump(doc, f, indent=2)
     return (1 if errors else 0), errors, report
 
 
 # ─── Stub server + self-test ────────────────────────────────────────────────
 
-def stub_server(port, delay):
+def stub_server(port, delay, log_path=None):
+    state = {"posts": 0}
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -308,13 +432,30 @@ def stub_server(port, delay):
             if self.path == "/health":
                 self._send(200, '{"status":"ok"}')
             elif self.path == "/metrics":
-                self._send(200, f"# TYPE {PINNED_METRIC} gauge\n{PINNED_METRIC} 0\n", "text/plain")
+                n = state["posts"]
+                body = (
+                    f"# TYPE {PINNED_METRIC} gauge\n{PINNED_METRIC} 0\n"
+                    "# TYPE crabinfer_expert_hits_total counter\n"
+                    f'crabinfer_expert_hits_total{{phase="decode"}} {2 * n}\n'
+                    f'crabinfer_expert_hits_total{{phase="prefill"}} {n}\n'
+                    "# TYPE crabinfer_expert_misses_total counter\n"
+                    f"crabinfer_expert_misses_total {n}\n"
+                )
+                self._send(200, body, "text/plain")
             else:
                 self._send(404, "{}")
 
         def do_POST(self):
             n = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(n)
+            raw = self.rfile.read(n)
+            state["posts"] += 1
+            if log_path:
+                try:
+                    prompt = json.loads(raw)["messages"][0]["content"]
+                except (ValueError, KeyError, IndexError):
+                    prompt = None
+                with open(log_path, "a") as f:
+                    f.write(json.dumps({"pid": os.getpid(), "prompt": prompt}) + "\n")
             time.sleep(delay)
             self._send(200, json.dumps({"usage": {"completion_tokens": 10}}))
 
@@ -370,6 +511,78 @@ def self_test():
     assert parse_pinned("foo 1\n") is None
     assert parse_pinned(f"# TYPE {PINNED_METRIC} gauge\n{PINNED_METRIC} 4096\n") == 4096.0
 
+    # 6. new flags (Phase 14): prompts file, metric capture, pre-start hook
+    with tempfile.TemporaryDirectory() as d:
+        pf = os.path.join(d, "prompts.jsonl")
+        with open(pf, "w") as f:
+            f.write('{"prompt": "p0"}\n\nplain p1\n{"prompt": "p2"}\n')
+        assert load_prompts(pf) == ["p0", "plain p1", "p2"]
+        slog = os.path.join(d, "stub.log")
+        counter = os.path.join(d, "starts")
+        hook = f"{sys.executable} -c \"open({counter!r}, 'a').write('x')\""
+        stub_l = f"{stub} 0.01 --stub-log {slog}"
+        cfg3 = dict(cfg, arm_a=stub_l, arm_b=stub_l, noise_arm=True, rounds=2, requests=2,
+                    prompts=load_prompts(pf), prompts_file=pf,
+                    metrics=["crabinfer_expert_hits_total", "crabinfer_expert_misses_total"],
+                    pre_start_cmd=hook, json_out=os.path.join(d, "out.json"))
+        lines = []
+        code, errs, _ = run(cfg3, vram_reader=lambda: 1000.0, ram_reader=lambda: 8000.0,
+                            out=lines.append)
+        assert code == 0 and not errs, (code, errs, lines)
+        # Hook ran before every server start (3 arms x 2 rounds).
+        with open(counter) as f:
+            assert f.read() == "x" * 6
+        # Prompt order per server run: warmup + 2 requests, identical across arms per round.
+        runs = {}
+        with open(slog) as f:
+            for line in f:
+                rec = json.loads(line)
+                runs.setdefault(rec["pid"], []).append(rec["prompt"])
+        seqs = list(runs.values())
+        assert len(seqs) == 6, seqs
+        r0 = ["p0", "p0", "plain p1"]  # round 0: warmup = request 0's prompt
+        r1 = ["p2", "p2", "p0"]        # round 1 continues the cycle (offset 2)
+        assert seqs == [r0, r0, r0, r1, r1, r1], seqs
+        # Metric deltas exclude warmup: 2 requests x (2 + 1) hits, 2 x 1 misses per run.
+        with open(cfg3["json_out"]) as f:
+            j = json.load(f)
+        for arm in ("A", "B", "A'"):
+            m = j["metrics"][arm]
+            assert m["deltas"] == {"crabinfer_expert_hits_total": 12.0,
+                                   "crabinfer_expert_misses_total": 4.0}, m
+            assert abs(m["hit_rate"] - 0.75) < 1e-12, m
+            assert [x["deltas"]["crabinfer_expert_hits_total"] for x in m["per_round"]] == [6.0, 6.0]
+        assert j["prompts"]["count"] == 3 and "aborted" not in j
+        assert any(l.startswith("metrics arm A: ") and "hit_rate=0.750" in l for l in lines), lines
+
+        # Failing hook: abort before the first server start, non-zero exit.
+        os.remove(counter)
+        fail = f"{sys.executable} -c \"import sys; sys.exit(3)\""
+        cfg4 = dict(cfg, pre_start_cmd=fail, json_out=os.path.join(d, "abort.json"))
+        before = sum(1 for _ in open(slog))
+        lines = []
+        code, errs, _ = run(cfg4, vram_reader=lambda: 1000.0, ram_reader=lambda: 8000.0,
+                            out=lines.append)
+        assert code == 1, code
+        assert any("ABORTED arm A round 0" in e and "sys.exit(3)" in e and "exit 3" in e
+                   for e in errs), errs
+        assert any(l.startswith("ABORT: pre-start command") for l in lines), lines
+        assert sum(1 for _ in open(slog)) == before  # no server was started or queried
+        with open(cfg4["json_out"]) as f:
+            ab = json.load(f)
+        assert ab["aborted"]["arm"] == "A" and ab["aborted"]["round"] == 0, ab
+        # The literal `false` / `true` commands behave as documented.
+        assert run_pre_start("false")[0] is False and run_pre_start("true")[0] is True
+
+        # Without the new flags the JSON keeps exactly the old keys.
+        cfg5 = dict(cfg, noise_arm=False, rounds=1, json_out=os.path.join(d, "compat.json"))
+        code, errs, _ = run(cfg5, vram_reader=lambda: 1000.0, ram_reader=lambda: 8000.0,
+                            out=lambda *_: None)
+        assert code == 0, errs
+        with open(cfg5["json_out"]) as f:
+            assert sorted(json.load(f)) == sorted([
+                "rates", "pinned", "errors", "summaries", "delta_pct", "noise_pct", "verdict"])
+
     print("SELF-TEST OK")
     return 0
 
@@ -389,13 +602,20 @@ def main():
     ap.add_argument("--health-timeout", type=float, default=300)
     ap.add_argument("--settle-timeout", type=float, default=10)
     ap.add_argument("--json-out")
+    ap.add_argument("--prompts-file",
+                    help="JSONL {\"prompt\": ...} or plain lines, cycled in a fixed order for every arm")
+    ap.add_argument("--metrics",
+                    help="comma list of /metrics names; per-arm deltas over the measured requests")
+    ap.add_argument("--pre-start-cmd",
+                    help="command run before EVERY server start; non-zero exit aborts the run")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--stub-server", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--stub-delay", type=float, default=0.01, help=argparse.SUPPRESS)
+    ap.add_argument("--stub-log", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.stub_server:
-        stub_server(args.port, args.stub_delay)
+        stub_server(args.port, args.stub_delay, args.stub_log)
         return 0
     if args.self_test:
         return self_test()
@@ -409,6 +629,13 @@ def main():
         "health_timeout": args.health_timeout, "settle_timeout": args.settle_timeout,
         "json_out": args.json_out,
     }
+    if args.prompts_file:
+        cfg["prompts"] = load_prompts(args.prompts_file)
+        cfg["prompts_file"] = args.prompts_file
+    if args.metrics:
+        cfg["metrics"] = [m.strip() for m in args.metrics.split(",") if m.strip()]
+    if args.pre_start_cmd:
+        cfg["pre_start_cmd"] = args.pre_start_cmd
     code, _, _ = run(cfg)
     return code
 
