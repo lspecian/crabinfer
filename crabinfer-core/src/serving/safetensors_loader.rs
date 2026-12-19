@@ -1220,12 +1220,13 @@ fn load_embed_table(
 /// Output projection.
 ///
 /// - `lm_head.qweight` present: packed GPTQ/AWQ (Marlin-activated with the layers).
-/// - Untied `lm_head.weight` stored F16/BF16 with a half serving dtype: kept in
-///   half precision (15-07). This narrows DTYPE-04 for untied heads only: an
-///   FP32 copy of a 150k-vocab head costs 2.5 GB at hidden 4096, which is what
-///   keeps 7B GPTQ models off 6 GB cards. Embeddings and norms stay FP32. The
-///   logits come out in the head's dtype; the engine converts rows to F32.
-/// - Anything else (F32 on disk or F32 serving): FP32 as before.
+/// - Untied `lm_head.weight` stored F16/BF16 with a half serving dtype and
+///   `half` (`--half-lm-head`, 15-07): kept in half precision. This narrows
+///   DTYPE-04 for untied heads only, opt-in: an FP32 copy of a 150k-vocab head
+///   costs 2.5 GB at hidden 4096, which keeps 7B GPTQ models off 6 GB cards.
+///   Embeddings and norms stay FP32. The logits come out in the head's dtype
+///   (the engine converts rows to F32); BF16 logits tie exactly more often.
+/// - Anything else (default, F32 on disk or F32 serving): FP32 as before.
 /// - Tied: shares the FP32 embedding table (a device copy when the table is on
 ///   the host).
 fn load_lm_head(
@@ -1234,13 +1235,14 @@ fn load_lm_head(
     device: &Device,
     quantization: QuantizationMethod,
     serving_dtype: DType,
+    half: bool,
 ) -> Result<MaybeQuantizedLinear> {
     let is_half = |d: DType| matches!(d, DType::F16 | DType::BF16);
     if weights.contains_key("lm_head.qweight") {
         return load_linear_auto(weights, "lm_head", device, quantization, serving_dtype);
     }
     if let Some(w) = weights.get("lm_head.weight") {
-        let dtype = if is_half(w.dtype()) && is_half(serving_dtype) { serving_dtype } else { DType::F32 };
+        let dtype = if half && is_half(w.dtype()) && is_half(serving_dtype) { serving_dtype } else { DType::F32 };
         return load_linear(weights, "lm_head.weight", device, QuantizationMethod::None, dtype);
     }
     let table = if embed_table.device().same_device(device) {
@@ -1337,6 +1339,11 @@ pub struct LoadOptions {
     /// reports `GraphCapture::Unsupported` (the lookup syncs with the host).
     /// A tied lm_head still gets its own device copy.
     pub embeddings_on_host: bool,
+    /// `--half-lm-head` (15-07): keep an untied F16/BF16 `lm_head` in half
+    /// precision under a half serving dtype instead of the FP32 copy (DTYPE-04).
+    /// Saves vocab*hidden*2 bytes (1.24 GB at 151680 x 4096); logits come out
+    /// half, so exact top-2 ties appear (~2% of greedy positions on MiMo-7B BF16).
+    pub half_lm_head: bool,
 }
 
 /// [`load_model_from_safetensors_with_backend`] with [`LoadOptions`].
@@ -1712,8 +1719,8 @@ fn load_model_inner(
             // Load embeddings (always FP32 — norm/embed preservation per DTYPE-04)
             let embed_table = load_embed_table(&weights, device, options)?;
 
-            // Output projection (see load_lm_head: untied half heads stay half)
-            let lm_head = load_lm_head(&weights, &embed_table, device, effective_quantization, serving_dtype)?;
+            // Output projection (see load_lm_head: untied half heads stay half under --half-lm-head)
+            let lm_head = load_lm_head(&weights, &embed_table, device, effective_quantization, serving_dtype, options.half_lm_head)?;
 
             // Final norm (always FP32)
             let norm_weight = load_tensor_fp32(&weights, "model.norm.weight", device)?;
@@ -1932,8 +1939,8 @@ fn load_model_inner(
     let embed_table = load_embed_table(&weights, device, options)?;
 
     // ── Load output projection ──
-    // Tied heads share the FP32 embed_table; untied half heads stay half (load_lm_head).
-    let lm_head = load_lm_head(&weights, &embed_table, device, effective_quantization, serving_dtype)?;
+    // Tied heads share the FP32 embed_table; untied half heads stay half under --half-lm-head.
+    let lm_head = load_lm_head(&weights, &embed_table, device, effective_quantization, serving_dtype, options.half_lm_head)?;
 
     // ── Load final norm (always FP32) ──
     let norm_weight = load_tensor_fp32(&weights, "model.norm.weight", device)?;
@@ -3028,22 +3035,24 @@ mod tests {
                 w.insert("lm_head.weight".to_string(), Tensor::ones((v, h), dt, &dev).unwrap());
                 w
             };
-            let cd = |w: &HashMap<String, Tensor>, serving: DType| {
-                load_lm_head(w, &embed, &dev, QuantizationMethod::None, serving).unwrap().compute_dtype()
+            let cd = |w: &HashMap<String, Tensor>, serving: DType, half: bool| {
+                load_lm_head(w, &embed, &dev, QuantizationMethod::None, serving, half).unwrap().compute_dtype()
             };
-            // untied half on disk + half serving dtype: stays half
-            assert_eq!(cd(&head(DType::F16), DType::F16), Some(DType::F16));
-            assert_eq!(cd(&head(DType::BF16), DType::BF16), Some(DType::BF16));
+            // default (DTYPE-04): FP32 whatever the stored / serving dtype
+            assert_eq!(cd(&head(DType::F16), DType::F16, false), Some(DType::F32));
+            assert_eq!(cd(&head(DType::BF16), DType::BF16, false), Some(DType::F32));
+            // --half-lm-head: untied half on disk + half serving dtype stays half
+            assert_eq!(cd(&head(DType::F16), DType::F16, true), Some(DType::F16));
+            assert_eq!(cd(&head(DType::BF16), DType::BF16, true), Some(DType::BF16));
             // F16 on disk, BF16 serving: no cross-cast, stays F16 (load_tensor rule)
-            assert_eq!(cd(&head(DType::F16), DType::BF16), Some(DType::F16));
-            // F32 serving or F32 on disk: FP32 as before
-            assert_eq!(cd(&head(DType::F16), DType::F32), Some(DType::F32));
-            assert_eq!(cd(&head(DType::F32), DType::F16), Some(DType::F32));
+            assert_eq!(cd(&head(DType::F16), DType::BF16, true), Some(DType::F16));
+            // F32 serving or F32 on disk: FP32 even with --half-lm-head
+            assert_eq!(cd(&head(DType::F16), DType::F32, true), Some(DType::F32));
+            assert_eq!(cd(&head(DType::F32), DType::F16, true), Some(DType::F32));
             // tied: shares the FP32 embedding table
-            assert_eq!(cd(&HashMap::new(), DType::F16), Some(DType::F32));
+            assert_eq!(cd(&HashMap::new(), DType::F16, true), Some(DType::F32));
 
-            // Whole model: an F16 untied head in a BF16-served tiny MiMo keeps F16
-            // logits; the default F32 load is unchanged.
+            // Whole model: the default F32 load of an F16-head tiny MiMo is unchanged.
             let d = tempfile::tempdir().unwrap();
             write_tiny_mimo(d.path(), TinyMimoVariant::AttnNoisy).unwrap();
             let f = d.path().join("model.safetensors");

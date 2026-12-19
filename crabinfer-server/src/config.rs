@@ -41,6 +41,8 @@ pub struct CrabInferConfig {
     pub weights_via_host: Option<bool>,
     /// Keep the embedding table on the host (15-07).
     pub embeddings_on_host: Option<bool>,
+    /// Keep an untied half lm_head in half precision (15-07).
+    pub half_lm_head: Option<bool>,
     pub gpu_memory_utilization: Option<f64>,
     pub max_num_seqs: Option<usize>,
     pub max_num_batched_tokens: Option<usize>,
@@ -95,6 +97,8 @@ pub struct CliOverrides {
     pub weights_via_host: Option<bool>,
     /// Keep the embedding table on the host (15-07).
     pub embeddings_on_host: Option<bool>,
+    /// Keep an untied half lm_head in half precision (15-07).
+    pub half_lm_head: Option<bool>,
     pub gpu_memory_utilization: Option<f64>,
     pub max_num_seqs: Option<usize>,
     pub max_num_batched_tokens: Option<usize>,
@@ -156,6 +160,7 @@ impl CrabInferConfig {
         merge!(enforce_eager);
         merge!(weights_via_host);
         merge!(embeddings_on_host);
+        merge!(half_lm_head);
         merge!(gpu_memory_utilization);
         merge!(max_num_seqs);
         merge!(max_num_batched_tokens);
@@ -203,6 +208,7 @@ impl CrabInferConfig {
             enforce_eager: self.enforce_eager.unwrap_or(false),
             weights_via_host: self.weights_via_host.unwrap_or(false),
             embeddings_on_host: self.embeddings_on_host.unwrap_or(false),
+            half_lm_head: self.half_lm_head.unwrap_or(false),
             gpu_memory_utilization: self.gpu_memory_utilization.unwrap_or(0.90),
             max_num_seqs: self.max_num_seqs.unwrap_or(64),
             max_num_batched_tokens: self.max_num_batched_tokens.unwrap_or(2048),
@@ -358,6 +364,9 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
     if let Ok(v) = env::var("CRABINFER_EMBEDDINGS_ON_HOST") {
         config.embeddings_on_host = v == "1" || v.eq_ignore_ascii_case("true");
     }
+    if let Ok(v) = env::var("CRABINFER_HALF_LM_HEAD") {
+        config.half_lm_head = v == "1" || v.eq_ignore_ascii_case("true");
+    }
     if let Ok(v) = env::var("CRABINFER_SWAP_SPACE") {
         if let Ok(f) = v.parse() {
             config.swap_space = f;
@@ -478,6 +487,9 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     }
     if let Some(v) = overrides.embeddings_on_host {
         config.embeddings_on_host = v;
+    }
+    if let Some(v) = overrides.half_lm_head {
+        config.half_lm_head = v;
     }
     if let Some(v) = overrides.gpu_memory_utilization {
         config.gpu_memory_utilization = v;
@@ -931,17 +943,22 @@ routing_policy = "cache-aware"
     #[test]
     fn test_loader_memory_flags() {
         let sc = CrabInferConfig::default().to_server_config();
-        assert!(!sc.weights_via_host && !sc.embeddings_on_host, "default off");
+        assert!(!sc.weights_via_host && !sc.embeddings_on_host && !sc.half_lm_head, "default off");
         let toml_cfg: CrabInferConfig =
-            toml::from_str("weights_via_host = true\nembeddings_on_host = true\n").unwrap();
+            toml::from_str("weights_via_host = true\nembeddings_on_host = true\nhalf_lm_head = true\n").unwrap();
         let sc = toml_cfg.to_server_config();
-        assert!(sc.weights_via_host && sc.embeddings_on_host);
+        assert!(sc.weights_via_host && sc.embeddings_on_host && sc.half_lm_head);
         let mut sc = CrabInferConfig::default().to_server_config();
         apply_cli_overrides(
             &mut sc,
-            &CliOverrides { weights_via_host: Some(true), embeddings_on_host: Some(true), ..Default::default() },
+            &CliOverrides {
+                weights_via_host: Some(true),
+                embeddings_on_host: Some(true),
+                half_lm_head: Some(true),
+                ..Default::default()
+            },
         );
-        assert!(sc.weights_via_host && sc.embeddings_on_host);
+        assert!(sc.weights_via_host && sc.embeddings_on_host && sc.half_lm_head);
     }
 
     #[test]

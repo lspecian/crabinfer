@@ -45,6 +45,9 @@ pub struct ServerConfig {
     /// `--embeddings-on-host`: keep the safetensors embedding table on the CPU
     /// (host gather, `[n_tokens, H]` upload; disables CUDA graphs).
     pub embeddings_on_host: bool,
+    /// `--half-lm-head`: keep an untied F16/BF16 lm_head in half precision
+    /// (default: FP32 per DTYPE-04).
+    pub half_lm_head: bool,
     /// Fraction of GPU memory to use for KV cache (0.0-1.0, default 0.90).
     pub gpu_memory_utilization: f64,
     /// Maximum concurrent sequences in the serving engine (default: 64).
@@ -279,6 +282,7 @@ impl Default for ServerConfig {
             enforce_eager: false,
             weights_via_host: false,
             embeddings_on_host: false,
+            half_lm_head: false,
             gpu_memory_utilization: 0.90,
             max_num_seqs: 64,
             max_num_batched_tokens: 2048,
@@ -550,6 +554,7 @@ fn load_serving_engine(
             let load_options = crabinfer_core::serving::safetensors_loader::LoadOptions {
                 weights_via_host: config.weights_via_host,
                 embeddings_on_host: config.embeddings_on_host,
+                half_lm_head: config.half_lm_head,
                 ..Default::default()
             };
             crabinfer_core::serving::safetensors_loader::load_model_from_safetensors_with_options(

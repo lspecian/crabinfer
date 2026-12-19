@@ -74,6 +74,11 @@ struct Cli {
     #[arg(long)]
     embeddings_on_host: bool,
 
+    /// Safetensors: keep an untied F16/BF16 lm_head in half precision instead of
+    /// FP32 (saves vocab*hidden*2 bytes; half logits tie more often)
+    #[arg(long)]
+    half_lm_head: bool,
+
     /// Fraction of GPU memory to use for KV cache (0.0-1.0)
     #[arg(long)]
     gpu_memory_utilization: Option<f64>,
@@ -233,6 +238,7 @@ async fn main() {
         enforce_eager: if cli.enforce_eager { Some(true) } else { None },
         weights_via_host: if cli.weights_via_host { Some(true) } else { None },
         embeddings_on_host: if cli.embeddings_on_host { Some(true) } else { None },
+        half_lm_head: if cli.half_lm_head { Some(true) } else { None },
         gpu_memory_utilization: cli.gpu_memory_utilization,
         max_num_seqs: cli.max_num_seqs,
         max_num_batched_tokens: cli.max_num_batched_tokens,

@@ -219,6 +219,11 @@ enum Commands {
         #[arg(long)]
         embeddings_on_host: bool,
 
+        /// Safetensors: keep an untied F16/BF16 lm_head in half precision instead of
+        /// FP32 (saves vocab*hidden*2 bytes; half logits tie more often)
+        #[arg(long)]
+        half_lm_head: bool,
+
         /// Fraction of GPU memory to use for KV cache (0.0-1.0)
         #[arg(long)]
         gpu_memory_utilization: Option<f64>,
@@ -486,6 +491,7 @@ fn main() {
             enforce_eager,
             weights_via_host,
             embeddings_on_host,
+            half_lm_head,
             gpu_memory_utilization,
             max_num_seqs,
             max_num_batched_tokens,
@@ -520,6 +526,7 @@ fn main() {
             enforce_eager,
             weights_via_host,
             embeddings_on_host,
+            half_lm_head,
             gpu_memory_utilization,
             max_num_seqs,
             max_num_batched_tokens,
