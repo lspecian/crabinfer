@@ -28,9 +28,11 @@ pub struct ServerConfig {
     /// Number of draft tokens per speculative step (default: 4).
     pub num_draft_tokens: u32,
     /// Speculation mode: `auto|off|ngram|mtp|model`. `None` resolves to
-    /// `model` when `draft_model_path` is set and `off` otherwise
-    /// (see [`ServerConfig::resolve_spec_mode`]).
+    /// `auto` (see [`ServerConfig::resolve_spec_mode`]).
     pub spec: Option<String>,
+    /// Advanced: minimum steps on a draft source before the `auto` selector
+    /// may switch (default 8). toml `spec_dwell` / env `CRABINFER_SPEC_DWELL`.
+    pub spec_dwell: usize,
     /// MTP draft tokens per step (`--mtp-depth`, default 1; clamped to
     /// 1..=3*num_mtp_layers by the engine). Depth > 1 is experimental.
     pub mtp_depth: usize,
@@ -217,6 +219,7 @@ impl Default for ServerConfig {
             draft_model_path: None,
             num_draft_tokens: 4,
             spec: None,
+            spec_dwell: 8,
             mtp_depth: 1,
             enforce_eager: false,
             gpu_memory_utilization: 0.90,
@@ -246,15 +249,15 @@ impl Default for ServerConfig {
 impl ServerConfig {
     /// Resolve `--spec` to a [`SpecMode`](crabinfer_core::serving::draft::SpecMode).
     ///
-    /// Default (no `--spec`): `model` when a draft model is configured,
-    /// `off` otherwise. An invalid value errors listing
+    /// Default (no `--spec`): `auto`. The adaptive selector picks n-gram,
+    /// MTP (models with MTP layers), the draft model (when `--draft-model` is
+    /// set) or none, per request. An invalid value errors listing
     /// `off, auto, ngram, mtp, model`.
     pub fn resolve_spec_mode(&self) -> Result<crabinfer_core::serving::draft::SpecMode, String> {
-        use crabinfer_core::serving::draft::{DraftKind, SpecMode};
+        use crabinfer_core::serving::draft::SpecMode;
         match self.spec.as_deref() {
             Some(s) => s.parse::<SpecMode>(),
-            None if self.draft_model_path.is_some() => Ok(SpecMode::Fixed(DraftKind::Model)),
-            None => Ok(SpecMode::Off),
+            None => Ok(SpecMode::Auto),
         }
     }
 }
@@ -765,6 +768,10 @@ fn load_serving_engine(
         num_draft_tokens: config.num_draft_tokens.max(1) as usize,
         mtp_depth: config.mtp_depth.max(1),
         max_num_batched_tokens: config.max_num_batched_tokens,
+        selector: crabinfer_core::serving::draft::SelectorConfig {
+            dwell: config.spec_dwell,
+            ..Default::default()
+        },
         ..SpecConfig::default()
     };
     tracing::info!("Speculation: mode={:?} k={}", spec_config.mode, spec_config.num_draft_tokens);

@@ -30,8 +30,10 @@ pub struct CrabInferConfig {
     pub serving: Option<bool>,
     pub draft_model: Option<String>,
     pub num_draft_tokens: Option<u32>,
-    /// Speculation mode: auto|off|ngram|mtp|model (None = model with a draft, else off).
+    /// Speculation mode: auto|off|ngram|mtp|model (default auto).
     pub spec: Option<String>,
+    /// Advanced: auto-selector dwell in steps (default 8).
+    pub spec_dwell: Option<usize>,
     /// MTP draft tokens per step (default 1).
     pub mtp_depth: Option<usize>,
     pub enforce_eager: Option<bool>,
@@ -73,7 +75,7 @@ pub struct CliOverrides {
     pub serving: Option<bool>,
     pub draft_model: Option<String>,
     pub num_draft_tokens: Option<u32>,
-    /// Speculation mode: auto|off|ngram|mtp|model (None = model with a draft, else off).
+    /// Speculation mode: auto|off|ngram|mtp|model (None = auto).
     pub spec: Option<String>,
     /// MTP draft tokens per step (default 1).
     pub mtp_depth: Option<usize>,
@@ -161,6 +163,7 @@ impl CrabInferConfig {
             draft_model_path: self.draft_model.clone(),
             num_draft_tokens: self.num_draft_tokens.unwrap_or(4),
             spec: self.spec.clone(),
+            spec_dwell: self.spec_dwell.unwrap_or(8),
             mtp_depth: self.mtp_depth.unwrap_or(1).max(1),
             enforce_eager: self.enforce_eager.unwrap_or(false),
             gpu_memory_utilization: self.gpu_memory_utilization.unwrap_or(0.90),
@@ -234,7 +237,8 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_ENFORCE_EAGER` -- set to "1" or "true" to disable CUDA graphs
 /// - `CRABINFER_SWAP_SPACE` -- CPU swap space for KV cache in GiB (0 = disabled)
 /// - `CRABINFER_ROUTING_POLICY` -- request routing policy: round-robin or cache-aware
-/// - `CRABINFER_SPEC` -- speculation mode: auto|off|ngram|mtp|model
+/// - `CRABINFER_SPEC` -- speculation mode: auto|off|ngram|mtp|model (default auto)
+/// - `CRABINFER_SPEC_DWELL` -- advanced: auto-selector dwell in steps (default 8)
 /// - `CRABINFER_MTP_DEPTH` -- MTP draft tokens per step (default 1)
 pub fn apply_env_overrides(config: &mut ServerConfig) {
     use std::env;
@@ -335,6 +339,12 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
     }
     if let Ok(v) = env::var("CRABINFER_SPEC") {
         config.spec = Some(v);
+    }
+    if let Ok(v) = env::var("CRABINFER_SPEC_DWELL") {
+        match v.trim().parse::<usize>() {
+            Ok(d) => config.spec_dwell = d,
+            _ => tracing::warn!("ignoring invalid CRABINFER_SPEC_DWELL={v:?} (expected an integer)"),
+        }
     }
     if let Ok(v) = env::var("CRABINFER_MTP_DEPTH") {
         match v.trim().parse::<usize>() {
@@ -757,11 +767,15 @@ routing_policy = "cache-aware"
         std::env::remove_var("CRABINFER_SPEC");
         assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Fixed(DraftKind::Mtp));
 
-        // default rule: model with a draft model, off otherwise
+        // default rule: auto, with or without a draft model (auto includes
+        // the model arm when a draft is loaded); off only when asked
         let mut sc = ServerConfig::default();
-        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Off);
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Auto);
         sc.draft_model_path = Some("/models/draft".to_string());
-        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Fixed(DraftKind::Model));
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Auto);
+        sc.spec = Some("off".to_string());
+        assert_eq!(sc.resolve_spec_mode().unwrap(), SpecMode::Off);
+        sc.spec = None;
 
         // invalid value lists the options
         sc.spec = Some("bogus".to_string());
@@ -769,6 +783,21 @@ routing_policy = "cache-aware"
         for opt in ["off", "auto", "ngram", "mtp", "model"] {
             assert!(err.contains(opt), "{err}");
         }
+    }
+
+    #[test]
+    fn test_default_spec_is_auto_and_spec_dwell() {
+        use crabinfer_core::serving::draft::SpecMode;
+        assert_eq!(ServerConfig::default().resolve_spec_mode().unwrap(), SpecMode::Auto);
+        assert_eq!(CrabInferConfig::default().to_server_config().resolve_spec_mode().unwrap(), SpecMode::Auto);
+        assert_eq!(ServerConfig::default().spec_dwell, 8);
+        let cfg: CrabInferConfig = toml::from_str("spec_dwell = 2\n").unwrap();
+        assert_eq!(cfg.to_server_config().spec_dwell, 2);
+        let mut sc = ServerConfig::default();
+        std::env::set_var("CRABINFER_SPEC_DWELL", "3");
+        apply_env_overrides(&mut sc);
+        std::env::remove_var("CRABINFER_SPEC_DWELL");
+        assert_eq!(sc.spec_dwell, 3);
     }
 
     #[test]

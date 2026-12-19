@@ -934,3 +934,46 @@ fn mtp_depth_2_flag() {
     eprintln!("mtp depth 2: offered={} accepted={} verify={}", m.offered(DraftKind::Mtp), m.accepted(DraftKind::Mtp), m.verify_steps);
     assert!(m.offered(DraftKind::Mtp) > m.verify_steps, "depth 2 must offer more than one token per step: {m:?}");
 }
+
+// ─── Auto mode (15-05 adaptive selector) ─────────────────────────────────
+
+fn auto_setup(k: usize, dwell: usize) -> SpecSetup {
+    let mut config = SpecConfig { mode: SpecMode::Auto, num_draft_tokens: k, ..SpecConfig::default() };
+    config.selector.dwell = dwell;
+    SpecSetup { config, draft: None }
+}
+
+/// Auto on tiny MiMo BigramIdentity: output equals spec off and MTP is
+/// chosen (from its prior) at least once.
+#[test]
+fn auto_mode_runs_on_tiny_mimo() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let prompts = vec![mimo_prompt(1, 12)];
+    let params = greedy(32);
+    let want = mimo_reference(&fx.dir, &prompts, &params, engine_cfg(32, 256));
+    let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(auto_setup(3, 8)), engine_cfg(32, 256));
+    let (got, _) = drive(&mut eng, &h, &prompts, &params, |_| {});
+    assert_eq!(got, want, "spec auto output differs from spec off");
+    let m = h.spec_metrics();
+    eprintln!("auto tiny_mimo: {m:?}");
+    assert!(m.offered(DraftKind::Mtp) > 0, "MTP never chosen: {m:?}");
+}
+
+/// Auto switches mid-request from MTP (first pick, no n-gram estimate) to
+/// n-gram once the greedy output cycles and the free shadow sees it.
+#[test]
+fn auto_switches_to_ngram_on_cycle() {
+    let fx = mimo(TinyMimoVariant::BigramIdentity);
+    let prompts = vec![mimo_prompt(1, 12)];
+    let params = greedy(96);
+    let want = mimo_reference(&fx.dir, &prompts, &params, engine_cfg(32, 256));
+    let (mut eng, h) = build_dir(&fx.dir, load(&fx.dir), Some(auto_setup(3, 2)), engine_cfg(32, 256));
+    let (got, _) = drive(&mut eng, &h, &prompts, &params, |_| {});
+    assert_eq!(got, want, "spec auto output differs from spec off");
+    eprintln!("output: {:?}", got[0]);
+    let m = h.spec_metrics();
+    eprintln!("auto switch: {m:?}");
+    assert!(m.offered(DraftKind::Mtp) > 0, "{m:?}");
+    assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
+    assert!(m.switches_to(DraftKind::Ngram) > 0, "{m:?}");
+}
