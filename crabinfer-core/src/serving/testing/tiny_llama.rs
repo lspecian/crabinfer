@@ -496,8 +496,18 @@ mod cuda_tests {
         enforce_eager: bool,
         kv: crate::serving::quantization::KVCacheDType,
     ) -> (Vec<Vec<u32>>, u64, u64) {
+        engine_greedy_kv_spec(dev, dtype, enforce_eager, kv, &TinyLlamaSpec::default())
+    }
+
+    fn engine_greedy_kv_spec(
+        dev: &Device,
+        dtype: ServingDType,
+        enforce_eager: bool,
+        kv: crate::serving::quantization::KVCacheDType,
+        spec: &TinyLlamaSpec,
+    ) -> (Vec<Vec<u32>>, u64, u64) {
         let d = tempfile::tempdir().unwrap();
-        write_tiny_llama(d.path()).unwrap();
+        write_tiny_llama_with(d.path(), spec).unwrap();
         let resolved = crate::serving::quantization::resolve_serving_dtype(dtype, dev).unwrap();
         let model = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, resolved).unwrap();
         let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
@@ -1022,6 +1032,101 @@ mod cuda_tests {
             eprintln!("k8v4 cuda vs cpu head64 (k_bias {k_bias}, chunk {chunk}): max|dlogit| {worst:.3e}");
             assert!(worst <= 1e-2, "k8v4 CUDA vs CPU max|dlogit| {worst}");
         }
+    }
+
+    // ─── k8v4 KV on CUDA (13-09) ────────────────────────────────────────
+
+    /// Engine with a k8v4 cache (head-64 fixture): captured decode graphs
+    /// give the same greedy output as `--enforce-eager`.
+    #[test]
+    fn tiny_llama_k8v4_engine_graphs_match_eager() {
+        use crate::serving::quantization::KVCacheDType;
+        let _g = gpu_lock();
+        let _q = super::int8::lock();
+        let Some(dev) = cuda() else { return };
+        let spec = TinyLlamaSpec::head64();
+        for dtype in [ServingDType::F32, ServingDType::Auto] {
+            let (eager, _, _) = engine_greedy_kv_spec(&dev, dtype, true, KVCacheDType::K8V4, &spec);
+            let (graphs, captured, replays) = engine_greedy_kv_spec(&dev, dtype, false, KVCacheDType::K8V4, &spec);
+            assert!(captured > 0 && replays > 0, "{dtype:?}: k8v4 graphs captured {captured}, replays {replays}");
+            assert!(eager.iter().all(|v| !v.is_empty()));
+            assert_eq!(eager, graphs, "{dtype:?}: k8v4 greedy output differs with CUDA graphs");
+        }
+    }
+
+    /// A captured decode graph over k8v4 caches (head-64 fixture, with and
+    /// without K smoothing planes) reproduces eager decode (<= 1e-4).
+    #[test]
+    fn tiny_llama_k8v4_graph_replay_matches_eager_decode() {
+        use super::int8::*;
+        use crate::serving::quantization::KVCacheDType;
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let spec = TinyLlamaSpec::head64();
+        for (dtype, k_bias) in [(DType::F32, false), (DType::BF16, false), (DType::F32, true), (DType::BF16, true)] {
+            let (_d, model) = load_spec(&dev, dtype, &spec, k_bias);
+            let backend = detect_backend(Some(&dev));
+            let kv = alloc(model.as_ref(), KVCacheDType::K8V4, dtype, &dev);
+            assert_eq!(kv.k_smooth.is_empty(), !k_bias);
+            let n = PROMPT.len();
+            step(model.as_ref(), backend.as_ref(), &kv, &PROMPT, 0, &dev);
+            let eager1 = step(model.as_ref(), backend.as_ref(), &kv, &[16], n, &dev).remove(0);
+            let eager2 = step(model.as_ref(), backend.as_ref(), &kv, &[17], n + 1, &dev).remove(0);
+
+            let b = bufs(&dev, &[0], 1);
+            let Device::Cuda(cd) = &dev else { unreachable!() };
+            let stream = cd.cuda_stream();
+            dev.synchronize().unwrap();
+            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+            let out = {
+                let c = ctx(&b, &kv, &[0, 1], &[1], true, backend.as_ref());
+                model.forward(&b.ids, &c)
+            };
+            let graph = crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream)
+                .expect("k8v4 decode graph must capture");
+            let out = out.unwrap();
+            for (tok, pos, eager) in [(16u32, n, &eager1), (17, n + 1, &eager2)] {
+                let s = bufs(&dev, &[tok], pos);
+                for (dst, src) in [
+                    (&b.ids, &s.ids),
+                    (&b.positions, &s.positions),
+                    (&b.slots, &s.slots),
+                    (&b.context_lens, &s.context_lens),
+                    (&b.block_table, &s.block_table),
+                ] {
+                    crate::serving::cuda_graphs::copy_tensor_data(dst, src).unwrap();
+                }
+                graph.launch().unwrap();
+                let got: Vec<f32> = out.get(0).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+                let diff = max_abs_diff(&got, eager);
+                eprintln!("k8v4 {dtype:?} (k_bias {k_bias}) graph vs eager: max|diff| {diff:.3e}");
+                assert!(diff <= 1e-4, "{dtype:?}: k8v4 graph vs eager max|diff|={diff}");
+            }
+        }
+    }
+
+    /// Chunked (16) vs single-shot prefill of 70 tokens with BF16 activations
+    /// over a k8v4 cache (head-64): last-position cosine >= 0.99 (measured
+    /// 0.9949; same 4-bit V floor as the CPU test, see `k8v4_cpu_tests::COS_MIN`).
+    #[test]
+    fn tiny_llama_k8v4_cuda_chunked_matches_single_shot() {
+        use super::int8::*;
+        use crate::serving::quantization::KVCacheDType;
+        let _g = gpu_lock();
+        let _q = super::int8::lock();
+        let Some(dev) = cuda() else { return };
+        let (_d, model) = load_spec(&dev, DType::BF16, &TinyLlamaSpec::head64(), false);
+        let backend = detect_backend(Some(&dev));
+        let ids = prompt_ids(70);
+        let kv1 = alloc(model.as_ref(), KVCacheDType::K8V4, DType::BF16, &dev);
+        let kv2 = alloc(model.as_ref(), KVCacheDType::K8V4, DType::BF16, &dev);
+        let single = prefill(model.as_ref(), backend.as_ref(), &kv1, &ids, 70, &dev);
+        let chunked = prefill(model.as_ref(), backend.as_ref(), &kv2, &ids, 16, &dev);
+        let cos = cosine(&single[69], &chunked[69]);
+        let min_cos = single.iter().zip(&chunked).map(|(a, b)| cosine(a, b)).fold(1f32, f32::min);
+        eprintln!("k8v4 cuda bf16 chunked vs single: last cos {cos:.6}, min cos {min_cos:.6}");
+        assert!(cos >= 0.99, "last-position cosine {cos}");
     }
 
     /// A captured decode graph over int8 caches reproduces eager decode.
@@ -2113,5 +2218,127 @@ mod int8_cpu_tests {
         eprintln!("int8 + ngram: verify steps {verify}, quant multi-row calls {calls}");
         assert_eq!(spec_out, plain, "int8 + ngram changed greedy output");
         assert!(calls >= verify * NUM_LAYERS as u64, "verify did not use the quant attention path ({calls})");
+    }
+}
+
+/// k8v4 KV on CPU (13-09): model-level accuracy against an f32 cache and
+/// engine generation, on the head-64 fixture (k8v4 needs head_size % 32 == 0).
+#[cfg(test)]
+mod k8v4_cpu_tests {
+    use super::int8::*;
+    use super::*;
+    use crate::serving::engine_loop::{EngineHandle, ServingEngineConfig};
+    use crate::serving::kernels::detect_backend;
+    use crate::serving::models::attention::KV_QUANT_MULTI_ROW_CALLS;
+    use crate::serving::quantization::{KVCacheDType, KvQuantMode};
+    use crate::serving::sequence::FinishReason;
+    use candle_core::DType;
+    use std::sync::atomic::Ordering;
+    use tokenizers::Tokenizer;
+
+    /// Teacher-forced decode, k8v4 vs f32 cache: per-step cosine (looser
+    /// than int8 by design: 4-bit V) and argmax agreement.
+    #[test]
+    fn tiny_llama_k8v4_cpu_decode_close_to_f32() {
+        let dev = Device::Cpu;
+        let spec = TinyLlamaSpec::head64();
+        let backend = detect_backend(Some(&dev));
+        for k_bias in [false, true] {
+            let (_d, model) = load_spec(&dev, DType::F32, &spec, k_bias);
+            let kv_f = alloc(model.as_ref(), KVCacheDType::Auto, DType::F32, &dev);
+            let kv_q = alloc(model.as_ref(), KVCacheDType::K8V4, DType::F32, &dev);
+            assert_eq!(kv_q.mode, KvQuantMode::K8V4);
+            assert_eq!(kv_q.k_smooth.is_empty(), !k_bias, "K-bias fixture gets smoothing planes");
+            let rows = lockstep_decode(model.as_ref(), backend.as_ref(), &kv_f, &kv_q, 8, &dev);
+            let mut agree = 0;
+            for (i, (f, q)) in rows.iter().enumerate() {
+                let cos = cosine(f, q);
+                eprintln!(
+                    "k8v4 cpu decode (k_bias {k_bias}) step {i}: cos {cos:.6} max|d| {:.3e} (max|logit| {:.3})",
+                    max_abs_diff(f, q),
+                    max_abs(f)
+                );
+                assert!(cos >= COS_MIN, "k_bias {k_bias} step {i}: cosine {cos}");
+                agree += usize::from(argmax(f) == argmax(q));
+            }
+            eprintln!("k8v4 cpu decode (k_bias {k_bias}) argmax agreement {agree}/8");
+            assert!(agree >= 6, "k_bias {k_bias}: argmax agreement {agree}/8");
+        }
+    }
+
+    /// Per-step cosine floor on the synthetic head-64 fixture. Measured
+    /// 0.991..0.997 (13-08: 0.993..0.996); the error is the 4-bit V step
+    /// itself (decode == attention over the dequantized cache to ~1e-6,
+    /// kv_quant_ref tests), and random-weight V rows are a worst case for
+    /// it. The plan's pre-measurement 0.995 is not met on every step; model
+    /// quality is judged by the k8v4 gate (docs/validation/kv-quality-k8v4.md).
+    const COS_MIN: f32 = 0.99;
+
+    /// Chunked (16) vs single-shot prefill of 70 tokens over k8v4: the
+    /// chunks gather k8v4 context, and the last position stays close.
+    #[test]
+    fn tiny_llama_k8v4_cpu_chunked_matches_single_shot() {
+        let _g = lock();
+        let dev = Device::Cpu;
+        let (_d, model) = load_spec(&dev, DType::F32, &TinyLlamaSpec::head64(), false);
+        let backend = detect_backend(Some(&dev));
+        let ids = prompt_ids(70);
+        let before = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed);
+        let kv1 = alloc(model.as_ref(), KVCacheDType::K8V4, DType::F32, &dev);
+        let single = prefill(model.as_ref(), backend.as_ref(), &kv1, &ids, 70, &dev);
+        assert_eq!(KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed), before, "single shot must not gather");
+        let kv2 = alloc(model.as_ref(), KVCacheDType::K8V4, DType::F32, &dev);
+        let chunked = prefill(model.as_ref(), backend.as_ref(), &kv2, &ids, 16, &dev);
+        assert!(KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed) > before, "chunks must gather k8v4 context");
+        let cos = cosine(&single[69], &chunked[69]);
+        let min_cos = single.iter().zip(&chunked).map(|(a, b)| cosine(a, b)).fold(1f32, f32::min);
+        eprintln!("k8v4 cpu chunked vs single: last cos {cos:.6}, min cos {min_cos:.6}");
+        assert!(cos >= COS_MIN, "last-position cosine {cos}");
+    }
+
+    /// The serving engine with `kv_cache_dtype = K8V4` on the head-64
+    /// fixture greedily generates `max_tokens` tokens (or stops at EOS).
+    #[test]
+    fn tiny_llama_k8v4_engine_generates_cpu() {
+        let dev = Device::Cpu;
+        let (d, model) = load_spec(&dev, DType::F32, &TinyLlamaSpec::head64(), false);
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let prompt = tok.encode("abcabcabc the quick brown fox abcabcabc", false).unwrap().get_ids().to_vec();
+        let cfg = ServingEngineConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 256,
+            block_size: 16,
+            num_kv_cache_blocks: Some(64),
+            enable_prefix_cache: false,
+            enforce_eager: true,
+            kv_cache_dtype: KVCacheDType::K8V4,
+            ..ServingEngineConfig::default()
+        };
+        let handle = EngineHandle::start(model, tok, EOS_TOKEN_ID, dev, cfg).unwrap();
+        assert_eq!(handle.kv_cache_spec().unwrap().mode, KvQuantMode::K8V4);
+        let params = crate::serving::sequence::SamplingParams { temperature: 0.0, max_tokens: 12, ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (v, fin) = rt.block_on(async {
+            let mut rx = handle.submit(prompt, params).unwrap();
+            let mut v = Vec::new();
+            let mut fin = None;
+            while let Some(t) = rx.recv().await {
+                v.push(t.token_id);
+                if t.finish_reason.is_some() {
+                    fin = t.finish_reason;
+                    break;
+                }
+            }
+            (v, fin)
+        });
+        handle.shutdown();
+        eprintln!("k8v4 engine cpu: {} tokens, finish {fin:?}", v.len());
+        assert!(
+            matches!(fin, Some(FinishReason::MaxTokens) | Some(FinishReason::EndOfSequence)),
+            "finish {fin:?} tokens {v:?}"
+        );
+        if fin == Some(FinishReason::MaxTokens) {
+            assert_eq!(v.len(), 12);
+        }
     }
 }

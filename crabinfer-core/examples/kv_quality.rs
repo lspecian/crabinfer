@@ -65,8 +65,8 @@ fn usage() -> &'static str {
     "kv_quality --model <gguf file | safetensors dir> [--tokenizer tokenizer.json] [--device cuda|cpu]\n\
      \x20          [--dtype f32|bf16|f16] [--ref fp16] [--modes bf16,int8,...] [--n 8192] [--chunk 512]\n\
      \x20          [--decode-tail 256] [--skip 1024] [--corpus FILE] [--out JSON]\n\
-     \x20          [--fixture tiny-llama] [--self-check]\n\
-     KV modes: f32 | fp16 | bf16 | int8 | k8v4 (int8/k8v4 are wired by plans 13-06 / 13-09)"
+     \x20          [--fixture tiny-llama|tiny-llama-h64] [--self-check]\n\
+     KV modes: f32 | fp16 | bf16 | int8 | k8v4"
 }
 
 fn parse_args() -> Res<Args> {
@@ -175,7 +175,7 @@ fn kv_mode(name: &str, act: DType) -> Res<(KVCacheDType, DType)> {
         "fp16" | "f16" => Ok((KVCacheDType::F16, act)),
         "bf16" => Ok((KVCacheDType::BF16, act)),
         "int8" => Ok((KVCacheDType::Int8, act)),
-        "k8v4" => Err(format!("KV mode {name}: k8v4 in kv_quality is wired by plan 13-09")),
+        "k8v4" => Ok((KVCacheDType::K8V4, act)),
         other => Err(format!("unknown KV mode {other} (f32|fp16|bf16|int8|k8v4)")),
     }
 }
@@ -277,11 +277,14 @@ fn load(args: &Args, device: &Device, act: DType) -> Res<Loaded> {
         #[cfg(feature = "test-fixtures")]
         {
             use crabinfer_core::serving::testing::tiny_llama;
-            if fx != "tiny-llama" {
-                return Err(format!("unknown fixture {fx} (tiny-llama)"));
-            }
+            // tiny-llama-h64: head 64, the smallest shape k8v4 accepts.
+            let spec = match fx.as_str() {
+                "tiny-llama" => tiny_llama::TinyLlamaSpec::default(),
+                "tiny-llama-h64" => tiny_llama::TinyLlamaSpec::head64(),
+                _ => return Err(format!("unknown fixture {fx} (tiny-llama|tiny-llama-h64)")),
+            };
             let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
-            tiny_llama::write_tiny_llama(tmp.path()).map_err(|e| format!("write fixture: {e}"))?;
+            tiny_llama::write_tiny_llama_with(tmp.path(), &spec).map_err(|e| format!("write fixture: {e}"))?;
             let model = load_model(tmp.path(), device, act)?;
             // Seeded xorshift token stream in [1, VOCAB).
             let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -293,7 +296,7 @@ fn load(args: &Args, device: &Device, act: DType) -> Res<Loaded> {
                     (1 + s % (tiny_llama::VOCAB as u64 - 1)) as u32
                 })
                 .collect();
-            return Ok(Loaded { model, tokens, model_label: "fixture:tiny-llama".into(), calib_tokens: None, _tmp: Some(tmp) });
+            return Ok(Loaded { model, tokens, model_label: format!("fixture:{fx}"), calib_tokens: None, _tmp: Some(tmp) });
         }
         #[cfg(not(feature = "test-fixtures"))]
         {
