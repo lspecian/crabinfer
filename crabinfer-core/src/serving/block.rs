@@ -92,6 +92,27 @@ impl BlockHash {
     }
 }
 
+/// Per-request block-hash tag: the KV-mode tag with the LoRA adapter folded in.
+///
+/// Passed as `kv_tag` to [`BlockHash::from_tokens_keyed`] at every hashing site
+/// (admission lookup, registration, cache-aware routing) so prefix-cache entries
+/// of different adapters never alias. `None` returns `kv_tag` unchanged, so
+/// adapter-less hashes are bit-identical to before. `Some(a)` returns a nonzero
+/// FNV-1a digest of `("lora\0", kv_tag LE, len(a) LE, a)`.
+pub fn prefix_hash_tag(kv_tag: u64, lora_adapter: Option<&str>) -> u64 {
+    let Some(adapter) = lora_adapter else {
+        return kv_tag;
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    let len = (adapter.len() as u64).to_le_bytes();
+    let tag = kv_tag.to_le_bytes();
+    for &byte in b"lora\0".iter().chain(&tag).chain(&len).chain(adapter.as_bytes()) {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// A single KV cache block in the block pool.
 #[derive(Debug)]
 pub struct KVCacheBlock {
@@ -561,6 +582,28 @@ mod tests {
     // ── KV-mode tag (plan 13-02) ──
 
     use crate::serving::quantization::{KV_TAG_INT8_V1, KV_TAG_K8V4_V1};
+
+    #[test]
+    fn prefix_hash_tag_lora() {
+        use crate::serving::quantization::KV_TAG_INT8_V1;
+        // No adapter: tag unchanged (legacy hashes bit-identical).
+        assert_eq!(prefix_hash_tag(0, None), 0);
+        assert_eq!(prefix_hash_tag(KV_TAG_INT8_V1, None), KV_TAG_INT8_V1);
+        // Adapter: nonzero, distinct per adapter and per KV mode.
+        let x = prefix_hash_tag(0, Some("x"));
+        assert_ne!(x, 0);
+        assert_ne!(x, prefix_hash_tag(0, Some("y")));
+        assert_ne!(x, prefix_hash_tag(KV_TAG_INT8_V1, Some("x")));
+        assert_ne!(prefix_hash_tag(0, Some("")), 0);
+        assert_eq!(x, prefix_hash_tag(0, Some("x")));
+        let t: Vec<u32> = (0..16).collect();
+        let hx = BlockHash::from_tokens_keyed(&t, None, Some("s"), x);
+        let hy = BlockHash::from_tokens_keyed(&t, None, Some("s"), prefix_hash_tag(0, Some("y")));
+        let hn = BlockHash::from_tokens_keyed(&t, None, Some("s"), prefix_hash_tag(0, None));
+        assert_ne!(hx, hy);
+        assert_ne!(hx, hn);
+        assert_eq!(hn, BlockHash::from_tokens_salted(&t, None, Some("s")));
+    }
 
     #[test]
     fn kv_tag_changes_hash() {

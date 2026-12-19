@@ -95,8 +95,8 @@ pub fn namespace(inp: &NamespaceInputs) -> TierNamespace {
 /// distinct marker so `Some("")` and `None` differ. Never 0 for a non-empty pair.
 ///
 /// The LoRA adapter is mixed in although the engine does not apply adapters yet, so a
-/// future LoRA wiring cannot alias host entries across adapters. NOTE for the LoRA
-/// owner: the GPU `BlockHash` has the same latent gap (adapter not in the hash).
+/// future LoRA wiring cannot alias host entries across adapters. The GPU `BlockHash`
+/// chain keys on the adapter too (`block::prefix_hash_tag`).
 pub fn salt_id(cache_salt: Option<&str>, lora_adapter: Option<&str>) -> u64 {
     if cache_salt.is_none() && lora_adapter.is_none() {
         return 0;

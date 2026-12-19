@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 
 use std::sync::Arc;
 
-use super::block::{BlockHash, BlockId};
+use super::block::{prefix_hash_tag, BlockHash, BlockId};
 use super::block_pool::{DemotionSink, HostKvSink};
 use super::host_kv::{self, BlockMeta, RestorePolicy, SharedHostKv, SkipReason, SlotRef};
 use super::kv_cache::{KVCacheConfig, KVCacheManager};
@@ -114,7 +114,8 @@ impl SchedulerOutput {
 /// The single hashing path shared by admission-time lookup and
 /// `register_completed_blocks`, so both produce identical hashes. `prev` is the
 /// hash of block `from_block - 1` (None when `from_block == 0`). `kv_tag` is
-/// the KV-mode tag (`KvCacheSpec::hash_tag()`, 0 for float caches).
+/// the per-sequence tag `prefix_hash_tag(KvCacheSpec::hash_tag(), lora_adapter)`
+/// (0 for float caches without an adapter).
 fn salted_block_hash_chain(
     prompt_tokens: &[u32],
     block_size: usize,
@@ -338,6 +339,13 @@ impl Scheduler {
     /// The KV-mode block-hash tag in use.
     pub fn kv_hash_tag(&self) -> u64 {
         self.kv_hash_tag
+    }
+
+    /// Block-hash tag for one sequence: the KV-mode tag with its LoRA adapter
+    /// folded in (`block::prefix_hash_tag`). Same value at every hashing site.
+    fn seq_hash_tag(&self, seq_id: SeqId) -> u64 {
+        let lora = self.sequences.get(&seq_id).and_then(|s| s.sampling_params.lora_adapter.as_deref());
+        prefix_hash_tag(self.kv_hash_tag, lora)
     }
 
     /// Add a new request to the scheduler.
@@ -901,7 +909,7 @@ impl Scheduler {
             &seq.prompt_tokens,
             block_size,
             seq.sampling_params.cache_salt.as_deref(),
-            self.kv_hash_tag,
+            prefix_hash_tag(self.kv_hash_tag, seq.sampling_params.lora_adapter.as_deref()),
             None,
             0,
             max_blocks,
@@ -1309,7 +1317,7 @@ impl Scheduler {
             &prompt_tokens,
             block_size,
             salt.as_deref(),
-            self.kv_hash_tag,
+            self.seq_hash_tag(seq_id),
             prev_hash,
             already_registered,
             end_block,
@@ -1655,6 +1663,34 @@ mod tests {
             let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
             assert_eq!(s.num_tokens, 8, "tag {tag:#x}: 32 cached tokens reused");
             assert_eq!(sched.prefix_cache_hit_tokens(), 32);
+        }
+    }
+
+    /// GPU prefix cache keys on the LoRA adapter: a different adapter (same or no
+    /// salt) never hits another adapter's blocks; the same adapter still hits.
+    #[test]
+    fn prefix_cache_lora_isolation() {
+        let prompt: Vec<u32> = (0u32..40).collect(); // 2 full blocks + 8
+        let p = |salt: Option<&str>, lora: Option<&str>| SamplingParams {
+            cache_salt: salt.map(str::to_string),
+            lora_adapter: lora.map(str::to_string),
+            ..default_params()
+        };
+        let cases: [(Option<&str>, Option<&str>, Option<&str>, Option<&str>, usize); 6] = [
+            (None, Some("x"), None, Some("y"), 40),
+            (Some("t"), Some("x"), Some("t"), Some("y"), 40),
+            (None, Some("x"), None, None, 40),
+            (None, None, None, Some("x"), 40),
+            (None, Some("x"), None, Some("x"), 8),
+            (Some("t"), Some("x"), Some("t"), Some("x"), 8),
+        ];
+        for (sa, la, sb, lb, want) in cases {
+            let mut sched = test_scheduler(32);
+            run_and_finish(&mut sched, prompt.clone(), p(sa, la));
+            let id = sched.add_request(prompt.clone(), p(sb, lb));
+            let out = sched.schedule();
+            let n = out.scheduled.iter().find(|s| s.seq_id == id).unwrap().num_tokens;
+            assert_eq!(n, want, "A=({sa:?},{la:?}) B=({sb:?},{lb:?})");
         }
     }
 
@@ -2923,8 +2959,8 @@ mod tests {
 
     #[test]
     fn host_tier_lora_isolation() {
-        // The GPU chain does not include the LoRA adapter, but the host entry's
-        // salt id does: a different adapter never restores another's blocks.
+        // Both the GPU chain (prefix_hash_tag) and the host entry's salt id
+        // include the adapter: a different adapter never restores another's blocks.
         let (mut s, rt) = host_sched();
         let a = toks(1000, 100);
         let lx = SamplingParams { lora_adapter: Some("x".into()), ..SamplingParams::default() };
@@ -2934,6 +2970,26 @@ mod tests {
         let (_id, n) = admit(&mut s, a.clone(), ly);
         assert_eq!(n, 100);
         assert_eq!(st(&rt).restored_blocks, 0);
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_lora_gpu_isolation() {
+        // Blocks still resident on the GPU: a different adapter gets no GPU hit
+        // (and no host restore); the same adapter hits on the GPU.
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        let lx = SamplingParams { lora_adapter: Some("x".into()), ..SamplingParams::default() };
+        let ly = SamplingParams { lora_adapter: Some("y".into()), ..SamplingParams::default() };
+        prefill_and_finish(&mut s, a.clone(), lx.clone());
+        let (id_y, n_y) = admit(&mut s, a.clone(), ly);
+        assert_eq!(n_y, 100, "adapter y must not reuse adapter x's GPU blocks");
+        assert_eq!(st(&rt).restored_blocks, 0);
+        s.finish_sequence(id_y, FinishReason::MaxTokens);
+        s.schedule();
+        s.remove_finished(id_y);
+        let (_id_x, n_x) = admit(&mut s, a, lx);
+        assert_eq!(n_x, 4, "adapter x reuses its own 6 GPU blocks");
         assert_eq!(held(&rt), 0);
     }
 
