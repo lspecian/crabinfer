@@ -16,6 +16,7 @@ pub mod copier;
 pub mod cpu_copier;
 #[cfg(feature = "cuda")]
 pub mod cuda_copier;
+pub mod pin;
 pub mod stats;
 
 use std::collections::{BTreeMap, HashMap};
