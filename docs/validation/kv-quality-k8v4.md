@@ -316,3 +316,13 @@ Verdict: FAIL
 | 3060 checks, ab_bench | `/tmp/crabinfer-kvq/k8v4-verify/{blocks,vram,chunked,blocks-int8,ab-*}.log` |
 
 These paths are in `/tmp` and are not durable. The tables above are the durable record.
+
+## Decision (2026-12-19)
+
+The project owner chose to ship `--kv k8v4` as **experimental** rather than add a new cache
+layout or re-freeze thresholds. Reasons: k8v4 passes the strict PPL / top-1 / KL limits in every
+cell (16K included) and gives 2.37x fp16 KV blocks; the only failing gated checks are the v1
+chunked-vs-single-shot prefix check (bf16 KV also fails it: 14 vs >= 16) and one smollm2-gguf
+needle case. The server logs a startup warning for `--kv k8v4`, and `--help` marks it
+experimental. `--kv int8` remains the validated quantized KV mode (kv-quality-int8.md).
+KVQ-04 is recorded as partial: implemented and serving, gate not passed.

@@ -472,6 +472,13 @@ fn chat_template_arch(model_type: &str) -> &'static str {
     }
 }
 
+/// Startup warning for `--kv k8v4` (13-09, KVQ-04). k8v4 passes the strict
+/// perplexity / top-1 / KL limits but fails the frozen v1 chunked-vs-single-shot
+/// prefix check (docs/validation/kv-quality-k8v4.md), so it ships experimental.
+pub const K8V4_EXPERIMENTAL_WARNING: &str = "--kv k8v4 is experimental: it did not pass the full v1 KV quality gate \
+     (chunked prefill can change greedy output earlier than with fp16; see docs/validation/kv-quality-k8v4.md). \
+     Use --kv int8 for a validated quantized KV cache.";
+
 /// Verify-row cap for speculative decoding (15-06, DRAFT-04 on GPU).
 ///
 /// GGUF quantized matmuls on CUDA (candle `mul_mat_vec_via_q8_1`) run the
@@ -710,6 +717,9 @@ fn load_serving_engine(
         .kv_cache_dtype
         .parse()
         .map_err(|e: String| format!("Invalid KV cache dtype: {e}"))?;
+    if config.kv_cache_dtype.trim().eq_ignore_ascii_case("k8v4") {
+        tracing::warn!("{K8V4_EXPERIMENTAL_WARNING}");
+    }
 
     let serving_dtype: crabinfer_core::serving::quantization::ServingDType = config
         .dtype

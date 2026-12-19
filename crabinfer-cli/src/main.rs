@@ -248,7 +248,7 @@ enum Commands {
         #[arg(long)]
         kv_cache_dtype: Option<String>,
 
-        /// KV cache mode: auto, fp16, bf16, int8, k8v4. int8 ~1.9x and k8v4 ~2.4x the KV blocks of fp16. fp8 is not supported on this target.
+        /// KV cache mode: auto, fp16, bf16, int8, k8v4. int8 ~1.9x and k8v4 ~2.4x the KV blocks of fp16 (k8v4 is experimental; int8 is the validated quantized mode). fp8 is not supported on this target.
         #[arg(long, value_name = "MODE")]
         kv: Option<String>,
 
