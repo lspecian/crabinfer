@@ -254,6 +254,11 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
         out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
         out.push_str(&offload_profile_metrics_text(o.profile_loaded, o.profile_rejected));
+        out.push_str(&offload_adapt_metrics_text(
+            &o.store.stats(),
+            o.store.adapt_enabled(),
+            o.store.prefetch_enabled(),
+        ));
     }
 
     // Tokens per second (computed gauge)
@@ -469,6 +474,36 @@ pub fn offload_budget_metrics_text(budget_bytes: u64, floor: u64) -> String {
     )
 }
 
+/// Prometheus text for adaptive swaps (OFFL-06) and next-layer prefetch (OFFL-07).
+pub fn offload_adapt_metrics_text(
+    s: &crabinfer_core::serving::expert_offload::OffloadStatsSnapshot,
+    adapt: bool,
+    prefetch: bool,
+) -> String {
+    format!(
+        "# HELP crabinfer_expert_swaps_total Adaptive expert swaps installed between steps (--expert-adapt).\n\
+         # TYPE crabinfer_expert_swaps_total counter\n\
+         crabinfer_expert_swaps_total {}\n\
+         # HELP crabinfer_expert_adapt_enabled 1 if adaptive expert swaps are on.\n\
+         # TYPE crabinfer_expert_adapt_enabled gauge\n\
+         crabinfer_expert_adapt_enabled {}\n\
+         # HELP crabinfer_expert_prefetch_issued_total Experts staged by next-layer prefetch (--expert-prefetch).\n\
+         # TYPE crabinfer_expert_prefetch_issued_total counter\n\
+         crabinfer_expert_prefetch_issued_total {}\n\
+         # HELP crabinfer_expert_prefetch_used_total Prefetched experts that served at least one assignment.\n\
+         # TYPE crabinfer_expert_prefetch_used_total counter\n\
+         crabinfer_expert_prefetch_used_total {}\n\
+         # HELP crabinfer_expert_prefetch_enabled 1 if next-layer prefetch is on and some layer has a dense router.\n\
+         # TYPE crabinfer_expert_prefetch_enabled gauge\n\
+         crabinfer_expert_prefetch_enabled {}\n",
+        s.swaps,
+        u8::from(adapt),
+        s.prefetch_issued,
+        s.prefetch_used,
+        u8::from(prefetch),
+    )
+}
+
 /// Prometheus text for the expert profile (OFFL-05).
 pub fn offload_profile_metrics_text(loaded: bool, rejected: u64) -> String {
     format!(
@@ -524,6 +559,17 @@ mod offload_metrics_tests {
         let t = super::offload_profile_metrics_text(true, 0);
         assert!(t.contains("# TYPE crabinfer_expert_profile_loaded gauge\ncrabinfer_expert_profile_loaded 1\n"));
         assert!(t.contains("# TYPE crabinfer_expert_profile_rejected_total counter\ncrabinfer_expert_profile_rejected_total 0\n"));
+    }
+
+    #[test]
+    fn offload_adapt_metrics_shape() {
+        let s = OffloadStatsSnapshot { swaps: 7, prefetch_issued: 5, prefetch_used: 3, ..Default::default() };
+        let t = super::offload_adapt_metrics_text(&s, true, false);
+        assert!(t.contains("# TYPE crabinfer_expert_swaps_total counter\ncrabinfer_expert_swaps_total 7\n"));
+        assert!(t.contains("# TYPE crabinfer_expert_adapt_enabled gauge\ncrabinfer_expert_adapt_enabled 1\n"));
+        assert!(t.contains("crabinfer_expert_prefetch_issued_total 5\n"));
+        assert!(t.contains("crabinfer_expert_prefetch_used_total 3\n"));
+        assert!(t.contains("# TYPE crabinfer_expert_prefetch_enabled gauge\ncrabinfer_expert_prefetch_enabled 0\n"));
     }
 
     #[test]
