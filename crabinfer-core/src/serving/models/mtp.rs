@@ -184,3 +184,178 @@ impl MtpLayer {
         self.final_layernorm.forward_fused(&z, backend)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use candle_core::{DType, Device, IndexOp, Tensor};
+
+    use crate::serving::kernels::{detect_backend, BLOCK_SIZE};
+    use crate::serving::models::ModelRunner;
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use crate::serving::testing::tiny_mimo::{self, kv_caches, rows_ctx, write_tiny_mimo, TinyMimoVariant};
+    use crate::serving::testing::tiny_moe::Xorshift;
+
+    const P: &str = "model.mtp_layers.0";
+    const R: usize = 5;
+
+    fn rms(x: &Tensor, w: &Tensor) -> Tensor {
+        let ms = x.sqr().unwrap().mean_keepdim(1).unwrap();
+        let inv = (ms + tiny_mimo::RMS_EPS).unwrap().sqrt().unwrap().recip().unwrap();
+        x.broadcast_mul(&inv).unwrap().broadcast_mul(w).unwrap()
+    }
+
+    fn lin(x: &Tensor, w: &Tensor) -> Tensor {
+        x.matmul(&w.t().unwrap()).unwrap()
+    }
+
+    /// Hand reference for an MTP layer whose o_proj is zero (attention
+    /// contributes nothing). `mask[r]` = 0 zeroes row r's token embedding.
+    fn reference(
+        w: &HashMap<String, Tensor>,
+        hidden: &Tensor,
+        next: &[u32],
+        mask: &[f32],
+        hidden_first: bool,
+    ) -> Tensor {
+        let dev = hidden.device();
+        let ids = Tensor::new(next, dev).unwrap();
+        let emb = w["model.embed_tokens.weight"].index_select(&ids, 0).unwrap();
+        let m = Tensor::new(mask, dev).unwrap().unsqueeze(1).unwrap();
+        let e = rms(&emb, &w[&format!("{P}.token_layernorm.weight")]).broadcast_mul(&m).unwrap();
+        let hp = rms(hidden, &w[&format!("{P}.hidden_layernorm.weight")]);
+        let cat = if hidden_first { Tensor::cat(&[&hp, &e], 1) } else { Tensor::cat(&[&e, &hp], 1) }.unwrap();
+        let z = lin(&cat, &w[&format!("{P}.input_proj.weight")]);
+        let x = rms(&z, &w[&format!("{P}.post_attention_layernorm.weight")]);
+        let g = lin(&x, &w[&format!("{P}.mlp.gate_proj.weight")]).silu().unwrap();
+        let u = lin(&x, &w[&format!("{P}.mlp.up_proj.weight")]);
+        let mlp = lin(&(g * u).unwrap(), &w[&format!("{P}.mlp.down_proj.weight")]);
+        let z = (z + mlp).unwrap();
+        let out = rms(&z, &w[&format!("{P}.final_layernorm.weight")]);
+        lin(&out, &w["lm_head.weight"])
+    }
+
+    /// AttnNoisy fixture with the MTP o_proj zeroed. Returns (dir, weights).
+    fn noisy_no_attn() -> (tempfile::TempDir, HashMap<String, Tensor>) {
+        let src = tempfile::tempdir().unwrap();
+        write_tiny_mimo(src.path(), TinyMimoVariant::AttnNoisy).unwrap();
+        let mut w = candle_core::safetensors::load(src.path().join("model.safetensors"), &Device::Cpu).unwrap();
+        let o = format!("{P}.self_attn.o_proj.weight");
+        let z = w[&o].zeros_like().unwrap();
+        w.insert(o, z);
+        let d = tempfile::tempdir().unwrap();
+        candle_core::safetensors::save(&w, d.path().join("model.safetensors")).unwrap();
+        for f in ["config.json", "tokenizer.json"] {
+            std::fs::copy(src.path().join(f), d.path().join(f)).unwrap();
+        }
+        (d, w)
+    }
+
+    fn load(dir: &Path) -> Box<dyn ModelRunner> {
+        load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    }
+
+    fn inputs() -> (Tensor, Vec<u32>) {
+        let mut rng = Xorshift(0xD1B54A32D192ED03);
+        let h = Tensor::from_vec(rng.vec(R * tiny_mimo::HIDDEN, 2.0), (R, tiny_mimo::HIDDEN), &Device::Cpu).unwrap();
+        let next: Vec<u32> = (0..R).map(|i| 20 + 7 * i as u32).collect();
+        (h, next)
+    }
+
+    /// Runs mtp_forward over rows at positions 0..R (row 0 is masked).
+    fn run(model: &dyn ModelRunner, h: &Tensor, next: &[u32], layers: usize) -> candle_core::Result<(Tensor, Tensor)> {
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let kv = kv_caches(layers, DType::F32, &dev)?;
+        let b = rows_ctx(next, 0, &dev)?;
+        let all: Vec<usize> = (0..next.len()).collect();
+        model.mtp_forward(h, &b.input_ids, &b.forward_context(&kv, backend.as_ref()), 0, &all)
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap()
+    }
+
+    #[test]
+    fn mtp_reference_no_attention() {
+        let (d, w) = noisy_no_attn();
+        let model = load(d.path());
+        let (h, next) = inputs();
+        let (logits, out) = run(model.as_ref(), &h, &next, tiny_mimo::NUM_LAYERS + 1).unwrap();
+        assert_eq!(logits.dims(), &[R, tiny_mimo::VOCAB]);
+        assert_eq!(out.dims(), &[R, tiny_mimo::HIDDEN]);
+        let mut mask = vec![1f32; R];
+        mask[0] = 0.0;
+        let re = reference(&w, &h, &next, &mask, true);
+        let diff = max_diff(&logits, &re);
+        assert!(diff < 1e-4, "mtp_forward vs hand reference: {diff}");
+
+        // logits_rows selects rows.
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let kv = kv_caches(tiny_mimo::NUM_LAYERS + 1, DType::F32, &dev).unwrap();
+        let b = rows_ctx(&next, 0, &dev).unwrap();
+        let (sel, _) = model
+            .mtp_forward(&h, &b.input_ids, &b.forward_context(&kv, backend.as_ref()), 0, &[R - 1])
+            .unwrap();
+        assert_eq!(sel.dims(), &[1, tiny_mimo::VOCAB]);
+        assert!(max_diff(&sel, &re.i(R - 1..R).unwrap()) < 1e-4);
+    }
+
+    #[test]
+    fn mtp_concat_order_matters() {
+        let (d, w) = noisy_no_attn();
+        let model = load(d.path());
+        let (h, next) = inputs();
+        let (logits, _) = run(model.as_ref(), &h, &next, tiny_mimo::NUM_LAYERS + 1).unwrap();
+        let mut mask = vec![1f32; R];
+        mask[0] = 0.0;
+        let swapped = reference(&w, &h, &next, &mask, false);
+        let diff = max_diff(&logits, &swapped);
+        assert!(diff > 1e-2, "swapped cat order should change logits (diff {diff})");
+    }
+
+    #[test]
+    fn mtp_position_zero_masks_embedding() {
+        let (d, w) = noisy_no_attn();
+        let model = load(d.path());
+        let (h, next) = inputs();
+        let (logits, _) = run(model.as_ref(), &h, &next, tiny_mimo::NUM_LAYERS + 1).unwrap();
+        let row0 = logits.i(0..1).unwrap();
+        let masked = reference(&w, &h.i(0..1).unwrap(), &next[..1], &[0.0], true);
+        let unmasked = reference(&w, &h.i(0..1).unwrap(), &next[..1], &[1.0], true);
+        assert!(max_diff(&row0, &masked) < 1e-4, "row at position 0 must use e = 0");
+        assert!(max_diff(&row0, &unmasked) > 1e-2, "masking must matter for this fixture");
+    }
+
+    #[test]
+    fn mtp_writes_extra_kv_layer() {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_mimo(d.path(), TinyMimoVariant::AttnNoisy).unwrap();
+        let model = load(d.path());
+        let (h, next) = inputs();
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let l = tiny_mimo::NUM_LAYERS;
+        let kv = kv_caches(l + 1, DType::F32, &dev).unwrap();
+        let b = rows_ctx(&next, 0, &dev).unwrap();
+        model.mtp_forward(&h, &b.input_ids, &b.forward_context(&kv, backend.as_ref()), 0, &[]).unwrap();
+        // V cache [blocks, kv_heads, head, block_size]; slot = position.
+        for slot in 0..R {
+            let v = kv[l].1.i((slot / BLOCK_SIZE, .., .., slot % BLOCK_SIZE)).unwrap();
+            let s = v.abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
+            assert!(s > 0.0, "MTP KV not written at slot {slot}");
+        }
+        // Target layers untouched by the MTP forward.
+        for t in 0..l {
+            let s = kv[t].1.abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
+            assert_eq!(s, 0.0, "MTP forward wrote target layer {t}");
+        }
+
+        let err = run(model.as_ref(), &h, &next, l).err().expect("missing MTP cache layer").to_string();
+        assert!(err.contains("MTP"), "{err}");
+    }
+}

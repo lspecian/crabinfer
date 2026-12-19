@@ -195,3 +195,111 @@ pub(crate) fn kv_caches(layers: usize, dtype: candle_core::DType, device: &Devic
         device,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serving::kernels::detect_backend;
+    use crate::serving::models::ModelRunner;
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::{load_model_from_safetensors, HfArchitectureProbe, ModelArchitecture};
+    use candle_core::{DType, IndexOp};
+
+    fn load(dir: &Path) -> Box<dyn ModelRunner> {
+        load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    }
+
+    fn argmax(row: &Tensor) -> u32 {
+        row.argmax(0).unwrap().to_scalar::<u32>().unwrap()
+    }
+
+    /// Greedy generation of `n` tokens with a fresh cache.
+    fn greedy(model: &dyn ModelRunner, prompt: &[u32], n: usize) -> Vec<u32> {
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let kv = kv_caches(model.num_kv_layers(), DType::F32, &dev).unwrap();
+        let b = rows_ctx(prompt, 0, &dev).unwrap();
+        let l = model.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+        let mut tok = argmax(&l.get(prompt.len() - 1).unwrap());
+        let mut out = vec![tok];
+        for i in 1..n {
+            let pos = prompt.len() + i - 1;
+            let b = rows_ctx(&[tok], pos, &dev).unwrap();
+            let l = model.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+            let v: Vec<f32> = l.get(0).unwrap().to_vec1().unwrap();
+            assert!(v.iter().all(|x| x.is_finite()), "non-finite logits at step {i}");
+            tok = argmax(&l.get(0).unwrap());
+            out.push(tok);
+        }
+        out
+    }
+
+    #[test]
+    fn tiny_mimo_loads() {
+        for variant in [TinyMimoVariant::BigramIdentity, TinyMimoVariant::AttnNoisy] {
+            let d = tempfile::tempdir().unwrap();
+            write_tiny_mimo(d.path(), variant).unwrap();
+            let probe: HfArchitectureProbe =
+                serde_json::from_str(&std::fs::read_to_string(d.path().join("config.json")).unwrap()).unwrap();
+            assert_eq!(
+                ModelArchitecture::detect(&probe.architectures, probe.model_type.as_deref()),
+                ModelArchitecture::Qwen2
+            );
+            let a = load(d.path());
+            assert_eq!(a.num_mtp_layers(), 1);
+            let prompt: Vec<u32> = (10..18).collect();
+            let g1 = greedy(a.as_ref(), &prompt, 32);
+            let b = load(d.path());
+            let g2 = greedy(b.as_ref(), &prompt, 32);
+            assert_eq!(g1, g2, "{variant:?}: greedy not deterministic across loads");
+        }
+    }
+
+    #[test]
+    fn tiny_mimo_num_kv_layers_is_l_plus_1() {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_mimo(d.path(), TinyMimoVariant::BigramIdentity).unwrap();
+        let m = load(d.path());
+        assert_eq!(m.num_layers(), NUM_LAYERS);
+        assert_eq!(m.num_kv_layers(), NUM_LAYERS + 1);
+    }
+
+    #[test]
+    fn bigram_identity_mtp_predicts_target() {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_mimo(d.path(), TinyMimoVariant::BigramIdentity).unwrap();
+        let m = load(d.path());
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let kv = kv_caches(m.num_kv_layers(), DType::F32, &dev).unwrap();
+        let prompt: Vec<u32> = vec![10, 41, 7, 99, 23, 64, 5, 88];
+        let n = prompt.len();
+
+        // Target prefill (pre-norm hidden for every position).
+        let b = rows_ctx(&prompt, 0, &dev).unwrap();
+        let (logits, hidden) = m.forward_with_hidden(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+        let hidden = hidden.unwrap();
+
+        // MTP catch-up: row t consumes (h_t, x_{t+1}) at position t, same slots.
+        let next = &prompt[1..];
+        let mb = rows_ctx(next, 0, &dev).unwrap();
+        let rows: Vec<usize> = (0..n - 1).collect();
+        let (mtp_logits, _) = m
+            .mtp_forward(&hidden.i(0..n - 1).unwrap(), &mb.input_ids, &mb.forward_context(&kv, backend.as_ref()), 0, &rows)
+            .unwrap();
+        // Position 0's token embedding is masked (vLLM), so start at t = 1.
+        for t in 1..n - 1 {
+            assert_eq!(
+                argmax(&mtp_logits.get(t).unwrap()),
+                argmax(&logits.get(t + 1).unwrap()),
+                "MTP at position {t} disagrees with the target's prediction for {}",
+                t + 1
+            );
+        }
+
+        // The bigram greedy sequence enters a cycle within 64 tokens.
+        let g = greedy(m.as_ref(), &prompt, 64);
+        let mut seen = std::collections::HashSet::new();
+        assert!(g.iter().any(|t| !seen.insert(*t)), "no repeated token in 64 greedy steps: {g:?}");
+    }
+}
