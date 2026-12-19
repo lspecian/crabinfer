@@ -821,6 +821,9 @@ mod cuda_tests {
     fn tiny_llama_int8_engine_graphs_match_eager() {
         use crate::serving::quantization::KVCacheDType;
         let _g = gpu_lock();
+        // Multi-row quant calls bump KV_QUANT_MULTI_ROW_CALLS, which the CPU
+        // int8 tests read under int8::lock().
+        let _q = super::int8::lock();
         let Some(dev) = cuda() else { return };
         for dtype in [ServingDType::F32, ServingDType::Auto] {
             let (eager, _, _) = engine_greedy_kv(&dev, dtype, true, KVCacheDType::Int8);
@@ -931,6 +934,9 @@ mod cuda_tests {
         use super::int8::*;
         use crate::serving::quantization::KVCacheDType;
         let _g = gpu_lock();
+        // Multi-row quant calls bump KV_QUANT_MULTI_ROW_CALLS, which the CPU
+        // int8 tests read under int8::lock().
+        let _q = super::int8::lock();
         let Some(dev) = cuda() else { return };
         let (_d, model) = load(&dev, DType::BF16);
         let backend = detect_backend(Some(&dev));
@@ -955,6 +961,9 @@ mod cuda_tests {
         use crate::serving::quantization::{KvQuantMode, KvQuantView};
         use std::sync::atomic::Ordering;
         let _g = gpu_lock();
+        // Multi-row quant calls bump KV_QUANT_MULTI_ROW_CALLS, which the CPU
+        // int8 tests read under int8::lock().
+        let _q = super::int8::lock();
         let Some(dev) = cuda() else { return };
         let backend = detect_backend(Some(&dev));
         let (nh, nkv, hs, nb) = (8usize, 2usize, 64usize, 72usize);

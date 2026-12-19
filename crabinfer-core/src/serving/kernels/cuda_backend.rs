@@ -3710,14 +3710,28 @@ mod tests {
         let out = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
         let Device::Cuda(cd) = &dev else { unreachable!() };
         let stream = cd.cuda_stream();
-        dev.synchronize().unwrap();
-        stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
-        let r1 = cuda.reshape_and_cache_quant(&kb, &vb, &pg.k, &pg.v, &pg.layer(), &smb);
-        let r2 = cuda.paged_attention_quant(&out, &qb, &pg.k, &pg.v, &pg.layer(), &bt, &clb, &cfg);
-        let graph = crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream)
-            .expect("int8 decode kernels must capture without host copies");
-        r1.unwrap();
-        r2.unwrap();
+        // Most CUDA tests in this module do not take the GPU test lock; their
+        // implicit syncs can invalidate a capture in flight. A failed capture
+        // executes nothing, so retry a few times on that specific error only.
+        let mut attempt = 0;
+        let graph = loop {
+            attempt += 1;
+            dev.synchronize().unwrap();
+            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+            let r1 = cuda.reshape_and_cache_quant(&kb, &vb, &pg.k, &pg.v, &pg.layer(), &smb);
+            let r2 = cuda.paged_attention_quant(&out, &qb, &pg.k, &pg.v, &pg.layer(), &bt, &clb, &cfg);
+            match crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream) {
+                Ok(g) => {
+                    r1.unwrap();
+                    r2.unwrap();
+                    break g;
+                }
+                Err(e) if attempt < 5 && e.to_string().contains("INVALIDATED") => {
+                    eprintln!("cuda_int8 graph capture attempt {attempt} invalidated by concurrent work; retrying");
+                }
+                Err(e) => panic!("int8 decode kernels must capture without host copies: {e}"),
+            }
+        };
         assert_eq!(graph.num_nodes(), 2, "exactly the two kernel launches");
         for ((k, v, q, s, c), want) in steps.iter().zip(&eager) {
             let sm = Tensor::new(&[*s], &dev).unwrap();
