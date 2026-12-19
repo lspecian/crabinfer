@@ -109,9 +109,57 @@ fn sampled_accept(
     Ok((r.num_accepted, r.final_token))
 }
 
+/// Guided greedy verify walk over one sequence's `k + 1` rows.
+///
+/// Row j is sampled through the engine's `sample_row` (host copy, poisoned /
+/// non-finite gate, guided mask from the sequence's FSM, greedy argmax: the
+/// exact code a plain decode step uses) and the result is committed at once
+/// through `commit_token`, which advances the FSM and applies the shared
+/// `guided_stop_suppressed` / EOS / guided-complete / max_tokens rules. So
+/// row j + 1 is masked with the FSM advanced over exactly the committed
+/// tokens `t_0..t_j`, which equal the drafts `d_0..d_j` it was computed
+/// from. The walk stops at the first row whose masked argmax differs from the
+/// draft (that token is the final, already committed), at row k, or when a
+/// commit finishes the sequence. Equivalent to cloning the FSM, walking the
+/// clone and committing it over the committed tokens, without a second copy
+/// of the masking/stop rules.
+///
+/// Returns the accepted-draft count, or `None` when the sequence vanished or
+/// was failed (poisoned / non-finite row): the caller then skips it like a
+/// failed k = 0 row.
+fn guided_verify_walk(
+    eng: &mut dyn SpecEngineCx,
+    id: SeqId,
+    logits: &Tensor,
+    range: Range<usize>,
+    drafts: &[u32],
+    committed: &mut Vec<u32>,
+) -> Result<Option<usize>> {
+    let k = drafts.len();
+    debug_assert_eq!(range.len(), k + 1);
+    let mut n_acc = 0;
+    for j in 0..=k {
+        let row = logits.get(range.start + j)?;
+        let Some(s) = eng.sample_row(id, &row)? else {
+            return Ok(None);
+        };
+        committed.push(s.token);
+        let finished = eng.commit_token(id, s.token, s.logprob, s.top_logprobs);
+        let accepted = j < k && drafts[j] == s.token;
+        if accepted {
+            n_acc += 1;
+        }
+        if finished || !accepted {
+            break;
+        }
+    }
+    Ok(Some(n_acc))
+}
+
 /// The single commit/rollback point of a speculative step (Pattern 6).
 ///
-/// Per sequence: k = 0 rows are sampled with full semantics; otherwise the
+/// Per sequence: k = 0 rows are sampled with full semantics; guided greedy
+/// rows go through [`guided_verify_walk`]; otherwise the
 /// accepted drafts plus the final token are committed through the engine's
 /// `commit_token`, stopping at the first stop/EOS/max_tokens. Then
 /// `num_computed` advances by exactly the committed count (nothing advanced
@@ -140,6 +188,19 @@ pub(crate) fn apply_verify(
             eng.spec_register_blocks(id);
             eng.commit_token(id, s.token, s.logprob, s.top_logprobs);
             committed.push(s.token);
+        } else if temperature < 1e-7 && eng.is_guided(id) {
+            // Guided greedy verify walk (see `guided_verify_walk`).
+            let prop = &batch.proposals[i];
+            let Some(n_acc) = guided_verify_walk(eng, id, logits, range.clone(), &prop.tokens, &mut committed)? else {
+                continue;
+            };
+            eng.scheduler_mut().update_after_step(id, committed.len());
+            eng.spec_register_blocks(id);
+            policy.record(id, kind, k, n_acc);
+            if policy.last_switch(id).is_some() {
+                metrics.record_switch(kind);
+            }
+            metrics.record_step(kind, k as u64, n_acc as u64, committed.len() as u64, 0);
         } else {
             let prop = &batch.proposals[i];
             let (n_acc, fin) = if temperature < 1e-7 {
@@ -165,6 +226,14 @@ pub(crate) fn apply_verify(
     }
     Ok(out)
 }
+
+#[cfg(any(test, feature = "test-fixtures"))]
+#[path = "scripted.rs"]
+pub mod scripted;
+
+#[cfg(test)]
+#[path = "equivalence_tests.rs"]
+mod equivalence_tests;
 
 #[cfg(test)]
 mod tests {

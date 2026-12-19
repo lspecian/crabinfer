@@ -3,8 +3,8 @@
 //! v1.1 MTP and n-gram speculation is greedy-only: the verify step accepts a
 //! draft token when it equals the target argmax, which is exact only for
 //! greedy decoding without logit processors. Requests that sample
-//! (`temperature > 0`), use nucleus/top-k filtering or a repetition penalty
-//! therefore decode with k = 0 for those sources (counted as
+//! (`temperature > 0`, with or without nucleus/top-k filtering) or use a
+//! repetition penalty therefore decode with k = 0 for those sources (counted as
 //! `skipped{reason="sampling"}`).
 //!
 //! The draft-model source (`DraftKind::Model`) keeps its pre-Phase-15
@@ -14,8 +14,13 @@
 //! `repetition_penalty` are ignored by the Model path, exactly as before.
 //!
 //! Logprob requests are never speculated (the verify path does not compute
-//! per-token logprobs yet). Guided requests are not speculated in 15-01
-//! (15-04 relaxes this for greedy).
+//! per-token logprobs yet).
+//!
+//! Guided requests are speculated when they decode greedily (temperature 0)
+//! by every source: verify walks the rows with the sequence's FSM (mask ->
+//! argmax -> compare -> commit, see `verify::guided_verify_walk`). Sampled
+//! guided requests stay `GuidedUnsupported` (accept/reject over a masked,
+//! state-dependent distribution is not implemented).
 
 use crate::serving::sequence::SamplingParams;
 
@@ -54,11 +59,14 @@ impl SkipReason {
 }
 
 /// True when the request decodes greedily with no logit processors.
+///
+/// `top_p` / `top_k` do not matter at temperature 0: the engine's
+/// `sample_token` returns the argmax before any filtering, so a temperature-0
+/// request with the OpenAI chat default `top_p = 0.9` is plain greedy too
+/// (15-04: otherwise every chat request was skipped as `sampling`). A
+/// repetition penalty would change the argmax, so it still disqualifies.
 pub fn is_plain_greedy(params: &SamplingParams) -> bool {
-    params.temperature < 1e-7
-        && params.top_p >= 1.0
-        && params.top_k == 0
-        && (params.repetition_penalty - 1.0).abs() < 1e-6
+    params.temperature < 1e-7 && (params.repetition_penalty - 1.0).abs() < 1e-6
 }
 
 /// `None` when `kind` may draft for a request with these parameters,
@@ -70,7 +78,7 @@ pub fn eligibility(kind: DraftKind, params: &SamplingParams, is_guided: bool) ->
     if params.logprobs {
         return Some(SkipReason::Logprobs);
     }
-    if is_guided {
+    if is_guided && params.temperature >= 1e-7 {
         return Some(SkipReason::GuidedUnsupported);
     }
     match kind {
@@ -109,20 +117,36 @@ mod tests {
     }
 
     #[test]
-    fn logprobs_and_guided_skip() {
+    fn logprobs_skip() {
         let p = SamplingParams { logprobs: true, ..greedy() };
         for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
             assert_eq!(eligibility(k, &p, false), Some(SkipReason::Logprobs));
-            assert_eq!(eligibility(k, &greedy(), true), Some(SkipReason::GuidedUnsupported));
+            assert_eq!(eligibility(k, &p, true), Some(SkipReason::Logprobs));
         }
+    }
+
+    /// 15-04: guided greedy is eligible for every source; guided sampled is not.
+    #[test]
+    fn guided_greedy_eligible_guided_sampled_not() {
+        for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
+            assert_eq!(eligibility(k, &greedy(), true), None, "{k:?}");
+        }
+        let sampled = SamplingParams { temperature: 0.7, ..greedy() };
+        for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
+            assert_eq!(eligibility(k, &sampled, true), Some(SkipReason::GuidedUnsupported), "{k:?}");
+        }
+        // Greedy guided with a logit processor: the plain-greedy rule still applies.
+        let penalised = SamplingParams { repetition_penalty: 1.2, ..greedy() };
+        assert_eq!(eligibility(DraftKind::Ngram, &penalised, true), Some(SkipReason::Sampling));
+        assert_eq!(eligibility(DraftKind::Model, &penalised, true), None);
     }
 
     #[test]
     fn sampling_skips_ngram_mtp_but_not_model() {
         let variants = [
             SamplingParams { temperature: 0.8, ..greedy() },
-            SamplingParams { top_p: 0.9, ..greedy() },
-            SamplingParams { top_k: 5, ..greedy() },
+            SamplingParams { temperature: 0.8, top_p: 0.9, ..greedy() },
+            SamplingParams { temperature: 0.8, top_k: 5, ..greedy() },
             SamplingParams { repetition_penalty: 1.1, ..greedy() },
         ];
         for p in &variants {
@@ -130,5 +154,16 @@ mod tests {
             assert_eq!(eligibility(DraftKind::Mtp, p, false), Some(SkipReason::Sampling));
         }
         assert_eq!(eligibility(DraftKind::Model, &variants[0], false), None);
+    }
+
+    /// Temperature 0 ignores top_p / top_k (argmax first): still eligible.
+    #[test]
+    fn greedy_with_top_p_or_top_k_is_eligible() {
+        for p in [SamplingParams { top_p: 0.9, ..greedy() }, SamplingParams { top_k: 5, ..greedy() }] {
+            for k in [DraftKind::Ngram, DraftKind::Mtp, DraftKind::Model] {
+                assert_eq!(eligibility(k, &p, false), None, "{k:?}");
+                assert_eq!(eligibility(k, &p, true), None, "{k:?} guided");
+            }
+        }
     }
 }
