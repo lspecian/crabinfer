@@ -3,7 +3,7 @@
 //! Pure scalar Rust — no GPU required. Enables `cargo test` on Linux CI
 //! and any platform without Metal or CUDA. Not performance-optimized.
 
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor, WithDType};
 
 use super::backend::{KernelBackend, KvQuantLayer, PagedAttentionConfig};
 use super::kv_quant_ref;
@@ -19,29 +19,18 @@ impl CpuBackend {
     }
 }
 
-/// Get a mutable f32 slice from a CPU tensor's storage.
-///
-/// # Safety
-/// Caller must ensure exclusive access to the tensor's data.
-/// This mirrors GPU backends which mutate buffer memory through shared
-/// tensor references via command encoders / kernel launches.
-unsafe fn cpu_f32_mut(tensor: &Tensor) -> Result<&mut [f32]> {
-    let (storage, layout) = tensor.storage_and_layout();
-    let offset = layout.start_offset();
-    match &*storage {
-        candle_core::Storage::Cpu(cpu_storage) => match cpu_storage {
-            candle_core::CpuStorage::F32(data) => {
-                // Cast away immutability — safe because the engine loop
-                // is single-threaded, caches outlive all operations, and
-                // candle's `storage_mut_and_layout` is pub(crate).
-                let ptr = data.as_ptr() as *mut f32;
-                let len = data.len() - offset;
-                Ok(std::slice::from_raw_parts_mut(ptr.add(offset), len))
-            }
-            _ => candle_core::bail!("expected F32 CPU storage"),
-        },
-        _ => candle_core::bail!("expected CPU tensor"),
-    }
+/// Float KV cache element types the CPU kernels read and write. Activations
+/// are cast to the cache dtype at the attention boundary (as on CUDA), so
+/// F32 activations may meet an F16/BF16 cache.
+macro_rules! dispatch_cache_dtype {
+    ($dtype:expr, $op:literal, |$t:ident| $body:expr) => {
+        match $dtype {
+            DType::F32 => { type $t = f32; $body }
+            DType::F16 => { type $t = half::f16; $body }
+            DType::BF16 => { type $t = half::bf16; $body }
+            d => candle_core::bail!("{}: unsupported KV cache dtype {d:?}", $op),
+        }
+    };
 }
 
 impl KernelBackend for CpuBackend {
@@ -68,27 +57,26 @@ impl KernelBackend for CpuBackend {
         let num_kv_heads = config.num_kv_heads;
         let gqa_ratio = num_heads / num_kv_heads;
 
-        let q_data: Vec<f32> = query.flatten_all()?.to_vec1()?;
+        // Compute in F32 whatever the query/cache dtype (F16/BF16 caches hold
+        // activations cast at the attention boundary).
+        let q_data: Vec<f32> = query.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let bt_data: Vec<i32> = block_tables.flatten_all()?.to_vec1()?;
         let cl_data: Vec<i32> = context_lens.flatten_all()?.to_vec1()?;
         let max_blocks_per_seq = block_tables.dims()[1];
 
-        let kc_data: Vec<f32> = key_cache.flatten_all()?.to_vec1()?;
-        let vc_data: Vec<f32> = value_cache.flatten_all()?.to_vec1()?;
+        let kc_data: Vec<f32> = key_cache.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+        let vc_data: Vec<f32> = value_cache.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
 
         let vc_block_stride = num_kv_heads * head_size * BLOCK_SIZE;
         let vc_head_stride = head_size * BLOCK_SIZE;
 
-        let dtype_bytes = query.dtype().size_in_bytes();
+        // Key layout packing follows the cache element size.
+        let dtype_bytes = key_cache.dtype().size_in_bytes();
         let x = 16 / dtype_bytes;
         let kc_block_stride = num_kv_heads * (head_size / x) * BLOCK_SIZE * x;
         let kc_head_stride = (head_size / x) * BLOCK_SIZE * x;
 
-        // SAFETY: Single-threaded engine loop, output is freshly allocated by caller.
-        let out_slice = unsafe { cpu_f32_mut(output)? };
-        for v in out_slice.iter_mut() {
-            *v = 0.0;
-        }
+        let mut out_slice = vec![0f32; output.elem_count()];
 
         for seq in 0..num_seqs {
             let ctx_len = cl_data[seq] as usize;
@@ -153,6 +141,13 @@ impl KernelBackend for CpuBackend {
             }
         }
 
+        // SAFETY: Single-threaded engine loop, output is freshly allocated by caller.
+        dispatch_cache_dtype!(output.dtype(), "paged_attention output", |T| {
+            let out = unsafe { cpu_slice_mut::<T>(output)? };
+            for (o, &v) in out.iter_mut().zip(&out_slice) {
+                *o = T::from_f64(v as f64);
+            }
+        });
         Ok(())
     }
 
@@ -172,53 +167,23 @@ impl KernelBackend for CpuBackend {
         let num_heads = dims[1];
         let head_size = dims[2];
 
-        let dtype_bytes = key.dtype().size_in_bytes();
+        // Key layout packing follows the cache element size.
+        let dtype_bytes = key_cache.dtype().size_in_bytes();
         let x = 16 / dtype_bytes;
 
         let slots: Vec<i32> = slot_mapping.flatten_all()?.to_vec1()?;
-        let k_data: Vec<f32> = key.flatten_all()?.to_vec1()?;
-        let v_data: Vec<f32> = value.flatten_all()?.to_vec1()?;
+        let k_data: Vec<f32> = key.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+        let v_data: Vec<f32> = value.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
 
-        // SAFETY: Single-threaded engine loop, caches are only accessed here.
-        let kc_data = unsafe { cpu_f32_mut(key_cache)? };
-        let vc_data = unsafe { cpu_f32_mut(value_cache)? };
-
-        let kc_head_stride = (head_size / x) * BLOCK_SIZE * x;
-        let kc_block_stride = num_heads * kc_head_stride;
-        let vc_head_stride = head_size * BLOCK_SIZE;
-        let vc_block_stride = num_heads * vc_head_stride;
-
-        for token in 0..num_tokens {
-            let slot = slots[token] as usize;
-            let block_idx = slot / BLOCK_SIZE;
-            let block_offset = slot % BLOCK_SIZE;
-
-            for head in 0..num_heads {
-                let src_offset = (token * num_heads + head) * head_size;
-
-                for d in 0..head_size {
-                    let d_outer = d / x;
-                    let d_inner = d % x;
-                    let kc_idx = block_idx * kc_block_stride
-                        + head * kc_head_stride
-                        + d_outer * BLOCK_SIZE * x
-                        + block_offset * x
-                        + d_inner;
-                    kc_data[kc_idx] = k_data[src_offset + d];
-                }
-
-                for d in 0..head_size {
-                    let vc_idx = block_idx * vc_block_stride
-                        + head * vc_head_stride
-                        + d * BLOCK_SIZE
-                        + block_offset;
-                    vc_data[vc_idx] = v_data[src_offset + d];
-                }
-            }
-        }
-
+        dispatch_cache_dtype!(key_cache.dtype(), "reshape_and_cache", |T| {
+            // SAFETY: Single-threaded engine loop, caches are only accessed here.
+            let kc_data = unsafe { cpu_slice_mut::<T>(key_cache)? };
+            let vc_data = unsafe { cpu_slice_mut::<T>(value_cache)? };
+            write_kv_slots(&k_data, &v_data, kc_data, vc_data, &slots, num_tokens, num_heads, head_size, x);
+        });
         Ok(())
     }
+
 
     fn copy_blocks(
         &self,
@@ -233,23 +198,20 @@ impl KernelBackend for CpuBackend {
             return Ok(());
         }
 
-        // SAFETY: Single-threaded engine loop, caches are only accessed here.
-        let kc_data = unsafe { cpu_f32_mut(key_cache)? };
-        let vc_data = unsafe { cpu_f32_mut(value_cache)? };
+        dispatch_cache_dtype!(key_cache.dtype(), "copy_blocks", |T| {
+            // SAFETY: Single-threaded engine loop, caches are only accessed here.
+            let kc_data = unsafe { cpu_slice_mut::<T>(key_cache)? };
+            let vc_data = unsafe { cpu_slice_mut::<T>(value_cache)? };
 
-        for i in 0..num_pairs {
-            let src = mapping[i * 2] as usize;
-            let dst = mapping[i * 2 + 1] as usize;
-            let src_start = src * numel_per_block;
-            let dst_start = dst * numel_per_block;
-
-            for j in 0..numel_per_block {
-                kc_data[dst_start + j] = kc_data[src_start + j];
+            for i in 0..num_pairs {
+                let src = mapping[i * 2] as usize;
+                let dst = mapping[i * 2 + 1] as usize;
+                let src_start = src * numel_per_block;
+                let dst_start = dst * numel_per_block;
+                kc_data.copy_within(src_start..src_start + numel_per_block, dst_start);
+                vc_data.copy_within(src_start..src_start + numel_per_block, dst_start);
             }
-            for j in 0..numel_per_block {
-                vc_data[dst_start + j] = vc_data[src_start + j];
-            }
-        }
+        });
 
         Ok(())
     }
@@ -344,7 +306,7 @@ impl KernelBackend for CpuBackend {
         let k: Vec<f32> = key.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let v: Vec<f32> = value.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         // SAFETY: single-threaded engine loop; the caches are only accessed here
-        // (same contract as `cpu_f32_mut`).
+        // (same contract as `cpu_slice_mut`).
         let (kc, vc, ks, vs) = unsafe {
             (
                 cpu_slice_mut::<u8>(key_cache)?,
@@ -560,7 +522,10 @@ fn cpu_slice<T: candle_core::WithDType>(tensor: &Tensor) -> Result<Vec<T>> {
 /// Mutable view of a CPU tensor's storage of element type `T`.
 ///
 /// # Safety
-/// Same contract as [`cpu_f32_mut`]: exclusive access, single-threaded loop.
+/// Caller must ensure exclusive access to the tensor's data. This mirrors
+/// GPU backends, which mutate buffer memory through shared tensor references
+/// (kernel launches); candle's `storage_mut_and_layout` is pub(crate), and the
+/// engine loop is single-threaded with caches outliving every operation.
 unsafe fn cpu_slice_mut<T: candle_core::WithDType>(tensor: &Tensor) -> Result<&mut [T]> {
     let (storage, layout) = tensor.storage_and_layout();
     let offset = layout.start_offset();
@@ -572,6 +537,55 @@ unsafe fn cpu_slice_mut<T: candle_core::WithDType>(tensor: &Tensor) -> Result<&m
             Ok(std::slice::from_raw_parts_mut(ptr.add(offset), len))
         }
         _ => candle_core::bail!("expected CPU tensor"),
+    }
+}
+
+/// Scatter `[num_tokens, num_heads, head_size]` K/V (as F32) into a paged
+/// cache of element type `T` at `slots`.
+#[allow(clippy::too_many_arguments)]
+fn write_kv_slots<T: candle_core::WithDType>(
+    k_data: &[f32],
+    v_data: &[f32],
+    kc_data: &mut [T],
+    vc_data: &mut [T],
+    slots: &[i32],
+    num_tokens: usize,
+    num_heads: usize,
+    head_size: usize,
+    x: usize,
+) {
+    let kc_head_stride = (head_size / x) * BLOCK_SIZE * x;
+    let kc_block_stride = num_heads * kc_head_stride;
+    let vc_head_stride = head_size * BLOCK_SIZE;
+    let vc_block_stride = num_heads * vc_head_stride;
+
+    for token in 0..num_tokens {
+        let slot = slots[token] as usize;
+        let block_idx = slot / BLOCK_SIZE;
+        let block_offset = slot % BLOCK_SIZE;
+
+        for head in 0..num_heads {
+            let src_offset = (token * num_heads + head) * head_size;
+
+            for d in 0..head_size {
+                let d_outer = d / x;
+                let d_inner = d % x;
+                let kc_idx = block_idx * kc_block_stride
+                    + head * kc_head_stride
+                    + d_outer * BLOCK_SIZE * x
+                    + block_offset * x
+                    + d_inner;
+                kc_data[kc_idx] = T::from_f64(k_data[src_offset + d] as f64);
+            }
+
+            for d in 0..head_size {
+                let vc_idx = block_idx * vc_block_stride
+                    + head * vc_head_stride
+                    + d * BLOCK_SIZE
+                    + block_offset;
+                vc_data[vc_idx] = T::from_f64(v_data[src_offset + d] as f64);
+            }
+        }
     }
 }
 
@@ -712,6 +726,55 @@ mod tests {
     }
 
     // ─── Fused kernel tests ──────────────────────────────────────────────
+
+    /// Regression: half-precision caches (F32 activations cast to the cache
+    /// dtype at the attention boundary, as on CUDA) must work on CPU:
+    /// write, decode attention and block copy, matching an F32 cache.
+    #[test]
+    fn half_kv_cache_matches_f32() {
+        let b = make_cpu_backend();
+        let dev = &Device::Cpu;
+        let (blocks, hkv, nh, d, n) = (3usize, 2usize, 4usize, 16usize, 20usize);
+        let k = (Tensor::arange(0f32, (n * hkv * d) as f32, dev).unwrap() * 0.013).unwrap().sin().unwrap()
+            .reshape((n, hkv, d)).unwrap();
+        let v = (Tensor::arange(0f32, (n * hkv * d) as f32, dev).unwrap() * 0.029).unwrap().cos().unwrap()
+            .reshape((n, hkv, d)).unwrap();
+        let q = (Tensor::arange(0f32, (nh * d) as f32, dev).unwrap() * 0.07).unwrap().sin().unwrap()
+            .reshape((1, nh, d)).unwrap();
+        let slots: Vec<i32> = (0..n as i32).collect();
+        let slots = Tensor::new(slots.as_slice(), dev).unwrap();
+        let bt = Tensor::new(&[[0i32, 1]], dev).unwrap();
+        let cl = Tensor::new(&[n as i32], dev).unwrap();
+        let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: hkv, scale: 0.25, max_context_len: n };
+
+        let run = |dt: DType| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let (kc, vc) = b.allocate_kv_caches(1, blocks, hkv, d, dt, dev)?;
+            b.reshape_and_cache(&k.to_dtype(dt)?, &v.to_dtype(dt)?, &kc[0], &vc[0], &slots)?;
+            let qc = q.to_dtype(dt)?;
+            let out = Tensor::zeros((1, nh, d), dt, dev)?;
+            b.paged_attention(&out, &qc, &kc[0], &vc[0], &bt, &cl, &cfg)?;
+            // Copy block 1 -> 2; block 2 must then equal block 1.
+            let numel = kc[0].elem_count() / blocks;
+            b.copy_blocks(&kc[0], &vc[0], &Tensor::new(&[1i32, 2], dev)?, numel)?;
+            let k1 = kc[0].get(1)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let k2 = kc[0].get(2)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let v1 = vc[0].get(1)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let v2 = vc[0].get(2)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(k1, k2, "{dt:?}: key block copy");
+            assert_eq!(v1, v2, "{dt:?}: value block copy");
+            // gather_kv reads back what reshape_and_cache wrote.
+            let (gk, _) = b.gather_kv(&kc[0], &vc[0], &bt, &[n], hkv, d, BLOCK_SIZE, DType::F32)?;
+            Ok((out.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?, gk.flatten_all()?.to_vec1()?, k1))
+        };
+        let (want, want_k, _) = run(DType::F32).unwrap();
+        for dt in [DType::F16, DType::BF16] {
+            let (got, got_k, _) = run(dt).unwrap_or_else(|e| panic!("{dt:?} cache: {e}"));
+            let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(diff < 2e-2, "{dt:?}: attention max|diff| {diff}");
+            let kd = got_k.iter().zip(&want_k).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(kd < 1e-2, "{dt:?}: gathered K max|diff| {kd}");
+        }
+    }
 
     #[test]
     fn test_fused_silu_mul_shape() {
