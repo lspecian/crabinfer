@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use super::block::{BlockHash, BlockId};
 use super::block_pool::{DemotionSink, HostKvSink};
+use super::host_kv::pin::{PinDecision, PinEntry, PinRegistry};
 use super::host_kv::{self, BlockMeta, RestorePolicy, SharedHostKv, SkipReason, SlotRef};
 use super::kv_cache::{KVCacheConfig, KVCacheManager};
 use super::sequence::{FinishReason, SeqId, Sequence, SequenceStatus};
@@ -145,6 +146,25 @@ fn salted_block_hash_chain(
 ///
 /// Manages the lifecycle of sequences from arrival through completion,
 /// coordinating KV cache allocation and the per-step token budget.
+///
+/// # Auto-pinned system prefix (HKV-04)
+/// Part of the host tier feature: with no tier installed (`--host-kv-cache-mib 0`)
+/// there is no [`PinRegistry`] and `SamplingParams::pin_prefix_tokens` is ignored.
+/// With a tier, a request carrying the hint nominates its first
+/// `k = min(hint, max_tokens, prompt blocks) / block_size` full blocks, keyed by the
+/// chain hash of block `k - 1` (salt, KV tag and whole prefix included, so pins are
+/// per tenant). When the prefix has been seen `min_sightings` times and all `k`
+/// blocks are registered, it is pinned:
+/// - **hard in the host tier:** missing chain blocks are demoted eagerly and marked
+///   pinned (never LRU-evicted), within `host_max_fraction` of the tier budget;
+/// - **soft on the GPU:** one extra ref per block (they never enter the free queue),
+///   within `gpu_max_fraction` of the pool.
+///
+/// At most `max_entries` pins (LRU). Under allocation pressure (an admission or a
+/// running sequence cannot get blocks, or a watermark is crossed) every GPU soft pin
+/// is released once per `schedule()` call and the step retried; the host copy keeps
+/// the prefix restorable, and the next sighting re-acquires the soft refs. The
+/// release always runs outside an admission's host hold window (16-09 L1b..L2).
 pub struct Scheduler {
     config: SchedulerConfig,
 
@@ -177,6 +197,26 @@ pub struct Scheduler {
 
     /// Prompt tokens actually scheduled for compute (excludes prefix hits).
     prompt_tokens_computed: u64,
+
+    /// Auto-pin registry (HKV-04). Some only with a host tier whose `PinConfig`
+    /// is enabled.
+    pins: Option<PinRegistry>,
+
+    /// Pending pin nominations of admitted sequences (removed when they finish).
+    pin_candidates: HashMap<SeqId, PinCandidate>,
+
+    /// GPU soft pins were already released during the current `schedule()` call.
+    pins_released_this_step: bool,
+}
+
+/// A sequence's pin nomination: chain hash of block `k - 1` and `k`.
+#[derive(Debug, Clone, Copy)]
+struct PinCandidate {
+    key: BlockHash,
+    k: usize,
+    /// Already counted as a sighting (a preempted and readmitted sequence is
+    /// not counted twice).
+    observed: bool,
 }
 
 /// One block of an admission-time prefix plan, in chain order.
@@ -198,6 +238,8 @@ struct PrefixPlan {
     /// Copy of the tier's restore policy (read under the lookup lock).
     policy: Option<RestorePolicy>,
     slot_bytes: u64,
+    /// Pin nomination `(chain hash of block k-1, k)` from the same chain (16-11).
+    pin: Option<(BlockHash, usize)>,
 }
 
 impl PrefixPlan {
@@ -299,6 +341,9 @@ impl Scheduler {
             kv_hash_tag: 0,
             host: None,
             prompt_tokens_computed: 0,
+            pins: None,
+            pin_candidates: HashMap::new(),
+            pins_released_this_step: false,
         }
     }
 
@@ -306,10 +351,25 @@ impl Scheduler {
     /// block pool so evicted prefix blocks are demoted, and enables the
     /// GPU-then-host admission lookup. Block metadata is recorded for blocks
     /// registered from now on.
+    ///
+    /// Also (re)creates the auto-pin registry from `rt.pin` (HKV-04). Pins of a
+    /// previously installed tier are dropped first: GPU soft refs released, host
+    /// entries unpinned.
     pub fn set_host_tier(&mut self, rt: Option<SharedHostKv>) {
+        self.drop_all_pins();
         let sink = rt.clone().map(|r| Box::new(HostKvSink(r)) as Box<dyn DemotionSink>);
         self.kv_cache.set_demotion_sink(sink);
+        self.pins = rt.as_ref().and_then(|r| {
+            let cfg = r.lock().unwrap_or_else(|e| e.into_inner()).pin.clone();
+            cfg.enabled.then(|| PinRegistry::new(cfg))
+        });
+        self.pin_candidates.clear();
         self.host = rt;
+    }
+
+    /// The auto-pin registry (HKV-04), if a host tier with pins enabled is installed.
+    pub fn pin_registry(&self) -> Option<&PinRegistry> {
+        self.pins.as_ref()
     }
 
     /// The installed host KV tier, if any.
@@ -324,8 +384,10 @@ impl Scheduler {
     }
 
     /// Invalidate the prefix cache: GPU hashes, block metadata and (through the
-    /// demotion sink) the host tier.
+    /// demotion sink) the host tier. Auto-pins are dropped first (their GPU soft
+    /// refs would otherwise hold blocks that no longer carry a hash).
     pub fn reset_prefix_cache(&mut self) {
+        self.drop_all_pins();
         self.kv_cache.reset_prefix_cache();
     }
 
@@ -372,6 +434,7 @@ impl Scheduler {
                 SequenceStatus::Waiting => {
                     seq.status = SequenceStatus::Finished(FinishReason::Cancelled);
                     self.waiting.retain(|&id| id != seq_id);
+                    self.pin_candidates.remove(&seq_id);
                 }
                 SequenceStatus::Running => {
                     seq.status = SequenceStatus::Finished(FinishReason::Cancelled);
@@ -380,6 +443,7 @@ impl Scheduler {
                 SequenceStatus::Swapped => {
                     seq.status = SequenceStatus::Finished(FinishReason::Cancelled);
                     self.swapped.retain(|&id| id != seq_id);
+                    self.pin_candidates.remove(&seq_id);
                     // The engine loop should discard swap space via SwapManager::discard()
                 }
                 SequenceStatus::Finished(_) => {
@@ -406,6 +470,7 @@ impl Scheduler {
     pub fn remove_finished(&mut self, seq_id: SeqId) -> Option<Sequence> {
         if let Some(seq) = self.sequences.get(&seq_id) {
             if seq.is_finished() {
+                self.pin_candidates.remove(&seq_id);
                 return self.sequences.remove(&seq_id);
             }
         }
@@ -490,6 +555,7 @@ impl Scheduler {
     /// 5. Return the scheduling decision
     pub fn schedule(&mut self) -> SchedulerOutput {
         let mut output = SchedulerOutput::empty();
+        self.pins_released_this_step = false;
 
         // Step 1: Collect finished sequences and free their blocks
         self.collect_finished(&mut output);
@@ -523,6 +589,7 @@ impl Scheduler {
                 if let Some(seq) = self.sequences.get_mut(&seq_id) {
                     self.kv_cache.free(&mut seq.blocks);
                 }
+                self.pin_candidates.remove(&seq_id);
                 output.finished.push(seq_id);
             } else {
                 still_running.push(seq_id);
@@ -555,6 +622,11 @@ impl Scheduler {
                     (s.sampling_params.priority, s.arrival_order)
                 })
         });
+
+        // Pins never cause preemption: release GPU soft pins first (HKV-04).
+        if self.above_high_watermark() {
+            self.release_soft_pins_under_pressure("high watermark");
+        }
 
         // High watermark: aggressively preempt lowest-priority sequences.
         // Work backwards (lowest priority / newest first) until we drop below threshold.
@@ -612,11 +684,18 @@ impl Scheduler {
                 }
 
                 // Try to allocate KV cache slots for the new tokens
-                let alloc_result = self.kv_cache.allocate_slots(
+                let mut alloc_result = self.kv_cache.allocate_slots(
                     &mut seq.blocks,
                     num_tokens,
                     None,
                 );
+                // A failed allocate_slots (no hits) changes nothing; release GPU
+                // soft pins once and retry before preempting (HKV-04).
+                if alloc_result.is_none() && self.release_soft_pins_under_pressure("running allocation") {
+                    if let Some(seq) = self.sequences.get_mut(&seq_id) {
+                        alloc_result = self.kv_cache.allocate_slots(&mut seq.blocks, num_tokens, None);
+                    }
+                }
 
                 if alloc_result.is_some() {
                     output.scheduled.push(ScheduledSequence {
@@ -655,7 +734,12 @@ impl Scheduler {
         remaining_seqs: &mut usize,
     ) {
         // Watermark check: stop admitting new prefills when above low watermark
-        if self.above_low_watermark() {
+        // (after releasing GPU soft pins once if that is what keeps us above it).
+        if self.above_low_watermark()
+            && (self.waiting.is_empty()
+                || !self.release_soft_pins_under_pressure("low watermark")
+                || self.above_low_watermark())
+        {
             return;
         }
 
@@ -697,13 +781,18 @@ impl Scheduler {
             };
             if plan.num_host() > 0 {
                 // Host tier hits: restore path (16-09). Returns false to stop
-                // admitting (the sequence stays at the front of the queue).
+                // admitting (the sequence stays at the front of the queue, and no
+                // host hold is alive any more). Pin release + retry from L1 once.
                 if self.admit_with_host_plan(seq_id, plan, output, remaining_budget, remaining_seqs, &mut newly_running) {
+                    continue;
+                }
+                if self.release_soft_pins_under_pressure("admission") {
                     continue;
                 }
                 break;
             }
             let consulted_host = plan.consulted_host;
+            let pin = plan.pin;
             let (hit_blocks, hit_hashes) = (plan.gpu_ids(), plan.hashes);
             let seq = &self.sequences[&seq_id];
             let block_size = self.kv_cache.block_size();
@@ -734,6 +823,11 @@ impl Scheduler {
             // Check if we can allocate
             let free_needed = new_blocks_needed + rescued_blocks;
             if free_needed > 0 && !self.kv_cache.can_allocate(free_needed) {
+                // L1 stage: no host hold exists. Release GPU soft pins once and
+                // re-run the whole admission (lookup + sizing) from scratch.
+                if self.release_soft_pins_under_pressure("admission") {
+                    continue;
+                }
                 // Not enough blocks — stop scheduling new requests.
                 // (Could preempt running sequences, but vLLM V1 just stops.)
                 break;
@@ -768,6 +862,9 @@ impl Scheduler {
                 seq.block_hashes = hit_hashes;
                 seq.num_prefix_cached_tokens = hit_tokens;
                 self.kv_cache.record_prefix_lookup(hit_tokens);
+                if let Some((key, k)) = pin {
+                    self.pin_candidates.entry(seq_id).or_insert(PinCandidate { key, k, observed: false });
+                }
                 if consulted_host {
                     if let Some(rt) = &self.host {
                         let stats = rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats();
@@ -894,18 +991,31 @@ impl Scheduler {
         let block_size = self.kv_cache.block_size();
         let max_blocks = (seq.prompt_tokens.len() / block_size)
             .min(seq.num_tokens().saturating_sub(1) / block_size);
-        if max_blocks == 0 {
+        // Pin nomination (16-11): k may exceed max_blocks by one (prompt length a
+        // multiple of the block size); the same chain call covers both.
+        let pin_k = match (&self.pins, seq.sampling_params.pin_prefix_tokens) {
+            (Some(r), Some(hint)) => r.blocks_for_hint(hint, seq.prompt_tokens.len() / block_size, block_size),
+            _ => 0,
+        };
+        if max_blocks.max(pin_k) == 0 {
             return plan;
         }
-        let hashes = salted_block_hash_chain(
+        let mut hashes = salted_block_hash_chain(
             &seq.prompt_tokens,
             block_size,
             seq.sampling_params.cache_salt.as_deref(),
             self.kv_hash_tag,
             None,
             0,
-            max_blocks,
+            max_blocks.max(pin_k),
         );
+        if pin_k > 0 && pin_k <= hashes.len() {
+            plan.pin = Some((hashes[pin_k - 1], pin_k));
+        }
+        hashes.truncate(max_blocks);
+        if max_blocks == 0 {
+            return plan;
+        }
         let Some(rt) = &self.host else {
             // No tier: the classic longest GPU prefix.
             let (cached_blocks, _num_tokens) = self.kv_cache.lookup_computed_blocks(&hashes);
@@ -1208,6 +1318,9 @@ impl Scheduler {
         seq.block_hashes = plan.hashes.clone();
         seq.num_prefix_cached_tokens = hit_tokens;
         self.kv_cache.record_prefix_lookup(hit_tokens);
+        if let Some((key, k)) = plan.pin {
+            self.pin_candidates.entry(seq_id).or_insert(PinCandidate { key, k, observed: false });
+        }
         {
             let stats = rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats();
             if consulted_host {
@@ -1272,7 +1385,19 @@ impl Scheduler {
     /// # Salt semantics
     /// Delegates to `BlockHash::from_tokens_keyed` with the scheduler's KV-mode
     /// tag. With `cache_salt == None` and tag 0 it equals `BlockHash::from_tokens`.
+    ///
+    /// # Auto-pin (HKV-04)
+    /// Once all `k` blocks of a sequence's pin nomination are registered (computed
+    /// here or reused at admission), the prefix counts one sighting and may be
+    /// pinned (see [`Scheduler`]).
     pub fn register_completed_blocks(&mut self, seq_id: SeqId) {
+        self.register_completed_blocks_inner(seq_id);
+        if self.pins.is_some() {
+            self.observe_pin_candidate(seq_id);
+        }
+    }
+
+    fn register_completed_blocks_inner(&mut self, seq_id: SeqId) {
         let block_size = self.kv_cache.block_size();
 
         // Extract everything we need from the sequence before splitting the borrow.
@@ -1356,6 +1481,204 @@ impl Scheduler {
                 seq.block_hashes.push(hash);
             }
         }
+    }
+
+
+    // ─── Auto-pinned system prefix (HKV-04, 16-11) ─────────────────────────
+
+    /// Count a sighting once the sequence's nominated `k` blocks are registered;
+    /// pin on the `min_sightings`-th, refresh an existing pin otherwise.
+    fn observe_pin_candidate(&mut self, seq_id: SeqId) {
+        let Some(c) = self.pin_candidates.get(&seq_id).copied() else { return };
+        if c.observed || c.k == 0 {
+            return;
+        }
+        let Some(seq) = self.sequences.get(&seq_id) else { return };
+        if seq.block_hashes.len() < c.k || seq.blocks.block_ids.len() < c.k {
+            return;
+        }
+        if seq.block_hashes[c.k - 1] != c.key {
+            // Defensive: the registered chain differs from the nomination.
+            self.pin_candidates.remove(&seq_id);
+            return;
+        }
+        let hashes = seq.block_hashes[..c.k].to_vec();
+        let blocks = seq.blocks.block_ids[..c.k].to_vec();
+        if let Some(x) = self.pin_candidates.get_mut(&seq_id) {
+            x.observed = true;
+        }
+        let Some(reg) = self.pins.as_mut() else { return };
+        match reg.observe(c.key) {
+            PinDecision::Ignore => {}
+            PinDecision::Observed { .. } => {
+                if reg.is_pinned(c.key) {
+                    self.refresh_pin(seq_id, c.key, &hashes, &blocks);
+                }
+            }
+            PinDecision::Pin => self.pin_prefix(seq_id, c.key, hashes, blocks),
+        }
+    }
+
+    /// Host-pin `hashes[from..]` (demoting missing blocks eagerly from the sequence's
+    /// own blocks) in ONE critical section; returns how many leading hashes are
+    /// pinned in total. Stops at the first block the host bound or the tier refuses.
+    fn pin_host_blocks(&self, seq_id: SeqId, hashes: &[BlockHash], blocks: &[BlockId], from: usize) -> usize {
+        let Some(rt) = &self.host else { return 0 };
+        let Some(reg) = &self.pins else { return 0 };
+        let host_frac = reg.config().host_max_fraction;
+        // Metadata first (kv_cache reads, no lock held).
+        let metas: Vec<Arc<BlockMeta>> = (from..hashes.len())
+            .map(|i| self.kv_cache.block_meta(blocks[i]).unwrap_or_else(|| self.block_meta_for(seq_id, i, hashes)))
+            .collect();
+        let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = g.tier.layout().slot_bytes as u64;
+        let bound = (host_frac * g.tier.config().budget_bytes as f64) as u64;
+        let mut n = from;
+        for (j, i) in (from..hashes.len()).enumerate() {
+            let h = hashes[i];
+            if !g.tier.is_pinned(h) {
+                if g.tier.pinned_bytes() + sb > bound {
+                    break;
+                }
+                if !g.tier.contains(h) {
+                    // Eager D2H: the block is held by the running sequence and the
+                    // copy is ordered before any later forward on the stream.
+                    g.demote(blocks[i], h, &metas[j]);
+                }
+                if !g.tier.pin(h) {
+                    break;
+                }
+            }
+            n = i + 1;
+        }
+        n
+    }
+
+    /// GPU soft pin: one extra ref on the chain's registered blocks
+    /// `[have..]`, within `gpu_max_fraction` of the pool. Returns the new refs.
+    /// `current` must be the entry's existing refs (a chain-order prefix).
+    fn pin_gpu_blocks(&mut self, hashes: &[BlockHash], current: &[BlockId]) -> Vec<BlockId> {
+        let Some(reg) = &self.pins else { return Vec::new() };
+        let limit = (reg.config().gpu_max_fraction * self.kv_cache.num_total_blocks() as f64).floor() as usize;
+        let avail = limit.saturating_sub(reg.gpu_soft_blocks());
+        // The blocks the prefix cache would hit (not necessarily the sequence's own
+        // blocks if a duplicate was registered concurrently).
+        let (canon, _) = self.kv_cache.lookup_computed_blocks(hashes);
+        if canon.len() < current.len() || canon[..current.len()] != *current {
+            return Vec::new();
+        }
+        let end = canon.len().min(current.len() + avail);
+        let new: Vec<BlockId> = canon[current.len()..end].to_vec();
+        self.kv_cache.touch(&new);
+        new
+    }
+
+    /// Drop one entry's GPU refs and host pins (hashes still pinned by another
+    /// entry stay pinned).
+    fn drop_pin_entry(&mut self, ev: PinEntry) {
+        self.kv_cache.free_blocks(&ev.gpu_blocks);
+        let unpin: Vec<BlockHash> = match &self.pins {
+            Some(r) => ev.host_hashes().iter().copied().filter(|h| !r.host_pinned_elsewhere(*h, Some(ev.key))).collect(),
+            None => ev.host_hashes().to_vec(),
+        };
+        if let Some(rt) = &self.host {
+            let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            for h in unpin {
+                g.tier.unpin(h);
+            }
+        }
+        tracing::debug!("auto-pin: dropped prefix pin of {} tokens", ev.tokens);
+    }
+
+    /// Publish the `pinned_tokens` gauge (and count a pin event).
+    fn publish_pin_stats(&self, pin_event: bool) {
+        let (Some(rt), Some(reg)) = (&self.host, &self.pins) else { return };
+        use std::sync::atomic::Ordering::Relaxed;
+        let stats = rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats();
+        stats.pinned_tokens.store(reg.pinned_tokens() as u64, Relaxed);
+        if pin_event {
+            stats.pin_events.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// New pin: make room (LRU), hard host pin, soft GPU pin, admit, stats.
+    fn pin_prefix(&mut self, seq_id: SeqId, key: BlockHash, hashes: Vec<BlockHash>, blocks: Vec<BlockId>) {
+        if let Some(ev) = self.pins.as_mut().and_then(PinRegistry::make_room) {
+            self.drop_pin_entry(ev);
+        }
+        let k = hashes.len();
+        let host_n = self.pin_host_blocks(seq_id, &hashes, &blocks, 0);
+        let gpu = self.pin_gpu_blocks(&hashes, &[]);
+        let (n_gpu, tokens) = (gpu.len(), k * self.kv_cache.block_size());
+        let seen = self.pins.as_ref().map_or(0, |r| r.config().min_sightings);
+        let entry = PinEntry {
+            key,
+            hashes,
+            gpu_blocks: gpu,
+            host_pinned: host_n > 0,
+            host_pinned_blocks: host_n,
+            tokens,
+            seen,
+            tick: 0,
+        };
+        if let Some(ev) = self.pins.as_mut().and_then(|r| r.admit(entry)) {
+            self.drop_pin_entry(ev);
+        }
+        self.publish_pin_stats(true);
+        tracing::info!(
+            "auto-pinned system prefix: {tokens} tokens ({k} blocks), host {} ({host_n} blocks), gpu soft {n_gpu}",
+            host_n > 0
+        );
+    }
+
+    /// A pinned prefix seen again: re-acquire released GPU soft refs and re-pin
+    /// host blocks that are missing (e.g. after a reset), within the bounds.
+    fn refresh_pin(&mut self, seq_id: SeqId, key: BlockHash, hashes: &[BlockHash], blocks: &[BlockId]) {
+        let Some(e) = self.pins.as_ref().and_then(|r| r.entry(key)) else { return };
+        let current = e.gpu_blocks.clone();
+        let all_host = {
+            let Some(rt) = &self.host else { return };
+            let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            hashes.iter().all(|h| g.tier.is_pinned(*h))
+        };
+        let host_n = if all_host { hashes.len() } else { self.pin_host_blocks(seq_id, hashes, blocks, 0) };
+        let new = if current.len() < hashes.len() { self.pin_gpu_blocks(hashes, &current) } else { Vec::new() };
+        if let Some(e) = self.pins.as_mut().and_then(|r| r.entry_mut(key)) {
+            e.gpu_blocks.extend(new);
+            e.host_pinned_blocks = host_n;
+            e.host_pinned = host_n > 0;
+        }
+    }
+
+    /// Release every GPU soft pin, at most once per `schedule()` call. Returns true
+    /// if refs were dropped (the caller retries). Never called inside an
+    /// admission's host hold window.
+    fn release_soft_pins_under_pressure(&mut self, why: &str) -> bool {
+        if self.pins_released_this_step {
+            return false;
+        }
+        let Some(reg) = self.pins.as_mut() else { return false };
+        if reg.gpu_soft_blocks() == 0 {
+            return false;
+        }
+        self.pins_released_this_step = true;
+        let ids = reg.release_gpu_soft_pins();
+        self.kv_cache.free_blocks(&ids);
+        tracing::debug!("auto-pin: released {} GPU soft-pinned blocks ({why})", ids.len());
+        true
+    }
+
+    /// Drop every pin (GPU refs and host pins); the registry (if any) stays.
+    fn drop_all_pins(&mut self) {
+        let Some(reg) = self.pins.as_mut() else { return };
+        let entries = reg.clear();
+        if entries.is_empty() {
+            return;
+        }
+        for e in entries {
+            self.drop_pin_entry(e);
+        }
+        self.publish_pin_stats(false);
     }
 
     /// Mark a sequence as finished with the given reason.
@@ -3239,5 +3562,417 @@ mod tests {
         let n2 = out.scheduled.iter().find(|x| x.seq_id == id2).unwrap().num_tokens;
         g.update_after_step(id2, n2);
         assert_eq!(g.prompt_tokens_computed(), 40 + 8);
+    }
+
+    // ─── Auto-pinned system prefix (16-11) ──────────────────────────────
+
+    use crate::serving::host_kv::PinConfig;
+
+    fn pin_params(n: usize) -> SamplingParams {
+        SamplingParams { pin_prefix_tokens: Some(n), ..SamplingParams::default() }
+    }
+
+    fn pin_salted(n: usize, salt: &str) -> SamplingParams {
+        SamplingParams { pin_prefix_tokens: Some(n), cache_salt: Some(salt.into()), ..SamplingParams::default() }
+    }
+
+    /// Scheduler with a host tier (`budget_slots`, `chunk_slots`), batch budget,
+    /// high watermark and a modified PinConfig.
+    fn pin_sched_cfg(
+        budget_slots: u64,
+        chunk_slots: u64,
+        max_batched: usize,
+        watermark_high: f64,
+        f: impl FnOnce(&mut PinConfig),
+    ) -> (Scheduler, SharedHostKv) {
+        let config = SchedulerConfig {
+            max_num_batched_tokens: max_batched,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(NB),
+            watermark_low: 0.80,
+            watermark_high,
+        };
+        let mut s = Scheduler::new(config);
+        let rt = host_rt(budget_slots, chunk_slots);
+        f(&mut rt.lock().unwrap().pin);
+        s.set_host_tier(Some(rt.clone()));
+        (s, rt)
+    }
+
+    fn pin_sched() -> (Scheduler, SharedHostKv) {
+        pin_sched_cfg(64, 4, 256, 0.95, |_| {})
+    }
+
+    /// System prefix S (96 tokens = 6 blocks) and distinct 20-token user parts.
+    fn sys() -> Vec<u32> {
+        toks(5000, 96)
+    }
+
+    fn convo(prefix: &[u32], i: u32) -> Vec<u32> {
+        [prefix, &toks(20_000 + 100 * i, 20)[..]].concat()
+    }
+
+    /// Like `prefill_and_finish`, asserting that no host hold survives any
+    /// `schedule()` call. Returns the tokens reused at admission (num_computed
+    /// right after the first schedule).
+    fn run_checked(s: &mut Scheduler, rt: Option<&SharedHostKv>, prompt: Vec<u32>, params: SamplingParams) -> usize {
+        let n = prompt.len();
+        let id = s.add_request(prompt, params);
+        let mut hit = None;
+        for _ in 0..100 {
+            let out = s.schedule();
+            if let Some(rt) = rt {
+                assert_eq!(held(rt), 0, "no host hold survives schedule()");
+            }
+            if let Some(x) = out.scheduled.iter().find(|x| x.seq_id == id) {
+                if hit.is_none() {
+                    hit = Some(s.get_sequence(id).unwrap().num_computed_tokens());
+                }
+                s.update_after_step(id, x.num_tokens);
+                s.register_completed_blocks(id);
+            }
+            if s.get_sequence(id).unwrap().num_computed_tokens() >= n {
+                break;
+            }
+        }
+        assert!(s.get_sequence(id).unwrap().num_computed_tokens() >= n, "prefill did not finish");
+        s.finish_sequence(id, FinishReason::MaxTokens);
+        let out = s.schedule();
+        if let Some(rt) = rt {
+            assert_eq!(held(rt), 0);
+        }
+        assert!(out.finished.contains(&id));
+        s.remove_finished(id);
+        hit.unwrap()
+    }
+
+    fn soft(s: &Scheduler) -> usize {
+        s.pin_registry().map_or(0, |r| r.gpu_soft_blocks())
+    }
+
+    /// GPU blocks currently registered for `hashes` (longest prefix).
+    fn gpu_chain(s: &Scheduler, hashes: &[BlockHash]) -> Vec<BlockId> {
+        s.kv_cache().lookup_computed_blocks(hashes).0
+    }
+
+    fn pinned_hosts(rt: &SharedHostKv, hashes: &[BlockHash]) -> usize {
+        let g = rt.lock().unwrap();
+        hashes.iter().filter(|h| g.tier.is_pinned(**h)).count()
+    }
+
+    /// Two conversations with S: pinned after the second.
+    fn pin_s(s: &mut Scheduler, rt: &SharedHostKv) {
+        run_checked(s, Some(rt), convo(&sys(), 1), pin_params(96));
+        assert_eq!(st(rt).pin_events, 0, "one sighting never pins");
+        let hit = run_checked(s, Some(rt), convo(&sys(), 2), pin_params(96));
+        assert_eq!(hit, 96, "second conversation reuses S from the GPU cache");
+        assert_eq!(st(rt).pin_events, 1);
+    }
+
+    #[test]
+    fn pin_after_second_sighting() {
+        let (mut s, rt) = pin_sched();
+        assert!(s.pin_registry().is_some());
+        pin_s(&mut s, &rt);
+        let snap = st(&rt);
+        assert_eq!(snap.pinned_tokens, 96);
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 6 * SB);
+        let hs = chain(&sys(), None);
+        assert_eq!(pinned_hosts(&rt, &hs), 6, "hard host pin on every chain block");
+        let blocks = gpu_chain(&s, &hs);
+        assert_eq!(blocks.len(), 6);
+        for b in &blocks {
+            assert!(s.kv_cache().block_ref_count(*b) >= 1, "soft GPU pin keeps block {b} out of the free queue");
+        }
+        assert_eq!(soft(&s), 6, "25% of 24 blocks");
+        let reg = s.pin_registry().unwrap();
+        assert_eq!(reg.len(), 1);
+        let e = &reg.entries()[0];
+        assert_eq!((e.key, e.tokens, e.host_pinned, e.host_pinned_blocks), (hs[5], 96, true, 6));
+        // A third sighting does not pin again.
+        run_checked(&mut s, Some(&rt), convo(&sys(), 3), pin_params(96));
+        assert_eq!(st(&rt).pin_events, 1);
+        assert_eq!(soft(&s), 6);
+        assert_eq!(s.pin_registry().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pin_survives_flood() {
+        let (mut s, rt) = pin_sched();
+        pin_s(&mut s, &rt);
+        for i in 0..3 {
+            run_checked(&mut s, Some(&rt), toks(40_000 + 1000 * i, 180), SamplingParams::default());
+        }
+        let restored = st(&rt).restored_blocks;
+        let hit = run_checked(&mut s, Some(&rt), convo(&sys(), 3), pin_params(96));
+        assert!(hit >= 96, "S survives the flood (hit {hit})");
+        assert_eq!(st(&rt).restored_blocks, restored, "served by the GPU soft pin, no restore needed");
+        assert_eq!(soft(&s), 6);
+    }
+
+    #[test]
+    fn pin_soft_release_under_pressure() {
+        // Batch budget 512 so a 383-token flood (24 blocks = the whole pool) is
+        // admitted in one step.
+        let (mut s, rt) = pin_sched_cfg(64, 4, 512, 0.95, |_| {});
+        pin_s(&mut s, &rt);
+        assert_eq!(s.num_free_blocks(), NB - 6);
+        let hit = run_checked(&mut s, Some(&rt), toks(60_000, 383), SamplingParams::default());
+        assert_eq!(hit, 0);
+        assert_eq!(soft(&s), 0, "soft pins released for the admission");
+        let reg = s.pin_registry().unwrap();
+        assert_eq!(reg.len(), 1, "the entry (host pin) stays");
+        let hs = chain(&sys(), None);
+        assert_eq!(pinned_hosts(&rt, &hs), 6);
+        assert!(gpu_chain(&s, &hs).is_empty(), "S was evicted from the GPU by the flood");
+        let restored = st(&rt).restored_blocks;
+        let hit = run_checked(&mut s, Some(&rt), convo(&sys(), 4), pin_params(96));
+        assert_eq!(hit, 96, "S restored from the hard host pin");
+        assert_eq!(st(&rt).restored_blocks, restored + 6);
+        assert_eq!(soft(&s), 6, "the next sighting re-acquires the GPU soft pin");
+        assert_eq!(st(&rt).pin_events, 1);
+        assert_eq!(st(&rt).pinned_tokens, 96);
+    }
+
+    #[test]
+    fn pin_soft_release_before_preempt() {
+        // A running 18-block sequence needs a 19th block for its first decode
+        // token while 6 blocks are soft-pinned. Both the high-watermark path and
+        // (watermark_high > 1) the allocation-failure path release the soft pins
+        // instead of preempting.
+        for wm_high in [0.95, 1.5] {
+            let (mut s, rt) = pin_sched_cfg(64, 4, 512, wm_high, |_| {});
+            pin_s(&mut s, &rt);
+            let id = s.add_request(toks(70_000, 288), SamplingParams::default());
+            let out = s.schedule();
+            assert_eq!(out.scheduled.iter().find(|x| x.seq_id == id).unwrap().num_tokens, 288);
+            s.update_after_step(id, 288);
+            s.register_completed_blocks(id);
+            s.get_sequence_mut(id).unwrap().append_token(1);
+            assert_eq!(s.num_free_blocks(), 0);
+            let out = s.schedule();
+            assert_eq!(held(&rt), 0);
+            assert!(out.preempted.is_empty(), "wm_high {wm_high}: soft pins released, nobody preempted");
+            assert_eq!(out.scheduled.iter().find(|x| x.seq_id == id).unwrap().num_tokens, 1);
+            assert_eq!(soft(&s), 0);
+            assert_eq!(pinned_hosts(&rt, &chain(&sys(), None)), 6);
+        }
+    }
+
+    #[test]
+    fn pin_soft_release_host_plan_retry() {
+        // A host-tier readmission that does not fit until the soft pins are
+        // released: admit_with_host_plan returns false with nothing held, the soft
+        // pins are released and the admission re-runs from L1 (lookup) once.
+        let config = SchedulerConfig {
+            max_num_batched_tokens: 512,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(NB),
+            watermark_low: 1.5,
+            watermark_high: 1.5,
+        };
+        let mut s = Scheduler::new(config);
+        let rt = host_rt(64, 4);
+        s.set_host_tier(Some(rt.clone()));
+        let a = toks(1000, 100);
+        run_checked(&mut s, Some(&rt), a.clone(), SamplingParams::default());
+        pin_s(&mut s, &rt);
+        // Evict A (and everything unpinned) from the GPU: A is demoted.
+        run_checked(&mut s, Some(&rt), toks(90_000, 288), SamplingParams::default());
+        let ha = chain(&a, None);
+        assert!(gpu_chain(&s, &ha).is_empty());
+        assert!(ha[..6].iter().all(|h| rt.lock().unwrap().tier.contains(*h)));
+        // A running sequence holds 16 blocks: 24 - 6 soft - 16 = 2 free < 7.
+        let busy = s.add_request(toks(95_000, 256), SamplingParams::default());
+        s.schedule();
+        s.update_after_step(busy, 256);
+        s.register_completed_blocks(busy);
+        assert_eq!(s.num_free_blocks(), 2);
+        let restored = st(&rt).restored_blocks;
+        let (id, n) = admit(&mut s, a.clone(), SamplingParams::default());
+        assert_eq!(held(&rt), 0);
+        assert_eq!(n, 4, "A admitted after the release with its 6 host blocks restored");
+        assert_eq!(s.get_sequence(id).unwrap().num_computed_tokens(), 96);
+        assert_eq!(st(&rt).restored_blocks, restored + 6);
+        assert_eq!(soft(&s), 0);
+        assert!(s.get_sequence(busy).unwrap().is_running());
+    }
+
+    #[test]
+    fn pin_bounds_tokens() {
+        let (mut s, rt) = pin_sched_cfg(64, 4, 256, 0.95, |c| c.max_tokens = 32);
+        run_checked(&mut s, Some(&rt), convo(&sys(), 1), pin_params(96));
+        run_checked(&mut s, Some(&rt), convo(&sys(), 2), pin_params(96));
+        assert_eq!(st(&rt).pin_events, 1);
+        assert_eq!(st(&rt).pinned_tokens, 32, "a longer prefix pins exactly its first max_tokens");
+        assert_eq!(s.pin_registry().unwrap().pinned_tokens(), 32);
+        let hs = chain(&sys(), None);
+        assert_eq!(s.pin_registry().unwrap().entries()[0].key, hs[1]);
+        assert_eq!(pinned_hosts(&rt, &hs), 2);
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 2 * SB);
+        assert_eq!(soft(&s), 2);
+    }
+
+    #[test]
+    fn pin_bounds_gpu_fraction() {
+        let (mut s, rt) = pin_sched_cfg(64, 4, 256, 0.95, |c| c.gpu_max_fraction = 0.1);
+        pin_s(&mut s, &rt);
+        assert_eq!(soft(&s), 2, "floor(0.1 * 24) = 2 GPU soft refs");
+        let hs = chain(&sys(), None);
+        assert_eq!(pinned_hosts(&rt, &hs), 6, "the rest is host-only");
+        let blocks = gpu_chain(&s, &hs);
+        let refs: Vec<u32> = blocks.iter().map(|b| s.kv_cache().block_ref_count(*b)).collect();
+        assert_eq!(refs.iter().filter(|&&r| r >= 1).count(), 2, "refs {refs:?}");
+        assert!(refs[0] >= 1 && refs[1] >= 1, "the chain head is soft-pinned");
+    }
+
+    #[test]
+    fn pin_bounds_host_fraction() {
+        // Budget 16 slots: 25% = 4 slots < 6.
+        let (mut s, rt) = pin_sched_cfg(16, 4, 256, 0.95, |_| {});
+        pin_s(&mut s, &rt);
+        let hs = chain(&sys(), None);
+        assert_eq!(pinned_hosts(&rt, &hs), 4);
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 4 * SB);
+        let e = s.pin_registry().unwrap().entries()[0].clone();
+        assert!(e.host_pinned);
+        assert_eq!(e.host_pinned_blocks, 4);
+        assert_eq!(soft(&s), 6);
+
+        // Budget 3 slots: 25% < 1 slot, nothing fits on the host.
+        let (mut s, rt) = pin_sched_cfg(3, 1, 256, 0.95, |_| {});
+        pin_s(&mut s, &rt);
+        assert_eq!(pinned_hosts(&rt, &hs), 0);
+        let e = s.pin_registry().unwrap().entries()[0].clone();
+        assert!(!e.host_pinned);
+        assert_eq!(e.host_pinned_blocks, 0);
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 0);
+        assert_eq!(soft(&s), 6, "the GPU soft pin is independent of the host bound");
+        assert_eq!(st(&rt).pinned_tokens, 96);
+
+        // Host fraction from PinConfig (tighter than the tier's own 25%).
+        let (mut s, rt) = pin_sched_cfg(64, 4, 256, 0.95, |c| c.host_max_fraction = 3.0 / 64.0);
+        pin_s(&mut s, &rt);
+        assert_eq!(pinned_hosts(&rt, &hs), 3);
+    }
+
+    #[test]
+    fn pin_entries_lru() {
+        let (mut s, rt) = pin_sched();
+        let prefixes: Vec<Vec<u32>> = (0..3).map(|i| toks(80_000 + 1000 * i, 32)).collect();
+        for (i, p) in prefixes.iter().enumerate() {
+            run_checked(&mut s, Some(&rt), convo(p, 10 * i as u32), pin_params(32));
+            run_checked(&mut s, Some(&rt), convo(p, 10 * i as u32 + 1), pin_params(32));
+            assert_eq!(st(&rt).pin_events, i as u64 + 1);
+            assert!(s.pin_registry().unwrap().len() <= 2);
+        }
+        let reg = s.pin_registry().unwrap();
+        assert_eq!(reg.len(), 2);
+        let h: Vec<Vec<BlockHash>> = prefixes.iter().map(|p| chain(p, None)).collect();
+        assert!(!reg.is_pinned(h[0][1]), "the LRU entry was replaced");
+        assert!(reg.is_pinned(h[1][1]) && reg.is_pinned(h[2][1]));
+        assert_eq!(pinned_hosts(&rt, &h[0]), 0, "evicted entry's host blocks unpinned");
+        assert_eq!(pinned_hosts(&rt, &h[1]), 2);
+        assert_eq!(pinned_hosts(&rt, &h[2]), 2);
+        for b in gpu_chain(&s, &h[0]) {
+            assert_eq!(s.kv_cache().block_ref_count(b), 0, "evicted entry's GPU refs dropped");
+        }
+        assert_eq!(soft(&s), 4);
+        assert_eq!(st(&rt).pinned_tokens, 64);
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 4 * SB);
+    }
+
+    #[test]
+    fn pin_salt_isolated() {
+        let (mut s, rt) = pin_sched();
+        run_checked(&mut s, Some(&rt), convo(&sys(), 1), pin_salted(96, "s1"));
+        run_checked(&mut s, Some(&rt), convo(&sys(), 2), pin_salted(96, "s1"));
+        assert_eq!(st(&rt).pin_events, 1);
+        let hit = run_checked(&mut s, Some(&rt), convo(&sys(), 3), pin_salted(96, "s2"));
+        assert_eq!(hit, 0, "s2 never reuses s1's pinned blocks");
+        assert_eq!(st(&rt).pin_events, 1, "one s2 sighting does not pin");
+        let reg = s.pin_registry().unwrap();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.entries()[0].key, chain(&sys(), Some("s1"))[5]);
+        assert_eq!(pinned_hosts(&rt, &chain(&sys(), Some("s2"))), 0);
+    }
+
+    #[test]
+    fn pin_no_hint_no_pin() {
+        let (mut s, rt) = pin_sched();
+        for i in 0..4 {
+            run_checked(&mut s, Some(&rt), convo(&sys(), i), SamplingParams::default());
+        }
+        assert_eq!(st(&rt).pin_events, 0);
+        assert_eq!(st(&rt).pinned_tokens, 0);
+        assert!(s.pin_registry().unwrap().is_empty());
+        assert_eq!(soft(&s), 0);
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn pin_no_tier_no_pin() {
+        let mut s = test_scheduler(NB);
+        assert!(s.pin_registry().is_none());
+        for i in 0..3 {
+            run_checked(&mut s, None, convo(&sys(), i), pin_params(96));
+        }
+        for b in gpu_chain(&s, &chain(&sys(), None)) {
+            assert_eq!(s.kv_cache().block_ref_count(b), 0, "no soft pin without a tier");
+        }
+        // Pins disabled in the tier's config: no registry either.
+        let (mut s, rt) = pin_sched_cfg(64, 4, 256, 0.95, |c| c.enabled = false);
+        assert!(s.pin_registry().is_none());
+        for i in 0..3 {
+            run_checked(&mut s, Some(&rt), convo(&sys(), i), pin_params(96));
+        }
+        assert_eq!(st(&rt).pin_events, 0);
+    }
+
+    #[test]
+    fn pin_uninstall_and_reset_release() {
+        let (mut s, rt) = pin_sched();
+        pin_s(&mut s, &rt);
+        let hs = chain(&sys(), None);
+        let blocks = gpu_chain(&s, &hs);
+        s.reset_prefix_cache();
+        assert!(s.pin_registry().unwrap().is_empty(), "reset drops pins");
+        for b in &blocks {
+            assert_eq!(s.kv_cache().block_ref_count(*b), 0);
+        }
+        assert_eq!(st(&rt).pinned_tokens, 0);
+        assert_eq!(s.num_free_blocks(), NB);
+
+        let (mut s, rt) = pin_sched();
+        pin_s(&mut s, &rt);
+        let blocks = gpu_chain(&s, &hs);
+        s.set_host_tier(None);
+        assert!(s.pin_registry().is_none());
+        for b in &blocks {
+            assert_eq!(s.kv_cache().block_ref_count(*b), 0, "uninstall releases soft refs");
+        }
+        assert_eq!(pinned_hosts(&rt, &hs), 0, "uninstall unpins the host entries");
+        assert_eq!(rt.lock().unwrap().tier.pinned_bytes(), 0);
+        assert_eq!(s.num_free_blocks(), NB);
+    }
+
+    #[test]
+    fn pin_candidate_dropped_on_finish_and_cancel() {
+        let (mut s, rt) = pin_sched();
+        let id = s.add_request(convo(&sys(), 1), pin_params(96));
+        s.cancel_request(id);
+        assert!(s.pin_candidates.is_empty());
+        let id = s.add_request(convo(&sys(), 1), pin_params(96));
+        s.schedule();
+        assert!(s.pin_candidates.contains_key(&id), "nominated at admission");
+        s.finish_sequence(id, FinishReason::Cancelled);
+        s.schedule();
+        assert!(s.pin_candidates.is_empty(), "aborted before its blocks registered: dropped");
+        assert_eq!(held(&rt), 0);
+        // The aborted run was never a sighting: two more full runs are needed.
+        run_checked(&mut s, Some(&rt), convo(&sys(), 2), pin_params(96));
+        assert_eq!(st(&rt).pin_events, 0);
+        run_checked(&mut s, Some(&rt), convo(&sys(), 3), pin_params(96));
+        assert_eq!(st(&rt).pin_events, 1);
     }
 }
