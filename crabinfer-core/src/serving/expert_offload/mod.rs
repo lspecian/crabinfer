@@ -456,7 +456,8 @@ pub struct ExpertStore {
     /// What the loader's VRAM diet saved (set once at load).
     diet: std::sync::OnceLock<VramDiet>,
     /// Host-RAM reservation for the pinned staging bound (CUDA).
-    staging_reservation: std::sync::Mutex<Option<crate::serving::host_ram::HostRamReservation>>,
+    /// Host-RAM reservations beyond the arena: pinned staging, the CPU prefetch ring (16-10).
+    host_reservations: std::sync::Mutex<Vec<crate::serving::host_ram::HostRamReservation>>,
     /// Decayed routing counts (OFFL-05), observed once per layer call.
     profile: std::sync::Mutex<profile::ExpertProfile>,
     /// True when `profile` started from a loaded file.
@@ -600,7 +601,7 @@ impl ExpertStore {
             profile_seeded,
             host_embed: cfg.host_embed,
             diet: std::sync::OnceLock::new(),
-            staging_reservation: std::sync::Mutex::new(None),
+            host_reservations: std::sync::Mutex::new(Vec::new()),
             stats: OffloadStats::new(n, spec.num_experts),
             step: std::sync::Mutex::new(stats::StepBuffer::new(n)),
             requests: stats::RequestStats::default(),
@@ -797,8 +798,19 @@ impl ExpertStore {
         let _ = self.diet.set(d);
     }
 
-    pub(crate) fn hold_staging_reservation(&self, r: crate::serving::host_ram::HostRamReservation) {
-        *self.staging_reservation.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    /// Keep a host-RAM reservation alive for the store's lifetime (released on drop).
+    pub(crate) fn hold_host_reservation(&self, r: crate::serving::host_ram::HostRamReservation) {
+        self.host_reservations.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+    }
+
+    /// Bytes of the CPU host prefetch ring (0 when there is none).
+    pub(crate) fn host_ring_bytes(&self) -> u64 {
+        self.host_ring.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.bytes() as u64)
+    }
+
+    /// Free the CPU host prefetch ring (its reservation was refused); prefetch becomes a no-op.
+    pub(crate) fn drop_host_ring(&self) {
+        *self.host_ring.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Drain the last forward's per-token counts (once per engine step; counts

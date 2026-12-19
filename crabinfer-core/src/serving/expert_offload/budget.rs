@@ -156,6 +156,15 @@ pub fn plan_arena(
     Ok(ArenaBudget { arena_bytes, ram_budget: ram, pin_bytes: pin, headroom })
 }
 
+/// [`plan_arena`] against an accountant (16-10, HKV-03): its `info()` and its
+/// `free_floor()` as headroom, so the arena and the host KV tier honor one floor.
+/// On refusal the message also names the floor.
+pub fn plan_arena_shared(arena_bytes: u64, acct: &HostRamAccountant, pin_cap: Option<u64>) -> Result<ArenaBudget, String> {
+    let floor = acct.free_floor();
+    plan_arena(arena_bytes, &acct.info(), pin_cap, floor)
+        .map_err(|e| format!("{e} (free-RAM floor {} MiB; see --host-ram-floor-mib)", floor >> 20))
+}
+
 /// One INFO line describing the plan.
 pub fn log_budget(b: &ArenaBudget, info: &HostRamInfo) {
     let cg = match info.cgroup_max {
@@ -526,6 +535,34 @@ mod tests {
         let r = A.try_reserve("x", 16 * GIB, &info(26)).unwrap();
         assert_eq!(r.bytes(), 16 * GIB);
         assert_eq!(r.label(), "x");
+    }
+
+    fn shared_acct(floor: u64, avail: u64) -> std::sync::Arc<HostRamAccountant> {
+        let probe: crate::serving::host_ram::RamProbe = std::sync::Arc::new(move || HostRamInfo {
+            mem_total: 64 * GIB,
+            mem_available: avail,
+            ..Default::default()
+        });
+        HostRamAccountant::shared_with_probe(floor, None, probe)
+    }
+
+    #[test]
+    fn plan_arena_shared_uses_floor() {
+        let a = shared_acct(6 * GIB, 20 * GIB);
+        let b = plan_arena_shared(10 * GIB, &a, None).unwrap();
+        assert_eq!(b.headroom, 6 * GIB);
+        assert_eq!(b.ram_budget, 14 * GIB);
+        assert_eq!(b.pin_bytes, 10 * GIB);
+        assert_eq!(plan_arena_shared(10 * GIB, &a, Some(GIB)).unwrap().pin_bytes, GIB);
+    }
+
+    #[test]
+    fn plan_arena_shared_refuses() {
+        let a = shared_acct(6 * GIB, 20 * GIB);
+        let e = plan_arena_shared(15 * GIB, &a, None).unwrap_err();
+        assert!(e.contains("free-RAM floor 6144 MiB"), "{e}");
+        assert!(e.contains("exceeds host RAM budget"), "{e}");
+        assert_eq!(a.reserved_bytes(), 0, "planning reserves nothing");
     }
 
     // ─── 14-07: VRAM cache planning ───
