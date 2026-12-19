@@ -2117,7 +2117,7 @@ fn gptq_sym_flag(model_dir: &Path) -> Option<bool> {
 /// them), routed experts streamed straight into the host arena (never a Tensor,
 /// never the weights map), then the Qwen-MoE builder with an `ExpertStore`.
 fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
-    use super::expert_offload::arena::{HostExpertArena, PinOptions};
+    use super::expert_offload::arena::{HostExpertArena, PinOptions, PinReport};
     use super::expert_offload::repack::ZeroConvention;
     use super::expert_offload::{ascending_fill_order, budget, loader, slots_plan, ExpertStore};
     use super::models::qwen_moe::{QwenMoeConfig, QwenMoeVariant, SafetensorsQwenMoeModel};
@@ -2205,7 +2205,34 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
     };
     let mut arena = HostExpertArena::allocate(layout)?;
     arena.attach_reservation(reservation);
-    let streamed = loader::stream_experts_into_arena(&st, a.st_files, &spec, &mut arena)?;
+    // Pin-as-you-go (14-09): when every chunk fits the pin budget, each chunk is
+    // registered as soon as its experts are written. Pinning all 15 GiB after the
+    // full repack left the early chunks exposed to reclaim for ~12 s; on the
+    // 30 GiB RTX 3060 host THP direct reclaim swapped some of them out, and
+    // cuMemHostRegister then faulted them back in at a few pages per second
+    // (one chunk took 488 s, one never finished). Pinned pages cannot be swapped.
+    let eager_pin = a.device.is_cuda() && b.pin_bytes >= arena.expert_payload_bytes();
+    let mut eager = PinReport::default();
+    let mut next_chunk = 0usize;
+    let streamed = {
+        let device = a.device;
+        let pin_budget = b.pin_bytes;
+        let mut on_layer = |ar: &mut HostExpertArena, slots: usize| {
+            if !eager_pin {
+                return;
+            }
+            let done = ar.layout().chunks_complete(slots);
+            if done > next_chunk {
+                let order: Vec<usize> = (next_chunk..done).collect();
+                let r = ar.pin(device, pin_budget, Some(&order), &PinOptions::default());
+                eager.pinned_chunks.extend(r.pinned_chunks);
+                eager.failed_chunks.extend(r.failed_chunks);
+                eager.elapsed_ms += r.elapsed_ms;
+                next_chunk = done;
+            }
+        };
+        loader::stream_experts_into_arena_with(&st, a.st_files, &spec, &mut arena, &mut on_layer)?
+    };
     drop(st);
     if let Some(r) = arena.reservation_mut() {
         r.commit();
@@ -2218,7 +2245,26 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
             .filter(|p| p.matches_shape(n_moe, n_exp))
             .map(|p| p.chunk_order(arena.layout()))
     });
-    let pin = arena.pin(a.device, b.pin_bytes, pin_order.as_deref(), &PinOptions::default());
+    let mut pin = arena.pin(a.device, b.pin_bytes, pin_order.as_deref(), &PinOptions::default());
+    if eager_pin {
+        let mut chunks = eager.pinned_chunks;
+        chunks.extend(pin.pinned_chunks);
+        pin.pinned_chunks = chunks;
+        // A chunk that failed eagerly and pinned on the final pass is not a failure.
+        let mut failed: Vec<usize> = eager.failed_chunks.into_iter().chain(pin.failed_chunks.iter().copied()).collect();
+        failed.sort_unstable();
+        failed.dedup();
+        failed.retain(|&c| !arena.chunk_pinned(c));
+        pin.failed_chunks = failed;
+        pin.elapsed_ms += eager.elapsed_ms;
+        tracing::info!(
+            "expert arena: pinned as written: {:.2} GiB in {} chunks, {} failed, {} ms",
+            pin.pinned_bytes as f64 / (1u64 << 30) as f64,
+            pin.pinned_chunks.len(),
+            pin.failed_chunks.len(),
+            pin.elapsed_ms
+        );
+    }
     tracing::info!(
         "expert offload: {} experts ({:.2} GiB Q4_0) streamed in {} ms; pinned {:.2} GiB",
         streamed.experts,

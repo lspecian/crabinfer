@@ -281,6 +281,19 @@ pub fn stream_experts_into_arena(
     spec: &OffloadExpertSpec,
     arena: &mut HostExpertArena,
 ) -> Result<StreamReport> {
+    stream_experts_into_arena_with(st, files, spec, arena, &mut |_, _| {})
+}
+
+/// [`stream_experts_into_arena`] with `on_layer(arena, experts_written)` called
+/// after each MoE layer is repacked (`experts_written` = layer-major arena slots
+/// filled so far). The loader uses it to pin chunks as soon as they are complete.
+pub fn stream_experts_into_arena_with(
+    st: &MmapedSafetensors,
+    files: &[PathBuf],
+    spec: &OffloadExpertSpec,
+    arena: &mut HostExpertArena,
+    on_layer: &mut dyn FnMut(&mut HostExpertArena, usize),
+) -> Result<StreamReport> {
     let start = Instant::now();
     let want = spec.arena_layout(arena.layout().experts_per_chunk * spec.shape.expert_bytes());
     let have = arena.layout();
@@ -353,6 +366,7 @@ pub fn stream_experts_into_arena(
 
         report.experts += spec.num_experts;
         report.bytes_written += (spec.num_experts * shape.expert_bytes()) as u64;
+        on_layer(arena, (moe_idx + 1) * spec.num_experts);
         if (moe_idx + 1) % 8 == 0 || moe_idx + 1 == n_moe {
             tracing::info!(
                 "expert offload: repacked {}/{} MoE layers ({} experts, {:.2} GiB) in {:.1} s",

@@ -98,6 +98,15 @@ impl ArenaLayout {
     }
 
     /// Byte range of the experts in chunk `c` (padding excluded).
+    /// Chunks whose experts all lie in the first `slots` layer-major slots.
+    pub fn chunks_complete(&self, slots: usize) -> usize {
+        if slots >= self.num_slots() {
+            self.num_chunks()
+        } else {
+            slots / self.experts_per_chunk
+        }
+    }
+
     pub fn chunk_range(&self, c: usize) -> Range<usize> {
         assert!(c < self.num_chunks(), "chunk {c} out of range ({})", self.num_chunks());
         let first = c * self.experts_per_chunk;
@@ -323,7 +332,7 @@ impl HostExpertArena {
         }
     }
 
-    fn expert_payload_bytes(&self) -> u64 {
+    pub fn expert_payload_bytes(&self) -> u64 {
         self.chunks.iter().map(|c| c.range.len() as u64).sum()
     }
 

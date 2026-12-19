@@ -744,8 +744,32 @@ pub fn offload_config(config: &ServerConfig) -> Option<crabinfer_core::serving::
         staging_tokens: config.max_num_batched_tokens.max(1),
         adapt: config.expert_adapt,
         prefetch: config.expert_prefetch,
+        max_chunk_bytes: pin_chunk_bytes_from_env(std::env::var("CRABINFER_EXPERT_PIN_CHUNK_MIB").ok().as_deref()),
         ..Default::default()
     })
+}
+
+/// Server default expert-arena pin chunk (128 MiB; the core arena default is 1 GiB).
+///
+/// On the 14-09 host (Linux 7.0, NVIDIA 580) every `cuMemHostRegister` migrated
+/// the chunk's pages before the long-term pin, isolating the whole chunk at
+/// once (`nr_isolated_anon` = chunk size). With 1 GiB chunks that tripped the
+/// kernel's too-many-isolated reclaim throttle: one chunk took 488 s, another
+/// did not finish in 9 min. 128 MiB chunks pinned 15.19 GiB in 12 s.
+pub const OFFLOAD_PIN_CHUNK_BYTES: usize = 128 << 20;
+
+/// `CRABINFER_EXPERT_PIN_CHUNK_MIB`: expert arena pin chunk size (MiB, >= 2),
+/// else [`OFFLOAD_PIN_CHUNK_BYTES`]. Pure.
+pub fn pin_chunk_bytes_from_env(v: Option<&str>) -> usize {
+    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
+        Some(mib) if mib >= 2 => mib << 20,
+        Some(_) | None => {
+            if let Some(bad) = v {
+                tracing::warn!("CRABINFER_EXPERT_PIN_CHUNK_MIB={bad:?} is not a MiB count >= 2; ignored");
+            }
+            OFFLOAD_PIN_CHUNK_BYTES
+        }
+    }
 }
 
 /// `on|off` (also `true|false`, `1|0`) for `--expert-adapt` / `--expert-prefetch`.
@@ -808,6 +832,15 @@ pub fn apply_offload_limits(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pin_chunk_bytes_env() {
+        let def = super::OFFLOAD_PIN_CHUNK_BYTES;
+        assert_eq!(super::pin_chunk_bytes_from_env(None), def);
+        assert_eq!(super::pin_chunk_bytes_from_env(Some("128")), 128 << 20);
+        assert_eq!(super::pin_chunk_bytes_from_env(Some("1")), def);
+        assert_eq!(super::pin_chunk_bytes_from_env(Some("x")), def);
+    }
+
     #[test]
     fn offload_batched_tokens_clamps_to_cap() {
         assert_eq!(super::offload_batched_tokens(2048).0, super::OFFLOAD_MAX_BATCHED_TOKENS);
@@ -1285,7 +1318,7 @@ routing_policy = "cache-aware"
         assert_eq!(oc.pin_cap_bytes(), Some(0));
         assert!(oc.host_ram.is_none());
         let def = crabinfer_core::serving::expert_offload::OffloadConfig::default();
-        assert_eq!(oc.max_chunk_bytes, def.max_chunk_bytes);
+        assert_eq!(oc.max_chunk_bytes, OFFLOAD_PIN_CHUNK_BYTES);
 
         // A TOML key behaves like its flag, and merge! lets the CLI win.
         let mut cfg: CrabInferConfig = toml::from_str(
