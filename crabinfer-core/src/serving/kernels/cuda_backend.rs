@@ -1043,6 +1043,117 @@ impl KernelBackend for CudaBackend {
 
         Ok(output)
     }
+
+    fn gather_kv(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        block_table: &Tensor,
+        ctx_lens: &[usize],
+        num_kv_heads: usize,
+        head_size: usize,
+        block_size: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let cache_dtype = key_cache.dtype();
+        let func_name = match cache_dtype {
+            DType::F32 => "gather_kv_f32",
+            DType::F16 => "gather_kv_f16",
+            DType::BF16 => "gather_kv_bf16",
+            d => candle_core::bail!("gather_kv: unsupported cache dtype {d:?}"),
+        };
+        if !key_cache.is_contiguous() || !value_cache.is_contiguous() {
+            candle_core::bail!("gather_kv: caches must be contiguous");
+        }
+        let dev = key_cache.device();
+        let total: usize = ctx_lens.iter().sum();
+        let k_out = Tensor::zeros((total, num_kv_heads, head_size), cache_dtype, dev)?;
+        let v_out = Tensor::zeros((total, num_kv_heads, head_size), cache_dtype, dev)?;
+        if total == 0 {
+            return Ok((k_out.to_dtype(out_dtype)?, v_out.to_dtype(out_dtype)?));
+        }
+
+        // Host-side token -> (seq, pos) map; small uploads, no device sync.
+        let mut tok_seq = Vec::with_capacity(total);
+        let mut tok_pos = Vec::with_capacity(total);
+        for (s, &n) in ctx_lens.iter().enumerate() {
+            for t in 0..n {
+                tok_seq.push(s as i32);
+                tok_pos.push(t as i32);
+            }
+        }
+        let tok_seq = Tensor::from_vec(tok_seq, total, dev)?;
+        let tok_pos = Tensor::from_vec(tok_pos, total, dev)?;
+        let block_table = if block_table.dtype() == DType::I32 {
+            block_table.contiguous()?
+        } else {
+            block_table.to_dtype(DType::I32)?.contiguous()?
+        };
+        let bt_stride = if block_table.rank() == 2 { block_table.dims()[1] } else { block_table.elem_count() };
+
+        let func = self.get_func(func_name)?;
+        let n = num_kv_heads * head_size;
+        let cfg = LaunchConfig {
+            grid_dim: (total as u32, 1, 1),
+            block_dim: (n.min(1024) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let arg_bt_stride = bt_stride as i32;
+        let arg_hkv = num_kv_heads as i32;
+        let arg_hs = head_size as i32;
+        let arg_bs = block_size as i32;
+        let arg_x = (16 / cache_dtype.size_in_bytes()) as i32;
+        {
+            let (ko_st, _) = k_out.storage_and_layout();
+            let (vo_st, _) = v_out.storage_and_layout();
+            let (kc_st, kc_lay) = key_cache.storage_and_layout();
+            let (vc_st, vc_lay) = value_cache.storage_and_layout();
+            let (bt_st, bt_lay) = block_table.storage_and_layout();
+            let (ts_st, ts_lay) = tok_seq.storage_and_layout();
+            let (tp_st, tp_lay) = tok_pos.storage_and_layout();
+            let bt_slice = as_cuda(&bt_st)?.as_cuda_slice::<i32>()?;
+            let ts_slice = as_cuda(&ts_st)?.as_cuda_slice::<i32>()?;
+            let tp_slice = as_cuda(&tp_st)?.as_cuda_slice::<i32>()?;
+            let bt_view = bt_slice.slice(bt_lay.start_offset()..);
+            let ts_view = ts_slice.slice(ts_lay.start_offset()..);
+            let tp_view = tp_slice.slice(tp_lay.start_offset()..);
+            macro_rules! launch {
+                ($t:ty) => {{
+                    let kc_slice = as_cuda(&kc_st)?.as_cuda_slice::<$t>()?;
+                    let vc_slice = as_cuda(&vc_st)?.as_cuda_slice::<$t>()?;
+                    let kc_view = kc_slice.slice(kc_lay.start_offset()..);
+                    let vc_view = vc_slice.slice(vc_lay.start_offset()..);
+                    let mut builder = func.builder();
+                    builder.arg(as_cuda(&ko_st)?.as_cuda_slice::<$t>()?);
+                    builder.arg(as_cuda(&vo_st)?.as_cuda_slice::<$t>()?);
+                    builder.arg(&kc_view);
+                    builder.arg(&vc_view);
+                    builder.arg(&bt_view);
+                    builder.arg(&arg_bt_stride);
+                    builder.arg(&ts_view);
+                    builder.arg(&tp_view);
+                    builder.arg(&arg_hkv);
+                    builder.arg(&arg_hs);
+                    builder.arg(&arg_bs);
+                    builder.arg(&arg_x);
+                    unsafe { builder.launch(cfg) }.map_err(|e| {
+                        candle_core::Error::Msg(format!("{func_name} launch: {e}"))
+                    })?;
+                }};
+            }
+            match cache_dtype {
+                DType::F32 => launch!(f32),
+                DType::F16 => launch!(f16),
+                DType::BF16 => launch!(bf16),
+                _ => unreachable!(),
+            }
+        }
+        if out_dtype == cache_dtype {
+            Ok((k_out, v_out))
+        } else {
+            Ok((k_out.to_dtype(out_dtype)?, v_out.to_dtype(out_dtype)?))
+        }
+    }
 }
 
 // ─── Marlin fused dequant+GEMM via CUDA kernel ──────────────────────────────
@@ -2298,5 +2409,149 @@ mod tests {
         let sum: f32 = normed.to_dtype(DType::F32).unwrap().flatten_all().unwrap()
             .to_vec1::<f32>().unwrap().iter().map(|v| v.abs()).sum();
         assert!(sum > 0.1, "F16 fused_add_rmsnorm should produce non-zero output");
+    }
+
+    // ─── gather_kv + paged_attention_v1 race (13-01) ────────────────────
+
+    /// CUDA gather_kv equals the CPU gather of the same cache contents and the
+    /// tokens originally written, for f32/f16/bf16 caches with GQA.
+    #[test]
+    fn cuda_gather_kv_matches_cpu() {
+        let dev = match cuda_device() {
+            Some(d) => d,
+            None => {
+                eprintln!("SKIP: no CUDA device");
+                return;
+            }
+        };
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let (hkv, hs) = (2usize, 64usize);
+        let table: [[i32; 3]; 3] = [[7, 2, 11], [4, 9, 1], [5, 3, 8]];
+        let flat: Vec<i32> = table.iter().flatten().copied().collect();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            for ctx_lens in [[1usize, 15, 40], [16, 17, 40]] {
+                let (kc, vc) = cuda.allocate_kv_caches(1, 12, hkv, hs, dtype, &dev).unwrap();
+                let mut want_k = Vec::new();
+                let mut want_v = Vec::new();
+                for (s, &n) in ctx_lens.iter().enumerate() {
+                    let k: Vec<f32> = (0..n * hkv * hs)
+                        .map(|i| ((s * 7919 + i * 31) % 997) as f32 / 97.0 - 5.0)
+                        .collect();
+                    let v: Vec<f32> = k.iter().map(|x| 0.5 - x).collect();
+                    let slots: Vec<i32> = (0..n)
+                        .map(|t| table[s][t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32)
+                        .collect();
+                    let kt = Tensor::from_vec(k.clone(), (n, hkv, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let vt = Tensor::from_vec(v.clone(), (n, hkv, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let sm = Tensor::new(slots.as_slice(), &dev).unwrap();
+                    cuda.reshape_and_cache(&kt, &vt, &kc[0], &vc[0], &sm).unwrap();
+                    want_k.push(kt);
+                    want_v.push(vt);
+                }
+                let want_k = Tensor::cat(&want_k, 0).unwrap();
+                let want_v = Tensor::cat(&want_v, 0).unwrap();
+                let bt = Tensor::from_vec(flat.clone(), (3, 3), &dev).unwrap();
+                let (k, v) = cuda
+                    .gather_kv(&kc[0], &vc[0], &bt, &ctx_lens, hkv, hs, BLOCK_SIZE, dtype)
+                    .unwrap();
+                assert_eq!(k.dtype(), dtype);
+                let as_f32 = |t: &Tensor| -> Vec<f32> {
+                    t.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+                };
+                assert_eq!(as_f32(&k), as_f32(&want_k), "{dtype:?} {ctx_lens:?} K");
+                assert_eq!(as_f32(&v), as_f32(&want_v), "{dtype:?} {ctx_lens:?} V");
+
+                // CPU gather over the same cache contents.
+                let kc_cpu = kc[0].to_device(&Device::Cpu).unwrap();
+                let vc_cpu = vc[0].to_device(&Device::Cpu).unwrap();
+                let bt_cpu = bt.to_device(&Device::Cpu).unwrap();
+                let (k2, v2) = cpu
+                    .gather_kv(&kc_cpu, &vc_cpu, &bt_cpu, &ctx_lens, hkv, hs, BLOCK_SIZE, DType::F32)
+                    .unwrap();
+                assert_eq!(as_f32(&k), as_f32(&k2), "{dtype:?} {ctx_lens:?} K vs cpu");
+                assert_eq!(as_f32(&v), as_f32(&v2), "{dtype:?} {ctx_lens:?} V vs cpu");
+
+                // out_dtype cast path
+                let (k3, _) = cuda
+                    .gather_kv(&kc[0], &vc[0], &bt, &ctx_lens, hkv, hs, BLOCK_SIZE, DType::F32)
+                    .unwrap();
+                assert_eq!(k3.dtype(), DType::F32);
+                assert_eq!(as_f32(&k3), as_f32(&k));
+            }
+        }
+    }
+
+    /// Long-context decode with head_size 256 (all 8 warps of the 256-thread
+    /// block hold query dims) exercises the per-token shared-memory score
+    /// handoff that used to race on warp_dots[0].
+    #[test]
+    fn cuda_paged_attention_v1_matches_cpu_long_context() {
+        let dev = match cuda_device() {
+            Some(d) => d,
+            None => {
+                eprintln!("SKIP: no CUDA device");
+                return;
+            }
+        };
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let (nh, hkv, hs) = (4usize, 2usize, 256usize);
+        let ctx = 300usize;
+        let nblk = ctx.div_ceil(BLOCK_SIZE);
+        let num_seqs = 2usize;
+        let gen = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n).map(|i| (((i * 2654435761usize) ^ seed) % 1000) as f32 / 500.0 - 1.0).collect()
+        };
+        let (kc_g, vc_g) = cuda.allocate_kv_caches(1, nblk * num_seqs, hkv, hs, DType::F32, &dev).unwrap();
+        let (kc_c, vc_c) = cpu.allocate_kv_caches(1, nblk * num_seqs, hkv, hs, DType::F32, &Device::Cpu).unwrap();
+        let mut bt = Vec::new();
+        for s in 0..num_seqs {
+            // Reverse block order per sequence so the table is non-trivial.
+            let blocks: Vec<i32> = (0..nblk).rev().map(|b| (s * nblk + b) as i32).collect();
+            let slots: Vec<i32> = (0..ctx)
+                .map(|t| blocks[t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32)
+                .collect();
+            let k = gen(ctx * hkv * hs, 17 + s);
+            let v = gen(ctx * hkv * hs, 91 + s);
+            for (kc, vc, d) in [(&kc_g, &vc_g, &dev), (&kc_c, &vc_c, &Device::Cpu)] {
+                let kt = Tensor::from_vec(k.clone(), (ctx, hkv, hs), d).unwrap();
+                let vt = Tensor::from_vec(v.clone(), (ctx, hkv, hs), d).unwrap();
+                let sm = Tensor::new(slots.as_slice(), d).unwrap();
+                let backend: &dyn KernelBackend = if d.is_cuda() { &cuda } else { &cpu };
+                backend.reshape_and_cache(&kt, &vt, &kc[0], &vc[0], &sm).unwrap();
+            }
+            bt.extend(blocks);
+        }
+        let q = gen(num_seqs * nh * hs, 5);
+        let config = PagedAttentionConfig {
+            head_size: hs,
+            num_kv_heads: hkv,
+            scale: 1.0 / (hs as f32).sqrt(),
+            max_context_len: ctx,
+        };
+        let mut outs = Vec::new();
+        for d in [&dev, &Device::Cpu] {
+            let backend: &dyn KernelBackend = if d.is_cuda() { &cuda } else { &cpu };
+            let (kc, vc) = if d.is_cuda() { (&kc_g, &vc_g) } else { (&kc_c, &vc_c) };
+            let qt = Tensor::from_vec(q.clone(), (num_seqs, nh, hs), d).unwrap();
+            let out = Tensor::zeros((num_seqs, nh, hs), DType::F32, d).unwrap();
+            let btt = Tensor::from_vec(bt.clone(), (num_seqs, nblk), d).unwrap();
+            let cl = Tensor::new(&vec![ctx as i32; num_seqs][..], d).unwrap();
+            backend.paged_attention(&out, &qt, &kc[0], &vc[0], &btt, &cl, &config).unwrap();
+            outs.push(out.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+        }
+        let max_diff = outs[0].iter().zip(&outs[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(max_diff < 1e-3, "paged_attention_v1 cuda vs cpu max diff {max_diff}");
+        // Repeat on CUDA: the result must be deterministic across launches.
+        for _ in 0..5 {
+            let qt = Tensor::from_vec(q.clone(), (num_seqs, nh, hs), &dev).unwrap();
+            let out = Tensor::zeros((num_seqs, nh, hs), DType::F32, &dev).unwrap();
+            let btt = Tensor::from_vec(bt.clone(), (num_seqs, nblk), &dev).unwrap();
+            let cl = Tensor::new(&vec![ctx as i32; num_seqs][..], &dev).unwrap();
+            cuda.paged_attention(&out, &qt, &kc_g[0], &vc_g[0], &btt, &cl, &config).unwrap();
+            let o: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();
+            assert_eq!(o, outs[0], "nondeterministic paged_attention_v1 output");
+        }
     }
 }

@@ -257,7 +257,10 @@ __global__ void paged_attention_v1_kernel(
         }
         __syncthreads();
 
-        // Thread 0 reduces across warps
+        // Thread 0 reduces across warps and publishes the score through a
+        // dedicated slot (reusing warp_dots[0] raced with the next token's
+        // lane-0 write).
+        __shared__ float s_score;
         float score = 0.0f;
         if (tid == 0) {
             const int num_warps = (blockDim.x + warp_size - 1) / warp_size;
@@ -265,10 +268,10 @@ __global__ void paged_attention_v1_kernel(
                 score += warp_dots[w];
             }
             score *= scale;
-            warp_dots[0] = score;
+            s_score = score;
         }
         __syncthreads();
-        score = warp_dots[0];
+        score = s_score;
 
         // Online softmax update
         float old_max = max_score;
@@ -298,6 +301,9 @@ __global__ void paged_attention_v1_kernel(
                 acc[i] += exp_score * (float)value_cache[vc_idx];
             }
         }
+        // All threads have read s_score before the next token overwrites
+        // warp_dots / s_score.
+        __syncthreads();
     }
 
     // Normalize by exp_sum and write output
@@ -1255,4 +1261,71 @@ extern "C" __global__ void embedding_gather_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* table, const long long* ids, int hidden_size, long long vocab_size
 ) {
     embedding_gather_kernel<__nv_bfloat16>(out, table, ids, hidden_size, vocab_size);
+}
+
+// ─── gather_kv ────────────────────────────────────────────────────────────
+//
+// Gather each sequence's cached context into contiguous
+// k_out/v_out [total_ctx_tokens, num_kv_heads, head_size] (same dtype as the
+// cache). One block per gathered token; tok_seq/tok_pos (host-precomputed)
+// give its sequence and position, so no search is needed in the kernel.
+
+template <typename scalar_t>
+__global__ void gather_kv_kernel(
+    scalar_t* __restrict__ k_out,
+    scalar_t* __restrict__ v_out,
+    const scalar_t* __restrict__ key_cache,    // [num_blocks, Hkv, D/x, block_size, x]
+    const scalar_t* __restrict__ value_cache,  // [num_blocks, Hkv, D, block_size]
+    const int* __restrict__ block_table,       // [num_seqs, bt_stride]
+    int bt_stride,
+    const int* __restrict__ tok_seq,           // [total]
+    const int* __restrict__ tok_pos,           // [total]
+    int num_kv_heads,
+    int head_size,
+    int block_size,
+    int x
+) {
+    const long long t = blockIdx.x;
+    const int seq = tok_seq[t];
+    const int pos = tok_pos[t];
+    const long long blk = block_table[(long long)seq * bt_stride + pos / block_size];
+    const int off = pos % block_size;
+    const int n = num_kv_heads * head_size;
+    const long long head_stride = (long long)head_size * block_size;
+    const long long block_stride = (long long)num_kv_heads * head_stride;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int h = i / head_size;
+        const int d = i % head_size;
+        const long long base = blk * block_stride + h * head_stride;
+        k_out[t * n + i] = key_cache[base + (long long)(d / x) * block_size * x + off * x + d % x];
+        v_out[t * n + i] = value_cache[base + (long long)d * block_size + off];
+    }
+}
+
+extern "C" __global__ void gather_kv_f32(
+    float* k_out, float* v_out, const float* key_cache, const float* value_cache,
+    const int* block_table, int bt_stride, const int* tok_seq, const int* tok_pos,
+    int num_kv_heads, int head_size, int block_size, int x
+) {
+    gather_kv_kernel<float>(k_out, v_out, key_cache, value_cache, block_table, bt_stride,
+                            tok_seq, tok_pos, num_kv_heads, head_size, block_size, x);
+}
+
+extern "C" __global__ void gather_kv_f16(
+    __half* k_out, __half* v_out, const __half* key_cache, const __half* value_cache,
+    const int* block_table, int bt_stride, const int* tok_seq, const int* tok_pos,
+    int num_kv_heads, int head_size, int block_size, int x
+) {
+    gather_kv_kernel<__half>(k_out, v_out, key_cache, value_cache, block_table, bt_stride,
+                             tok_seq, tok_pos, num_kv_heads, head_size, block_size, x);
+}
+
+extern "C" __global__ void gather_kv_bf16(
+    __nv_bfloat16* k_out, __nv_bfloat16* v_out,
+    const __nv_bfloat16* key_cache, const __nv_bfloat16* value_cache,
+    const int* block_table, int bt_stride, const int* tok_seq, const int* tok_pos,
+    int num_kv_heads, int head_size, int block_size, int x
+) {
+    gather_kv_kernel<__nv_bfloat16>(k_out, v_out, key_cache, value_cache, block_table, bt_stride,
+                                    tok_seq, tok_pos, num_kv_heads, head_size, block_size, x);
 }

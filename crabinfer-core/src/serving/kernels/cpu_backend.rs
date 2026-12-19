@@ -276,6 +276,98 @@ impl KernelBackend for CpuBackend {
 
         Ok((key_caches, value_caches))
     }
+
+    fn gather_kv(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        block_table: &Tensor,
+        ctx_lens: &[usize],
+        num_kv_heads: usize,
+        head_size: usize,
+        block_size: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let bt: Vec<i32> = block_table.to_dtype(DType::I32)?.flatten_all()?.to_vec1()?;
+        let bt_stride = if block_table.rank() == 2 { block_table.dims()[1] } else { bt.len() };
+        let spec = GatherSpec {
+            bt: &bt,
+            bt_stride,
+            ctx_lens,
+            num_kv_heads,
+            head_size,
+            block_size,
+            x: 16 / key_cache.dtype().size_in_bytes(),
+        };
+        let (k, v) = match key_cache.dtype() {
+            DType::F32 => gather_kv_typed::<f32>(key_cache, value_cache, &spec)?,
+            DType::F16 => gather_kv_typed::<half::f16>(key_cache, value_cache, &spec)?,
+            DType::BF16 => gather_kv_typed::<half::bf16>(key_cache, value_cache, &spec)?,
+            d => candle_core::bail!("gather_kv: unsupported cache dtype {d:?}"),
+        };
+        Ok((k.to_dtype(out_dtype)?, v.to_dtype(out_dtype)?))
+    }
+}
+
+/// Host-side description of a `gather_kv` request.
+struct GatherSpec<'a> {
+    bt: &'a [i32],
+    bt_stride: usize,
+    ctx_lens: &'a [usize],
+    num_kv_heads: usize,
+    head_size: usize,
+    block_size: usize,
+    x: usize,
+}
+
+/// Gather `[sum(ctx_lens), Hkv, D]` K/V from paged caches of element type `T`.
+fn gather_kv_typed<T: candle_core::WithDType>(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    g: &GatherSpec<'_>,
+) -> Result<(Tensor, Tensor)> {
+    if !key_cache.is_contiguous() || !value_cache.is_contiguous() {
+        candle_core::bail!("gather_kv: caches must be contiguous");
+    }
+    let total: usize = g.ctx_lens.iter().sum();
+    let (hkv, d, bs, x) = (g.num_kv_heads, g.head_size, g.block_size, g.x);
+    let mut k_out: Vec<T> = Vec::with_capacity(total * hkv * d);
+    let mut v_out: Vec<T> = Vec::with_capacity(total * hkv * d);
+    {
+        let (kc_st, kc_lay) = key_cache.storage_and_layout();
+        let (vc_st, vc_lay) = value_cache.storage_and_layout();
+        // Only the blocks referenced are read; borrow without copying the cache.
+        let kc = match &*kc_st {
+            candle_core::Storage::Cpu(c) => &c.as_slice::<T>()?[kc_lay.start_offset()..],
+            _ => candle_core::bail!("expected CPU tensor"),
+        };
+        let vc = match &*vc_st {
+            candle_core::Storage::Cpu(c) => &c.as_slice::<T>()?[vc_lay.start_offset()..],
+            _ => candle_core::bail!("expected CPU tensor"),
+        };
+        let head_stride = d * bs;
+        let block_stride = hkv * head_stride;
+        for (s, &ctx_len) in g.ctx_lens.iter().enumerate() {
+            for t in 0..ctx_len {
+                let blk = g.bt[s * g.bt_stride + t / bs] as usize;
+                let off = t % bs;
+                for h in 0..hkv {
+                    let base = blk * block_stride + h * head_stride;
+                    for dd in 0..d {
+                        k_out.push(kc[base + (dd / x) * bs * x + off * x + dd % x]);
+                    }
+                    for dd in 0..d {
+                        v_out.push(vc[base + dd * bs + off]);
+                    }
+                }
+            }
+        }
+    }
+    let dev = key_cache.device();
+    Ok((
+        Tensor::from_vec(k_out, (total, hkv, d), dev)?,
+        Tensor::from_vec(v_out, (total, hkv, d), dev)?,
+    ))
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────
@@ -630,5 +722,55 @@ mod tests {
         let n_diff: f32 = (&fused_norm - &ref_norm).unwrap().abs().unwrap()
             .max(0).unwrap().max(0).unwrap().to_scalar().unwrap();
         assert!(n_diff < 1e-5, "normed diff={n_diff}");
+    }
+
+    // ─── gather_kv (13-01) ──────────────────────────────────────────────
+
+    /// Write distinct K/V per token through `reshape_and_cache` into a
+    /// shuffled block table, gather each sequence's context back and compare
+    /// exactly.
+    #[test]
+    fn gather_kv_cpu_matches_written_tokens() {
+        let b = make_cpu_backend();
+        let dev = &Device::Cpu;
+        let (hkv, hs) = (2usize, 8usize);
+        let ctx_lens = [17usize, 40, 1];
+        let max_blocks = 3usize;
+        // Shuffled physical blocks per sequence (padding with 0 is unused).
+        let table: [[i32; 3]; 3] = [[7, 2, 0], [4, 9, 1], [5, 0, 0]];
+        let (kc, vc) = b.allocate_kv_caches(1, 10, hkv, hs, DType::F32, dev).unwrap();
+        let mut want_k = Vec::new();
+        let mut want_v = Vec::new();
+        for (s, &n) in ctx_lens.iter().enumerate() {
+            let k: Vec<f32> = (0..n * hkv * hs).map(|i| (s * 10_000 + i) as f32).collect();
+            let v: Vec<f32> = k.iter().map(|x| -x - 0.5).collect();
+            let slots: Vec<i32> = (0..n)
+                .map(|t| table[s][t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32)
+                .collect();
+            let kt = Tensor::from_vec(k.clone(), (n, hkv, hs), dev).unwrap();
+            let vt = Tensor::from_vec(v.clone(), (n, hkv, hs), dev).unwrap();
+            let sm = Tensor::new(slots.as_slice(), dev).unwrap();
+            b.reshape_and_cache(&kt, &vt, &kc[0], &vc[0], &sm).unwrap();
+            want_k.extend(k);
+            want_v.extend(v);
+        }
+        let flat: Vec<i32> = table.iter().flatten().copied().collect();
+        let bt = Tensor::from_vec(flat, (3, max_blocks), dev).unwrap();
+        let (k, v) = b
+            .gather_kv(&kc[0], &vc[0], &bt, &ctx_lens, hkv, hs, BLOCK_SIZE, DType::F32)
+            .unwrap();
+        assert_eq!(k.dims(), &[58, hkv, hs]);
+        assert_eq!(v.dims(), &[58, hkv, hs]);
+        let gk: Vec<f32> = k.flatten_all().unwrap().to_vec1().unwrap();
+        let gv: Vec<f32> = v.flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(gk, want_k);
+        assert_eq!(gv, want_v);
+
+        // out_dtype cast and empty contexts
+        let (k16, _) = b
+            .gather_kv(&kc[0], &vc[0], &bt, &[0, 2, 0], hkv, hs, BLOCK_SIZE, DType::BF16)
+            .unwrap();
+        assert_eq!(k16.dtype(), DType::BF16);
+        assert_eq!(k16.dims(), &[2, hkv, hs]);
     }
 }
