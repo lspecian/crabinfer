@@ -424,6 +424,133 @@ mod cuda_tests {
             assert!(eager.iter().any(|v| v.len() > 4), "sequences too short to exercise decode");
         }
     }
+
+    // ─── Context-aware prefill on CUDA (13-01) ──────────────────────────
+
+    /// Chunked (16) vs single-shot prefill of a 70-token prompt on CUDA:
+    /// F32 exact-ish; BF16 cache (and BF16 or F32 activations) within
+    /// 5e-2 with >= 95% per-position argmax agreement.
+    #[test]
+    fn cuda_context_prefill_chunked_matches_single_shot() {
+        use super::context_prefill::{argmax_agreement, chunked_vs_single, max_abs_diff};
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let (s, c) = chunked_vs_single(&dev, DType::F32, DType::F32, 70, 16);
+        let d = max_abs_diff(&s, &c);
+        assert!(d <= 1e-3, "F32: max diff {d}");
+        assert_eq!(argmax_agreement(&s, &c), 1.0, "F32: argmax differs");
+        for (dtype, kv_dtype) in [(DType::BF16, DType::BF16), (DType::F32, DType::BF16)] {
+            let (s, c) = chunked_vs_single(&dev, dtype, kv_dtype, 70, 16);
+            let d = max_abs_diff(&s, &c);
+            let scale = s.iter().flatten().fold(0f32, |m, x| m.max(x.abs())).max(1.0);
+            let agree = argmax_agreement(&s, &c);
+            assert!(d <= 5e-2 * scale, "{dtype:?}/{kv_dtype:?}: max diff {d} (scale {scale})");
+            assert!(agree >= 0.95, "{dtype:?}/{kv_dtype:?}: argmax agreement {agree}");
+        }
+    }
+
+    /// FA2 varlen with cached context (cu_seqlens_k != cu_seqlens_q) equals
+    /// the tiled-SDPA path on the same mixed batch (decode row, fresh
+    /// prompt, context chunk), for BF16 and for F32 activations (half cast).
+    #[cfg(feature = "flash-attn")]
+    #[test]
+    fn fa2_context_prefill_matches_sdpa() {
+        use crate::serving::models::attention::{PagedAttentionLayer, FA2_VARLEN_CALLS};
+        use crate::serving::kernels::backend::RopeStyle;
+        use std::sync::atomic::Ordering;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let backend = detect_backend(Some(&dev));
+        let (nh, nkv, hs) = (8usize, 2usize, 64usize);
+        let layer = PagedAttentionLayer::new(nh, nkv, hs, 10000.0, hs, 2048, RopeStyle::Neox, &dev).unwrap();
+        // (start_pos, num_new, blocks)
+        let seqs: [(usize, usize, [i32; 24]); 3] = [
+            (300, 1, std::array::from_fn(|i| i as i32)),
+            (0, 50, std::array::from_fn(|i| 24 + i as i32)),
+            (200, 100, std::array::from_fn(|i| 48 + i as i32)),
+        ];
+        let gen = |n: usize, seed: u64| -> Vec<f32> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    ((x % 2000) as f32 / 1000.0) - 1.0
+                })
+                .collect()
+        };
+        for (dtype, kv_dtype) in [(DType::BF16, DType::BF16), (DType::F32, DType::F32), (DType::F32, DType::BF16)] {
+            let kv = allocate_kv_caches(1, 72, nkv, hs, BLOCK_SIZE, kv_dtype, &dev).unwrap();
+            let mk = |data: Vec<f32>, cols: usize| -> Tensor {
+                let rows = data.len() / cols;
+                Tensor::from_vec(data, (rows, cols), &dev).unwrap().to_dtype(dtype).unwrap()
+            };
+            let step = |parts: &[(usize, usize, usize)], allow_fa2: bool| -> Tensor {
+                // parts: (seq index, start, n)
+                let (mut q, mut k, mut v, mut pos, mut slots, mut qsl, mut lens, mut bt) =
+                    (vec![], vec![], vec![], vec![], vec![], vec![0usize], vec![], vec![]);
+                for &(i, s, n) in parts {
+                    let seed = 1000 * (i as u64 + 1);
+                    let total = s + n;
+                    q.push(mk(gen(total * nh * hs, seed), nh * hs).narrow(0, s, n).unwrap());
+                    k.push(mk(gen(total * nkv * hs, seed + 1), nkv * hs).narrow(0, s, n).unwrap());
+                    v.push(mk(gen(total * nkv * hs, seed + 2), nkv * hs).narrow(0, s, n).unwrap());
+                    for p in s..total {
+                        pos.push(p as i64);
+                        slots.push(seqs[i].2[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32);
+                    }
+                    qsl.push(qsl.last().unwrap() + n);
+                    lens.push(total);
+                    bt.extend(seqs[i].2);
+                }
+                let positions = Tensor::new(pos.as_slice(), &dev).unwrap();
+                let slot_mapping = Tensor::new(slots.as_slice(), &dev).unwrap();
+                let block_table = Tensor::from_vec(bt, (parts.len(), 24), &dev).unwrap();
+                let cl: Vec<i32> = lens.iter().map(|&x| x as i32).collect();
+                let context_lens = Tensor::new(cl.as_slice(), &dev).unwrap();
+                let ctx = ForwardContext {
+                    positions: &positions,
+                    block_table: &block_table,
+                    slot_mapping: &slot_mapping,
+                    context_lens: &context_lens,
+                    query_start_loc: &qsl,
+                    seq_lens: &lens,
+                    kv_caches: &kv,
+                    max_context_len: *lens.iter().max().unwrap(),
+                    is_all_decode: false,
+                    backend: backend.as_ref(),
+                };
+                layer
+                    .forward_impl(
+                        &Tensor::cat(&q, 0).unwrap(),
+                        &Tensor::cat(&k, 0).unwrap(),
+                        &Tensor::cat(&v, 0).unwrap(),
+                        &ctx,
+                        0,
+                        allow_fa2,
+                    )
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+            };
+            // Prefixes (fresh prefill, SDPA) for the two context sequences.
+            step(&[(0, 0, 300)], false);
+            step(&[(2, 0, 200)], false);
+            let mixed = [(0usize, 300usize, 1usize), (1, 0, 50), (2, 200, 100)];
+            let before = FA2_VARLEN_CALLS.load(Ordering::Relaxed);
+            let fa2 = step(&mixed, true);
+            assert!(FA2_VARLEN_CALLS.load(Ordering::Relaxed) > before, "FA2 varlen path not taken");
+            let sdpa = step(&mixed, false);
+            let d: f32 = (&fa2 - &sdpa).unwrap().abs().unwrap().flatten_all().unwrap()
+                .max(0).unwrap().to_scalar().unwrap();
+            assert!(d <= 2e-2, "{dtype:?}/{kv_dtype:?}: FA2 vs tiled SDPA max diff {d}");
+            let a: Vec<Vec<f32>> = fa2.to_vec2().unwrap();
+            let b: Vec<Vec<f32>> = sdpa.to_vec2().unwrap();
+            let agree = super::context_prefill::argmax_agreement(&a, &b);
+            assert!(agree >= 0.95, "{dtype:?}/{kv_dtype:?}: row argmax agreement {agree}");
+        }
+    }
 }
 
 /// Chunked prefill continuation on CPU (runs in every build).
@@ -435,6 +562,70 @@ mod chunked_tests {
     use crate::serving::safetensors_loader::load_model_from_safetensors;
     use candle_core::DType;
     use tokenizers::Tokenizer;
+
+    const A_TEXT: &str = "short one";
+    const B_TEXT: &str = "a much longer prompt that spans several chunks of sixteen tokens each, \
+                          so the scheduler must continue its prefill across steps";
+
+    /// Greedy tokens of `text` run alone on the CPU engine (single prefill).
+    fn engine_solo(text: &str) -> Vec<u32> {
+        let dev = Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model =
+            load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
+        let handle = EngineHandle::start(
+            model,
+            tok,
+            EOS_TOKEN_ID,
+            dev,
+            ServingEngineConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: 4096,
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: false,
+                enforce_eager: true,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        let params = crate::serving::sequence::SamplingParams {
+            temperature: 0.0,
+            max_tokens: 12,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let out = rt.block_on(async {
+            let mut rx = handle.submit(prompt, params).unwrap();
+            let mut v = Vec::new();
+            while let Some(t) = rx.recv().await {
+                assert_ne!(t.finish_reason, Some(crate::serving::sequence::FinishReason::Error));
+                v.push(t.token_id);
+                if t.finish_reason.is_some() {
+                    break;
+                }
+            }
+            v
+        });
+        handle.shutdown();
+        out
+    }
+
+    /// A decoding sequence co-scheduled with a chunked prefill (budget 16,
+    /// B spans several steps) produces the same tokens as when run alone,
+    /// and so does B.
+    #[test]
+    fn mixed_batch_decode_matches_solo_cpu() {
+        let a_solo = engine_solo(A_TEXT);
+        let b_solo = engine_solo(B_TEXT);
+        assert_eq!(b_solo.len(), 12, "solo B should hit max_tokens: {b_solo:?}");
+        let (a, b, _) = engine_chunked(16, false, false);
+        assert_eq!(a, a_solo, "decode sequence changed by co-scheduled chunked prefill");
+        assert_eq!(b, b_solo, "chunked prefill co-scheduled with decode changed B");
+    }
 
     /// Run the tiny Llama engine on CPU with the given token budget.
     ///
@@ -452,11 +643,8 @@ mod chunked_tests {
             load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
         let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
         let enc = |p: &str| tok.encode(p, false).unwrap().get_ids().to_vec();
-        let a_prompt = enc("short one");
-        let b_prompt = enc(
-            "a much longer prompt that spans several chunks of sixteen tokens each, \
-             so the scheduler must continue its prefill across steps",
-        );
+        let a_prompt = enc(A_TEXT);
+        let b_prompt = enc(B_TEXT);
         assert!(b_prompt.len() > 40 + budget.min(16) + 16, "b prompt too short");
         let handle = EngineHandle::start(
             model,
@@ -530,5 +718,104 @@ mod chunked_tests {
         assert!(hit >= 32, "B should be admitted with a prefix hit, got {hit}");
         assert_eq!(a, a_ref);
         assert_eq!(b, b_ref, "prefix hit + chunked suffix changed the greedy output");
+    }
+}
+
+/// Model-level chunked vs single-shot prefill (shared by the CPU test here
+/// and the CUDA variants in `cuda_tests`).
+#[cfg(test)]
+pub(crate) mod context_prefill {
+    use super::*;
+    use crate::serving::engine_loop::allocate_kv_caches;
+    use crate::serving::kernels::{detect_backend, BLOCK_SIZE};
+    use crate::serving::models::ForwardContext;
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use candle_core::DType;
+
+    const NUM_BLOCKS: usize = 8;
+    /// Shuffled physical blocks (128 token slots).
+    const BLOCKS: [i32; NUM_BLOCKS] = [3, 0, 7, 1, 5, 2, 6, 4];
+
+    /// Per-position logits of a `prompt_len`-token prompt, prefilled in one
+    /// shot and in chunks of `chunk` (each chunk attends to the cached
+    /// earlier chunks). Returns (single, chunked), each `[prompt_len][VOCAB]`.
+    pub(crate) fn chunked_vs_single(
+        dev: &Device,
+        dtype: DType,
+        kv_dtype: DType,
+        prompt_len: usize,
+        chunk: usize,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        assert!(prompt_len <= NUM_BLOCKS * BLOCK_SIZE);
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, dtype).unwrap();
+        let backend = detect_backend(Some(dev));
+        let ids: Vec<u32> = (0..prompt_len).map(|i| ((i * 7 + 3) % (VOCAB - 1) + 1) as u32).collect();
+        let run = |chunk: usize| -> Vec<Vec<f32>> {
+            let kv = allocate_kv_caches(NUM_LAYERS, NUM_BLOCKS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE, kv_dtype, dev)
+                .unwrap();
+            let mut rows = Vec::with_capacity(prompt_len);
+            let mut start = 0;
+            while start < prompt_len {
+                let n = chunk.min(prompt_len - start);
+                let ids_i64: Vec<i64> = ids[start..start + n].iter().map(|&x| x as i64).collect();
+                let pos: Vec<i64> = (start..start + n).map(|p| p as i64).collect();
+                let slots: Vec<i32> = (start..start + n)
+                    .map(|p| BLOCKS[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32)
+                    .collect();
+                let ids_t = Tensor::new(ids_i64.as_slice(), dev).unwrap();
+                let positions = Tensor::new(pos.as_slice(), dev).unwrap();
+                let slot_mapping = Tensor::new(slots.as_slice(), dev).unwrap();
+                let block_table = Tensor::new(&BLOCKS[..], dev).unwrap().reshape((1, NUM_BLOCKS)).unwrap();
+                let context_lens = Tensor::new(&[(start + n) as i32], dev).unwrap();
+                let ctx = ForwardContext {
+                    positions: &positions,
+                    block_table: &block_table,
+                    slot_mapping: &slot_mapping,
+                    context_lens: &context_lens,
+                    query_start_loc: &[0, n],
+                    seq_lens: &[start + n],
+                    kv_caches: &kv,
+                    max_context_len: start + n,
+                    is_all_decode: n == 1 && start > 0,
+                    backend: backend.as_ref(),
+                };
+                let logits = model.forward(&ids_t, &ctx).unwrap();
+                let l: Vec<Vec<f32>> = logits.to_dtype(DType::F32).unwrap().to_vec2().unwrap();
+                rows.extend(l);
+                start += n;
+            }
+            rows
+        };
+        (run(prompt_len), run(chunk))
+    }
+
+    pub(crate) fn max_abs_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    pub(crate) fn argmax(v: &[f32]) -> usize {
+        v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+    }
+
+    /// Fraction of positions whose argmax agrees.
+    pub(crate) fn argmax_agreement(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        let same = a.iter().zip(b).filter(|(x, y)| argmax(x) == argmax(y)).count();
+        same as f32 / a.len() as f32
+    }
+
+    /// 70-token prompt in chunks of 16 (start_pos 0, 16, 32, 48, 64) equals
+    /// one-shot prefill on CPU: last-chunk logits within 1e-4 and every
+    /// per-position argmax equal.
+    #[test]
+    fn context_prefill_chunked_matches_single_shot_cpu() {
+        let (single, chunked) = chunked_vs_single(&Device::Cpu, DType::F32, DType::F32, 70, 16);
+        assert_eq!(single.len(), 70);
+        assert_eq!(chunked.len(), 70);
+        let d_last = max_abs_diff(&single[64..], &chunked[64..]);
+        assert!(d_last <= 1e-4, "last-chunk logits max diff {d_last}");
+        assert_eq!(argmax_agreement(&single, &chunked), 1.0, "per-position argmax differs");
     }
 }
