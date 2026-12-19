@@ -32,7 +32,9 @@ use std::time::Instant;
 use candle_core::{DType, Device, Tensor, D};
 use crabinfer_core::serving::kernels::{detect_backend, KernelBackend, BLOCK_SIZE};
 use crabinfer_core::serving::models::{ForwardContext, ModelRunner};
-use crabinfer_core::serving::quantization::{KVCacheDType, KvCacheSpec, KvPlanes, QuantizationMethod};
+use crabinfer_core::serving::quantization::{
+    KVCacheDType, KvCacheSpec, KvPlanes, KvQuantMode, KvQuantView, QuantizationMethod,
+};
 use serde_json::{json, Map, Value};
 
 type Res<T> = std::result::Result<T, String>;
@@ -172,9 +174,8 @@ fn kv_mode(name: &str, act: DType) -> Res<(KVCacheDType, DType)> {
         "f32" => Ok((KVCacheDType::Auto, DType::F32)),
         "fp16" | "f16" => Ok((KVCacheDType::F16, act)),
         "bf16" => Ok((KVCacheDType::BF16, act)),
-        "int8" | "k8v4" => Err(format!(
-            "KV mode {name}: quantized KV in kv_quality is wired by plan 13-06/13-09"
-        )),
+        "int8" => Ok((KVCacheDType::Int8, act)),
+        "k8v4" => Err(format!("KV mode {name}: k8v4 in kv_quality is wired by plan 13-09")),
         other => Err(format!("unknown KV mode {other} (f32|fp16|bf16|int8|k8v4)")),
     }
 }
@@ -320,6 +321,7 @@ fn load(args: &Args, device: &Device, act: DType) -> Res<Loaded> {
 struct ModeCache {
     name: String,
     planes: KvPlanes,
+    mode: KvQuantMode,
 }
 
 struct StepInputs {
@@ -350,8 +352,8 @@ fn step_inputs(dev: &Device, tokens: &[u32], start: usize, n: usize, num_blocks:
     })
 }
 
-/// The single place a ForwardContext is built (13-06 adds `kv_quant` here,
-/// from `cache.planes.scales`).
+/// The single place a ForwardContext is built; `kv_quant` comes from
+/// `cache.planes.scales` (Some for quantized modes).
 fn ctx<'a>(
     inp: &'a StepInputs,
     cache: &'a ModeCache,
@@ -370,6 +372,7 @@ fn ctx<'a>(
         max_context_len: inp.start + inp.n,
         is_all_decode: inp.n == 1 && inp.start > 0,
         backend,
+        kv_quant: cache.planes.scales.as_deref().map(|scales| KvQuantView { mode: cache.mode, scales }),
     }
 }
 
@@ -532,7 +535,7 @@ fn run(args: Args) -> Res<Value> {
             num_blocks,
             (spec.bytes_per_block() * num_blocks) as f64 / (1 << 20) as f64
         );
-        caches.push(ModeCache { name: name.clone(), planes });
+        caches.push(ModeCache { name: name.clone(), planes, mode: spec.mode });
     }
 
     let tokens = &loaded.tokens;

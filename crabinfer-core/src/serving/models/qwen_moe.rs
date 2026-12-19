@@ -627,6 +627,7 @@ mod tests {
             max_context_len: start + n,
             is_all_decode: n == 1 && start > 0,
             backend,
+            kv_quant: None,
         };
         f(&ctx)
     }

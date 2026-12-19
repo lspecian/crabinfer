@@ -194,6 +194,7 @@ mod cuda_tests {
             max_context_len: start_pos + n,
             is_all_decode: n == 1 && start_pos > 0,
             backend,
+            kv_quant: None,
         };
         model.forward(&inp.ids, &ctx).unwrap()
     }
@@ -318,6 +319,7 @@ mod cuda_tests {
                     max_context_len: 1,
                     is_all_decode: true,
                     backend: backend.as_ref(),
+                    kv_quant: None,
                 };
                 model.forward(&bufs.ids, &ctx)
             };
@@ -345,6 +347,15 @@ mod cuda_tests {
     }
 
     fn engine_greedy(dev: &Device, dtype: ServingDType, enforce_eager: bool) -> (Vec<Vec<u32>>, u64, u64) {
+        engine_greedy_kv(dev, dtype, enforce_eager, crate::serving::quantization::KVCacheDType::Auto)
+    }
+
+    fn engine_greedy_kv(
+        dev: &Device,
+        dtype: ServingDType,
+        enforce_eager: bool,
+        kv: crate::serving::quantization::KVCacheDType,
+    ) -> (Vec<Vec<u32>>, u64, u64) {
         let d = tempfile::tempdir().unwrap();
         write_tiny_llama(d.path()).unwrap();
         let resolved = crate::serving::quantization::resolve_serving_dtype(dtype, dev).unwrap();
@@ -368,6 +379,7 @@ mod cuda_tests {
                 enforce_eager,
                 serving_dtype: dtype,
                 max_cuda_graph_batch_size: 8,
+                kv_cache_dtype: kv,
                 ..ServingEngineConfig::default()
             },
         )
@@ -529,6 +541,7 @@ mod cuda_tests {
                     max_context_len: *lens.iter().max().unwrap(),
                     is_all_decode: false,
                     backend: backend.as_ref(),
+                    kv_quant: None,
                 };
                 layer
                     .forward_impl(
@@ -558,6 +571,236 @@ mod cuda_tests {
             let b: Vec<Vec<f32>> = sdpa.to_vec2().unwrap();
             let agree = super::context_prefill::argmax_agreement(&a, &b);
             assert!(agree >= 0.95, "{dtype:?}/{kv_dtype:?}: row argmax agreement {agree}");
+        }
+    }
+
+    // ─── int8 KV on CUDA (13-06) ────────────────────────────────────────
+
+    /// Engine with an int8 cache: captured decode graphs (scale planes at
+    /// fixed addresses) give the same greedy output as `--enforce-eager`.
+    #[test]
+    fn tiny_llama_int8_engine_graphs_match_eager() {
+        use crate::serving::quantization::KVCacheDType;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        for dtype in [ServingDType::F32, ServingDType::Auto] {
+            let (eager, _, _) = engine_greedy_kv(&dev, dtype, true, KVCacheDType::Int8);
+            let (graphs, captured, replays) = engine_greedy_kv(&dev, dtype, false, KVCacheDType::Int8);
+            assert!(captured > 0 && replays > 0, "{dtype:?}: int8 graphs captured {captured}, replays {replays}");
+            assert_eq!(eager, graphs, "{dtype:?}: int8 greedy output differs with CUDA graphs");
+        }
+    }
+
+    #[test]
+    fn int8_copy_blocks_quant_cuda() {
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        super::int8::copy_blocks_quant_roundtrip(&dev);
+    }
+
+    /// Same quantization on CUDA and CPU: prefill + 4 decode steps,
+    /// max |dlogit| <= 1e-2 (F32 activations).
+    #[test]
+    fn tiny_llama_int8_cuda_matches_cpu_int8() {
+        use super::int8::*;
+        use crate::serving::quantization::KVCacheDType;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let cpu = Device::Cpu;
+        let (_d1, m_gpu) = load(&dev, DType::F32);
+        let (_d2, m_cpu) = load(&cpu, DType::F32);
+        let b_gpu = detect_backend(Some(&dev));
+        let b_cpu = detect_backend(Some(&cpu));
+        let kv_gpu = alloc(m_gpu.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        let kv_cpu = alloc(m_cpu.as_ref(), KVCacheDType::Int8, DType::F32, &cpu);
+        let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &PROMPT, 0, &dev);
+        let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &PROMPT, 0, &cpu);
+        let mut worst = max_abs_diff(g.last().unwrap(), c.last().unwrap());
+        let mut tok = argmax(c.last().unwrap()) as u32;
+        for i in 0..4 {
+            let pos = PROMPT.len() + i;
+            let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &[tok], pos, &dev).remove(0);
+            let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &[tok], pos, &cpu).remove(0);
+            worst = worst.max(max_abs_diff(&g, &c));
+            tok = argmax(&c) as u32;
+        }
+        eprintln!("int8 cuda vs cpu: max|dlogit| {worst:.3e}");
+        assert!(worst <= 1e-2, "int8 CUDA vs CPU max|dlogit| {worst}");
+    }
+
+    /// A captured decode graph over int8 caches reproduces eager decode.
+    #[test]
+    fn tiny_llama_int8_graph_replay_matches_eager_decode() {
+        use super::int8::*;
+        use crate::serving::quantization::KVCacheDType;
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        for dtype in [DType::F32, DType::BF16] {
+            let (_d, model) = load(&dev, dtype);
+            let backend = detect_backend(Some(&dev));
+            let kv = alloc(model.as_ref(), KVCacheDType::Int8, dtype, &dev);
+            let n = PROMPT.len();
+            step(model.as_ref(), backend.as_ref(), &kv, &PROMPT, 0, &dev);
+            let eager1 = step(model.as_ref(), backend.as_ref(), &kv, &[16], n, &dev).remove(0);
+            let eager2 = step(model.as_ref(), backend.as_ref(), &kv, &[17], n + 1, &dev).remove(0);
+
+            let b = bufs(&dev, &[0], 1);
+            let Device::Cuda(cd) = &dev else { unreachable!() };
+            let stream = cd.cuda_stream();
+            dev.synchronize().unwrap();
+            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+            let out = {
+                let c = ctx(&b, &kv, &[0, 1], &[1], true, backend.as_ref());
+                model.forward(&b.ids, &c)
+            };
+            let graph = crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream)
+                .expect("int8 decode graph must capture");
+            let out = out.unwrap();
+            for (tok, pos, eager) in [(16u32, n, &eager1), (17, n + 1, &eager2)] {
+                let s = bufs(&dev, &[tok], pos);
+                for (dst, src) in [
+                    (&b.ids, &s.ids),
+                    (&b.positions, &s.positions),
+                    (&b.slots, &s.slots),
+                    (&b.context_lens, &s.context_lens),
+                    (&b.block_table, &s.block_table),
+                ] {
+                    crate::serving::cuda_graphs::copy_tensor_data(dst, src).unwrap();
+                }
+                graph.launch().unwrap();
+                let got: Vec<f32> = out.get(0).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
+                let diff = max_abs_diff(&got, eager);
+                eprintln!("int8 {dtype:?} graph vs eager: max|diff| {diff:.3e}");
+                assert!(diff <= 1e-4, "{dtype:?}: int8 graph vs eager max|diff|={diff}");
+            }
+        }
+    }
+
+    /// Chunked (16) vs single-shot prefill of 70 tokens with BF16 activations
+    /// over an int8 cache: last-position cosine >= 0.998.
+    #[test]
+    fn tiny_llama_int8_cuda_chunked_matches_single_shot() {
+        use super::int8::*;
+        use crate::serving::quantization::KVCacheDType;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let (_d, model) = load(&dev, DType::BF16);
+        let backend = detect_backend(Some(&dev));
+        let ids = prompt_ids(70);
+        let kv1 = alloc(model.as_ref(), KVCacheDType::Int8, DType::BF16, &dev);
+        let kv2 = alloc(model.as_ref(), KVCacheDType::Int8, DType::BF16, &dev);
+        let single = prefill(model.as_ref(), backend.as_ref(), &kv1, &ids, 70, &dev);
+        let chunked = prefill(model.as_ref(), backend.as_ref(), &kv2, &ids, 16, &dev);
+        let cos = cosine(&single[69], &chunked[69]);
+        let min_cos = single.iter().zip(&chunked).map(|(a, b)| cosine(a, b)).fold(1f32, f32::min);
+        eprintln!("int8 cuda bf16 chunked vs single: last cos {cos:.6}, min cos {min_cos:.6}");
+        assert!(cos >= 0.998, "last-position cosine {cos}");
+    }
+
+    /// FA2 varlen over a gathered int8 context equals tiled SDPA over the
+    /// same int8 cache (mixed batch: decode row, fresh prompt, context chunk).
+    #[cfg(feature = "flash-attn")]
+    #[test]
+    fn fa2_context_prefill_int8() {
+        use crate::serving::kernels::backend::RopeStyle;
+        use crate::serving::models::attention::{PagedAttentionLayer, FA2_VARLEN_CALLS};
+        use crate::serving::quantization::{KvQuantMode, KvQuantView};
+        use std::sync::atomic::Ordering;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let backend = detect_backend(Some(&dev));
+        let (nh, nkv, hs, nb) = (8usize, 2usize, 64usize, 72usize);
+        let bs = BLOCK_SIZE;
+        let layer = PagedAttentionLayer::new(nh, nkv, hs, 10000.0, hs, 2048, RopeStyle::Neox, &dev).unwrap();
+        let seqs: [(usize, usize, [i32; 24]); 3] = [
+            (300, 1, std::array::from_fn(|i| i as i32)),
+            (0, 50, std::array::from_fn(|i| 24 + i as i32)),
+            (200, 100, std::array::from_fn(|i| 48 + i as i32)),
+        ];
+        let gen = |n: usize, seed: u64| -> Vec<f32> {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    ((x % 2000) as f32 / 1000.0) - 1.0
+                })
+                .collect()
+        };
+        for dtype in [DType::BF16, DType::F16, DType::F32] {
+            let kv = vec![(
+                Tensor::zeros((nb, nkv, hs / 16, bs, 16), DType::U8, &dev).unwrap(),
+                Tensor::zeros((nb, nkv, hs, bs), DType::U8, &dev).unwrap(),
+            )];
+            let scales = vec![(
+                Tensor::zeros((nb, nkv, bs), DType::F32, &dev).unwrap(),
+                Tensor::zeros((nb, nkv, bs), DType::F32, &dev).unwrap(),
+            )];
+            let mk = |data: Vec<f32>, cols: usize| -> Tensor {
+                let rows = data.len() / cols;
+                Tensor::from_vec(data, (rows, cols), &dev).unwrap().to_dtype(dtype).unwrap()
+            };
+            let step = |parts: &[(usize, usize, usize)], allow_fa2: bool| -> Tensor {
+                let (mut q, mut k, mut v, mut pos, mut slots, mut qsl, mut lens, mut bt) =
+                    (vec![], vec![], vec![], vec![], vec![], vec![0usize], vec![], vec![]);
+                for &(i, s, n) in parts {
+                    let seed = 1000 * (i as u64 + 1);
+                    let total = s + n;
+                    q.push(mk(gen(total * nh * hs, seed), nh * hs).narrow(0, s, n).unwrap());
+                    k.push(mk(gen(total * nkv * hs, seed + 1), nkv * hs).narrow(0, s, n).unwrap());
+                    v.push(mk(gen(total * nkv * hs, seed + 2), nkv * hs).narrow(0, s, n).unwrap());
+                    for p in s..total {
+                        pos.push(p as i64);
+                        slots.push(seqs[i].2[p / bs] * bs as i32 + (p % bs) as i32);
+                    }
+                    qsl.push(qsl.last().unwrap() + n);
+                    lens.push(total);
+                    bt.extend(seqs[i].2);
+                }
+                let positions = Tensor::new(pos.as_slice(), &dev).unwrap();
+                let slot_mapping = Tensor::new(slots.as_slice(), &dev).unwrap();
+                let block_table = Tensor::from_vec(bt, (parts.len(), 24), &dev).unwrap();
+                let cl: Vec<i32> = lens.iter().map(|&x| x as i32).collect();
+                let context_lens = Tensor::new(cl.as_slice(), &dev).unwrap();
+                let ctx = ForwardContext {
+                    positions: &positions,
+                    block_table: &block_table,
+                    slot_mapping: &slot_mapping,
+                    context_lens: &context_lens,
+                    query_start_loc: &qsl,
+                    seq_lens: &lens,
+                    kv_caches: &kv,
+                    max_context_len: *lens.iter().max().unwrap(),
+                    is_all_decode: false,
+                    backend: backend.as_ref(),
+                    kv_quant: Some(KvQuantView { mode: KvQuantMode::Int8, scales: &scales }),
+                };
+                layer
+                    .forward_impl(
+                        &Tensor::cat(&q, 0).unwrap(),
+                        &Tensor::cat(&k, 0).unwrap(),
+                        &Tensor::cat(&v, 0).unwrap(),
+                        &ctx,
+                        0,
+                        allow_fa2,
+                    )
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+            };
+            step(&[(0, 0, 300)], false);
+            step(&[(2, 0, 200)], false);
+            let mixed = [(0usize, 300usize, 1usize), (1, 0, 50), (2, 200, 100)];
+            let before = FA2_VARLEN_CALLS.load(Ordering::Relaxed);
+            let fa2 = step(&mixed, true);
+            assert!(FA2_VARLEN_CALLS.load(Ordering::Relaxed) > before, "{dtype:?}: FA2 varlen path not taken");
+            let sdpa = step(&mixed, false);
+            let d: f32 = (&fa2 - &sdpa).unwrap().abs().unwrap().flatten_all().unwrap()
+                .max(0).unwrap().to_scalar().unwrap();
+            eprintln!("int8 {dtype:?}: FA2 vs SDPA max diff {d:.3e}");
+            assert!(d <= 2e-2, "{dtype:?}/int8: FA2 vs tiled SDPA max diff {d}");
         }
     }
 }
@@ -790,6 +1033,7 @@ pub(crate) mod context_prefill {
                     max_context_len: start + n,
                     is_all_decode: n == 1 && start > 0,
                     backend: backend.as_ref(),
+                    kv_quant: None,
                 };
                 let logits = model.forward(&ids_t, &ctx).unwrap();
                 let l: Vec<Vec<f32>> = logits.to_dtype(DType::F32).unwrap().to_vec2().unwrap();
@@ -826,5 +1070,402 @@ pub(crate) mod context_prefill {
         let d_last = max_abs_diff(&single[64..], &chunked[64..]);
         assert!(d_last <= 1e-4, "last-chunk logits max diff {d_last}");
         assert_eq!(argmax_agreement(&single, &chunked), 1.0, "per-position argmax differs");
+    }
+}
+
+/// int8 KV (13-06): shared helpers for the CPU and CUDA int8 tests.
+#[cfg(test)]
+pub(crate) mod int8 {
+    use super::*;
+    use crate::serving::kernels::{KernelBackend, BLOCK_SIZE};
+    use crate::serving::models::{ForwardContext, ModelRunner};
+    use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvPlanes, KvQuantMode, KvQuantView, QuantizationMethod};
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use candle_core::DType;
+
+    pub(crate) const NUM_BLOCKS: usize = 8;
+    /// Shuffled physical blocks (128 token slots).
+    pub(crate) const BLOCKS: [i32; NUM_BLOCKS] = [3, 0, 7, 1, 5, 2, 6, 4];
+    pub(crate) const PROMPT: [u32; 6] = [10, 11, 12, 13, 14, 15];
+
+    /// Serializes the int8 tests that read `KV_QUANT_MULTI_ROW_CALLS`
+    /// (crate::serving::models::attention) deltas.
+    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) struct Kv {
+        pub planes: KvPlanes,
+        pub mode: KvQuantMode,
+    }
+
+    impl Kv {
+        pub(crate) fn view(&self) -> Option<KvQuantView<'_>> {
+            self.planes.scales.as_deref().map(|scales| KvQuantView { mode: self.mode, scales })
+        }
+    }
+
+    pub(crate) fn load(dev: &Device, dtype: DType) -> (tempfile::TempDir, Box<dyn ModelRunner>) {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, dtype).unwrap();
+        (d, m)
+    }
+
+    /// Allocate caches the way the engine does (KvCacheSpec).
+    pub(crate) fn alloc(model: &dyn ModelRunner, kv: KVCacheDType, dtype: DType, dev: &Device) -> Kv {
+        let spec = KvCacheSpec::new(kv, dtype, model.config(), model.num_kv_layers(), BLOCK_SIZE).unwrap();
+        Kv { planes: spec.allocate(NUM_BLOCKS, dev).unwrap(), mode: spec.mode }
+    }
+
+    pub(crate) struct Bufs {
+        pub ids: Tensor,
+        pub positions: Tensor,
+        pub slots: Tensor,
+        pub block_table: Tensor,
+        pub context_lens: Tensor,
+    }
+
+    pub(crate) fn bufs(dev: &Device, ids: &[u32], start: usize) -> Bufs {
+        let n = ids.len();
+        let ids_i64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
+        let pos: Vec<i64> = (start..start + n).map(|p| p as i64).collect();
+        let slots: Vec<i32> =
+            (start..start + n).map(|p| BLOCKS[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32).collect();
+        Bufs {
+            ids: Tensor::new(ids_i64.as_slice(), dev).unwrap(),
+            positions: Tensor::new(pos.as_slice(), dev).unwrap(),
+            slots: Tensor::new(slots.as_slice(), dev).unwrap(),
+            block_table: Tensor::new(&BLOCKS[..], dev).unwrap().reshape((1, NUM_BLOCKS)).unwrap(),
+            context_lens: Tensor::new(&[(start + n) as i32], dev).unwrap(),
+        }
+    }
+
+    pub(crate) fn ctx<'a>(
+        b: &'a Bufs,
+        kv: &'a Kv,
+        qsl: &'a [usize],
+        seq_lens: &'a [usize],
+        is_all_decode: bool,
+        backend: &'a dyn KernelBackend,
+    ) -> ForwardContext<'a> {
+        ForwardContext {
+            positions: &b.positions,
+            block_table: &b.block_table,
+            slot_mapping: &b.slots,
+            context_lens: &b.context_lens,
+            query_start_loc: qsl,
+            seq_lens,
+            kv_caches: &kv.planes.caches,
+            max_context_len: seq_lens[0],
+            is_all_decode,
+            backend,
+            kv_quant: kv.view(),
+        }
+    }
+
+    /// One forward of `ids` at `start` (single sequence); rows `[n][VOCAB]`.
+    pub(crate) fn step(
+        model: &dyn ModelRunner,
+        backend: &dyn KernelBackend,
+        kv: &Kv,
+        ids: &[u32],
+        start: usize,
+        dev: &Device,
+    ) -> Vec<Vec<f32>> {
+        let n = ids.len();
+        let b = bufs(dev, ids, start);
+        let qsl = [0, n];
+        let seq_lens = [start + n];
+        let c = ctx(&b, kv, &qsl, &seq_lens, n == 1 && start > 0, backend);
+        model.forward(&b.ids, &c).unwrap().to_dtype(DType::F32).unwrap().to_vec2().unwrap()
+    }
+
+    /// Prefill `ids` in chunks of `chunk`; all rows.
+    pub(crate) fn prefill(
+        model: &dyn ModelRunner,
+        backend: &dyn KernelBackend,
+        kv: &Kv,
+        ids: &[u32],
+        chunk: usize,
+        dev: &Device,
+    ) -> Vec<Vec<f32>> {
+        let mut rows = Vec::new();
+        let mut s = 0;
+        while s < ids.len() {
+            let n = chunk.min(ids.len() - s);
+            rows.extend(step(model, backend, kv, &ids[s..s + n], s, dev));
+            s += n;
+        }
+        rows
+    }
+
+    pub(crate) fn prompt_ids(n: usize) -> Vec<u32> {
+        (0..n).map(|i| ((i * 7 + 3) % (VOCAB - 1) + 1) as u32).collect()
+    }
+
+    pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+        let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        (dot / (na * nb).max(1e-30)) as f32
+    }
+
+    pub(crate) fn max_abs(v: &[f32]) -> f32 {
+        v.iter().fold(0f32, |m, x| m.max(x.abs()))
+    }
+
+    pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    pub(crate) fn argmax(v: &[f32]) -> usize {
+        v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+    }
+
+    /// CoW-style copy of int8 blocks (`copy_blocks_quant`): write 20 tokens
+    /// into blocks [3, 0], copy 3->5 and 0->6, then gathering over [5, 6]
+    /// must equal gathering over [3, 0] bit for bit (data + scale planes).
+    pub(crate) fn copy_blocks_quant_roundtrip(dev: &Device) {
+        use crate::serving::kernels::backend::KvQuantLayer;
+        use crate::serving::kernels::detect_backend;
+        let backend = detect_backend(Some(dev));
+        let (h, d, nb, n) = (NUM_KV_HEADS, HEAD_SIZE, NUM_BLOCKS, 20usize);
+        let kc = Tensor::zeros((nb, h, d / 16, BLOCK_SIZE, 16), DType::U8, dev).unwrap();
+        let vc = Tensor::zeros((nb, h, d, BLOCK_SIZE), DType::U8, dev).unwrap();
+        let ks = Tensor::zeros((nb, h, BLOCK_SIZE), DType::F32, dev).unwrap();
+        let vs = Tensor::zeros((nb, h, BLOCK_SIZE), DType::F32, dev).unwrap();
+        let q = KvQuantLayer { mode: KvQuantMode::Int8, k_scale: &ks, v_scale: &vs };
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut gen = |len: usize| -> Tensor {
+            let v: Vec<f32> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    ((x % 2000) as f32 / 1000.0 - 1.0) * (1 + x % 7) as f32
+                })
+                .collect();
+            Tensor::from_vec(v, (n, h, d), dev).unwrap()
+        };
+        let (k, v) = (gen(n * h * d), gen(n * h * d));
+        let src = [3i32, 0];
+        let slots: Vec<i32> = (0..n).map(|p| src[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32).collect();
+        backend.reshape_and_cache_quant(&k, &v, &kc, &vc, &q, &Tensor::new(slots.as_slice(), dev).unwrap()).unwrap();
+        let mapping = Tensor::new(&[3i32, 5, 0, 6], dev).unwrap();
+        backend.copy_blocks_quant(&kc, &vc, &q, &mapping).unwrap();
+        let gather = |table: [i32; 2]| -> (Vec<f32>, Vec<f32>) {
+            let bt = Tensor::new(&table, dev).unwrap().reshape((1, 2)).unwrap();
+            let (gk, gv) = backend.gather_kv_quant(&kc, &vc, &q, &bt, &[n], h, d, BLOCK_SIZE, DType::F32).unwrap();
+            (gk.flatten_all().unwrap().to_vec1().unwrap(), gv.flatten_all().unwrap().to_vec1().unwrap())
+        };
+        let a = gather([3, 0]);
+        let b = gather([5, 6]);
+        assert_eq!(a, b, "copied int8 blocks differ from the source");
+        assert!(a.0.iter().any(|&x| x != 0.0), "nothing was written");
+    }
+
+    /// Prefill PROMPT then decode `steps` tokens chosen from `kv_ref`'s
+    /// logits (teacher-forced, so both caches see the same tokens).
+    /// Returns per-decode-step logits (ref, test).
+    pub(crate) fn lockstep_decode(
+        model: &dyn ModelRunner,
+        backend: &dyn KernelBackend,
+        kv_ref: &Kv,
+        kv_test: &Kv,
+        steps: usize,
+        dev: &Device,
+    ) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let r = step(model, backend, kv_ref, &PROMPT, 0, dev);
+        let _ = step(model, backend, kv_test, &PROMPT, 0, dev);
+        let mut tok = argmax(r.last().unwrap()) as u32;
+        let mut out = Vec::new();
+        for i in 0..steps {
+            let pos = PROMPT.len() + i;
+            let a = step(model, backend, kv_ref, &[tok], pos, dev).remove(0);
+            let b = step(model, backend, kv_test, &[tok], pos, dev).remove(0);
+            tok = argmax(&a) as u32;
+            out.push((a, b));
+        }
+        out
+    }
+}
+
+/// int8 KV on CPU (13-06): model-level accuracy, chunked prefill, engine,
+/// and speculative verify through the quantized path.
+#[cfg(test)]
+mod int8_cpu_tests {
+    use super::int8::*;
+    use super::*;
+    use crate::serving::draft::{DraftKind, SpecConfig, SpecMode};
+    use crate::serving::engine_loop::{EngineHandle, ServingEngineConfig, SpecSetup};
+    use crate::serving::kernels::detect_backend;
+    use crate::serving::models::attention::KV_QUANT_MULTI_ROW_CALLS;
+    use crate::serving::quantization::{KVCacheDType, QuantizationMethod};
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use crate::serving::sequence::FinishReason;
+    use crate::serving::speculative::{SpeculativeConfig, SpeculativeState};
+    use candle_core::DType;
+    use std::sync::atomic::Ordering;
+    use tokenizers::Tokenizer;
+
+    #[test]
+    fn tiny_llama_int8_cpu_decode_close_to_f32() {
+        let dev = Device::Cpu;
+        let (_d, model) = load(&dev, DType::F32);
+        let backend = detect_backend(Some(&dev));
+        let kv_f = alloc(model.as_ref(), KVCacheDType::Auto, DType::F32, &dev);
+        let kv_q = alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        assert_eq!(kv_q.planes.caches[0].0.dtype(), DType::U8);
+        let rows = lockstep_decode(model.as_ref(), backend.as_ref(), &kv_f, &kv_q, 8, &dev);
+        let mut agree = 0;
+        for (i, (f, q)) in rows.iter().enumerate() {
+            let cos = cosine(f, q);
+            let d = max_abs_diff(f, q);
+            let scale = max_abs(f);
+            eprintln!("int8 cpu decode step {i}: cos {cos:.6} max|d| {d:.3e} (max|logit| {scale:.3})");
+            assert!(cos >= 0.999, "step {i}: cosine {cos}");
+            assert!(d <= 2e-2 * scale, "step {i}: max|dlogit| {d} > 2e-2 * {scale}");
+            agree += usize::from(argmax(f) == argmax(q));
+        }
+        eprintln!("int8 cpu decode argmax agreement {agree}/8");
+        assert!(agree >= 7, "argmax agreement {agree}/8");
+    }
+
+    #[test]
+    fn tiny_llama_int8_cpu_chunked_matches_single_shot() {
+        let _g = lock();
+        let dev = Device::Cpu;
+        let (_d, model) = load(&dev, DType::F32);
+        let backend = detect_backend(Some(&dev));
+        let ids = prompt_ids(70);
+        let before = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed);
+        let single = prefill(model.as_ref(), backend.as_ref(), &alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev), &ids, 70, &dev);
+        assert_eq!(KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed), before, "single shot must not gather");
+        let chunked = prefill(model.as_ref(), backend.as_ref(), &alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev), &ids, 16, &dev);
+        assert!(KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed) > before, "chunks must gather int8 context");
+        let cos = cosine(&single[69], &chunked[69]);
+        let min_cos = single.iter().zip(&chunked).map(|(a, b)| cosine(a, b)).fold(1f32, f32::min);
+        eprintln!("int8 cpu chunked vs single: last cos {cos:.6}, min cos {min_cos:.6}");
+        assert!(cos >= 0.999, "last-position cosine {cos}");
+    }
+
+    fn engine_cfg() -> ServingEngineConfig {
+        ServingEngineConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: 256,
+            block_size: 16,
+            num_kv_cache_blocks: Some(64),
+            enable_prefix_cache: false,
+            enforce_eager: true,
+            kv_cache_dtype: KVCacheDType::Int8,
+            ..ServingEngineConfig::default()
+        }
+    }
+
+    fn greedy(handle: &EngineHandle, prompt: Vec<u32>, max_tokens: usize) -> (Vec<u32>, Option<FinishReason>) {
+        let params = crate::serving::sequence::SamplingParams { temperature: 0.0, max_tokens, ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut rx = handle.submit(prompt, params).unwrap();
+            let mut v = Vec::new();
+            let mut fin = None;
+            while let Some(t) = rx.recv().await {
+                v.push(t.token_id);
+                if t.finish_reason.is_some() {
+                    fin = t.finish_reason;
+                    break;
+                }
+            }
+            (v, fin)
+        })
+    }
+
+    /// (tokens, finish) of the int8 engine, optionally with a speculative setup.
+    fn run_engine(text: &str, max_tokens: usize, spec: Option<SpecSetup>) -> (Vec<u32>, Option<FinishReason>, u64) {
+        let dev = Device::Cpu;
+        let (d, model) = load(&dev, DType::F32);
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
+        let handle = match spec {
+            None => EngineHandle::start(model, tok, EOS_TOKEN_ID, dev, engine_cfg()).unwrap(),
+            Some(s) => EngineHandle::start_with_spec(model, tok, EOS_TOKEN_ID, dev, engine_cfg(), s).unwrap(),
+        };
+        assert_eq!(handle.kv_cache_spec().unwrap().mode, crate::serving::quantization::KvQuantMode::Int8);
+        let (v, fin) = greedy(&handle, prompt, max_tokens);
+        let verify = handle.spec_metrics().verify_steps;
+        handle.shutdown();
+        (v, fin, verify)
+    }
+
+    const TEXT: &str = "abcabcabc the quick brown fox abcabcabc";
+
+    #[test]
+    fn int8_copy_blocks_quant_cpu() {
+        copy_blocks_quant_roundtrip(&Device::Cpu);
+    }
+
+    #[test]
+    fn tiny_llama_int8_engine_generates_cpu() {
+        let (v, fin, _) = run_engine(TEXT, 12, None);
+        assert!(
+            matches!(fin, Some(FinishReason::MaxTokens) | Some(FinishReason::EndOfSequence)),
+            "finish {fin:?} tokens {v:?}"
+        );
+        if fin == Some(FinishReason::MaxTokens) {
+            assert_eq!(v.len(), 12);
+        }
+    }
+
+    /// Draft model (second tiny_llama, float KV) + int8 target: greedy output
+    /// equals int8 without drafting, and the k+1-row verify forwards ran
+    /// through the quantized context path (gather_kv_quant).
+    #[test]
+    fn int8_with_draft_model_cpu() {
+        let _g = lock();
+        let (plain, _, _) = run_engine(TEXT, 16, None);
+        let dev = Device::Cpu;
+        let dd = tempfile::tempdir().unwrap();
+        write_tiny_llama(dd.path()).unwrap();
+        let draft = load_model_from_safetensors(dd.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let cfg = SpeculativeConfig {
+            num_draft_tokens: 4,
+            adaptive: false,
+            min_draft_tokens: 1,
+            max_draft_tokens: 8,
+            shared_kv_cache: false,
+        };
+        let state = SpeculativeState::new(draft, &dev, 64, cfg, DType::F32).unwrap();
+        let spec = SpecSetup {
+            config: SpecConfig { mode: SpecMode::Fixed(DraftKind::Model), num_draft_tokens: 4, ..SpecConfig::default() },
+            draft: Some(state),
+        };
+        let before = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed);
+        let (spec_out, _, verify) = run_engine(TEXT, 16, Some(spec));
+        let calls = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed) - before;
+        eprintln!("int8 + draft model: verify steps {verify}, quant multi-row calls {calls}");
+        assert_eq!(spec_out, plain, "int8 + draft model changed greedy output");
+        assert!(verify > 0, "no verify steps ran");
+        // One sequence and a single-shot prefill: only verify forwards (k+1
+        // expanded decode rows) have several quantized rows.
+        assert!(calls >= verify * NUM_LAYERS as u64, "verify did not use the quant attention path ({calls})");
+    }
+
+    /// Same for the n-gram draft source (Phase 15).
+    #[test]
+    fn int8_with_ngram_draft_cpu() {
+        let _g = lock();
+        let (plain, _, _) = run_engine(TEXT, 16, None);
+        let spec = SpecSetup {
+            config: SpecConfig { mode: SpecMode::Fixed(DraftKind::Ngram), num_draft_tokens: 4, ..SpecConfig::default() },
+            draft: None,
+        };
+        let before = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed);
+        let (spec_out, _, verify) = run_engine(TEXT, 16, Some(spec));
+        let calls = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed) - before;
+        eprintln!("int8 + ngram: verify steps {verify}, quant multi-row calls {calls}");
+        assert_eq!(spec_out, plain, "int8 + ngram changed greedy output");
+        assert!(calls >= verify * NUM_LAYERS as u64, "verify did not use the quant attention path ({calls})");
     }
 }

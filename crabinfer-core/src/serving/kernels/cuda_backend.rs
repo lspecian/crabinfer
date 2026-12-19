@@ -1567,6 +1567,49 @@ impl KernelBackend for CudaBackend {
         }
         Ok((k_out, v_out))
     }
+
+    /// Launch-only: data planes via `copy_blocks_u8`, scale planes via
+    /// `copy_blocks_f32` (elements per block differ per plane).
+    fn copy_blocks_quant(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_mapping: &Tensor,
+    ) -> Result<()> {
+        let _ = Int8Geom::check(self, "copy_blocks_quant", key_cache, value_cache, q)?;
+        if block_mapping.dtype() != DType::I32 || !block_mapping.is_contiguous() {
+            candle_core::bail!("copy_blocks_quant: block_mapping must be contiguous I32");
+        }
+        let num_pairs = block_mapping.elem_count() / 2;
+        if num_pairs == 0 {
+            return Ok(());
+        }
+        let num_blocks = key_cache.dims()[0];
+        let data_per_block = key_cache.elem_count() / num_blocks;
+        let scale_per_block = q.k_scale.elem_count() / num_blocks;
+        let cfg = |n: usize| LaunchConfig {
+            grid_dim: (num_pairs as u32, 1, 1),
+            block_dim: (n.clamp(1, 1024) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch_copy_blocks::<u8>(
+            self.get_func("copy_blocks_u8")?,
+            cfg(data_per_block),
+            key_cache,
+            value_cache,
+            block_mapping,
+            data_per_block as i32,
+        )?;
+        launch_copy_blocks::<f32>(
+            self.get_func("copy_blocks_f32")?,
+            cfg(scale_per_block),
+            q.k_scale,
+            q.v_scale,
+            block_mapping,
+            scale_per_block as i32,
+        )
+    }
 }
 
 /// Validated geometry `(H, D, B)` of an int8 cache layer on CUDA.

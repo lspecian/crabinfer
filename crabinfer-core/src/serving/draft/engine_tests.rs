@@ -422,6 +422,7 @@ fn model_draft_truncates_after_reject() {
             backend: backend.as_ref(),
             target: target.as_ref(),
             kv_caches: &kv,
+            kv_quant: None,
             scheduler: &sched,
             max_num_batched_tokens: 256,
         };
@@ -450,6 +451,7 @@ fn model_draft_truncates_after_reject() {
         backend: backend.as_ref(),
         target: target.as_ref(),
         kv_caches: &kv,
+        kv_quant: None,
         scheduler: &sched,
         max_num_batched_tokens: 256,
     };

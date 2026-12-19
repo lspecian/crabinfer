@@ -60,6 +60,20 @@ pub struct ForwardContext<'a> {
     pub is_all_decode: bool,
     /// Kernel backend for dispatching paged attention operations.
     pub backend: &'a dyn KernelBackend,
+    /// Some when the KV cache is quantized (`--kv int8`): the mode and the
+    /// per-layer `(k_scale, v_scale)` planes. Models never read it;
+    /// `PagedAttentionLayer` does. Always None for draft-model forwards
+    /// (the draft KV stays in the float serving dtype).
+    pub kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>,
+}
+
+impl<'a> ForwardContext<'a> {
+    /// Same context with `kv_quant` replaced (the engine sets it for the
+    /// target model; `BatchInput::forward_context` builds float contexts).
+    pub fn with_kv_quant(mut self, kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>) -> Self {
+        self.kv_quant = kv_quant;
+        self
+    }
 }
 
 // ─── Model config ─────────────────────────────────────────────────────────
