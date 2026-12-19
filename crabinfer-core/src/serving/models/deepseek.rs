@@ -752,7 +752,11 @@ impl MlaLayer {
             let mask_broad = mask.broadcast_as(attn_weights.shape())?;
             let attn_weights = mask_broad.where_cond(&neg_inf, &attn_weights)?;
 
-            let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
+            // Softmax in F32 then back to the activation dtype, as HF eager
+            // attention does (bf16 softmax over yarn-scaled scores was the
+            // dominant bf16 error vs HF: up to 0.13 rel on the fixtures).
+            let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights.to_dtype(candle_core::DType::F32)?)?
+                .to_dtype(v_seq.dtype())?;
             let attn_output = attn_weights.matmul(&v_seq)?;
 
             // [1, num_heads, seq_len, v_head_dim] -> [seq_len, num_heads * v_head_dim]
@@ -841,6 +845,13 @@ impl SafetensorsDeepSeekModel {
         let kv_lora_rank = ds_config.kv_lora_rank.unwrap_or(0);
         let v_head_dim = ds_config.value_head_dim();
 
+        // MLA pads V into the qk-wide cache, so V may not be wider than it.
+        if v_head_dim > head_size {
+            return Err(candle_core::Error::Msg(format!(
+                "DeepSeek: v_head_dim {v_head_dim} > qk head size {head_size} is not supported (paged cache width)"
+            )));
+        }
+
         let model_config = ModelConfig {
             hidden_size,
             intermediate_size: ds_config.intermediate_size,
@@ -872,13 +883,6 @@ impl SafetensorsDeepSeekModel {
             weight: norm_weight,
             eps: rms_norm_eps as f32,
         };
-
-        // MLA pads V into the qk-wide cache, so V may not be wider than it.
-        if v_head_dim > head_size {
-            return Err(candle_core::Error::Msg(format!(
-                "DeepSeek: v_head_dim {v_head_dim} > qk head size {head_size} is not supported (paged cache width)"
-            )));
-        }
 
         // RoPE tables (rope portion only), rotary style and softmax scale,
         // YaRN-aware; shared by all layers (Tensor clones are O(1)).
@@ -2260,24 +2264,38 @@ mod tests {
         SafetensorsDeepSeekModel::from_safetensors(&cfg, &weights, dev, QuantizationMethod::None, dtype).unwrap()
     }
 
-    /// The one `ForwardContext` literal of the 12-05 tests (Phase 13 may add fields).
-    fn ds_with_ctx<R>(
+    /// Blocks reserved per sequence in the multi-sequence helper.
+    const DS_BLOCKS_PER_SEQ: usize = 4;
+
+    /// The one `ForwardContext` literal of the 12-05 tests (Phase 13 may add
+    /// fields). `seqs[i] = (start, n)`: sequence `i` owns blocks
+    /// `i*DS_BLOCKS_PER_SEQ..` and feeds `n` new tokens at positions `start..`.
+    fn ds_with_ctx_multi<R>(
         dev: &Device,
         backend: &dyn KernelBackend,
         kv: &[(Tensor, Tensor)],
-        start: usize,
-        n: usize,
+        seqs: &[(usize, usize)],
         f: impl FnOnce(&ForwardContext) -> R,
     ) -> R {
-        let blocks: Vec<i32> = (0..DS_NUM_BLOCKS as i32).collect();
-        let block_table = Tensor::new(blocks.as_slice(), dev).unwrap().reshape((1, DS_NUM_BLOCKS)).unwrap();
-        let pos: Vec<i64> = (start..start + n).map(|p| p as i64).collect();
-        let slots: Vec<i32> = (start..start + n).map(|p| p as i32).collect();
+        assert!(seqs.len() * DS_BLOCKS_PER_SEQ <= DS_NUM_BLOCKS);
+        let mut blocks = Vec::new();
+        let (mut pos, mut slots, mut qsl, mut seq_lens) = (Vec::new(), Vec::new(), vec![0usize], Vec::new());
+        for (i, &(start, n)) in seqs.iter().enumerate() {
+            let first = i * DS_BLOCKS_PER_SEQ;
+            blocks.extend((first..first + DS_BLOCKS_PER_SEQ).map(|b| b as i32));
+            pos.extend((start..start + n).map(|p| p as i64));
+            slots.extend((start..start + n).map(|p| (first * BLOCK_SIZE + p) as i32));
+            qsl.push(qsl.last().unwrap() + n);
+            seq_lens.push(start + n);
+        }
+        let block_table = Tensor::new(blocks.as_slice(), dev)
+            .unwrap()
+            .reshape((seqs.len(), DS_BLOCKS_PER_SEQ))
+            .unwrap();
         let positions = Tensor::new(pos.as_slice(), dev).unwrap();
         let slot_mapping = Tensor::new(slots.as_slice(), dev).unwrap();
-        let context_lens = Tensor::new(&[(start + n) as i32], dev).unwrap();
-        let qsl = [0, n];
-        let seq_lens = [start + n];
+        let lens: Vec<i32> = seq_lens.iter().map(|&l| l as i32).collect();
+        let context_lens = Tensor::new(lens.as_slice(), dev).unwrap();
         let ctx = ForwardContext {
             positions: &positions,
             block_table: &block_table,
@@ -2286,11 +2304,22 @@ mod tests {
             query_start_loc: &qsl,
             seq_lens: &seq_lens,
             kv_caches: kv,
-            max_context_len: start + n,
-            is_all_decode: n == 1 && start > 0,
+            max_context_len: seq_lens.iter().copied().max().unwrap_or(0),
+            is_all_decode: seqs.iter().all(|&(start, n)| n == 1 && start > 0),
             backend,
         };
         f(&ctx)
+    }
+
+    fn ds_with_ctx<R>(
+        dev: &Device,
+        backend: &dyn KernelBackend,
+        kv: &[(Tensor, Tensor)],
+        start: usize,
+        n: usize,
+        f: impl FnOnce(&ForwardContext) -> R,
+    ) -> R {
+        ds_with_ctx_multi(dev, backend, kv, &[(start, n)], f)
     }
 
     /// Golden protocol through the paged cache: prefill `ids[..sum(chunks)]`
@@ -2360,5 +2389,216 @@ mod tests {
         for i in g.num_prompt..a.len() {
             assert!(max_abs_diff(&a[i], &b[i]) > 1e-3, "decode row {i} ignores the scale");
         }
+    }
+
+    fn load_ds(dir: &std::path::Path, dev: &Device, dtype: candle_core::DType) -> Box<dyn ModelRunner> {
+        crate::serving::safetensors_loader::load_model_from_safetensors_with_moe_choice(
+            dir,
+            dev,
+            QuantizationMethod::None,
+            None,
+            dtype,
+            Some(ExecutorChoice::Force(ExecutorKind::Grouped)),
+        )
+        .unwrap()
+    }
+
+    /// Prefill rows (all of them) and each of the 4 decode rows vs HF, F32 CPU.
+    fn golden_ds_cpu(name: &str, chunks: &[usize]) {
+        let (d, g) = write_ds_fixture(name);
+        let model = load_ds(d.path(), &Device::Cpu, candle_core::DType::F32);
+        assert!(model.moe_executor_kinds().iter().all(|k| *k == ExecutorKind::Grouped));
+        assert_eq!(chunks.iter().sum::<usize>(), g.num_prompt);
+        let (rows, _) = ds_paged_rows(model.as_ref(), &Device::Cpu, candle_core::DType::F32, &g.input_ids, chunks);
+        assert_eq!(rows.len(), g.logits.len());
+        let mut worst = 0f32;
+        for (i, (got, want)) in rows.iter().zip(&g.logits).enumerate() {
+            worst = worst.max(max_abs_diff(got, want));
+            assert_logits_close(got, want, 1e-3, &format!("{name} chunks {chunks:?} row {i}"));
+        }
+        eprintln!("{name} cpu f32 chunks {chunks:?}: worst max_abs {worst:.2e}");
+    }
+
+    #[test]
+    fn golden_ds_v2_yarn_cpu() {
+        golden_ds_cpu("ds_v2_yarn", &[15]);
+    }
+
+    #[test]
+    fn golden_ds_v2_group_cpu() {
+        golden_ds_cpu("ds_v2_group", &[15]);
+    }
+
+    #[test]
+    fn golden_ds_v3_cpu() {
+        golden_ds_cpu("ds_v3", &[15]);
+    }
+
+    /// The second chunk attends to the first through gather_cached_kv (with
+    /// the padded V narrowed back): same rows as the single-chunk golden.
+    #[test]
+    fn golden_ds_v2_yarn_two_chunk_prefill() {
+        golden_ds_cpu("ds_v2_yarn", &[8, 7]);
+    }
+
+    #[test]
+    fn golden_ds_v3_two_chunk_prefill() {
+        golden_ds_cpu("ds_v3", &[8, 7]);
+    }
+
+    /// Decode reads the paged cache: changing prompt token 1 changes every
+    /// decode row (before 12-05, MLA decode attended only to itself).
+    #[test]
+    fn ds_decode_reads_cache() {
+        let (d, g) = write_ds_fixture("ds_v2_yarn");
+        let model = load_ds(d.path(), &Device::Cpu, candle_core::DType::F32);
+        let mut ids = g.input_ids.clone();
+        let (a, _) = ds_paged_rows(model.as_ref(), &Device::Cpu, candle_core::DType::F32, &ids, &[g.num_prompt]);
+        ids[1] = if ids[1] == 40 { 41 } else { 40 };
+        let (b, _) = ds_paged_rows(model.as_ref(), &Device::Cpu, candle_core::DType::F32, &ids, &[g.num_prompt]);
+        // Row 0 precedes the change (batched matmuls are not bit-stable across batch contents).
+        assert!(max_abs_diff(&a[0], &b[0]) < 1e-5, "row 0 precedes the change");
+        for i in g.num_prompt..a.len() {
+            let diff = max_abs_diff(&a[i], &b[i]);
+            assert!(diff > 1e-4, "decode row {i} unchanged ({diff}) - decode does not see the prompt");
+        }
+    }
+
+    /// v_head 16 < qk head 24: the cache write succeeds, the V columns
+    /// [16..24) of every slot are zero and the written [0..16) are not.
+    #[test]
+    fn ds_v_padding_no_oob() {
+        let (d, g) = write_ds_fixture("ds_v2_yarn");
+        let model = load_ds(d.path(), &Device::Cpu, candle_core::DType::F32);
+        assert_eq!(model.head_size(), 24);
+        let (_, kv) = ds_paged_rows(model.as_ref(), &Device::Cpu, candle_core::DType::F32, &g.input_ids, &[g.num_prompt]);
+        let n = g.input_ids.len();
+        for (layer, (_, v_cache)) in kv.iter().enumerate() {
+            let (_, heads, width, bs) = v_cache.dims4().unwrap();
+            assert_eq!((heads, width, bs), (4, 24, BLOCK_SIZE));
+            let tail: f32 = v_cache.narrow(2, 16, 8).unwrap().abs().unwrap().sum_all().unwrap().to_scalar().unwrap();
+            assert_eq!(tail, 0.0, "layer {layer}: padded V columns must stay zero");
+            // [nb, H, D, BS] -> per written slot
+            let vals: Vec<f32> = v_cache.narrow(2, 0, 16).unwrap().permute((0, 3, 1, 2)).unwrap()
+                .contiguous().unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            for slot in 0..n {
+                let row = &vals[slot * heads * 16..(slot + 1) * heads * 16];
+                assert!(row.iter().any(|x| *x != 0.0), "layer {layer} slot {slot}: V not written");
+            }
+            let unused = &vals[n * heads * 16..BLOCK_SIZE * 2 * heads * 16];
+            assert!(unused.iter().all(|x| *x == 0.0), "layer {layer}: write past the last slot");
+        }
+    }
+
+    /// Mixed batch (one decode row + one fresh prefill) takes the SDPA path;
+    /// the decode row still attends to its cached context.
+    #[test]
+    fn ds_mixed_batch_matches_golden() {
+        let (d, g) = write_ds_fixture("ds_v2_yarn");
+        let model = load_ds(d.path(), &Device::Cpu, candle_core::DType::F32);
+        let dev = Device::Cpu;
+        let backend = detect_backend(Some(&dev));
+        let cfg = model.config().clone();
+        let kv = allocate_kv_caches(cfg.num_layers, DS_NUM_BLOCKS, cfg.num_kv_heads, cfg.head_size, BLOCK_SIZE, candle_core::DType::F32, &dev)
+            .unwrap();
+        let np = g.num_prompt;
+        // Seq 0 prefills alone first.
+        let ids0 = Tensor::new(&g.input_ids[..np], &dev).unwrap();
+        ds_with_ctx_multi(&dev, backend.as_ref(), &kv, &[(0, np)], |ctx| model.forward(&ids0, ctx)).unwrap();
+        // Then seq 0 decodes token np while seq 1 prefills the whole prompt.
+        let mut batch: Vec<u32> = vec![g.input_ids[np]];
+        batch.extend_from_slice(&g.input_ids[..np]);
+        let ids = Tensor::new(batch.as_slice(), &dev).unwrap();
+        let out: Vec<Vec<f32>> = ds_with_ctx_multi(&dev, backend.as_ref(), &kv, &[(np, 1), (0, np)], |ctx| {
+            assert!(!ctx.is_all_decode);
+            model.forward(&ids, ctx)
+        })
+        .unwrap()
+        .to_vec2()
+        .unwrap();
+        assert_logits_close(&out[0], &g.logits[np], 1e-3, "mixed: seq 0 decode row");
+        for i in 0..np {
+            assert_logits_close(&out[1 + i], &g.logits[i], 1e-3, &format!("mixed: seq 1 prefill row {i}"));
+        }
+    }
+
+    #[test]
+    fn ds_rejects_v_head_wider_than_qk_head() {
+        let mut cfg = routing_json("");
+        cfg.qk_nope_head_dim = Some(8);
+        cfg.qk_rope_head_dim = Some(8);
+        cfg.v_head_dim = Some(32);
+        let err = SafetensorsDeepSeekModel::from_safetensors(
+            &cfg,
+            &HashMap::new(),
+            &Device::Cpu,
+            QuantizationMethod::None,
+            candle_core::DType::F32,
+        )
+        .err()
+        .expect("v_head > qk head must fail");
+        assert!(err.to_string().contains("v_head_dim 32"), "{err}");
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ds_cuda_dev() -> Option<Device> {
+        crate::serving::cuda_graphs::new_capturable_cuda_device(0).ok()
+    }
+
+    /// CUDA F32 through the real kernels (reshape_and_cache with padded V,
+    /// paged_attention at head 24/16): exact vs HF like the CPU path.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_golden_ds_f32() {
+        let Some(dev) = ds_cuda_dev() else { return };
+        for name in ["ds_v2_yarn", "ds_v2_group", "ds_v3"] {
+            for chunks in [&[15usize][..], &[8, 7][..]] {
+                let (d, g) = write_ds_fixture(name);
+                let model = load_ds(d.path(), &dev, candle_core::DType::F32);
+                let (rows, _) = ds_paged_rows(model.as_ref(), &dev, candle_core::DType::F32, &g.input_ids, chunks);
+                for (i, (got, want)) in rows.iter().zip(&g.logits).enumerate() {
+                    assert_logits_close(got, want, 1e-3, &format!("{name} cuda f32 chunks {chunks:?} row {i}"));
+                }
+            }
+        }
+    }
+
+    /// bf16 relative max_abs bound (plan: 0.05). Measured on the 3060
+    /// (Grouped, F32 softmax in the MLA SDPA): every row <= 0.011 except
+    /// ds_v2_group row 2 at 0.037.
+    #[cfg(feature = "cuda")]
+    const DS_BF16_REL_MAX_ABS: f32 = 0.05;
+
+    #[cfg(feature = "cuda")]
+    fn cuda_golden_ds_bf16(name: &str) {
+        let Some(dev) = ds_cuda_dev() else { return };
+        let (d, g) = write_ds_fixture(name);
+        let model = load_ds(d.path(), &dev, candle_core::DType::BF16);
+        eprintln!("{name} cuda bf16: moe_executor_kinds = {:?}", model.moe_executor_kinds());
+        let (rows, _) = ds_paged_rows(model.as_ref(), &dev, candle_core::DType::BF16, &g.input_ids, &[g.num_prompt]);
+        crate::serving::testing::golden::assert_bf16_agreement(
+            &rows,
+            &g,
+            DS_BF16_REL_MAX_ABS,
+            &format!("{name} cuda bf16 grouped"),
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_golden_ds_v2_yarn_bf16() {
+        cuda_golden_ds_bf16("ds_v2_yarn");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_golden_ds_v2_group_bf16() {
+        cuda_golden_ds_bf16("ds_v2_group");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_golden_ds_v3_bf16() {
+        cuda_golden_ds_bf16("ds_v3");
     }
 }
