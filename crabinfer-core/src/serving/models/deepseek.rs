@@ -874,6 +874,10 @@ impl SafetensorsDeepSeekModel {
 }
 
 impl ModelRunner for SafetensorsDeepSeekModel {
+    fn supports_quantized_kv(&self) -> bool {
+        false
+    }
+
     fn graph_capture(&self) -> super::GraphCapture {
         super::GraphCapture::Unsupported(
             "MoE routing (one host sync per layer in the Grouped executor) and MLA SDPA (host-built mask) require host sync",

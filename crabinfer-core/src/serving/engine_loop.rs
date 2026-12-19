@@ -238,6 +238,8 @@ pub struct EngineHandle {
     moe_metrics: Arc<MoeMetrics>,
     /// KV-mode block-hash tag the scheduler uses (`KvCacheSpec::hash_tag`).
     kv_hash_tag: u64,
+    /// KV cache layout (None for embedding-only handles).
+    kv_cache_spec: Option<Arc<super::quantization::KvCacheSpec>>,
 }
 
 /// Speculative decoding setup for [`EngineHandle::start_with_spec`].
@@ -396,6 +398,7 @@ impl Clone for EngineHandle {
             spec_metrics: self.spec_metrics.clone(),
             moe_metrics: self.moe_metrics.clone(),
             kv_hash_tag: self.kv_hash_tag,
+            kv_cache_spec: self.kv_cache_spec.clone(),
         }
     }
 }
@@ -517,28 +520,34 @@ impl EngineHandle {
             );
         }
 
-        // KV cache dtype: resolve from config (Auto → serving dtype, or user-specified F16/BF16/FP8).
-        let kv_dtype = config.kv_cache_dtype.resolve(serving_dtype);
-        let kv_dtype_bytes = kv_dtype.size_in_bytes();
-        let is_fp8_kv = config.kv_cache_dtype == super::quantization::KVCacheDType::Fp8E4M3;
-        if kv_dtype != DType::F32 {
-            if is_fp8_kv {
-                tracing::info!(
-                    "KV cache dtype: FP8 E4M3 (1 byte/element + per-head scales, 25% of F32 memory)",
-                );
-            } else {
-                tracing::info!(
-                    "KV cache dtype: {:?} ({kv_dtype_bytes} bytes/element, {:.0}% of F32)",
-                    kv_dtype,
-                    kv_dtype_bytes as f64 / 4.0 * 100.0,
-                );
-            }
-        }
-
-        // KV cache layers: target layers plus any MTP layers (written at
-        // `num_layers + mtp_idx`). Budget and allocation both count them.
+        // KV cache layout: one KvCacheSpec drives allocation, the block budget
+        // and the block-hash tag. Layers = target layers plus any MTP layers
+        // (written at `num_layers + mtp_idx`), so the extra layer gets the same
+        // planes (including quantized-KV scale planes).
         let num_kv_layers = model.num_kv_layers();
-        let kv_model_config = super::models::ModelConfig { num_layers: num_kv_layers, ..model_config.clone() };
+        let kv_spec = super::quantization::KvCacheSpec::new(
+            config.kv_cache_dtype,
+            serving_dtype,
+            &model_config,
+            num_kv_layers,
+            config.block_size,
+        )
+        .map_err(candle_core::Error::Msg)?;
+        check_kv_quant_supported(&kv_spec, model.as_ref(), &device).map_err(candle_core::Error::Msg)?;
+        let kv_dtype = kv_spec.data_dtype;
+        let kv_dtype_bytes = kv_dtype.size_in_bytes();
+        let bytes_per_block = kv_spec.bytes_per_block();
+        {
+            let f16_bytes = super::quantization::KvCacheSpec { mode: super::quantization::KvQuantMode::None, data_dtype: DType::F16, ..kv_spec.clone() }
+                .bytes_per_block();
+            tracing::info!(
+                "KV cache: mode {}, data dtype {:?}, {} bytes/block ({:.2}x vs fp16)",
+                kv_spec.mode,
+                kv_dtype,
+                bytes_per_block,
+                f16_bytes as f64 / bytes_per_block.max(1) as f64,
+            );
+        }
 
         // Determine number of KV cache blocks
         let num_blocks = match config.num_kv_cache_blocks {
@@ -548,12 +557,13 @@ impl EngineHandle {
             }
             None => {
                 // Auto-calculate based on available memory
-                let profile = super::gpu_memory::profile_gpu_memory(
+                let kv_model_config = super::models::ModelConfig { num_layers: kv_spec.num_layers, ..model_config.clone() };
+                let profile = super::gpu_memory::profile_gpu_memory_for_block_bytes(
                     &kv_model_config,
                     &device,
                     config.gpu_memory_utilization,
                     config.max_num_batched_tokens,
-                    kv_dtype_bytes,
+                    bytes_per_block,
                     weight_dtype_bytes,
                 );
                 tracing::info!(
@@ -568,16 +578,9 @@ impl EngineHandle {
             }
         };
 
-        // Allocate KV cache tensors
-        let kv_caches = allocate_kv_caches(
-            num_kv_layers,
-            num_blocks,
-            model_config.num_kv_heads,
-            model_config.head_size,
-            config.block_size,
-            kv_dtype,
-            &device,
-        )?;
+        // Allocate KV cache tensors (data planes + scale planes for quantized modes)
+        let super::quantization::KvPlanes { caches: kv_caches, scales: kv_scales } =
+            kv_spec.allocate(num_blocks, &device)?;
 
         tracing::info!(
             "Allocated {} KV cache blocks ({} tokens capacity, {} layers)",
@@ -603,7 +606,9 @@ impl EngineHandle {
             watermark_low: config.watermark_low,
             watermark_high: config.watermark_high,
         };
-        let scheduler = Scheduler::new(scheduler_config);
+        let mut scheduler = Scheduler::new(scheduler_config);
+        let kv_hash_tag = kv_spec.hash_tag();
+        scheduler.set_kv_hash_tag(kv_hash_tag);
 
         // Create channels, shutdown signal, and shared metrics counters
         let (request_tx, request_rx) = std::sync::mpsc::channel();
@@ -733,6 +738,7 @@ impl EngineHandle {
             scheduler,
             model,
             kv_caches,
+            kv_scales,
             device,
             eos_token_id,
             token_senders: HashMap::new(),
@@ -792,7 +798,8 @@ impl EngineHandle {
             embedding_model: None,
             spec_metrics,
             moe_metrics,
-            kv_hash_tag: 0,
+            kv_hash_tag,
+            kv_cache_spec: Some(Arc::new(kv_spec)),
         };
         Ok((engine, handle))
     }
@@ -846,6 +853,7 @@ impl EngineHandle {
             spec_metrics: Arc::new(SpecMetrics::new()),
             moe_metrics: Arc::new(MoeMetrics::default()),
             kv_hash_tag: 0,
+            kv_cache_spec: None,
         }
     }
 
@@ -959,6 +967,12 @@ impl EngineHandle {
     /// into routing hashes so they equal the scheduler's registered hashes.
     pub fn kv_hash_tag(&self) -> u64 {
         self.kv_hash_tag
+    }
+
+    /// KV cache layout (mode, planes, bytes per block). `None` for
+    /// embedding-only handles, which have no KV cache.
+    pub fn kv_cache_spec(&self) -> Option<&super::quantization::KvCacheSpec> {
+        self.kv_cache_spec.as_deref()
     }
 
     /// MoE step counters (all zero for dense models).
@@ -1284,6 +1298,10 @@ pub(crate) struct ServingEngineInner {
     scheduler: Scheduler,
     model: Box<dyn ModelRunner>,
     kv_caches: Vec<(Tensor, Tensor)>,
+    /// Per-layer `(k_scale, v_scale)` for quantized KV (None for float KV).
+    /// 13-06 passes these into ForwardContext.
+    #[allow(dead_code)]
+    kv_scales: Option<Vec<(Tensor, Tensor)>>,
     device: Device,
     eos_token_id: u32,
     /// Per-sequence request state (sender + in-flight counter).
@@ -2704,6 +2722,35 @@ fn top_n_logprobs(log_probs: &[f32], n: usize) -> Vec<TokenLogprob> {
 
 // ─── KV cache allocation ─────────────────────────────────────────────────
 
+/// Refuse quantized KV (`--kv int8|k8v4`) for every unsupported combination,
+/// with an error naming the reason. Float KV always passes.
+pub(crate) fn check_kv_quant_supported(
+    spec: &super::quantization::KvCacheSpec,
+    model: &dyn ModelRunner,
+    device: &Device,
+) -> std::result::Result<(), String> {
+    if !spec.is_quantized() {
+        return Ok(());
+    }
+    let mode = spec.mode;
+    if !(device.is_cpu() || device.is_cuda()) {
+        let name = if device.is_metal() { "metal" } else { "this device" };
+        return Err(format!(
+            "quantized KV (--kv int8|k8v4) is only implemented for CUDA and CPU; {name} is not supported"
+        ));
+    }
+    if !model.supports_quantized_kv() {
+        let c = model.config();
+        return Err(format!(
+            "--kv {mode} is not supported for this model architecture ({} layers, {} kv heads, \
+             head_size {}): this model does not route through PagedAttentionLayer quant dispatch \
+             (e.g. DeepSeek MLA, encoder-only BERT); use --kv auto",
+            c.num_layers, c.num_kv_heads, c.head_size,
+        ));
+    }
+    Err(format!("--kv {mode}: quantized KV kernels are not wired yet (plan 13-06)"))
+}
+
 /// Allocate per-layer KV cache tensor pairs.
 ///
 /// K cache layout: `[num_blocks, num_kv_heads, head_size/x, block_size, x]`
@@ -3474,3 +3521,221 @@ mod tests {
 #[cfg(all(test, feature = "test-fixtures"))]
 #[path = "engine_loop_moe_tests.rs"]
 mod moe_guard_tests;
+
+// ─── Quantized-KV plumbing tests (plan 13-02) ───────────────────────────
+
+#[cfg(test)]
+mod kv_quant_engine_tests {
+    use super::*;
+    use crate::serving::models::ModelConfig;
+    use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvQuantMode, QuantizationMethod};
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use crate::serving::testing::{tiny_llama, tiny_moe, tiny_qwen_moe};
+
+    const TOKENIZER_JSON: &str = r#"{
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": {"a": 0, "b": 1}, "unk_token": "a"}
+    }"#;
+
+    /// Shape-only mock runner: optional extra (MTP) KV layer, capability flag.
+    struct ShapeModel {
+        config: ModelConfig,
+        extra_kv_layers: usize,
+        quant_ok: bool,
+    }
+
+    impl ShapeModel {
+        fn new(head_size: usize, extra_kv_layers: usize, quant_ok: bool) -> Self {
+            Self {
+                config: ModelConfig {
+                    hidden_size: 4 * head_size,
+                    intermediate_size: 128,
+                    num_heads: 4,
+                    num_kv_heads: 2,
+                    num_layers: 2,
+                    head_size,
+                    vocab_size: 100,
+                    rms_norm_eps: 1e-5,
+                    rope_theta: 10000.0,
+                    rope_dim: head_size,
+                    max_seq_len: 128,
+                },
+                extra_kv_layers,
+                quant_ok,
+            }
+        }
+    }
+
+    impl ModelRunner for ShapeModel {
+        fn forward(&self, input_ids: &Tensor, _ctx: &ForwardContext) -> CandleResult<Tensor> {
+            Tensor::zeros((input_ids.dims()[0], self.config.vocab_size), DType::F32, input_ids.device())
+        }
+        fn clone_model(&self) -> Box<dyn ModelRunner> {
+            Box::new(Self { config: self.config.clone(), ..*self })
+        }
+        fn num_layers(&self) -> usize {
+            self.config.num_layers
+        }
+        fn num_kv_layers(&self) -> usize {
+            self.config.num_layers + self.extra_kv_layers
+        }
+        fn supports_quantized_kv(&self) -> bool {
+            self.quant_ok
+        }
+        fn num_kv_heads(&self) -> usize {
+            self.config.num_kv_heads
+        }
+        fn head_size(&self) -> usize {
+            self.config.head_size
+        }
+        fn num_heads(&self) -> usize {
+            self.config.num_heads
+        }
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+    }
+
+    fn cfg(kv: KVCacheDType) -> ServingEngineConfig {
+        ServingEngineConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            num_kv_cache_blocks: Some(8),
+            enable_prefix_cache: true,
+            enforce_eager: true,
+            kv_cache_dtype: kv,
+            ..ServingEngineConfig::default()
+        }
+    }
+
+    fn build(model: Box<dyn ModelRunner>, kv: KVCacheDType) -> std::result::Result<(ServingEngineInner, EngineHandle), String> {
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        EngineHandle::build_engine(model, tok, 0, Device::Cpu, cfg(kv), None).map_err(|e| e.to_string())
+    }
+
+    fn tiny_llama_model(dir: &std::path::Path) -> Box<dyn ModelRunner> {
+        tiny_llama::write_tiny_llama(dir).unwrap();
+        load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    }
+
+    #[test]
+    fn kv_quant_engine_refuses_fp8() {
+        let d = tempfile::tempdir().unwrap();
+        let e = build(tiny_llama_model(d.path()), KVCacheDType::Fp8E4M3).err().unwrap();
+        assert!(e.contains("sm_89") && e.contains("--kv int8"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_engine_refuses_deepseek_mla() {
+        let d = tempfile::tempdir().unwrap();
+        tiny_moe::write_tiny_moe(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap();
+        assert!(!m.supports_quantized_kv());
+        let e = build(m, KVCacheDType::Int8).err().unwrap();
+        assert!(e.contains("does not route through PagedAttentionLayer quant dispatch"), "{e}");
+        assert!(e.contains("--kv int8"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_qwen_moe_keeps_default_capability() {
+        let d = tempfile::tempdir().unwrap();
+        tiny_qwen_moe::write_tiny_qwen_moe(d.path(), &tiny_qwen_moe::qwen2_moe_params()).unwrap();
+        let m = load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap();
+        assert!(m.supports_quantized_kv());
+    }
+
+    #[test]
+    fn kv_quant_engine_refuses_k8v4_head16() {
+        let d = tempfile::tempdir().unwrap();
+        let e = build(tiny_llama_model(d.path()), KVCacheDType::K8V4).err().unwrap();
+        assert!(e.contains("head_size"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_engine_int8_gated_until_13_06() {
+        // Temporary gate: 13-06 must update this test deliberately.
+        let d = tempfile::tempdir().unwrap();
+        let e = build(tiny_llama_model(d.path()), KVCacheDType::Int8).err().unwrap();
+        assert!(e.contains("plan 13-06"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_engine_float_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, handle) = build(tiny_llama_model(d.path()), KVCacheDType::Auto).unwrap();
+        assert_eq!(handle.kv_hash_tag(), 0);
+        assert_eq!(eng.scheduler.kv_hash_tag(), 0);
+        assert!(eng.kv_scales.is_none());
+        let spec = handle.kv_cache_spec().unwrap();
+        assert_eq!(spec.mode, KvQuantMode::None);
+        assert_eq!(eng.kv_caches.len(), tiny_llama::NUM_LAYERS);
+        // Same shapes as allocate_kv_caches.
+        let legacy = allocate_kv_caches(
+            tiny_llama::NUM_LAYERS, 8, tiny_llama::NUM_KV_HEADS, tiny_llama::HEAD_SIZE, 16, DType::F32, &Device::Cpu,
+        )
+        .unwrap();
+        for (a, b) in eng.kv_caches.iter().zip(legacy.iter()) {
+            assert_eq!(a.0.dims(), b.0.dims());
+            assert_eq!(a.1.dims(), b.1.dims());
+            assert_eq!(a.0.dtype(), b.0.dtype());
+        }
+        let clone = handle.clone();
+        assert_eq!(clone.kv_cache_spec().unwrap().bytes_per_block(), spec.bytes_per_block());
+    }
+
+    #[test]
+    fn kv_quant_check_device_and_capability() {
+        let c = ShapeModel::new(64, 0, true).config.clone();
+        let spec = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, &c, 2, 16).unwrap();
+        let none = KvCacheSpec::new(KVCacheDType::Auto, DType::F32, &c, 2, 16).unwrap();
+        let no = ShapeModel::new(64, 0, false);
+        assert!(check_kv_quant_supported(&none, &no, &Device::Cpu).is_ok());
+        let e = check_kv_quant_supported(&spec, &no, &Device::Cpu).unwrap_err();
+        assert!(e.contains("PagedAttentionLayer"), "{e}");
+        let e = check_kv_quant_supported(&spec, &ShapeModel::new(64, 0, true), &Device::Cpu).unwrap_err();
+        assert!(e.contains("plan 13-06"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_spec_allocation_int8_and_mtp_layer() {
+        // Allocation path the engine uses (spec from model.num_kv_layers()).
+        for extra in [0usize, 1] {
+            let m = ShapeModel::new(64, extra, true);
+            let l = m.num_kv_layers();
+            let spec = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, m.config(), l, 16).unwrap();
+            let p = spec.allocate(3, &Device::Cpu).unwrap();
+            let scales = p.scales.expect("int8 has scale planes");
+            assert_eq!(p.caches.len(), 2 + extra);
+            assert_eq!(scales.len(), 2 + extra);
+            assert_eq!(scales[0].0.dims(), &[3, 2, 16]);
+            assert_eq!(scales[0].1.dims(), &[3, 2, 16]);
+            assert_eq!(p.caches[0].0.dims(), &[3, 2, 4, 16, 16]);
+            assert_eq!(p.caches[0].0.dtype(), DType::U8);
+            let base = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, m.config(), 2, 16).unwrap();
+            assert_eq!(spec.bytes_per_block() * 2, base.bytes_per_block() * l);
+        }
+        // The float engine path also counts the MTP layer.
+        let (eng, _h) = build(Box::new(ShapeModel::new(64, 1, true)), KVCacheDType::Auto).unwrap();
+        assert_eq!(eng.kv_caches.len(), 3);
+        assert_eq!(_h.kv_cache_spec().unwrap().num_layers, 3);
+    }
+
+    #[test]
+    fn kv_quant_draft_kv_stays_float() {
+        // The draft KV is allocated in the float serving dtype, never from the
+        // target's (quantized) KvCacheSpec.
+        use crate::serving::speculative::{SpeculativeConfig, SpeculativeState};
+        let target = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, ShapeModel::new(64, 0, true).config(), 2, 16).unwrap();
+        assert_eq!(target.data_dtype, DType::U8);
+        let draft = SpeculativeState::new(
+            Box::new(ShapeModel::new(64, 0, true)), &Device::Cpu, 4, SpeculativeConfig::default(), DType::F32,
+        )
+        .unwrap();
+        assert!(draft.draft_kv_caches.iter().all(|(k, v)| k.dtype() == DType::F32 && v.dtype() == DType::F32));
+        assert!(SpeculativeState::new(
+            Box::new(ShapeModel::new(64, 0, true)), &Device::Cpu, 4, SpeculativeConfig::default(), target.data_dtype,
+        )
+        .is_err());
+    }
+}

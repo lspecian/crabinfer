@@ -198,6 +198,14 @@ pub trait ModelRunner: Send + Sync {
         self.num_layers()
     }
 
+    /// Whether this runner can serve a quantized KV cache (`--kv int8|k8v4`).
+    ///
+    /// Return false if this runner does not read K/V through PagedAttentionLayer
+    /// (e.g. DeepSeek MLA). Every new ModelRunner must decide this explicitly.
+    fn supports_quantized_kv(&self) -> bool {
+        true
+    }
+
     /// One MTP layer step.
     ///
     /// - `hidden`: `[R, H]` previous-stage hidden (the target's pre-norm hidden
