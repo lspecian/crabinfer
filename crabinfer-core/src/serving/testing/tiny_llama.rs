@@ -480,7 +480,16 @@ mod cuda_tests {
                 })
                 .collect()
         };
-        for (dtype, kv_dtype) in [(DType::BF16, DType::BF16), (DType::F32, DType::F32), (DType::F32, DType::BF16)] {
+        // F32/BF16 runs twice: candle-flash-attn launches on the legacy stream,
+        // and without the context sync in flash_attn_prefill a later call
+        // raced with its inputs on the capturable device's stream.
+        // (F32 activations over an F32 cache stay on SDPA, see fa2_supported.)
+        for (dtype, kv_dtype) in [
+            (DType::F32, DType::BF16),
+            (DType::BF16, DType::BF16),
+            (DType::F16, DType::F16),
+            (DType::F32, DType::BF16),
+        ] {
             let kv = allocate_kv_caches(1, 72, nkv, hs, BLOCK_SIZE, kv_dtype, &dev).unwrap();
             let mk = |data: Vec<f32>, cols: usize| -> Tensor {
                 let rows = data.len() / cols;

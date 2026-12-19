@@ -236,7 +236,7 @@ impl PagedAttentionLayer {
         let cached = has_cached_context(ctx);
         #[cfg(feature = "flash-attn")]
         {
-            if allow_fa2 && self.fa2_supported(query) {
+            if allow_fa2 && self.fa2_supported(query, key_cache.dtype()) {
                 return if cached {
                     let half = fa2_dtype(query.dtype(), key_cache.dtype());
                     let (k_ctx, v_ctx) = self.gather_context(key_cache, value_cache, ctx, half)?;
@@ -299,12 +299,21 @@ impl PagedAttentionLayer {
     }
 
     /// Whether FlashAttention-2 can run this prefill (CUDA, supported head size).
+    ///
+    /// F32 activations (GGUF) take FA2 through a half cast only over a
+    /// half-precision KV cache, whose K/V are half-rounded anyway; an all-F32
+    /// configuration stays on F32 SDPA so its precision is unchanged.
     #[cfg(feature = "flash-attn")]
-    fn fa2_supported(&self, query: &Tensor) -> bool {
+    fn fa2_supported(&self, query: &Tensor, cache_dtype: DType) -> bool {
+        let dtype_ok = match query.dtype() {
+            DType::F16 | DType::BF16 => true,
+            DType::F32 => matches!(cache_dtype, DType::F16 | DType::BF16),
+            _ => false,
+        };
         matches!(query.device(), Device::Cuda(_))
             && self.head_size % 8 == 0
             && (32..=256).contains(&self.head_size)
-            && matches!(query.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            && dtype_ok
     }
 
     /// FlashAttention-2 prefill using variable-length batching.
@@ -343,9 +352,26 @@ impl PagedAttentionLayer {
         let q = query.to_dtype(half)?.contiguous()?;
         let k = key.to_dtype(half)?.contiguous()?;
         let v = value.to_dtype(half)?.contiguous()?;
+        // candle-flash-attn launches on the legacy default stream
+        // (flash_api.cu: `cudaStream_t stream = 0`), while the serving device
+        // runs candle ops on its own stream (cuda_graphs::new_capturable_cuda_device),
+        // which does not order against it. Synchronize the context so the
+        // inputs are complete before the kernel and its output (and the
+        // inputs' lifetime) are settled before later ops on our stream.
+        let sync = || -> Result<()> {
+            if let Device::Cuda(d) = dev {
+                d.cuda_stream()
+                    .context()
+                    .synchronize()
+                    .map_err(|e| candle_core::Error::Msg(format!("FA2 context sync: {e}")))?;
+            }
+            Ok(())
+        };
+        sync()?;
         let out = candle_flash_attn::flash_attn_varlen(
             &q, &k, &v, &seqlens_q, &seqlens_k, max_q, max_k, self.scale, true,
         )?;
+        sync()?;
         let total_tokens = query.dims()[0];
         out.to_dtype(act_dtype)?
             .reshape((total_tokens, self.num_heads * self.head_size))
