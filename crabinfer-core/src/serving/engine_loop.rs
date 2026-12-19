@@ -159,6 +159,12 @@ pub enum EngineError {
     Shutdown,
     /// Too many concurrent requests (queue full).
     Overloaded,
+    /// The prompt does not fit the context window (`prompt_tokens >= max_model_len`).
+    /// Servers map this to HTTP 400.
+    PromptTooLong {
+        prompt_tokens: usize,
+        max_model_len: usize,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -166,6 +172,11 @@ impl std::fmt::Display for EngineError {
         match self {
             EngineError::Shutdown => write!(f, "engine has shut down"),
             EngineError::Overloaded => write!(f, "server is overloaded, try again later"),
+            EngineError::PromptTooLong { prompt_tokens, max_model_len } => write!(
+                f,
+                "This model's maximum context length is {max_model_len} tokens. However, your \
+                 request has {prompt_tokens} input tokens. Please reduce the length of the input."
+            ),
         }
     }
 }
@@ -190,6 +201,9 @@ pub struct EngineHandle {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Maximum concurrent requests before rejecting with 429.
     max_in_flight: usize,
+    /// Context window (prompt + generated tokens): `--max-model-len`, else
+    /// the model's `max_seq_len`. `submit` rejects prompts that do not fit.
+    max_model_len: usize,
     /// KV cache blocks currently in use (updated by engine loop).
     kv_blocks_used: Arc<std::sync::atomic::AtomicUsize>,
     /// Total KV cache blocks allocated.
@@ -374,6 +388,7 @@ impl Clone for EngineHandle {
             shutdown: self.shutdown.clone(),
             in_flight: self.in_flight.clone(),
             max_in_flight: self.max_in_flight,
+            max_model_len: self.max_model_len,
             kv_blocks_used: self.kv_blocks_used.clone(),
             kv_blocks_total: self.kv_blocks_total.clone(),
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
@@ -750,6 +765,7 @@ impl EngineHandle {
             shutdown,
             in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_in_flight: config.max_num_seqs,
+            max_model_len: model_config.max_seq_len,
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_rate_bps,
@@ -802,6 +818,7 @@ impl EngineHandle {
             shutdown: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_in_flight: 0,
+            max_model_len: usize::MAX,
             kv_blocks_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             kv_blocks_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -829,11 +846,24 @@ impl EngineHandle {
     /// Returns a receiver that yields generated tokens. When the receiver
     /// is dropped (e.g., client disconnects), the engine automatically
     /// cancels the request on the next scheduling step.
+    ///
+    /// Fails with [`EngineError::PromptTooLong`] when the prompt leaves no
+    /// room in the context window (`len >= max_model_len`, as vLLM), and
+    /// clamps `max_tokens` so prompt + output never exceeds `max_model_len`.
     pub fn submit(
         &self,
         prompt_tokens: Vec<u32>,
-        sampling_params: SamplingParams,
+        mut sampling_params: SamplingParams,
     ) -> Result<tokio::sync::mpsc::Receiver<GeneratedToken>, EngineError> {
+        if prompt_tokens.len() >= self.max_model_len {
+            return Err(EngineError::PromptTooLong {
+                prompt_tokens: prompt_tokens.len(),
+                max_model_len: self.max_model_len,
+            });
+        }
+        sampling_params.max_tokens =
+            sampling_params.max_tokens.min(self.max_model_len - prompt_tokens.len());
+
         // Check queue depth — reject early if overloaded
         let current = self.in_flight.load(Ordering::Relaxed);
         if current >= self.max_in_flight {
@@ -853,6 +883,11 @@ impl EngineHandle {
             .send(request)
             .map_err(|_| EngineError::Shutdown)?;
         Ok(rx)
+    }
+
+    /// Context window enforced by [`submit`](Self::submit).
+    pub fn max_model_len(&self) -> usize {
+        self.max_model_len
     }
 
     /// Number of in-flight requests (for metrics/health checks).

@@ -164,13 +164,7 @@ async fn serving_chat_completions(
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
-        match e {
-            EngineError::Overloaded => ServerError::too_many_requests("server is overloaded, try again later"),
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
-    })?;
+    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
 
     // Collect all generated tokens with timeout
     let mut generated_ids: Vec<u32> = Vec::new();
@@ -489,13 +483,7 @@ async fn serving_chat_completions_stream(
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
-        match e {
-            EngineError::Overloaded => ServerError::too_many_requests("server is overloaded, try again later"),
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
-    })?;
+    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -730,13 +718,9 @@ pub async fn completions(
     let request_start = Instant::now();
 
     let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
         state.metrics.inc_error();
         state.metrics.dec_running();
-        match e {
-            EngineError::Overloaded => ServerError::too_many_requests("server is overloaded, try again later"),
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
+        ServerError::from_engine(e)
     })?;
 
     // Collect generated tokens with timeout (mirrors chat path, simpler — no logprobs/tools)
