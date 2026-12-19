@@ -204,6 +204,9 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
         // Speculative drafting counters (Phase 15), summed across workers.
         out.push_str(&spec_metrics_text(&engine.spec_metrics()));
+        // MoE step metrics (12-06). Emitted for every serving model (zeros
+        // for dense ones) so dashboards stay stable.
+        out.push_str(&moe_metrics_text(&engine.moe_metrics()));
     }
 
     // Tokens per second (computed gauge)
@@ -310,6 +313,63 @@ mod spec_metrics_tests {
         assert!(t.contains("crabinfer_spec_skipped_total{reason=\"lookahead_alloc\"} 2\n"));
         assert!(t.contains("crabinfer_spec_source_switches_total{to=\"none\"} 0\n"));
         assert!(t.contains("crabinfer_spec_mtp_enabled 0\n"));
+    }
+}
+
+
+const MOE_EXECUTOR_LABELS: [&str; 5] = ["per_token", "grouped", "fused_half", "indexed_w4a16", "offloaded"];
+
+/// Prometheus text for the MoE counters (12-06, MOE-07).
+fn moe_metrics_text(m: &crabinfer_core::serving::engine_loop::MoeMetricsSnapshot) -> String {
+    let moe_nonfinite_total = m.nonfinite_total;
+    let mut out = format!(
+        "# HELP crabinfer_moe_steps_total Engine steps whose forward ran MoE layers.\n\
+         # TYPE crabinfer_moe_steps_total counter\n\
+         crabinfer_moe_steps_total {}\n\
+         # HELP crabinfer_moe_distinct_experts_per_step Mean distinct experts per MoE layer in the last MoE step.\n\
+         # TYPE crabinfer_moe_distinct_experts_per_step gauge\n\
+         crabinfer_moe_distinct_experts_per_step {:.3}\n\
+         # HELP crabinfer_moe_distinct_experts_max Max distinct experts over MoE layers in the last MoE step.\n\
+         # TYPE crabinfer_moe_distinct_experts_max gauge\n\
+         crabinfer_moe_distinct_experts_max {}\n\
+         # HELP crabinfer_moe_nonfinite_total Sequences failed for non-finite MoE output or logits (never cached).\n\
+         # TYPE crabinfer_moe_nonfinite_total counter\n\
+         crabinfer_moe_nonfinite_total {moe_nonfinite_total}\n\
+         # HELP crabinfer_moe_host_syncs_total MoE routing host syncs (RoutePlan::host calls).\n\
+         # TYPE crabinfer_moe_host_syncs_total counter\n\
+         crabinfer_moe_host_syncs_total {}\n\
+         # HELP crabinfer_moe_executor_calls_total MoE layer calls per expert executor.\n\
+         # TYPE crabinfer_moe_executor_calls_total counter\n",
+        m.steps_total,
+        m.distinct_experts_milli as f64 / 1000.0,
+        m.distinct_experts_max,
+        m.host_syncs_total,
+    );
+    for (label, n) in MOE_EXECUTOR_LABELS.iter().zip(m.executor_calls) {
+        out.push_str(&format!("crabinfer_moe_executor_calls_total{{executor=\"{label}\"}} {n}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod moe_metrics_tests {
+    use super::*;
+    use crabinfer_core::serving::engine_loop::MoeMetricsSnapshot;
+    use crabinfer_core::serving::models::moe::ExecutorKind;
+
+    #[test]
+    fn moe_metrics_text_format() {
+        let mut m = MoeMetricsSnapshot { steps_total: 3, distinct_experts_milli: 2500, ..Default::default() };
+        m.executor_calls[crabinfer_core::serving::engine_loop::moe_kind_index(ExecutorKind::Grouped)] = 9;
+        let t = moe_metrics_text(&m);
+        assert!(t.contains("crabinfer_moe_steps_total 3\n"));
+        assert!(t.contains("crabinfer_moe_distinct_experts_per_step 2.500\n"));
+        assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"grouped\"} 9\n"));
+        assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"per_token\"} 0\n"));
+        assert_eq!(t.matches("crabinfer_moe_executor_calls_total{").count(), ExecutorKind::ALL.len());
+        // Labels line up with ExecutorKind::ALL.
+        assert_eq!(ExecutorKind::ALL[1], ExecutorKind::Grouped);
+        assert_eq!(ExecutorKind::ALL[3], ExecutorKind::IndexedW4A16);
     }
 }
 

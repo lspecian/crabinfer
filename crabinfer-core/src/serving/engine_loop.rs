@@ -234,6 +234,8 @@ pub struct EngineHandle {
     embedding_model: Option<Arc<Mutex<Box<dyn ModelRunner>>>>,
     /// Speculative decoding counters (updated by the engine loop).
     spec_metrics: Arc<SpecMetrics>,
+    /// MoE step counters (updated by the engine loop, 12-06).
+    moe_metrics: Arc<MoeMetrics>,
 }
 
 /// Speculative decoding setup for [`EngineHandle::start_with_spec`].
@@ -241,6 +243,110 @@ pub struct SpecSetup {
     pub config: SpecConfig,
     /// Separate draft model (the `Model` source), if any.
     pub draft: Option<SpeculativeState>,
+}
+
+/// MoE step counters shared between the engine thread and its handles
+/// (12-06, MOE-06/MOE-07). Counters are monotonic; `distinct_experts_milli`
+/// and `distinct_experts_max` are gauges for the last MoE step.
+#[derive(Debug, Default)]
+pub struct MoeMetrics {
+    /// Engine steps whose target forward ran at least one MoE layer.
+    pub steps_total: std::sync::atomic::AtomicU64,
+    /// Last step's mean distinct experts per MoE layer, x1000.
+    pub distinct_experts_milli: std::sync::atomic::AtomicU64,
+    /// Last step's max distinct experts over MoE layers.
+    pub distinct_experts_max: std::sync::atomic::AtomicU64,
+    /// Sequences failed because of non-finite MoE output or logits.
+    pub nonfinite_total: std::sync::atomic::AtomicU64,
+    /// `RoutePlan::host()` syncs (0 for fully device-side executors).
+    pub host_syncs_total: std::sync::atomic::AtomicU64,
+    /// MoE layer calls per executor, indexed like `ExecutorKind::ALL`.
+    pub executor_calls: [std::sync::atomic::AtomicU64; 5],
+}
+
+/// Plain-value copy of [`MoeMetrics`] (summed/maxed across workers by
+/// `WorkerPool::moe_metrics`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoeMetricsSnapshot {
+    pub steps_total: u64,
+    pub distinct_experts_milli: u64,
+    pub distinct_experts_max: u64,
+    pub nonfinite_total: u64,
+    pub host_syncs_total: u64,
+    pub executor_calls: [u64; 5],
+}
+
+impl MoeMetrics {
+    pub fn snapshot(&self) -> MoeMetricsSnapshot {
+        let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        MoeMetricsSnapshot {
+            steps_total: ld(&self.steps_total),
+            distinct_experts_milli: ld(&self.distinct_experts_milli),
+            distinct_experts_max: ld(&self.distinct_experts_max),
+            nonfinite_total: ld(&self.nonfinite_total),
+            host_syncs_total: ld(&self.host_syncs_total),
+            executor_calls: std::array::from_fn(|i| ld(&self.executor_calls[i])),
+        }
+    }
+
+    /// Fold one step's stats into the shared counters.
+    fn record_step(&self, st: &super::models::moe::MoeStepStats) {
+        self.steps_total.fetch_add(1, Ordering::Relaxed);
+        if st.moe_layers > 0 {
+            self.distinct_experts_milli.store(
+                st.distinct_experts_sum * 1000 / st.moe_layers as u64,
+                Ordering::Relaxed,
+            );
+            self.distinct_experts_max
+                .store(st.distinct_experts_max as u64, Ordering::Relaxed);
+        }
+        self.host_syncs_total.fetch_add(st.host_syncs, Ordering::Relaxed);
+        for &(kind, n) in &st.executor_calls {
+            self.executor_calls[moe_kind_index(kind)].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+impl MoeMetricsSnapshot {
+    /// Calls served by `kind`.
+    pub fn executor_calls_for(&self, kind: super::models::moe::ExecutorKind) -> u64 {
+        self.executor_calls[moe_kind_index(kind)]
+    }
+
+    /// Last step's mean distinct experts per MoE layer.
+    pub fn distinct_experts_per_step(&self) -> f64 {
+        self.distinct_experts_milli as f64 / 1000.0
+    }
+
+    /// Combine two workers: counters add, gauges take the max.
+    pub fn merge(self, o: MoeMetricsSnapshot) -> MoeMetricsSnapshot {
+        MoeMetricsSnapshot {
+            steps_total: self.steps_total + o.steps_total,
+            distinct_experts_milli: self.distinct_experts_milli.max(o.distinct_experts_milli),
+            distinct_experts_max: self.distinct_experts_max.max(o.distinct_experts_max),
+            nonfinite_total: self.nonfinite_total + o.nonfinite_total,
+            host_syncs_total: self.host_syncs_total + o.host_syncs_total,
+            executor_calls: std::array::from_fn(|i| self.executor_calls[i] + o.executor_calls[i]),
+        }
+    }
+}
+
+/// Position of `kind` in `ExecutorKind::ALL` (the metrics index).
+pub fn moe_kind_index(kind: super::models::moe::ExecutorKind) -> usize {
+    super::models::moe::ExecutorKind::ALL
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(0)
+}
+
+/// Which sequence owns each flattened token row of a target forward
+/// (maps `MoeStepStats::nonfinite_tokens` to sequences).
+enum RowOwners<'a> {
+    /// One sequence per `query_start_loc` segment (plain steps).
+    Segments(&'a [SeqId]),
+    /// Per-row positions and KV slots (speculative verify rows): the owner
+    /// is the live sequence whose block for `position` holds `slot`.
+    Slots { positions: &'a [u32], slots: &'a [u32] },
 }
 
 /// Single source of truth for whether CUDA graphs run: `--enforce-eager` or a
@@ -286,6 +392,7 @@ impl Clone for EngineHandle {
             guided_cache_size: self.guided_cache_size.clone(),
             embedding_model: self.embedding_model.clone(),
             spec_metrics: self.spec_metrics.clone(),
+            moe_metrics: self.moe_metrics.clone(),
         }
     }
 }
@@ -507,6 +614,7 @@ impl EngineHandle {
         let guided_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guided_cache_evictions = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guided_cache_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let moe_metrics = Arc::new(MoeMetrics::default());
 
         // Speculative drafting runtime (draft model -> ModelDraft source).
         let spec_metrics = Arc::new(SpecMetrics::new());
@@ -635,6 +743,8 @@ impl EngineHandle {
             guided_cache_misses: guided_cache_misses.clone(),
             guided_cache_evictions: guided_cache_evictions.clone(),
             guided_cache_size: guided_cache_size.clone(),
+            moe_metrics: moe_metrics.clone(),
+            poisoned: std::collections::HashSet::new(),
         };
 
         let handle = Self {
@@ -662,6 +772,7 @@ impl EngineHandle {
             guided_cache_size,
             embedding_model: None,
             spec_metrics,
+            moe_metrics,
         };
         Ok((engine, handle))
     }
@@ -713,6 +824,7 @@ impl EngineHandle {
             guided_cache_size: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             embedding_model: Some(Arc::new(Mutex::new(model))),
             spec_metrics: Arc::new(SpecMetrics::new()),
+            moe_metrics: Arc::new(MoeMetrics::default()),
         }
     }
 
@@ -820,6 +932,21 @@ impl EngineHandle {
     /// Number of decode steps served by CUDA graph replay so far.
     pub fn cuda_graph_replays(&self) -> u64 {
         self.cuda_graph_replays.load(Ordering::Relaxed)
+    }
+
+    /// MoE step counters (all zero for dense models).
+    pub fn moe_metrics(&self) -> MoeMetricsSnapshot {
+        self.moe_metrics.snapshot()
+    }
+
+    /// Engine steps that ran MoE layers.
+    pub fn moe_steps_total(&self) -> u64 {
+        self.moe_metrics.steps_total.load(Ordering::Relaxed)
+    }
+
+    /// Sequences failed for non-finite MoE output or logits.
+    pub fn moe_nonfinite_total(&self) -> u64 {
+        self.moe_metrics.nonfinite_total.load(Ordering::Relaxed)
     }
 
     pub fn prefix_cache_hit_rate(&self) -> f64 {
@@ -1177,6 +1304,12 @@ pub(crate) struct ServingEngineInner {
     guided_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     guided_cache_evictions: Arc<std::sync::atomic::AtomicU64>,
     guided_cache_size: Arc<std::sync::atomic::AtomicU64>,
+    /// MoE step counters (shared with EngineHandle, 12-06).
+    moe_metrics: Arc<MoeMetrics>,
+    /// Sequences whose rows went non-finite in the current step's target
+    /// forward (filled by `forward_target`, consumed by sampling and by
+    /// `register_completed_blocks_guarded`).
+    poisoned: std::collections::HashSet<SeqId>,
 }
 
 impl ServingEngineInner {
@@ -1403,10 +1536,9 @@ impl ServingEngineInner {
     /// Sample one row of logits for `seq_id` with the request's full
     /// sampling semantics (guided mask, temperature/top-p/top-k, logprobs).
     /// `None` if the sequence vanished.
-    fn sample_row(&self, seq_id: SeqId, row: &Tensor) -> CandleResult<Option<Sampled>> {
-        // Ensure F32 for sampling (model might return F16 on Metal)
-        let row = if row.dtype() != DType::F32 { row.to_dtype(DType::F32)? } else { row.clone() };
-        let mut logits_vec: Vec<f32> = row.to_vec1()?;
+    /// Takes the host F32 row (`row_to_host`); callers check it with
+    /// `row_is_finite` first (12-06 backstop).
+    fn sample_vec(&self, seq_id: SeqId, mut logits_vec: Vec<f32>) -> CandleResult<Option<Sampled>> {
 
         // Get sampling params — skip sequence if it disappeared (e.g. cancelled)
         let params = match self.scheduler.get_sequence(seq_id) {
@@ -1669,9 +1801,9 @@ impl ServingEngineInner {
 
         // Eager execution (standard path)
         let batch = self.build_batch(output)?;
-        let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+        let owners = self.batch_owners(output);
         let t_fwd = std::time::Instant::now();
-        let logits = self.model.forward(&batch.input_ids, &ctx)?;
+        let logits = self.forward_target(&batch, RowOwners::Segments(&owners))?;
         self.note_forward(t_fwd, batch.query_start_loc.last().copied().unwrap_or(0))?;
 
         // On CUDA, try capturing a graph for this batch size if we don't have one
@@ -1719,6 +1851,11 @@ impl ServingEngineInner {
         let t_fwd = std::time::Instant::now();
         let logits = self.cuda_graph_cache.replay(batch_size)?.clone();
         self.note_forward(t_fwd, batch_size)?;
+        // Graph replay bypasses `forward_target`; drain stats the same way
+        // (None for dense models, and MoE models never capture).
+        self.poisoned.clear();
+        let owners = self.batch_owners(output);
+        self.absorb_moe_stats(&batch.query_start_loc, RowOwners::Segments(&owners));
 
         // Extract the portion of logits we need (graph may be padded)
         let logits = if logits.dim(0)? > batch_size {
@@ -1830,6 +1967,8 @@ impl ServingEngineInner {
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
+        // Dummy forward: discard its MoE stats so they never reach a real step.
+        let _ = self.model.take_moe_step_stats();
 
         // Synchronize to ensure all lazy init is complete
         if let Device::Cuda(dev) = &self.device {
@@ -1909,6 +2048,8 @@ impl ServingEngineInner {
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
+        // Captured (not executed) forward: discard any MoE stats it recorded.
+        let _ = self.model.take_moe_step_stats();
 
         // End capture (always, even if the forward failed, so the stream
         // leaves capture mode) and validate/instantiate the graph.
@@ -2061,6 +2202,117 @@ impl ServingEngineInner {
         })
     }
 
+    // ─── 12-06: target forward wrapper + MOE-06 gate ─────────────────────
+    //
+    // Every target-model forward goes through `forward_target` (the plain
+    // step and the speculative verify, `spec_target_forward`), and every
+    // prefix-cache publication goes through `register_completed_blocks_guarded`.
+    // Sampling paths add the host logits backstop (`row_is_finite`).
+
+    /// Sequence id per `query_start_loc` segment of `build_batch(output)`
+    /// (same skip rule as `build_batch`).
+    fn batch_owners(&self, output: &SchedulerOutput) -> Vec<SeqId> {
+        output
+            .scheduled
+            .iter()
+            .filter(|s| self.scheduler.get_sequence(s.seq_id).is_some())
+            .map(|s| s.seq_id)
+            .collect()
+    }
+
+    /// Run the target model, then drain its MoE step stats once (one D2H):
+    /// update the MoE counters and mark the owners of non-finite rows in
+    /// `self.poisoned` for this step.
+    fn forward_target(&mut self, batch: &BatchInput, owners: RowOwners<'_>) -> CandleResult<Tensor> {
+        self.poisoned.clear();
+        let result = {
+            let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+            self.model.forward(&batch.input_ids, &ctx)
+        };
+        match result {
+            Ok(logits) => {
+                self.absorb_moe_stats(&batch.query_start_loc, owners);
+                Ok(logits)
+            }
+            Err(e) => {
+                // Do not let a failed step's partial stats leak into the next.
+                let _ = self.model.take_moe_step_stats();
+                Err(e)
+            }
+        }
+    }
+
+    /// Drain `take_moe_step_stats` and fold it into the counters and the
+    /// poisoned set.
+    fn absorb_moe_stats(&mut self, query_start_loc: &[usize], owners: RowOwners<'_>) {
+        let Some(st) = self.model.take_moe_step_stats() else { return };
+        self.moe_metrics.record_step(&st);
+        for &t in &st.nonfinite_tokens {
+            match self.row_owner(t as usize, query_start_loc, &owners) {
+                Some(id) => {
+                    self.poisoned.insert(id);
+                }
+                None => tracing::warn!("non-finite MoE row {t} has no owning sequence"),
+            }
+        }
+    }
+
+    /// Owner of flattened row `t`.
+    fn row_owner(&self, t: usize, query_start_loc: &[usize], owners: &RowOwners<'_>) -> Option<SeqId> {
+        match owners {
+            RowOwners::Segments(ids) => {
+                let seg = query_start_loc.windows(2).position(|w| w[0] <= t && t < w[1])?;
+                ids.get(seg).copied()
+            }
+            RowOwners::Slots { positions, slots } => {
+                let (pos, slot) = (*positions.get(t)? as usize, *slots.get(t)? as usize);
+                let kv = self.scheduler.kv_cache();
+                self.token_senders.keys().copied().find(|&id| {
+                    self.scheduler
+                        .get_sequence(id)
+                        .is_some_and(|seq| kv.compute_slot(&seq.blocks, pos) == Some(slot))
+                })
+            }
+        }
+    }
+
+    /// The single prefix-cache publication point: refuses (returns false)
+    /// for sequences poisoned in this step. Phase 15's speculative
+    /// `apply_verify` reaches it through `spec_register_blocks`.
+    fn register_completed_blocks_guarded(&mut self, seq_id: SeqId) -> bool {
+        if self.poisoned.contains(&seq_id) {
+            return false;
+        }
+        self.scheduler.register_completed_blocks(seq_id);
+        true
+    }
+
+    /// Fail a sequence whose output went non-finite: finish it with
+    /// `FinishReason::Error`, send the error to the client (same contract
+    /// as a failed forward) and count it once. Idempotent.
+    fn fail_poisoned(&mut self, seq_id: SeqId, reason: &str) {
+        self.poisoned.insert(seq_id);
+        let live = self.scheduler.get_sequence(seq_id).is_some_and(|s| !s.is_finished());
+        if !live {
+            return;
+        }
+        tracing::warn!("Sequence {seq_id} failed: {reason}; its KV blocks are not cached");
+        self.moe_metrics.nonfinite_total.fetch_add(1, Ordering::Relaxed);
+        self.scheduler.finish_sequence(seq_id, FinishReason::Error);
+        if let Some(rs) = self.token_senders.remove(&seq_id) {
+            let _ = rs.sender.try_send(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+            });
+        }
+        self.guided_states.remove(&seq_id);
+        if let Some(rt) = &mut self.spec_runtime {
+            rt.on_remove(seq_id);
+        }
+    }
+
     /// Sample a token for each sequence and send results to clients.
     fn sample_and_distribute(
         &mut self,
@@ -2073,6 +2325,14 @@ impl ServingEngineInner {
         for sched in &output.scheduled {
             let seq_end = offset + sched.num_tokens;
 
+            // MOE-06: rows of this sequence went non-finite in the forward.
+            // Fail it loudly; never sample, advance or register its blocks.
+            if self.poisoned.contains(&sched.seq_id) {
+                self.fail_poisoned(sched.seq_id, "non-finite MoE output");
+                offset = seq_end;
+                continue;
+            }
+
             // Non-final chunk of a chunked prefill (or a prefix-hit suffix that
             // exceeds the budget): advance KV accounting and register completed
             // blocks, but do not sample, append or send a token yet.
@@ -2082,7 +2342,7 @@ impl ServingEngineInner {
                 .is_some_and(|seq| seq.num_computed_tokens() + sched.num_tokens < seq.num_tokens());
             if mid_prefill {
                 self.scheduler.update_after_step(sched.seq_id, sched.num_tokens);
-                self.scheduler.register_completed_blocks(sched.seq_id);
+                self.register_completed_blocks_guarded(sched.seq_id);
                 offset = seq_end;
                 continue;
             }
@@ -2090,7 +2350,14 @@ impl ServingEngineInner {
             // Extract logits for the last token of this sequence and sample
             // with the request's full semantics (guided mask, logprobs).
             let last_logits = logits.narrow(0, seq_end - 1, 1)?.squeeze(0)?;
-            let Some(sampled) = self.sample_row(sched.seq_id, &last_logits)? else {
+            let row = row_to_host(&last_logits)?;
+            // Host backstop: the row is on the host for sampling anyway.
+            if !row_is_finite(&row) {
+                self.fail_poisoned(sched.seq_id, "non-finite logits");
+                offset = seq_end;
+                continue;
+            }
+            let Some(sampled) = self.sample_vec(sched.seq_id, row)? else {
                 offset = seq_end;
                 continue;
             };
@@ -2103,7 +2370,7 @@ impl ServingEngineInner {
             // PCCH-01: register newly-completed prefill blocks so cache_salt isolation takes effect.
             // Safe to call on every step — the method's internal `block_end > num_computed` guard
             // skips partial blocks, and the decode-phase early return prevents per-token scans.
-            self.scheduler.register_completed_blocks(sched.seq_id);
+            self.register_completed_blocks_guarded(sched.seq_id);
 
             // Advance guided state, append, stop checks, send, finish.
             self.commit_token(sched.seq_id, sampled.token, sampled.logprob, sampled.top_logprobs);
@@ -2142,22 +2409,37 @@ impl spec_draft::SpecEngineCx for ServingEngineInner {
         self.guided_states.contains_key(&seq_id)
     }
 
-    // MERGE(12-06): swap to the 12-06 forward wrapper (MoE stats + poisoned rows).
+    // 12-06 forward wrapper: MoE stats + poisoned rows (owners by KV slot).
     fn spec_target_forward(&mut self, meta: &RowsMeta) -> CandleResult<Tensor> {
         let batch = meta.upload(&self.device)?;
-        let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
-        self.model.forward(&batch.input_ids, &ctx)
+        self.forward_target(
+            &batch,
+            RowOwners::Slots { positions: &meta.positions, slots: &meta.slots },
+        )
     }
 
-    // MERGE(12-06): swap to register_completed_blocks_guarded(seq_id).
+    // 12-06: the guarded registration (refuses poisoned sequences).
     fn spec_register_blocks(&mut self, seq_id: SeqId) {
-        self.scheduler.register_completed_blocks(seq_id);
+        self.register_completed_blocks_guarded(seq_id);
     }
 
+    // Poisoned (MoE flag or non-finite row): fail the sequence; `None`
+    // makes apply_verify skip it.
     fn sample_row(&mut self, seq_id: SeqId, row: &Tensor) -> CandleResult<Option<Sampled>> {
-        ServingEngineInner::sample_row(self, seq_id, row)
+        if self.poisoned.contains(&seq_id) {
+            self.fail_poisoned(seq_id, "non-finite MoE output");
+            return Ok(None);
+        }
+        let row = row_to_host(row)?;
+        if !row_is_finite(&row) {
+            self.fail_poisoned(seq_id, "non-finite logits");
+            return Ok(None);
+        }
+        ServingEngineInner::sample_vec(self, seq_id, row)
     }
 
+    // Accepted drafts of a poisoned sequence are never committed: fail it
+    // and report "finished" so apply_verify stops committing.
     fn commit_token(
         &mut self,
         seq_id: SeqId,
@@ -2165,11 +2447,26 @@ impl spec_draft::SpecEngineCx for ServingEngineInner {
         logprob: Option<f32>,
         top_logprobs: Option<Vec<TokenLogprob>>,
     ) -> bool {
+        if self.poisoned.contains(&seq_id) {
+            self.fail_poisoned(seq_id, "non-finite MoE output");
+            return true;
+        }
         ServingEngineInner::commit_token(self, seq_id, token, logprob, top_logprobs)
     }
 }
 
 // ─── Token sampling ──────────────────────────────────────────────────────
+
+/// One logits row as host F32 (the model might return F16/BF16).
+fn row_to_host(row: &Tensor) -> CandleResult<Vec<f32>> {
+    let row = if row.dtype() != DType::F32 { row.to_dtype(DType::F32)? } else { row.clone() };
+    row.to_vec1()
+}
+
+/// MOE-06 host backstop: a NaN/inf anywhere in the sampled row.
+fn row_is_finite(row: &[f32]) -> bool {
+    row.iter().all(|x| x.is_finite())
+}
 
 /// Sample a token from logits using the given sampling parameters.
 fn sample_token(logits: &[f32], params: &SamplingParams) -> u32 {
@@ -3105,3 +3402,7 @@ mod tests {
         assert_eq!(ServingEngineConfig::default().serving_dtype, ServingDType::Auto);
     }
 }
+
+#[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_moe_tests.rs"]
+mod moe_guard_tests;
