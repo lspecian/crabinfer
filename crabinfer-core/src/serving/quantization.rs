@@ -777,7 +777,11 @@ impl Module for GptqLinear {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         // Marlin fast path: requires both reformatted weights AND a backend
         if let (Some(ref qw_marlin), Some(ref backend)) = (&self.qweight_marlin, &self.backend) {
+            // The Marlin kernel computes in F16 (input cast inside) and returns F16;
+            // hand the result back in the caller's activation dtype so the residual
+            // stream (FP32 for quantized models, DTYPE-04) stays uniform.
             let result = backend.marlin_gemm(xs, qw_marlin, &self.scales, &self.qzeros, self.group_size)?;
+            let result = if result.dtype() != xs.dtype() { result.to_dtype(xs.dtype())? } else { result };
             return match &self.bias {
                 Some(b) => {
                     let b = b.to_dtype(result.dtype())?;
@@ -1114,6 +1118,22 @@ impl MaybeQuantizedLinear {
             Self::QMatMul(candle_core::quantized::QMatMul::Tensor(t)) => Some(t.dtype()),
             Self::QMatMul(candle_core::quantized::QMatMul::QTensor(_)) => Some(DType::F32),
             _ => None,
+        }
+    }
+
+    /// True for packed INT4 layers (GPTQ/AWQ).
+    pub fn is_packed_int4(&self) -> bool {
+        matches!(self, Self::Gptq(_) | Self::Awq(_))
+    }
+
+    /// True when the layer applies its own bias in `forward` (GPTQ/AWQ layers
+    /// load `{prefix}.bias` alongside the packed weights). Callers that add a
+    /// separately loaded bias must skip it in that case.
+    pub fn owns_bias(&self) -> bool {
+        match self {
+            Self::Gptq(g) => g.bias.is_some(),
+            Self::Awq(a) => a.inner.bias.is_some(),
+            _ => false,
         }
     }
 

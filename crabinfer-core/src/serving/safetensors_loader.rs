@@ -418,6 +418,10 @@ pub struct SafetensorsLlamaModel {
 }
 
 impl ModelRunner for SafetensorsLlamaModel {
+    fn graph_capture(&self) -> super::models::GraphCapture {
+        super::models::graph_capture_for_linear(self.layers.first().map(|l| &l.attn_q))
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
@@ -622,6 +626,10 @@ pub struct SafetensorsQwenModel {
 }
 
 impl ModelRunner for SafetensorsQwenModel {
+    fn graph_capture(&self) -> super::models::GraphCapture {
+        super::models::graph_capture_for_linear(self.layers.first().map(|l| &l.attn_q))
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
         let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
@@ -1275,19 +1283,21 @@ pub fn load_model_from_safetensors_with_backend(
 
                 // QKV biases (Qwen2 and Qwen3 both use them) — stored in the
                 // projections' compute dtype so the bias add matches q/k/v.
+                // GPTQ/AWQ linears already load and apply `{prefix}.bias`; adding it
+                // here as well would apply the bias twice.
                 let bias_dtype = attn_q.compute_dtype().unwrap_or(DType::F32);
-                let attn_q_bias = weights
-                    .get(&format!("{prefix}.self_attn.q_proj.bias"))
-                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
-                    .transpose()?;
-                let attn_k_bias = weights
-                    .get(&format!("{prefix}.self_attn.k_proj.bias"))
-                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
-                    .transpose()?;
-                let attn_v_bias = weights
-                    .get(&format!("{prefix}.self_attn.v_proj.bias"))
-                    .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
-                    .transpose()?;
+                let load_bias = |proj: &MaybeQuantizedLinear, name: &str| -> Result<Option<Tensor>> {
+                    if proj.owns_bias() {
+                        return Ok(None);
+                    }
+                    weights
+                        .get(&format!("{prefix}.self_attn.{name}.bias"))
+                        .map(|t| t.to_device(device).and_then(|t| t.to_dtype(bias_dtype)))
+                        .transpose()
+                };
+                let attn_q_bias = load_bias(&attn_q, "q_proj")?;
+                let attn_k_bias = load_bias(&attn_k, "k_proj")?;
+                let attn_v_bias = load_bias(&attn_v, "v_proj")?;
 
                 // QK normalization (Qwen3 only) — always FP32
                 let (attn_q_norm, attn_k_norm) = if has_qk_norm {
@@ -1349,7 +1359,9 @@ pub fn load_model_from_safetensors_with_backend(
                 });
             }
 
-            let has_biases = layers.first().map_or(false, |l| l.attn_q_bias.is_some());
+            let has_biases = layers
+                .first()
+                .map_or(false, |l| l.attn_q_bias.is_some() || l.attn_q.owns_bias());
             let has_norms = layers.first().map_or(false, |l| l.attn_q_norm.is_some());
             tracing::info!(
                 "{} model loaded: hidden={} heads={} kv_heads={} head_size={} layers={} vocab={} qkv_bias={} qk_norm={} quantization={}",

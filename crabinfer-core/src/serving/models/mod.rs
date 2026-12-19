@@ -95,6 +95,23 @@ pub enum GraphCapture {
     Unsupported(&'static str),
 }
 
+/// Capture verdict for dense-architecture models whose projections may be
+/// GPTQ/AWQ packed INT4.
+///
+/// The naive dequant path unpacks weights on the host every forward (device ->
+/// host copy, illegal while capturing), and capturing the Marlin path left the
+/// context in `CUDA_ERROR_INVALID_VALUE` on the 3060, so quantized safetensors
+/// models run eager.
+pub(crate) fn graph_capture_for_linear(first_proj: Option<&MaybeQuantizedLinear>) -> GraphCapture {
+    if first_proj.is_some_and(|p| p.is_packed_int4()) {
+        GraphCapture::Unsupported(
+            "GPTQ/AWQ layers are not capture-safe (host-side dequant; Marlin capture unvalidated)",
+        )
+    } else {
+        GraphCapture::Supported
+    }
+}
+
 pub trait ModelRunner: Send + Sync {
     /// Declares whether CUDA graph capture is safe for this model.
     /// Default: [`GraphCapture::Supported`].
