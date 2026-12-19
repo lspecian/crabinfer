@@ -60,6 +60,7 @@ MIN_AVAIL_GIB="${HEADLINE_MIN_AVAIL_GIB:-22}"
 SWAP_MAX_KIB=$((10 * 1024))
 HEALTH_TIMEOUT="${HEADLINE_HEALTH_TIMEOUT:-900}"
 RAM_TOL_MIB=512
+REQ_TIMEOUT="${HEADLINE_REQUEST_TIMEOUT:-1800}"
 
 MODEL_REPO="Qwen/Qwen3-30B-A3B-GPTQ-Int4"
 MODEL_REV="9b534e4318b7ebc3c961a839f13eb18b1833f441"
@@ -93,7 +94,9 @@ base_flags() {
   kv="$(kv_mode)"
   # batch 4 keeps 8192 only with int8 KV (it passed the 13-06b gate); fp16 KV drops to 2048
   if [[ "$batch" != 1 && "$kv" != int8 ]]; then len=2048; fi
-  echo "--model $MODEL_DIR --serving --expert-offload --expert-cache-mib auto --offload-max-batch $batch --max-model-len $len --kv $kv"
+  # --request-timeout-secs: the default 120 s now returns 504 (no longer finish_reason
+  # length), so a slow 30B request would be cut; 1800 s bounds a hung run instead.
+  echo "--model $MODEL_DIR --serving --expert-offload --expert-cache-mib auto --offload-max-batch $batch --max-model-len $len --kv $kv --request-timeout-secs $REQ_TIMEOUT"
 }
 
 # ---------------------------------------------------------------- python helper
@@ -249,8 +252,13 @@ def cmd_summarize(args):
     hs, hc = delta("crabinfer_expert_request_hit_rate_sum"), delta("crabinfer_expert_request_hit_rate_count")
     s["request_hit_rate_mean"] = (hs / hc) if hs is not None and hc else None
     for k in ["swaps_total", "prefetch_issued_total", "prefetch_used_total", "pcie_bytes_total",
-              "cpu_computed_total", "tokens_total", "hits_total", "misses_total", "offload_steps_total"]:
+              "cpu_computed_total", "tokens_total", "hits_total", "misses_total", "offload_steps_total",
+              "layers_overlapped_total"]:
         s["d_" + k] = delta("crabinfer_expert_" + k)
+    # overlap (14-06): share of offloaded MoE layer calls (steps x 48 layers) whose GPU hits
+    # were still running when the CPU misses started
+    st, ov = s["d_offload_steps_total"], s["d_layers_overlapped_total"]
+    s["overlap_frac"] = (ov / (st * 48)) if st and ov is not None else None
     for k in ["arena_bytes", "arena_pinned_bytes", "cache_slots", "cache_bytes", "cache_budget_bytes",
               "vram_floor_bytes", "h2d_gbps", "offload_tau", "profile_loaded", "adapt_enabled", "prefetch_enabled"]:
         s["expert_" + k] = g("crabinfer_expert_" + k)
@@ -802,8 +810,8 @@ self_test() {
   kill "$child" 2>/dev/null; wait "$child" 2>/dev/null || true
   py selftest
   # flags are built from the pinned snapshot dir
-  [[ "$(HEADLINE_KV=int8 base_flags 4)" == *"--offload-max-batch 4 --max-model-len 8192 --kv int8" ]] || die "base_flags int8"
-  [[ "$(HEADLINE_KV=auto base_flags 4)" == *"--max-model-len 2048 --kv auto" ]] || die "base_flags auto"
+  [[ "$(HEADLINE_KV=int8 base_flags 4)" == *"--offload-max-batch 4 --max-model-len 8192 --kv int8 --request-timeout-secs $REQ_TIMEOUT" ]] || die "base_flags int8"
+  [[ "$(HEADLINE_KV=auto base_flags 4)" == *"--max-model-len 2048 --kv auto --request-timeout-secs $REQ_TIMEOUT" ]] || die "base_flags auto"
   [[ "$(HEADLINE_KV=int8 base_flags 1)" == "--model $MODEL_DIR --serving --expert-offload"* ]] || die "base_flags b1"
   log "offline checks OK"
 
