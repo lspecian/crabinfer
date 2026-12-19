@@ -1,0 +1,42 @@
+{
+  "model": "claude-synthetic-0",
+  "max_tokens": 32,
+  "stream": false,
+  "system": [
+    {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=0.0.0.000; cc_entrypoint=cli;"
+    },
+    {
+      "type": "text",
+      "text": "You are an agent running in a synthetic CLI.",
+      "cache_control": {
+        "type": "ephemeral",
+        "ttl": "1h"
+      }
+    },
+    {
+      "type": "text",
+      "text": "You are a helpful coding assistant. Follow the rules below. You are a helpful coding assistant. Follow the rules below. You are a helpful coding assistant. Follow the rules below. You are a helpful coding assistant. Follow the rules below. You are a helpful coding assistant. Follow the rules below.",
+      "cache_control": {
+        "type": "ephemeral",
+        "ttl": "1h"
+      }
+    }
+  ],
+  "tools": [],
+  "metadata": {
+    "user_id": "synthetic"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "hi"
+        }
+      ]
+    }
+  ]
+}
