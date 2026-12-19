@@ -77,6 +77,146 @@ pub fn kv_mode_gauge_text(kv_mode: &str, bytes_per_block: u64) -> String {
     )
 }
 
+/// Host KV tier (HKV-05) and host RAM accountant (HKV-03) series, plus
+/// `crabinfer_prompt_tokens_computed_total` (16-05).
+///
+/// Without a tier (`host` None) the host_kv series render as zeros so scrapes
+/// stay stable. `crabinfer_host_kv_budget_bytes` comes from the tier stats
+/// (it is part of them); the startup report adds
+/// `crabinfer_host_ram_available_at_sizing_bytes`. The namespace info line is
+/// emitted only when a tier exists.
+pub fn host_kv_metrics_text(
+    host: Option<&crabinfer_core::serving::host_kv::HostKvStatsSnapshot>,
+    ns: Option<&crabinfer_core::serving::engine_loop::HostKvNamespaceInfo>,
+    report: Option<&crate::state::HostKvReport>,
+    ram: &crabinfer_core::serving::host_ram::HostRamSnapshot,
+    prompt_tokens_computed: u64,
+) -> String {
+    use std::fmt::Write;
+    let mut out = match host {
+        Some(h) => h.prometheus_text(),
+        None => crabinfer_core::serving::host_kv::HostKvStatsSnapshot::default().prometheus_text(),
+    };
+    if !out.contains("# TYPE crabinfer_host_kv_budget_bytes ") {
+        let _ = write!(
+            out,
+            "# HELP crabinfer_host_kv_budget_bytes Host KV tier configured budget.\n\
+             # TYPE crabinfer_host_kv_budget_bytes gauge\n\
+             crabinfer_host_kv_budget_bytes {}\n",
+            report.map_or(0, |r| r.budget_bytes)
+        );
+    }
+    let _ = write!(
+        out,
+        "# HELP crabinfer_host_ram_available_at_sizing_bytes Available host RAM when the host KV tier was sized (after the model and expert arena load).\n\
+         # TYPE crabinfer_host_ram_available_at_sizing_bytes gauge\n\
+         crabinfer_host_ram_available_at_sizing_bytes {}\n",
+        report.map_or(0, |r| r.available_at_sizing)
+    );
+    if let Some(ns) = ns {
+        let _ = write!(
+            out,
+            "# HELP crabinfer_host_kv_namespace_info Host KV tier isolation namespace (model, KV mode, dtype).\n\
+             # TYPE crabinfer_host_kv_namespace_info gauge\n\
+             crabinfer_host_kv_namespace_info{{namespace=\"{}\",kv_mode=\"{}\",data_dtype=\"{}\"}} 1\n",
+            ns.hex, ns.kv_mode, ns.data_dtype
+        );
+    }
+    out.push_str(&ram.prometheus_text());
+    let _ = write!(
+        out,
+        "# HELP crabinfer_prompt_tokens_computed_total Prompt tokens actually run through prefill (excludes GPU prefix hits and host-tier restores).\n\
+         # TYPE crabinfer_prompt_tokens_computed_total counter\n\
+         crabinfer_prompt_tokens_computed_total {prompt_tokens_computed}\n"
+    );
+    out
+}
+
+#[cfg(test)]
+mod host_kv_metrics_tests {
+    use super::host_kv_metrics_text;
+    use crabinfer_core::serving::engine_loop::HostKvNamespaceInfo;
+    use crabinfer_core::serving::host_kv::HostKvStatsSnapshot;
+    use crabinfer_core::serving::host_ram::HostRamSnapshot;
+
+    const HKV05: &[&str] = &[
+        "crabinfer_host_kv_restored_tokens_total",
+        "crabinfer_host_kv_restored_blocks_total",
+        "crabinfer_host_kv_demoted_blocks_total",
+        "crabinfer_host_kv_deduped_blocks_total",
+        "crabinfer_host_kv_evictions_total",
+        "crabinfer_host_kv_lookups_total",
+        "crabinfer_host_kv_hits_total",
+        "crabinfer_host_kv_hit_rate",
+        "crabinfer_host_kv_skipped_total",
+        "crabinfer_host_kv_bytes",
+        "crabinfer_host_kv_capacity_bytes",
+        "crabinfer_host_kv_budget_bytes",
+        "crabinfer_host_kv_blocks",
+        "crabinfer_host_kv_copy_bytes_total",
+        "crabinfer_host_kv_restore_seconds_total",
+        "crabinfer_prefix_pinned_tokens",
+        "crabinfer_prefix_pin_events_total",
+        "crabinfer_host_ram_reserved_bytes",
+        "crabinfer_host_ram_floor_bytes",
+        "crabinfer_host_ram_available_bytes",
+        "crabinfer_host_ram_refusals_total",
+        "crabinfer_host_ram_available_at_sizing_bytes",
+        "crabinfer_prompt_tokens_computed_total",
+    ];
+
+    fn type_lines(t: &str) -> Vec<&str> {
+        t.lines().filter(|l| l.starts_with("# TYPE ")).map(|l| l.split(' ').nth(2).unwrap()).collect()
+    }
+
+    #[test]
+    fn metrics_host_kv_present() {
+        let snap = HostKvStatsSnapshot {
+            restored_tokens: 144,
+            restored_blocks: 9,
+            budget_bytes: 8 << 20,
+            lookups: 4,
+            hits: 1,
+            ..Default::default()
+        };
+        let ram = HostRamSnapshot { reserved_host_kv: 8 << 20, floor: 1 << 30, cap: Some(2 << 30), ..Default::default() };
+        let ns = HostKvNamespaceInfo { hex: "abc123".into(), kv_mode: "int8".into(), data_dtype: "U8".into() };
+        let rep = crate::state::HostKvReport { budget_bytes: 8 << 20, available_at_sizing: 77, ..Default::default() };
+        let t = host_kv_metrics_text(Some(&snap), Some(&ns), Some(&rep), &ram, 321);
+        for name in HKV05 {
+            assert!(t.contains(&format!("# TYPE {name} ")), "missing {name}\n{t}");
+        }
+        assert!(t.contains("# TYPE crabinfer_prompt_tokens_computed_total counter\n"));
+        assert!(t.contains("crabinfer_prompt_tokens_computed_total 321\n"));
+        assert!(t.contains("crabinfer_host_kv_restored_tokens_total 144\n"));
+        assert!(t.contains("crabinfer_host_kv_budget_bytes 8388608\n"));
+        assert!(t.contains("crabinfer_host_ram_available_at_sizing_bytes 77\n"));
+        assert!(t.contains("crabinfer_host_ram_limit_bytes 2147483648\n"));
+        assert!(t.contains("crabinfer_host_ram_reserved_bytes{consumer=\"host_kv\"} 8388608\n"));
+        assert!(t.contains(
+            "crabinfer_host_kv_namespace_info{namespace=\"abc123\",kv_mode=\"int8\",data_dtype=\"U8\"} 1\n"
+        ));
+        let types = type_lines(&t);
+        let mut dedup = types.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(types.len(), dedup.len(), "duplicate TYPE lines");
+    }
+
+    #[test]
+    fn metrics_host_kv_absent() {
+        let t = host_kv_metrics_text(None, None, None, &HostRamSnapshot::default(), 0);
+        assert!(t.contains("crabinfer_host_kv_restored_tokens_total 0\n"));
+        assert!(t.contains("crabinfer_host_kv_budget_bytes 0\n"));
+        assert!(t.contains("crabinfer_host_kv_skipped_total{reason=\"floor\"} 0\n"));
+        assert!(t.contains("crabinfer_host_ram_reserved_bytes{consumer=\"expert_arena\"} 0\n"));
+        assert!(t.contains("# TYPE crabinfer_host_ram_floor_bytes gauge\n"));
+        assert!(t.contains("crabinfer_prompt_tokens_computed_total 0\n"));
+        assert!(!t.contains("crabinfer_host_kv_namespace_info"));
+        assert!(!t.contains("crabinfer_host_ram_limit_bytes"), "no cap, no limit series");
+    }
+}
+
 /// Prometheus text for `crabinfer_attention_fa2_varlen_calls_total`.
 pub fn fa2_varlen_gauge_text(calls: u64) -> String {
     format!(
@@ -204,12 +344,20 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
              # HELP crabinfer_prefix_cache_misses_total Admitted sequences that reused no cached blocks.\n\
              # TYPE crabinfer_prefix_cache_misses_total counter\n\
              crabinfer_prefix_cache_misses_total {prefix_misses}\n\
-             # HELP crabinfer_prefix_cache_hit_tokens_total Prompt tokens served from the prefix cache instead of prefill.\n\
+             # HELP crabinfer_prefix_cache_hit_tokens_total Prompt tokens served from the prefix cache instead of prefill (includes host-tier restores).\n\
              # TYPE crabinfer_prefix_cache_hit_tokens_total counter\n\
              crabinfer_prefix_cache_hit_tokens_total {prefix_hit_tokens}\n\
              # HELP crabinfer_requests_waiting Number of requests waiting in scheduler queue.\n\
              # TYPE crabinfer_requests_waiting gauge\n\
              crabinfer_requests_waiting {num_waiting}\n"
+        ));
+        // host KV tier + host RAM accountant (16-05).
+        out.push_str(&host_kv_metrics_text(
+            engine.host_kv_stats().as_ref(),
+            engine.host_kv_namespace().as_ref(),
+            state.host_kv.as_ref(),
+            &state.host_ram.snapshot(),
+            engine.prompt_tokens_computed(),
         ));
         // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
         out.push_str(&fa2_varlen_gauge_text(
@@ -240,6 +388,11 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         // MoE step metrics (12-06). Emitted for every serving model (zeros
         // for dense ones) so dashboards stay stable.
         out.push_str(&moe_metrics_text(&engine.moe_metrics()));
+    }
+
+    // The legacy engine has no tier; the accountant series are still emitted.
+    if state.serving_engine.is_none() {
+        out.push_str(&state.host_ram.snapshot().prometheus_text());
     }
 
     // Expert offload (Phase 14): only when --expert-offload is on.
