@@ -155,3 +155,40 @@ async fn metrics_shape() {
     }
     assert!(text.contains("\ncrabinfer_spec_mtp_enabled 0\n"), "{text}");
 }
+
+// ─── N-gram source (15-03) ───────────────────────────────────────────────
+
+/// DRAFT-02: n-gram drafts are accepted through the server on a repetitive
+/// prompt (tiny MiMo BigramIdentity target: its greedy continuation cycles),
+/// with greedy output identical to spec off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ngram_accepts_on_repetition() {
+    use crabinfer_core::serving::testing::tiny_mimo::{write_tiny_mimo, TinyMimoVariant};
+    let target = tempfile::tempdir().unwrap();
+    write_tiny_mimo(target.path(), TinyMimoVariant::BigramIdentity).unwrap();
+    let prompt = "abcdefghijkl".repeat(6);
+    const N: u32 = 48;
+
+    let off = spec_state(target.path(), |c| c.spec = Some("off".to_string()));
+    let off_text = complete_greedy(&off, &prompt, N).await;
+    drop(off);
+
+    let spec = spec_state(target.path(), |c| {
+        c.spec = Some("ngram".to_string());
+        c.num_draft_tokens = 5;
+    });
+    let spec_text = complete_greedy(&spec, &prompt, N).await;
+    assert!(!off_text.is_empty(), "empty reference completion");
+    assert_eq!(spec_text, off_text, "spec ngram output differs from spec off");
+
+    let (_, text) = get_text(&spec, "/metrics").await;
+    let offered = metric(&text, r#"crabinfer_spec_draft_tokens_offered_total{source="ngram"}"#);
+    let accepted = metric(&text, r#"crabinfer_spec_draft_tokens_accepted_total{source="ngram"}"#);
+    let emitted = metric(&text, r#"crabinfer_spec_emitted_tokens_total{source="ngram"}"#);
+    let verify = metric(&text, "crabinfer_spec_verify_steps_total");
+    eprintln!("spec ngram: offered={offered} accepted={accepted} emitted={emitted} verify_steps={verify}");
+    assert!(accepted > 0.0, "no accepted ngram drafts\n{text}");
+    assert!(offered >= accepted);
+    assert!(emitted > verify, "ngram must emit more than one token per verify step on average");
+    assert_eq!(metric(&text, r#"crabinfer_spec_draft_tokens_offered_total{source="model"}"#), 0.0);
+}

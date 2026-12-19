@@ -513,11 +513,15 @@ impl EngineHandle {
         let spec_runtime = spec.map(|s| {
             let mut cfg = s.config;
             cfg.max_num_batched_tokens = config.max_num_batched_tokens;
-            let sources: Vec<Box<dyn DraftSource>> = s
+            let mut sources: Vec<Box<dyn DraftSource>> = s
                 .draft
                 .into_iter()
                 .map(|d| Box::new(spec_draft::model_draft::ModelDraft::new(d)) as Box<dyn DraftSource>)
                 .collect();
+            // N-gram source: selected explicitly or available to Auto.
+            if matches!(cfg.mode, SpecMode::Fixed(DraftKind::Ngram) | SpecMode::Auto) {
+                sources.push(Box::new(spec_draft::ngram::NgramDraft::new(cfg.ngram.clone())));
+            }
             tracing::info!("Speculative drafting: mode {:?}, k={}", cfg.mode, cfg.num_draft_tokens);
             SpecRuntime::new(cfg, sources, spec_metrics.clone())
         });

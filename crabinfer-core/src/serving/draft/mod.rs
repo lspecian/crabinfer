@@ -14,6 +14,7 @@
 pub mod gate;
 pub mod metrics;
 pub mod model_draft;
+pub mod ngram;
 pub mod verify;
 
 use std::sync::Arc;

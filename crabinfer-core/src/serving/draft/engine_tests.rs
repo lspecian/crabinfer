@@ -470,3 +470,153 @@ fn spec_off_unchanged() {
     assert_eq!(tc.total(), steps);
     assert_eq!(h.spec_metrics(), SpecMetricsSnapshot::default());
 }
+
+// ─── N-gram source (15-03) ───────────────────────────────────────────────
+
+use super::ngram::NgramDraft;
+use crate::serving::sequence::Sequence;
+use crate::serving::ngram_draft::NgramDraftConfig;
+
+fn ngram_setup(k: usize) -> SpecSetup {
+    SpecSetup {
+        config: SpecConfig { mode: SpecMode::Fixed(DraftKind::Ngram), num_draft_tokens: k, ..SpecConfig::default() },
+        draft: None,
+    }
+}
+
+/// `period`-token pattern repeated to `len` tokens.
+fn repeated(period: &[u32], len: usize) -> Vec<u32> {
+    period.iter().copied().cycle().take(len).collect()
+}
+
+/// Wraps an `NgramDraft`, counting `on_remove` and recording, at every
+/// `observe`, whether a sequence had to be re-initialised lazily.
+struct ProbeNgram {
+    inner: NgramDraft,
+    removes: Arc<AtomicUsize>,
+    lazy_rebuilds: Arc<AtomicUsize>,
+    removed: std::collections::HashSet<SeqId>,
+}
+
+impl DraftSource for ProbeNgram {
+    fn kind(&self) -> DraftKind {
+        DraftKind::Ngram
+    }
+    fn max_k(&self) -> usize {
+        self.inner.max_k()
+    }
+    fn on_admit(&mut self, seq: &Sequence) {
+        self.inner.on_admit(seq)
+    }
+    fn on_remove(&mut self, seq_id: SeqId) {
+        self.removes.fetch_add(1, Ordering::SeqCst);
+        self.removed.insert(seq_id);
+        self.inner.on_remove(seq_id)
+    }
+    fn debug_check(&self, seq: &Sequence) -> std::result::Result<(), String> {
+        self.inner.debug_check(seq)
+    }
+    fn observe(&mut self, cx: &mut DraftCx, obs: &StepObservation) -> Result<()> {
+        for o in obs.committed {
+            if self.removed.remove(&o.seq_id) && self.inner.history_len(o.seq_id).is_none() {
+                self.lazy_rebuilds.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.inner.observe(cx, obs)?;
+        for o in obs.committed {
+            if let Some(seq) = cx.scheduler.get_sequence(o.seq_id) {
+                if seq.is_running() {
+                    assert_eq!(self.inner.history_len(o.seq_id), Some(seq.num_tokens()));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn propose(&mut self, cx: &mut DraftCx, req: &[(SeqId, usize)]) -> Result<Vec<DraftProposal>> {
+        self.inner.propose(cx, req)
+    }
+}
+
+/// History == all_tokens after prefill chunks, plain decode and verify steps
+/// with mixed accept counts (debug_check runs inside spec_invariants every step).
+#[test]
+fn ngram_history_tracks_all_tokens() {
+    let fx = fixture();
+    // 40-token repetitive prompt at budget 16: 3 prefill chunks.
+    let prompts = vec![repeated(&[10, 11, 12, 13, 14, 15, 16], 40), repeated(&[20, 21, 22], 18)];
+    let params = greedy(24);
+    let (mut eng, h) = build(&fx, load(&fx.dir), Some(ngram_setup(4)), engine_cfg(64, 16));
+    let (outs, _) = drive(&mut eng, &h, &prompts, &params, |e| e.spec_invariants().unwrap());
+    let m = h.spec_metrics();
+    assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
+    assert!(outs.iter().all(|o| !o.is_empty()));
+}
+
+/// Forced recompute preemption: on_remove drops the history; the requeued
+/// sequence (no new admission) is rebuilt lazily from all_tokens.
+#[test]
+fn ngram_lazy_init_after_preempt() {
+    let fx = fixture();
+    let prompts = vec![repeated(&[10, 11, 12, 13, 14], 15), repeated(&[30, 31, 32], 15)];
+    let params = greedy(30);
+    let want = reference(&fx, &prompts, &params);
+    let (mut eng, h) = build(&fx, load(&fx.dir), Some(ngram_setup(3)), engine_cfg(3, 256));
+    let removes = Arc::new(AtomicUsize::new(0));
+    let lazy = Arc::new(AtomicUsize::new(0));
+    eng.spec_runtime.as_mut().unwrap().add_source(Box::new(ProbeNgram {
+        inner: NgramDraft::new(NgramDraftConfig::default()),
+        removes: removes.clone(),
+        lazy_rebuilds: lazy.clone(),
+        removed: Default::default(),
+    }));
+    let (got, _) = drive(&mut eng, &h, &prompts, &params, |_| {});
+    assert!(removes.load(Ordering::SeqCst) >= 3, "2 finishes + a preemption");
+    assert!(lazy.load(Ordering::SeqCst) >= 1, "a preempted sequence must be rebuilt lazily");
+    assert_eq!(got, want, "ngram output after preemption differs from spec off");
+}
+
+/// No repeated n-gram -> empty proposal; the engine treats the seq as k = 0.
+#[test]
+fn ngram_no_match_offers_zero() {
+    let fx = fixture();
+    let (mut eng, h) = build(&fx, load(&fx.dir), Some(ngram_setup(4)), engine_cfg(64, 256));
+    let _rx = h.submit((10..40).collect(), greedy(8)).unwrap();
+    assert!(eng.step_once()); // prefill
+    let id: SeqId = 1; // first sequence id of a fresh scheduler
+    assert!(SpecEngineCx::scheduler(&eng).get_sequence(id).is_some_and(|s| !s.is_prefill()));
+    let mut rt = eng.spec_runtime.take().unwrap();
+    let props = {
+        let mut cx = SpecEngineCx::draft_cx(&eng, 256);
+        rt.source_mut(DraftKind::Ngram).unwrap().propose(&mut cx, &[(id, 4)]).unwrap()
+    };
+    assert!(props[0].tokens.is_empty(), "{:?}", props[0].tokens);
+    assert!(props[0].probs.is_none());
+    eng.spec_runtime = Some(rt);
+    // One more step: k = 0 -> plain decode, nothing offered.
+    let before = h.spec_metrics();
+    assert!(eng.step_once());
+    let after = h.spec_metrics();
+    assert_eq!(after.offered(DraftKind::Ngram), before.offered(DraftKind::Ngram));
+    assert_eq!(after.verify_steps, before.verify_steps);
+}
+
+/// HARD: Fixed(Ngram) greedy == Off (tiny Llama, prompts with repeats).
+#[test]
+fn ngram_engine_greedy_equals_off() {
+    let fx = fixture();
+    let prompts = vec![
+        repeated(&[10, 11, 12, 13], 24),
+        repeated(&[40, 41, 42, 43, 44, 45], 30),
+        [repeated(&[5, 6, 7], 12), (50..60).collect()].concat(),
+    ];
+    let params = greedy(32);
+    let want = reference(&fx, &prompts, &params);
+    let (target, counts) = counting(&fx.dir);
+    let (mut eng, h) = build(&fx, target, Some(ngram_setup(5)), engine_cfg(64, 256));
+    let (got, steps) = drive(&mut eng, &h, &prompts, &params, |_| {});
+    assert_eq!(got, want);
+    let m = h.spec_metrics();
+    eprintln!("ngram: offered={} accepted={} verify={}", m.offered(DraftKind::Ngram), m.accepted(DraftKind::Ngram), m.verify_steps);
+    assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
+    assert_eq!(counts.total(), steps, "one target forward per engine step");
+}
