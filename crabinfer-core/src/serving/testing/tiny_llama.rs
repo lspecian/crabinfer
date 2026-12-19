@@ -416,3 +416,110 @@ mod cuda_tests {
         }
     }
 }
+
+/// Chunked prefill continuation on CPU (runs in every build).
+#[cfg(test)]
+mod chunked_tests {
+    use super::*;
+    use crate::serving::engine_loop::{EngineHandle, ServingEngineConfig};
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use candle_core::DType;
+    use tokenizers::Tokenizer;
+
+    /// Run the tiny Llama engine on CPU with the given token budget.
+    ///
+    /// Scenario: a short prompt A is submitted and decodes; once its first
+    /// token arrives, a long prompt B (> budget) is submitted, so B's chunked
+    /// prefill shares steps with A's decode (mixed batches). When `warm` is
+    /// set, a request with B's first 40 tokens runs first, so B is admitted
+    /// with a prefix-cache hit and an uncached suffix longer than the budget.
+    /// Returns (A tokens, B tokens, prefix hit tokens).
+    fn engine_chunked(budget: usize, prefix_cache: bool, warm: bool) -> (Vec<u32>, Vec<u32>, u64) {
+        let dev = Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model =
+            load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let enc = |p: &str| tok.encode(p, false).unwrap().get_ids().to_vec();
+        let a_prompt = enc("short one");
+        let b_prompt = enc(
+            "a much longer prompt that spans several chunks of sixteen tokens each, \
+             so the scheduler must continue its prefill across steps",
+        );
+        assert!(b_prompt.len() > 40 + budget.min(16) + 16, "b prompt too short");
+        let handle = EngineHandle::start(
+            model,
+            tok.clone(),
+            EOS_TOKEN_ID,
+            dev.clone(),
+            ServingEngineConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: budget,
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: prefix_cache,
+                enforce_eager: true,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        let params = crate::serving::sequence::SamplingParams {
+            temperature: 0.0,
+            max_tokens: 12,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (a, b) = rt.block_on(async {
+            async fn collect(
+                rx: &mut tokio::sync::mpsc::Receiver<crate::serving::engine_loop::GeneratedToken>,
+                first: Option<u32>,
+            ) -> Vec<u32> {
+                let mut v: Vec<u32> = first.into_iter().collect();
+                while let Some(t) = rx.recv().await {
+                    assert_ne!(
+                        t.finish_reason,
+                        Some(crate::serving::sequence::FinishReason::Error),
+                        "engine forward failed"
+                    );
+                    v.push(t.token_id);
+                    if t.finish_reason.is_some() {
+                        break;
+                    }
+                }
+                v
+            }
+            if warm {
+                let mut rx = handle.submit(b_prompt[..40].to_vec(), params.clone()).unwrap();
+                collect(&mut rx, None).await;
+            }
+            let mut rx_a = handle.submit(a_prompt.clone(), params.clone()).unwrap();
+            let first_a = rx_a.recv().await.unwrap().token_id;
+            let mut rx_b = handle.submit(b_prompt.clone(), params.clone()).unwrap();
+            let a = collect(&mut rx_a, Some(first_a)).await;
+            let b = collect(&mut rx_b, None).await;
+            (a, b)
+        });
+        let hit_tokens = handle.prefix_cache_hit_tokens();
+        handle.shutdown();
+        (a, b, hit_tokens)
+    }
+
+    /// Chunked prefill (budget 16) gives the same greedy output as a single
+    /// prefill (budget 4096), with a co-scheduled decode sequence, and also
+    /// when the prefix-cache suffix is longer than the budget.
+    #[test]
+    fn tiny_llama_chunked_prefill_matches_unchunked() {
+        let (a_ref, b_ref, _) = engine_chunked(4096, false, false);
+        assert_eq!(b_ref.len(), 12, "reference should hit max_tokens: {b_ref:?}");
+        let (a, b, _) = engine_chunked(16, false, false);
+        assert_eq!(a, a_ref, "decode sequence changed by mixed batches");
+        assert_eq!(b, b_ref, "chunked prefill changed the greedy output");
+
+        let (a, b, hit) = engine_chunked(16, true, true);
+        assert!(hit >= 32, "B should be admitted with a prefix hit, got {hit}");
+        assert_eq!(a, a_ref);
+        assert_eq!(b, b_ref, "prefix hit + chunked suffix changed the greedy output");
+    }
+}

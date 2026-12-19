@@ -413,50 +413,73 @@ impl Scheduler {
             output.preempted.extend(high_wm_preempted);
         }
 
-        let mut scheduled_running = Vec::new();
         let mut preempted = Vec::new();
         let running_snapshot: Vec<SeqId> = self.running.clone();
 
-        for &seq_id in &running_snapshot {
-            if *remaining_budget == 0 || *remaining_seqs == 0 {
-                break;
-            }
+        // Two passes over the priority-ordered running set: decode sequences
+        // first (1 token each), then sequences still in a chunked prefill, which
+        // take min(uncomputed, remaining budget) tokens. Decode never starves
+        // behind a long prompt.
+        for pass_prefill in [false, true] {
+            for &seq_id in &running_snapshot {
+                if *remaining_budget == 0 || *remaining_seqs == 0 {
+                    break;
+                }
+                if preempted.contains(&seq_id) {
+                    continue;
+                }
 
-            let seq = match self.sequences.get_mut(&seq_id) {
-                Some(s) => s,
-                None => continue,
-            };
+                let seq = match self.sequences.get_mut(&seq_id) {
+                    Some(s) => s,
+                    None => continue,
+                };
 
-            // Decode: 1 new token
-            let num_tokens = 1;
+                // Prefill continuation: uncomputed tokens beyond the one
+                // pending decode token.
+                let num_uncomputed = seq.num_uncomputed_tokens();
+                let in_prefill = num_uncomputed > 1 || seq.is_prefill();
+                if in_prefill != pass_prefill {
+                    continue;
+                }
+                let num_tokens = if in_prefill {
+                    num_uncomputed.min(*remaining_budget)
+                } else {
+                    1
+                };
+                if num_tokens == 0 {
+                    continue;
+                }
 
-            // Try to allocate KV cache slot for the new token
-            let alloc_result = self.kv_cache.allocate_slots(
-                &mut seq.blocks,
-                num_tokens,
-                None,
-            );
-
-            if alloc_result.is_some() {
-                scheduled_running.push(seq_id);
-                output.scheduled.push(ScheduledSequence {
-                    seq_id,
+                // Try to allocate KV cache slots for the new tokens
+                let alloc_result = self.kv_cache.allocate_slots(
+                    &mut seq.blocks,
                     num_tokens,
-                    is_first_schedule: false,
-                });
-                *remaining_budget = remaining_budget.saturating_sub(num_tokens);
-                *remaining_seqs = remaining_seqs.saturating_sub(1);
-            } else {
-                // Cannot allocate — preempt this sequence (it was the last
-                // added to scheduled_running or the newest running).
-                // vLLM V1 preempts by freeing all blocks; prefix cache recovers.
-                self.preempt_sequence(seq_id);
-                preempted.push(seq_id);
+                    None,
+                );
+
+                if alloc_result.is_some() {
+                    output.scheduled.push(ScheduledSequence {
+                        seq_id,
+                        num_tokens,
+                        is_first_schedule: false,
+                    });
+                    *remaining_budget = remaining_budget.saturating_sub(num_tokens);
+                    *remaining_seqs = remaining_seqs.saturating_sub(1);
+                } else {
+                    // Cannot allocate — preempt this sequence.
+                    // vLLM V1 preempts by freeing all blocks; prefix cache recovers.
+                    self.preempt_sequence(seq_id);
+                    preempted.push(seq_id);
+                }
             }
         }
 
-        // Update running set to only include successfully scheduled sequences
-        self.running = scheduled_running;
+        // Running sequences not scheduled this step (budget / max_num_seqs
+        // exhausted) stay RUNNING with their blocks; only preempted ones leave.
+        self.running = running_snapshot
+            .into_iter()
+            .filter(|id| !preempted.contains(id))
+            .collect();
         output.preempted.extend(preempted);
     }
 
@@ -1447,7 +1470,8 @@ mod tests {
 
     #[test]
     fn test_chunked_prefill_completion() {
-        // Budget of 10, but request has 25 tokens
+        // Budget of 10, request has 25 tokens: 10 + 10 + 5 over three steps,
+        // then decode (1 token per step).
         let config = SchedulerConfig {
             max_num_batched_tokens: 10,
             max_num_seqs: 8,
@@ -1459,24 +1483,138 @@ mod tests {
 
         let id = sched.add_request(vec![1; 25], default_params());
 
-        // First schedule: 10 tokens (chunked)
         let output = sched.schedule();
         assert_eq!(output.scheduled[0].num_tokens, 10);
+        assert!(output.scheduled[0].is_first_schedule);
+        sched.update_after_step(id, 10);
+        assert!(sched.get_sequence(id).unwrap().is_prefill());
+
+        // Running sequence still in prefill: continues with the next chunk.
+        let output = sched.schedule();
+        assert_eq!(output.num_scheduled(), 1);
+        assert_eq!(output.scheduled[0].num_tokens, 10);
+        assert!(!output.scheduled[0].is_first_schedule);
         sched.update_after_step(id, 10);
 
-        // Second schedule: 10 more tokens (still chunked)
-        // The sequence is now RUNNING with 10 computed, 15 remaining
-        // But the scheduler treats running sequences as decode (1 token)...
-        // Actually for chunked prefill, it still has uncomputed prompt tokens.
-        // We need to handle this: a "running" sequence with uncomputed tokens
-        // should get more than 1 token. Let's check what happens.
+        let output = sched.schedule();
+        assert_eq!(output.scheduled[0].num_tokens, 5, "final chunk");
+        sched.update_after_step(id, 5);
+        assert!(!sched.get_sequence(id).unwrap().is_prefill());
+        assert_eq!(sched.get_sequence(id).unwrap().blocks.num_blocks(), 2);
+
+        // First token sampled after the final chunk; now decode.
         sched.get_sequence_mut(id).unwrap().append_token(100);
         let output = sched.schedule();
-
-        // The sequence should get 1 decode token since it's running
-        // (the chunked prefill tokens are not re-scheduled automatically)
-        assert_eq!(output.num_scheduled(), 1);
         assert_eq!(output.scheduled[0].num_tokens, 1);
+    }
+
+    #[test]
+    fn test_chunked_prefill_with_decode_mixed() {
+        // A decoding sequence keeps its 1 token per step while a long prompt
+        // is chunked through the remaining budget.
+        let config = SchedulerConfig {
+            max_num_batched_tokens: 8,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(16),
+            watermark_low: 0.80,
+            watermark_high: 0.95,
+        };
+        let mut sched = Scheduler::new(config);
+        let a = sched.add_request(vec![1; 4], default_params());
+        sched.schedule();
+        sched.update_after_step(a, 4);
+        sched.get_sequence_mut(a).unwrap().append_token(7);
+
+        let b = sched.add_request(vec![2; 20], default_params());
+        let mut b_total = 0;
+        for _ in 0..3 {
+            let out = sched.schedule();
+            let sa = out.scheduled.iter().find(|s| s.seq_id == a).expect("decode starved");
+            assert_eq!(sa.num_tokens, 1);
+            let sb = out.scheduled.iter().find(|s| s.seq_id == b).unwrap();
+            assert_eq!(sb.num_tokens, (20 - b_total).min(7));
+            assert!(out.total_tokens <= 8);
+            sched.update_after_step(a, 1);
+            sched.get_sequence_mut(a).unwrap().append_token(7);
+            sched.update_after_step(b, sb.num_tokens);
+            b_total += sb.num_tokens;
+        }
+        assert_eq!(b_total, 20);
+        assert!(!sched.get_sequence(b).unwrap().is_prefill());
+    }
+
+    #[test]
+    fn test_running_not_dropped_when_budget_exhausted() {
+        let config = SchedulerConfig {
+            max_num_batched_tokens: 4,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(16),
+            watermark_low: 0.80,
+            watermark_high: 0.95,
+        };
+        let mut sched = Scheduler::new(config);
+        let a = sched.add_request(vec![1; 10], default_params());
+        sched.schedule();
+        sched.update_after_step(a, 4);
+        let b = sched.add_request(vec![1; 3], default_params());
+        // a takes the whole budget; b waits. Both still tracked.
+        let out = sched.schedule();
+        assert_eq!(out.scheduled.len(), 1);
+        assert_eq!(sched.num_running() + sched.num_waiting(), 2);
+        sched.update_after_step(a, 4);
+        let out = sched.schedule();
+        assert!(out.scheduled.iter().any(|s| s.seq_id == a));
+        let _ = b;
+    }
+
+    #[test]
+    fn prefix_reuse_with_suffix_longer_than_budget() {
+        // 60-token prompt with 32 tokens cached; budget 10, so the 28-token
+        // uncached suffix spans three steps.
+        let config = SchedulerConfig {
+            max_num_batched_tokens: 10,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(32),
+            watermark_low: 0.80,
+            watermark_high: 0.95,
+        };
+        let mut sched = Scheduler::new(config);
+        let prompt: Vec<u32> = (0u32..60).collect();
+        // Warm the cache with the first 32 tokens (2 full blocks), chunked.
+        let a = sched.add_request(prompt[..33].to_vec(), default_params());
+        let mut done = 0;
+        while done < 33 {
+            let out = sched.schedule();
+            let n = out.scheduled.iter().find(|s| s.seq_id == a).unwrap().num_tokens;
+            sched.update_after_step(a, n);
+            sched.register_completed_blocks(a);
+            done += n;
+        }
+        sched.finish_sequence(a, FinishReason::MaxTokens);
+        sched.schedule();
+
+        let b = sched.add_request(prompt.clone(), default_params());
+        let out = sched.schedule();
+        let sb = out.scheduled.iter().find(|s| s.seq_id == b).unwrap();
+        assert_eq!(sched.get_sequence(b).unwrap().num_prefix_cached_tokens, 32);
+        assert_eq!(sb.num_tokens, 10);
+        assert_eq!(sched.prefix_cache_hit_tokens(), 32);
+        let mut computed = 32 + sb.num_tokens;
+        sched.update_after_step(b, sb.num_tokens);
+        sched.register_completed_blocks(b);
+        while computed < 60 {
+            let out = sched.schedule();
+            let sb = out.scheduled.iter().find(|s| s.seq_id == b).unwrap();
+            assert_eq!(sb.num_tokens, (60 - computed).min(10));
+            sched.update_after_step(b, sb.num_tokens);
+            sched.register_completed_blocks(b);
+            computed += sb.num_tokens;
+        }
+        let seq = sched.get_sequence(b).unwrap();
+        assert_eq!(seq.num_computed_tokens(), 60);
+        assert_eq!(seq.block_hashes, salted_block_hash_chain(&prompt, 16, None, None, 0, 3));
+        // Hit counted once despite multiple steps.
+        assert_eq!(sched.prefix_cache_hits(), 1);
     }
 
     #[test]

@@ -1149,10 +1149,15 @@ impl ServingEngineInner {
             // 6. Build batch, run forward, sample, distribute
             //    If speculative decoding is enabled and all sequences are in
             //    decode mode, use the speculative path for better latency.
-            let is_all_decode = output
-                .scheduled
-                .iter()
-                .all(|s| !s.is_first_schedule);
+            // Pure decode: one token per sequence and none still in prefill
+            // (a chunked prefill continuation is not first-schedule).
+            let is_all_decode = output.scheduled.iter().all(|s| {
+                s.num_tokens == 1
+                    && self
+                        .scheduler
+                        .get_sequence(s.seq_id)
+                        .is_some_and(|seq| !seq.is_prefill())
+            });
             // Disable speculative decoding when any sequence has a guided
             // constraint -- draft tokens would be generated without constraints,
             // causing near-100% rejection rate.
@@ -1736,6 +1741,20 @@ impl ServingEngineInner {
         for sched in &output.scheduled {
             let seq_end = offset + sched.num_tokens;
 
+            // Non-final chunk of a chunked prefill (or a prefix-hit suffix that
+            // exceeds the budget): advance KV accounting and register completed
+            // blocks, but do not sample, append or send a token yet.
+            let mid_prefill = self
+                .scheduler
+                .get_sequence(sched.seq_id)
+                .is_some_and(|seq| seq.num_computed_tokens() + sched.num_tokens < seq.num_tokens());
+            if mid_prefill {
+                self.scheduler.update_after_step(sched.seq_id, sched.num_tokens);
+                self.scheduler.register_completed_blocks(sched.seq_id);
+                offset = seq_end;
+                continue;
+            }
+
             // Extract logits for the last token of this sequence
             let last_logits = logits.narrow(0, seq_end - 1, 1)?.squeeze(0)?;
             // Ensure F32 for sampling (model might return F16 on Metal)
@@ -1886,27 +1905,31 @@ impl ServingEngineInner {
         };
 
         for sched in &output.scheduled {
-            if !sched.is_first_schedule {
-                continue;
-            }
-
             let seq = match self.scheduler.get_sequence(sched.seq_id) {
                 Some(s) => s,
                 None => continue,
             };
 
-            // Get the prompt tokens that were just prefilled
-            let prompt_tokens: Vec<u32> = seq.prompt_tokens.clone();
-            let num_tokens = sched.num_tokens;
+            // Prompt tokens the target has computed so far (this step's chunk,
+            // and any prefix-cache hit the target skipped). The draft has its
+            // own KV cache without prefix reuse, so it catches up on all of them.
+            let target_prompt_done = seq.num_computed_tokens().min(seq.prompt_tokens.len());
 
             // Allocate draft KV blocks for this sequence
             let draft_blocks = match spec.draft_blocks.get_mut(&sched.seq_id) {
                 Some(b) => b,
                 None => {
-                    tracing::warn!("Draft blocks not found for seq {}", sched.seq_id);
+                    if sched.is_first_schedule {
+                        tracing::warn!("Draft blocks not found for seq {}", sched.seq_id);
+                    }
                     continue;
                 }
             };
+            if draft_blocks.num_computed_tokens >= target_prompt_done {
+                continue;
+            }
+            let num_tokens = target_prompt_done - draft_blocks.num_computed_tokens;
+            let prompt_tokens: Vec<u32> = seq.prompt_tokens.clone();
 
             let alloc_result = spec.draft_kv_manager.allocate_slots(
                 draft_blocks,
