@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# KV-cache quantization quality gate (phase 13; KVQ-02 int8, KVQ-04 k8v4).
+#
+# Method and frozen thresholds: docs/validation/kv-quality.md. Thresholds are
+# read at evaluation time from docs/validation/kv-quality-thresholds.json and
+# are never hard-coded here.
+#
+# For each gate model and each valid N it runs:
+#   1. validity (16K model only, fp16 only, cached): greedy "The capital of France is"
+#      contains "Paris" and harness fp16 PPL at N=2048 < 40; else its cells are BLOCKED
+#   2. kv_quality harness: --ref fp16 --modes bf16[,<mode>]   (bf16 = noise floor)
+#   3. needle (kv_needle.py) through the server with --kv-cache-dtype <mode>,
+#      plus the fp16 needle baseline (cached in OUT_DIR)
+#   4. chunked vs unchunked greedy (--max-num-batched-tokens 512 vs >= prompt) at ~7.8K
+#   5. evaluation against the thresholds JSON, per cell, and the frozen verdict line
+#
+# Exit codes: 0 PASS, 1 FAIL, 2 PASS (8K only) with the 16K cell BLOCKED/not run,
+#             4 PASS-RELAXED (k8v4 only), 3 usage/infrastructure error.
+#
+# GPU locking: either wrap the whole script in `flock /tmp/crabinfer-gpu.lock`, or set
+# KVQ_GPU_LOCK=/tmp/crabinfer-gpu.lock to take the lock per GPU step (each harness
+# run and each server session) and leave builds unlocked.
+#
+# Usage: kv_quality_gate.sh --mode <fp16|bf16|int8|k8v4> [--models smollm2-gguf,smollm2-st,qwen2.5-0.5b]
+#        [--n 8192,16384] [--out-dir /tmp/crabinfer-kvq/<mode>] [--port 18095] [--skip-build]
+#        [--only harness,needle,chunked]
+# Env:   KVQ_FEATURES (default "cuda"; e.g. "cuda,flash-attn"), KVQ_MODEL_<NAME> path overrides
+#        (NAME upper-cased, '-' and '.' -> '_'), KVQ_GPU_LOCK.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+THRESHOLDS="$ROOT/docs/validation/kv-quality-thresholds.json"
+MODE=""
+MODELS="smollm2-gguf,smollm2-st,qwen2.5-0.5b"
+NS="8192,16384"
+OUT_DIR=""
+PORT="18095"
+SKIP_BUILD=0
+ONLY="harness,needle,chunked"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) MODE="$2"; shift 2;;
+    --models) MODELS="$2"; shift 2;;
+    --n) NS="$2"; shift 2;;
+    --out-dir) OUT_DIR="$2"; shift 2;;
+    --port) PORT="$2"; shift 2;;
+    --skip-build) SKIP_BUILD=1; shift;;
+    --only) ONLY="$2"; shift 2;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0;;
+    *) echo "unknown arg $1" >&2; exit 3;;
+  esac
+done
+case "$MODE" in fp16|bf16|int8|k8v4) ;; *) echo "need --mode fp16|bf16|int8|k8v4" >&2; exit 3;; esac
+[[ -f "$THRESHOLDS" ]] || { echo "missing $THRESHOLDS" >&2; exit 3; }
+OUT_DIR=${OUT_DIR:-/tmp/crabinfer-kvq/$MODE}
+mkdir -p "$OUT_DIR"/bin "$OUT_DIR"/logs
+FEATURES=${KVQ_FEATURES:-cuda}
+want() { [[ ",$ONLY," == *",$1,"* ]]; }
+
+# ── Model registry: name -> path | activation dtype | max model len | extra server flags ──
+model_path() {
+  local key; key="KVQ_MODEL_$(echo "$1" | tr 'a-z.-' 'A-Z__')"
+  if [[ -n "${!key:-}" ]]; then echo "${!key}"; return; fi
+  case "$1" in
+    smollm2-gguf) echo "$HOME/.crabinfer/models/smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf";;
+    smollm2-st)   echo "$HOME/.crabinfer/models/smollm2-360m-instruct-st";;
+    qwen2.5-0.5b) echo "$HOME/.crabinfer/models/qwen2.5-0.5b-instruct";;
+    qwen3-0.6b)   echo "$HOME/.crabinfer/models/qwen3-0.6b";;
+    *) echo "";;
+  esac
+}
+model_dtype()  { case "$1" in smollm2-gguf) echo f32;; *) echo bf16;; esac; }
+model_maxlen() { case "$1" in smollm2-gguf|smollm2-st) echo 8192;; *) echo 16384;; esac; }
+model_flags()  { case "$1" in smollm2-gguf) echo "--enforce-eager";; *) echo "";; esac; }
+is_16k_model() { [[ "$(model_maxlen "$1")" -ge 16384 ]]; }
+
+# ── GPU lock per step ──
+gpu() { if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then flock "$KVQ_GPU_LOCK" "$@"; else "$@"; fi; }
+
+# ── Build once, then run copies (concurrent source edits cannot change a running gate) ──
+HARNESS="$OUT_DIR/bin/kv_quality"
+SERVER="$OUT_DIR/bin/crabinfer-server"
+if [[ $SKIP_BUILD -eq 0 ]]; then
+  (
+    cd "$ROOT"
+    export CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-off}
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}
+    cargo build --release -p crabinfer-core --no-default-features --features "$FEATURES,providers" --example kv_quality
+    cargo build --release -p crabinfer-server --no-default-features --features "$FEATURES"
+  )
+  TGT="${CARGO_TARGET_DIR:-$ROOT/target}/release"
+  cp "$TGT/examples/kv_quality" "$HARNESS"
+  cp "$TGT/crabinfer-server" "$SERVER"
+  git -C "$ROOT" rev-parse --short HEAD > "$OUT_DIR/bin/commit"
+  echo "$FEATURES" > "$OUT_DIR/bin/features"
+fi
+[[ -x "$HARNESS" && -x "$SERVER" ]] || { echo "binaries missing in $OUT_DIR/bin (drop --skip-build)" >&2; exit 3; }
+export KVQ_GIT_COMMIT; KVQ_GIT_COMMIT=$(cat "$OUT_DIR/bin/commit" 2>/dev/null || echo unknown)
+
+# ── Corpus snapshot (shared by harness and needle) ──
+CORPUS="$OUT_DIR/corpus.txt"
+[[ -f "$CORPUS" ]] || python3 "$ROOT/scripts/kv_needle.py" --write-corpus "$CORPUS" >/dev/null
+sha256sum "$CORPUS" | cut -c1-16 > "$OUT_DIR/corpus.sha256"
+
+# ── Server lifecycle (one at a time; always killed on exit) ──
+SERVER_PID=""
+cleanup() { if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi; }
+trap cleanup EXIT INT TERM
+
+start_server() {  # start_server LOG MODEL KV EXTRA...
+  local log="$1" model="$2" kv="$3"; shift 3
+  local path; path=$(model_path "$model")
+  # shellcheck disable=SC2046
+  "$SERVER" --model "$path" --serving --port "$PORT" --dtype "$(model_dtype "$model")" \
+    --kv-cache-dtype "$kv" --max-model-len "$(model_maxlen "$model")" $(model_flags "$model") "$@" >"$log" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 300); do
+    if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then return 0; fi
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 1
+  done
+  echo "server failed to start ($model kv=$kv $*)"; tail -20 "$log"; SERVER_PID=""; return 1
+}
+stop_server() {
+  [[ -n "$SERVER_PID" ]] || return 0
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+}
+
+# A "server session" runs under the GPU lock as one unit: a function exported to a subshell.
+session() {  # session NAME FN ARGS...  (FN runs with a started server)
+  local fn="$1"; shift
+  if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then
+    exec 9>>"$KVQ_GPU_LOCK"; flock 9; "$fn" "$@"; local rc=$?; flock -u 9; exec 9>&-; return $rc
+  else
+    "$fn" "$@"
+  fi
+}
+
+# ── 1. Validity (fp16 only), cached per model ──
+validity_run() {  # model
+  local m="$1" out="$OUT_DIR/../validity-$1.json" ok=1 reason="" text="" ppl=""
+  start_server "$OUT_DIR/logs/validity-$m.log" "$m" fp16 --disable-prefix-cache || { reason="server failed to start"; ok=0; }
+  if [[ $ok -eq 1 ]]; then
+    text=$(curl -s "http://127.0.0.1:$PORT/v1/completions" -H 'content-type: application/json' \
+      -d '{"model":"x","prompt":"The capital of France is","max_tokens":16,"temperature":0}' \
+      | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["choices"][0].get("text",""))' 2>/dev/null || true)
+  fi
+  stop_server
+  if [[ $ok -eq 1 ]]; then
+    "$HARNESS" --model "$(model_path "$m")" --device cuda --dtype "$(model_dtype "$m")" --ref fp16 --modes "" \
+      --n 2048 --corpus "$CORPUS" --out "$OUT_DIR/logs/validity-ppl-$m.json" >/dev/null 2>"$OUT_DIR/logs/validity-ppl-$m.log" || true
+    ppl=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ref"]["ppl"])' "$OUT_DIR/logs/validity-ppl-$m.json" 2>/dev/null || echo "")
+  fi
+  python3 - "$out" "$m" "$ok" "$reason" "$text" "$ppl" "$THRESHOLDS" <<'EOF'
+import json, sys
+out, m, ok, reason, text, ppl, thr = sys.argv[1:8]
+v = json.load(open(thr))["validity"]
+ppl_v = float(ppl) if ppl else None
+paris = v["expect"] in text
+ppl_ok = ppl_v is not None and ppl_v < v["max_ppl"]
+valid = ok == "1" and paris and ppl_ok
+if not valid and not reason:
+    reason = "; ".join(r for r in [
+        None if paris else f"greedy completion lacks {v['expect']!r}: {text[:80]!r}",
+        None if ppl_ok else f"fp16 PPL at N={v['n']} = {ppl_v} (limit < {v['max_ppl']})"] if r)
+json.dump({"model": m, "valid": valid, "reason": reason, "completion": text, "ppl_2048": ppl_v}, open(out, "w"), indent=2)
+print(f"validity {m}: {'VALID' if valid else 'INVALID'} completion={text[:60]!r} ppl_2048={ppl_v} {reason}")
+EOF
+}
+
+IFS=',' read -r -a MODEL_LIST <<< "$MODELS"
+IFS=',' read -r -a N_LIST <<< "$NS"
+for m in "${MODEL_LIST[@]}"; do
+  p=$(model_path "$m")
+  [[ -e "$p" ]] || { echo "model $m not found at $p (set KVQ_MODEL_*)"; exit 3; }
+  if is_16k_model "$m" && [[ ! -f "$OUT_DIR/../validity-$m.json" ]]; then
+    echo "== validity: $m"
+    session validity_run "$m"
+  fi
+done
+
+model_valid() {
+  local f="$OUT_DIR/../validity-$1.json"
+  [[ ! -f "$f" ]] && return 0
+  python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["valid"] else 1)' "$f"
+}
+
+# ── 2. Harness ──
+cand_modes() { case "$MODE" in fp16) echo "bf16,fp16";; bf16) echo "bf16";; *) echo "bf16,$MODE";; esac; }
+if want harness; then
+  for m in "${MODEL_LIST[@]}"; do
+    model_valid "$m" || { echo "== harness: $m BLOCKED (invalid)"; continue; }
+    for n in "${N_LIST[@]}"; do
+      (( n <= $(model_maxlen "$m") )) || continue
+      out="$OUT_DIR/harness-$m-$n.json"
+      echo "== harness: $m N=$n modes=$(cand_modes)"
+      if ! gpu "$HARNESS" --model "$(model_path "$m")" --device cuda --dtype "$(model_dtype "$m")" \
+          --ref fp16 --modes "$(cand_modes)" --n "$n" --corpus "$CORPUS" --out "$out" \
+          >/dev/null 2>"$OUT_DIR/logs/harness-$m-$n.log"; then
+        echo "   harness failed: $(tail -1 "$OUT_DIR/logs/harness-$m-$n.log")"
+        echo "{\"error\": $(tail -1 "$OUT_DIR/logs/harness-$m-$n.log" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))')}" > "$out"
+      fi
+    done
+  done
+fi
+
+# ── 3. Needle ──
+needle_lengths() {  # model -> lengths for the requested N list
+  python3 - "$THRESHOLDS" "$(model_maxlen "$1")" "$NS" <<'EOF'
+import json, sys
+L = json.load(open(sys.argv[1]))["needle"]["lengths"]
+maxlen, ns = int(sys.argv[2]), [int(x) for x in sys.argv[3].split(",")]
+out = []
+if 8192 in ns: out.append(L["8k"])
+if 16384 in ns and maxlen >= 16384: out.append(L["16k"])
+print(",".join(str(x) for x in out))
+EOF
+}
+needle_run() {  # model kv out
+  local m="$1" kv="$2" out="$3" lens; lens=$(needle_lengths "$m")
+  [[ -n "$lens" ]] || return 0
+  start_server "$OUT_DIR/logs/needle-$m-$kv.log" "$m" "$kv" --disable-prefix-cache || {
+    echo "{\"error\": \"server failed to start (kv=$kv)\"}" > "$out"; return 0; }
+  python3 "$ROOT/scripts/kv_needle.py" --url "http://127.0.0.1:$PORT" --corpus "$CORPUS" \
+    --lengths "$lens" --label "$m/$kv" --out "$out" > "$OUT_DIR/logs/needle-$m-$kv.txt" 2>&1 \
+    || echo "{\"error\": $(tail -1 "$OUT_DIR/logs/needle-$m-$kv.txt" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))')}" > "$out"
+  stop_server
+  tail -4 "$OUT_DIR/logs/needle-$m-$kv.txt" | sed 's/^/   /'
+}
+if want needle; then
+  for m in "${MODEL_LIST[@]}"; do
+    model_valid "$m" || { echo "== needle: $m BLOCKED (invalid)"; continue; }
+    fp="$OUT_DIR/../needle-$m-fp16.json"   # fp16 baseline shared across mode runs
+    if [[ ! -f "$fp" ]] || python3 -c 'import json,sys; sys.exit(0 if "error" in json.load(open(sys.argv[1])) else 1)' "$fp"; then
+      echo "== needle: $m fp16 (baseline)"
+      session needle_run "$m" fp16 "$fp"
+    fi
+    if [[ "$MODE" != fp16 ]]; then
+      echo "== needle: $m $MODE"
+      session needle_run "$m" "$MODE" "$OUT_DIR/needle-$m-$MODE.json"
+    else
+      cp "$fp" "$OUT_DIR/needle-$m-fp16.json"
+    fi
+  done
+fi
+
+# ── 4. Chunked vs unchunked ──
+chunked_request() {  # model reps max_tokens out
+  python3 - "$CORPUS" "$2" "$3" "$4" <<'EOF'
+import json, sys
+corpus, chars, max_tokens, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+text = open(corpus, encoding="utf-8").read()[:chars]
+text = text[: text.rfind("\n") + 1] or text
+prompt = text + "\nSummarize the files above in one paragraph."
+json.dump({"model": "x", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
+           "temperature": 0, "logprobs": True, "top_logprobs": 2}, open(out, "w"))
+EOF
+}
+post_chat() { curl -s -o "$2" -w '%{http_code}' "http://127.0.0.1:$PORT/v1/chat/completions" -H 'content-type: application/json' -d @"$1"; }
+chunked_run() {  # model kv out
+  local m="$1" kv="$2" out="$3" w="$OUT_DIR/logs/chunked-$1-$2" maxlen; maxlen=$(model_maxlen "$m")
+  local tokens; tokens=$(python3 -c 'import json; print(json.load(open("'"$THRESHOLDS"'"))["chunked_tokens"])')
+  local small; small=$(python3 -c 'import json; print(json.load(open("'"$THRESHOLDS"'"))["chunked_small_batch"])')
+  mkdir -p "$w"
+  start_server "$w/b.log" "$m" "$kv" --disable-prefix-cache --max-num-batched-tokens "$maxlen" || {
+    echo "{\"error\": \"server failed to start\"}" > "$out"; return 0; }
+  # Size the prompt to ~7.6-7.9K tokens with the last 512-chunk >= 17 tokens.
+  local chars=20000 n=0 code
+  for _ in $(seq 1 10); do
+    chunked_request "$m" "$chars" 1 "$w/probe.json"
+    code=$(post_chat "$w/probe.json" "$w/probe.out")
+    [[ "$code" == 200 ]] || { echo "{\"error\": \"probe HTTP $code\"}" > "$out"; stop_server; return 0; }
+    n=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["usage"]["prompt_tokens"])' "$w/probe.out")
+    if (( n >= 7600 && n <= 7900 && n % small >= 17 )); then break; fi
+    chars=$(python3 -c "import sys; c,n=int(sys.argv[1]),int(sys.argv[2]); t=7750+(0 if n%512>=17 else 40); print(max(1000,int(c*t/n)))" "$chars" "$n")
+  done
+  (( n >= 7600 && n <= 7900 && n % small >= 17 )) || { echo "{\"error\": \"could not size prompt (last $n)\"}" > "$out"; stop_server; return 0; }
+  chunked_request "$m" "$chars" "$tokens" "$w/req.json"
+  local code_b; code_b=$(post_chat "$w/req.json" "$w/b.out")
+  stop_server
+  start_server "$w/a.log" "$m" "$kv" --disable-prefix-cache --max-num-batched-tokens "$small" || {
+    echo "{\"error\": \"server failed to start (small batch)\"}" > "$out"; return 0; }
+  local code_a; code_a=$(post_chat "$w/req.json" "$w/a.out")
+  stop_server
+  python3 - "$w/a.out" "$code_a" "$w/b.out" "$code_b" "$n" "$out" <<'EOF'
+import json, sys
+a_path, a_code, b_path, b_code, n, out = sys.argv[1:7]
+res = {"prompt_tokens": int(n)}
+arms = {}
+for name, path, code in (("chunked", a_path, a_code), ("single", b_path, b_code)):
+    if code != "200":
+        res["error"] = f"{name}: HTTP {code}: {open(path).read()[:200]}"
+        json.dump(res, open(out, "w"), indent=2); sys.exit(0)
+    ch = json.load(open(path))["choices"][0]
+    lp = (ch.get("logprobs") or {}).get("content") or []
+    arms[name] = {"tokens": [x["token"] for x in lp], "text": ch["message"].get("content") or "",
+                  "finish_reason": ch.get("finish_reason")}
+ta, tb = arms["chunked"]["tokens"], arms["single"]["tokens"]
+prefix = 0
+while prefix < min(len(ta), len(tb)) and ta[prefix] == tb[prefix]:
+    prefix += 1
+res.update({"identical_prefix": prefix, "len_chunked": len(ta), "len_single": len(tb),
+            "identical_text": arms["chunked"]["text"] == arms["single"]["text"],
+            "text_chunked": arms["chunked"]["text"][:300], "text_single": arms["single"]["text"][:300]})
+json.dump(res, open(out, "w"), indent=2)
+print(f"   prompt {n} tokens, identical prefix {prefix} (lens {len(ta)}/{len(tb)})")
+EOF
+}
+if want chunked; then
+  for m in "${MODEL_LIST[@]}"; do
+    model_valid "$m" || { echo "== chunked: $m BLOCKED (invalid)"; continue; }
+    echo "== chunked: $m kv=$MODE"
+    session chunked_run "$m" "$MODE" "$OUT_DIR/chunked-$m-$MODE.json"
+  done
+fi
+
+# ── 5. Evaluate ──
+set +e
+python3 - "$THRESHOLDS" "$OUT_DIR" "$MODE" "$MODELS" "$NS" <<'EOF'
+import json, os, sys
+thr_path, out_dir, mode, models, ns = sys.argv[1:6]
+T = json.load(open(thr_path))
+models = [m for m in models.split(",") if m]
+ns = [int(x) for x in ns.split(",") if x]
+codes = T["verdicts"]
+gate_mode = T.get("self_test_modes", {}).get(mode, mode)
+tiers = ["strict", "relaxed"] if gate_mode == "k8v4" else ["int8"]
+def tier_metrics(tier):
+    return T["modes"]["k8v4"][tier] if gate_mode == "k8v4" else T["modes"]["int8"]
+def load(p):
+    try:
+        return json.load(open(p))
+    except (OSError, ValueError):
+        return None
+def maxlen(m):
+    return 8192 if m in ("smollm2-gguf", "smollm2-st") else 16384
+def needle_len(n):
+    return T["needle"]["lengths"]["8k" if n == 8192 else "16k"]
+
+def limit(spec, nf, kind):
+    lim = spec["limit"]
+    k = spec.get("nf_mult")
+    if kind == "top1":
+        if k is not None and nf is not None:
+            lim = min(lim, 1 - k * nf)
+        if "hard_min" in spec:
+            lim = max(lim, spec["hard_min"])
+    else:
+        if k is not None and nf is not None:
+            lim = max(lim, k * nf)
+        if "hard_max" in spec:
+            lim = min(lim, spec["hard_max"])
+    return lim
+
+cells = []
+for m in models:
+    val = load(os.path.join(out_dir, "..", f"validity-{m}.json"))
+    for n in ns:
+        if n > maxlen(m):
+            continue
+        cell = {"model": m, "n": n, "checks": [], "status": "PASS"}
+        cells.append(cell)
+        if val is not None and not val.get("valid", False):
+            cell["status"] = "BLOCKED"; cell["reason"] = val.get("reason", "invalid model"); continue
+        h = load(os.path.join(out_dir, f"harness-{m}-{n}.json"))
+        def add(name, ok, value, lim, tier=None, gated=True):
+            cell["checks"].append({"check": name, "tier": tier, "value": value, "limit": lim, "pass": bool(ok), "gated": gated})
+        if not h or "error" in h:
+            add("harness", False, (h or {}).get("error", "missing"), None)
+        else:
+            nfm = h["modes"].get(T["noise_floor_mode"], {})
+            nf = {"ppl": abs(nfm.get("ppl_rel_delta", 0.0)), "top1": 1 - nfm.get("top1_agreement", 1.0),
+                  "kl": nfm.get("mean_kl", 0.0)}
+            cell["noise_floor"] = nf
+            cm = h["modes"].get(mode)
+            if cm is None:
+                add("harness", False, f"mode {mode} missing in harness output", None)
+            else:
+                cell["metrics"] = cm
+                for tier in tiers:
+                    tm = tier_metrics(tier)
+                    l_ppl = limit(tm["ppl_rel_delta"], nf["ppl"], "ppl")
+                    l_top = limit(tm["top1_agreement"], nf["top1"], "top1")
+                    l_kl = limit(tm["mean_kl"], nf["kl"], "kl")
+                    add("ppl_rel_delta", abs(cm["ppl_rel_delta"]) <= l_ppl, cm["ppl_rel_delta"], l_ppl, tier)
+                    add("top1_agreement", cm["top1_agreement"] >= l_top, cm["top1_agreement"], l_top, tier)
+                    add("mean_kl", cm["mean_kl"] <= l_kl, cm["mean_kl"], l_kl, tier)
+        # needle
+        L = str(needle_len(n))
+        fp = load(os.path.join(out_dir, "..", f"needle-{m}-fp16.json"))
+        nm = load(os.path.join(out_dir, f"needle-{m}-{mode}.json"))
+        if fp is None and nm is None:
+            pass  # needle not run for this gate invocation
+        elif not fp or "error" in fp or not nm or "error" in nm:
+            add("needle", False, (fp or {}).get("error") or (nm or {}).get("error") or "missing", None)
+        else:
+            key = lambda c: (c["length"], c["depth"], c["seed"])
+            fpc = {key(c): c["pass"] for c in fp["cases"] if str(c["length"]) == L}
+            mc = {key(c): c["pass"] for c in nm["cases"] if str(c["length"]) == L}
+            fp_pass = sum(fpc.values())
+            informative = fp_pass >= T["needle"]["min_fp16_pass_per_cell"]
+            missed = [k for k, v in fpc.items() if v and not mc.get(k, False)]
+            cell["needle"] = {"length": int(L), "fp16_pass": fp_pass, "mode_pass": sum(mc.values()),
+                              "cases": len(fpc), "informative": informative, "missed": missed}
+            if informative:
+                add("needle", not missed, f"{sum(mc.values())}/{len(mc)} (fp16 {fp_pass}/{len(fpc)})", "every fp16 pass")
+            else:
+                add("needle", True, f"uninformative: fp16 {fp_pass}/{len(fpc)}", f">= {T['needle']['min_fp16_pass_per_cell']} fp16 passes", gated=False)
+        # chunked check (8K cell of each model)
+        if n == 8192:
+            c = load(os.path.join(out_dir, f"chunked-{m}-{mode}.json"))
+            if c is not None:
+                gated = mode in T["chunked_gated_modes"]
+                cip = T["chunked_identical_prefix"]
+                req = cip.get(mode, cip.get(gate_mode))
+                if "error" in c:
+                    add("chunked", False, c["error"], req, gated=gated)
+                else:
+                    k = min(req, c["len_chunked"], c["len_single"])
+                    # If either arm stopped before `req` tokens, both must stop at the same place.
+                    early = min(c["len_chunked"], c["len_single"]) < req
+                    ok = c["identical_prefix"] >= k and (not early or c["len_chunked"] == c["len_single"])
+                    add("chunked", ok, f"prefix {c['identical_prefix']} (lens {c['len_chunked']}/{c['len_single']})", req, gated=gated)
+
+# Cell status per tier
+def cell_ok(cell, tier):
+    if cell["status"] == "BLOCKED":
+        return None
+    return all(ch["pass"] for ch in cell["checks"] if ch["gated"] and ch["tier"] in (None, tier))
+any_needle_informative = any(c.get("needle", {}).get("informative") for c in cells)
+needle_ran = any("needle" in c or any(ch["check"] == "needle" for ch in c["checks"]) for c in cells)
+
+def verdict_for(tier):
+    vals = [cell_ok(c, tier) for c in cells]
+    if any(v is False for v in vals) or not any(v for v in vals):
+        return False, False
+    if needle_ran and not any_needle_informative:
+        return False, False
+    has16 = any(c["n"] >= 16384 and cell_ok(c, tier) for c in cells)
+    return True, has16
+
+ok, has16 = verdict_for(tiers[0])
+sc = "SC4" if gate_mode == "k8v4" else "SC3"
+if ok:
+    verdict, code = ("Verdict: PASS", codes["PASS"]) if has16 else (f"Verdict: PASS (8K only), {sc} partial", codes["PASS_8K_ONLY"])
+elif len(tiers) > 1 and verdict_for(tiers[1])[0]:
+    verdict, code = "Verdict: PASS-RELAXED", codes["PASS_RELAXED"]
+else:
+    verdict, code = "Verdict: FAIL", codes["FAIL"]
+
+print(f"\nKV quality gate: mode={mode} (thresholds: {gate_mode}, version {T['version']})")
+print(f"{'model':<14} {'N':>6} {'check':<16} {'tier':<8} {'value':<34} {'limit':<22} result")
+for c in cells:
+    if c["status"] == "BLOCKED":
+        print(f"{c['model']:<14} {c['n']:>6} {'-':<16} {'-':<8} {'BLOCKED: ' + c.get('reason','')[:60]}")
+        continue
+    for ch in c["checks"]:
+        v = ch["value"]; v = f"{v:.6g}" if isinstance(v, float) else str(v)
+        l = ch["limit"]; l = f"{l:.6g}" if isinstance(l, float) else str(l)
+        res = ("PASS" if ch["pass"] else "FAIL") + ("" if ch["gated"] else " (info)")
+        print(f"{c['model']:<14} {c['n']:>6} {ch['check']:<16} {str(ch['tier'] or '-'):<8} {v[:34]:<34} {l[:22]:<22} {res}")
+if needle_ran and not any_needle_informative:
+    print("needle: no informative cell (fp16 passes < min per cell everywhere) -> FAIL")
+if not has16 and ok:
+    print("16K: no valid 16K cell (BLOCKED or not requested)")
+print(verdict)
+json.dump({"mode": mode, "thresholds_version": T["version"], "verdict": verdict, "exit_code": code,
+           "cells": cells, "needle_informative": any_needle_informative},
+          open(os.path.join(out_dir, "gate-result.json"), "w"), indent=2)
+sys.exit(code)
+EOF
+rc=$?
+exit $rc
