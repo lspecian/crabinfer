@@ -207,6 +207,50 @@ fn qwen2_gptq_real_cuda_says_paris() {
     }
 }
 
+// ─── AWQ (Qwen/Qwen2.5-0.5B-Instruct-AWQ, AutoAWQ GEMM packing) ──────────
+
+/// 12-07: AutoAWQ GEMM checkpoints are converted to the GPTQ packing at load.
+/// Before that the loader read `[K, N/8]` qweights as GPTQ `[K/8, N]`.
+fn run_awq_case(dev: &Device, marlin: bool) -> String {
+    let Some(dir) = find_snapshot("CRABINFER_QWEN2_AWQ_DIR", "models--Qwen--Qwen2.5-0.5B-Instruct-AWQ") else {
+        eprintln!("Qwen2.5-0.5B-Instruct-AWQ not found; skipping");
+        return "Paris".into();
+    };
+    let tok = tokenizer(&dir);
+    let prompt = encode(&tok, PROMPT);
+    let backend: std::sync::Arc<dyn KernelBackend> = std::sync::Arc::from(detect_backend(Some(dev)));
+    let model = crate::serving::safetensors_loader::load_model_from_safetensors_with_backend(
+        &dir,
+        dev,
+        QuantizationMethod::None, // auto-detected (quant_method "awq")
+        marlin.then(|| std::sync::Arc::clone(&backend)),
+        DType::F32,
+    )
+    .unwrap();
+    let (ids, _) = greedy_serving(model.as_ref(), backend.as_ref(), dev, DType::F32, &prompt, 8);
+    let text = tok.decode(&ids, true).unwrap();
+    eprintln!("[AWQ {dev:?} marlin={marlin}] -> {ids:?} {text:?}");
+    text
+}
+
+#[test]
+#[ignore = "needs Qwen/Qwen2.5-0.5B-Instruct-AWQ on disk (CRABINFER_QWEN2_AWQ_DIR)"]
+fn qwen2_awq_real_cpu_says_paris() {
+    let text = run_awq_case(&Device::Cpu, false);
+    assert!(text.contains("Paris"), "got {text:?}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs Qwen/Qwen2.5-0.5B-Instruct-AWQ on disk and a CUDA GPU"]
+fn qwen2_awq_real_cuda_says_paris() {
+    let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else { return };
+    for marlin in [false, true] {
+        let text = run_awq_case(&dev, marlin);
+        assert!(text.contains("Paris"), "marlin={marlin}: got {text:?}");
+    }
+}
+
 /// Regression: Qwen's q/k/v bias used candle `broadcast_add`, which uploads the
 /// broadcast layout from host memory for >1 rows; CUDA graph capture for
 /// batch >= 2 then failed ("captured graph contains 72 host-to-device copies")
