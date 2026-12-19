@@ -1381,6 +1381,96 @@ mod cuda_graph_tests {
         }
     }
 
+    /// Pitfall 6 on a REAL model (DRAFT-04 GPU investigation): logits of one
+    /// verify forward over R expanded rows vs R sequential 1-row decodes of
+    /// the same positions (deep-copied KV), after a 40-token prefill, for
+    /// KV dtype F32 and BF16 (the server default on sm_86). Also the max
+    /// K/V difference the verify wrote vs the decodes. Prints only.
+    /// Model: CRABINFER_COST_MODEL (default SmolLM2-360M Q8_0 GGUF).
+    #[test]
+    #[ignore = "needs a real model on disk and a CUDA GPU; prints verify-vs-decode drift"]
+    fn real_verify_vs_decode_drift() {
+        use crate::serving::engine_loop::allocate_kv_caches;
+        use crate::serving::kernels::BLOCK_SIZE;
+        let _g = gpu_lock_or_skip();
+        let Some(dev) = cuda() else { return };
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        let model_path = std::env::var("CRABINFER_COST_MODEL").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            home.join(".crabinfer/models/smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf")
+        });
+        if !model_path.exists() {
+            eprintln!("skipping: {} missing", model_path.display());
+            return;
+        }
+        let model: Box<dyn ModelRunner> = if model_path.is_dir() {
+            let dt = crate::serving::quantization::resolve_serving_dtype(Default::default(), &dev).unwrap();
+            load_model_from_safetensors(&model_path, &dev, QuantizationMethod::None, dt).unwrap()
+        } else {
+            let mut f = std::fs::File::open(&model_path).unwrap();
+            let ct = candle_core::quantized::gguf_file::Content::read(&mut f).unwrap();
+            crate::serving::models::load_model_from_gguf(ct, &mut f, &dev, QuantizationMethod::None).unwrap()
+        };
+        let cfg = model.config().clone();
+        let backend = detect_backend(Some(&dev));
+        let nblocks = 8;
+        let table: Vec<u32> = (0..nblocks as u32).collect();
+        let prompt: Vec<u32> = (0..40u32).map(|i| 300 + (i * 97) % 4000).collect();
+        let p = prompt.len();
+        let to_rows = |l: Tensor| -> Vec<Vec<f32>> { l.to_dtype(DType::F32).unwrap().to_vec2().unwrap() };
+        let kv_at = |kv: &[(Tensor, Tensor)], slot: usize| -> Vec<f32> {
+            let mut out = Vec::new();
+            for (k, v) in kv {
+                for t in [k, v] {
+                    let (b, o) = (slot / BLOCK_SIZE, slot % BLOCK_SIZE);
+                    out.extend(t.get(b).unwrap().narrow(2, o, 1).unwrap().flatten_all().unwrap().to_dtype(DType::F32).unwrap().to_vec1::<f32>().unwrap());
+                }
+            }
+            out
+        };
+        let maxd = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("real verify vs decode drift: model={}", model_path.display());
+        for kv_dt in [DType::F32, DType::BF16] {
+            let kv = allocate_kv_caches(cfg.num_layers, nblocks, cfg.num_kv_heads, cfg.head_size, BLOCK_SIZE, kv_dt, &dev).unwrap();
+            let mut pre = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+            let slots: Vec<u32> = (0..p as u32).collect();
+            pre.push_chunk(&prompt, 0, &slots, table.clone());
+            let b = pre.upload(&dev).unwrap();
+            let pl = model.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+            let t0 = pl.get(p - 1).unwrap().argmax(0).unwrap().to_scalar::<u32>().unwrap();
+            for r in [2usize, 4, 6, 8] {
+                // Drafts = a plausible continuation (sequential greedy).
+                let mut toks = vec![t0];
+                let kv_seq: Vec<_> = kv.iter().map(|(k, v)| (k.copy().unwrap(), v.copy().unwrap())).collect();
+                let mut seq_rows = Vec::new();
+                for j in 0..r {
+                    let mut m = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+                    m.push_decode_row(toks[j], p + j, (p + j) as u32, table.clone());
+                    let b = m.upload(&dev).unwrap();
+                    let row = to_rows(model.forward(&b.input_ids, &b.forward_context(&kv_seq, backend.as_ref())).unwrap()).remove(0);
+                    let next = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+                    seq_rows.push(row);
+                    toks.push(next);
+                }
+                let kv_ver: Vec<_> = kv.iter().map(|(k, v)| (k.copy().unwrap(), v.copy().unwrap())).collect();
+                let mut m = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+                for j in 0..r {
+                    m.push_decode_row(toks[j], p + j, (p + j) as u32, table.clone());
+                }
+                let b = m.upload(&dev).unwrap();
+                let ver = to_rows(model.forward(&b.input_ids, &b.forward_context(&kv_ver, backend.as_ref())).unwrap());
+                let dl = ver.iter().zip(&seq_rows).map(|(a, b)| maxd(a, b)).fold(0f32, f32::max);
+                let dkv = (0..r).map(|j| maxd(&kv_at(&kv_ver, p + j), &kv_at(&kv_seq, p + j))).fold(0f32, f32::max);
+                let argmax_eq = ver.iter().zip(&seq_rows).all(|(a, b)| {
+                    let am = |v: &Vec<f32>| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+                    am(a) == am(b)
+                });
+                eprintln!(
+                    "kv={kv_dt:?} R={r}: max|logit(verify M=R) - logit(decode M=1)| = {dl:.6}  max|KV diff| = {dkv:.6}  argmax equal: {argmax_eq}"
+                );
+            }
+        }
+    }
+
     /// Verify cost curve on a real model: wall time of ONE verify forward of
     /// R expanded rows (one sequence at context `p`), R = 1..8, graph replay
     /// (padded to the capture size) vs eager, synced like the runtime

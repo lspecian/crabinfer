@@ -325,6 +325,27 @@ fn chat_template_arch(model_type: &str) -> &'static str {
     }
 }
 
+/// Verify-row cap for speculative decoding (15-06, DRAFT-04 on GPU).
+///
+/// GGUF quantized matmuls on CUDA (candle `mul_mat_vec_via_q8_1`) run the
+/// same per-row reduction (4 warps) for 1..=4 rows, but switch to 2 warps for
+/// 5..=8 rows and to MMQ above 8. With int8 re-quantized activations the
+/// changed summation order grows to ~0.5 logits on SmolLM2-360M Q8_0 (3060),
+/// so a verify forward of more than 4 rows can flip greedy tokens that a
+/// 1-row decode would not. Capping the verify at 4 rows keeps GGUF verify
+/// bit-identical to plain decode (k <= 3 at batch 1). Other models keep the
+/// SpecConfig default. `CRABINFER_SPEC_MAX_VERIFY_ROWS` overrides (>= 2).
+pub fn spec_max_verify_rows(gguf_on_cuda: bool, env: Option<&str>) -> usize {
+    let default = crabinfer_core::serving::draft::SpecConfig::default().max_verify_rows;
+    if let Some(v) = env {
+        match v.trim().parse::<usize>() {
+            Ok(n) if n >= 2 => return n,
+            _ => tracing::warn!("CRABINFER_SPEC_MAX_VERIFY_ROWS={v:?} ignored (expected an integer >= 2)"),
+        }
+    }
+    if gguf_on_cuda { 4.min(default) } else { default }
+}
+
 /// Load the GGUF model directly and create the PagedAttention serving engine.
 ///
 /// When `config.workers > 1`, multiple engine workers are created sharing the
@@ -763,18 +784,28 @@ fn load_serving_engine(
     // on every worker.
     use crabinfer_core::serving::draft::SpecConfig;
     use crabinfer_core::serving::engine_loop::SpecSetup;
+    let max_verify_rows = spec_max_verify_rows(
+        !is_safetensors && device.is_cuda(),
+        std::env::var("CRABINFER_SPEC_MAX_VERIFY_ROWS").ok().as_deref(),
+    );
     let spec_config = SpecConfig {
         mode: spec_mode,
         num_draft_tokens: config.num_draft_tokens.max(1) as usize,
         mtp_depth: config.mtp_depth.max(1),
         max_num_batched_tokens: config.max_num_batched_tokens,
+        max_verify_rows,
         selector: crabinfer_core::serving::draft::SelectorConfig {
             dwell: config.spec_dwell,
             ..Default::default()
         },
         ..SpecConfig::default()
     };
-    tracing::info!("Speculation: mode={:?} k={}", spec_config.mode, spec_config.num_draft_tokens);
+    tracing::info!(
+        "Speculation: mode={:?} k={} max_verify_rows={}",
+        spec_config.mode,
+        spec_config.num_draft_tokens,
+        spec_config.max_verify_rows
+    );
 
     let draft_state = match (draft_model, draft_info) {
         (Some(draft_model), Some(draft_blocks)) => {
@@ -1284,6 +1315,19 @@ mod tests {
             super::parse_routing_policy(Some("garbage")),
             RoutingPolicy::RoundRobin
         );
+    }
+
+    /// GGUF on CUDA caps verify at 4 rows (bit-exact mmvq regime); others
+    /// keep the default; the env override wins when valid.
+    #[test]
+    fn spec_max_verify_rows_rules() {
+        let d = crabinfer_core::serving::draft::SpecConfig::default().max_verify_rows;
+        assert_eq!(spec_max_verify_rows(true, None), 4);
+        assert_eq!(spec_max_verify_rows(false, None), d);
+        assert_eq!(spec_max_verify_rows(true, Some("32")), 32);
+        assert_eq!(spec_max_verify_rows(false, Some(" 6 ")), 6);
+        assert_eq!(spec_max_verify_rows(true, Some("1")), 4);
+        assert_eq!(spec_max_verify_rows(true, Some("x")), 4);
     }
 
     /// Draft KV is re-sized from the DRAFT config in float bytes: the target's
