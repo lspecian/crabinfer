@@ -94,6 +94,7 @@ tempfile = "3"
 default = ["metal"]
 metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]  # Metal GPU acceleration (Apple Silicon / iOS)
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]  # CUDA GPU acceleration (NVIDIA)
+nccl = ["cuda"]  # Link libnccl for multi-GPU tensor parallelism (not needed for single-GPU)
 flash-attn = ["cuda", "dep:candle-flash-attn"]  # FlashAttention-2 for fast prefill (requires CUDA sm_80+)
 cpu-only = []  # CPU-only mode — build without Metal or CUDA (CI)
 providers = ["dep:reqwest", "dep:hf-hub", "dep:dirs"]  # Cloud LLM providers + model downloads

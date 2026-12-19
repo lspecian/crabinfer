@@ -262,8 +262,8 @@ impl CudaGraphCache {
     pub fn allocate_buffers(&self, batch_size: usize) -> Result<GraphBuffers> {
         let dev = &self.device;
         Ok(GraphBuffers {
-            input_ids: Tensor::zeros((batch_size,), DType::U32, dev)?,
-            positions: Tensor::zeros((batch_size,), DType::U32, dev)?,
+            input_ids: Tensor::zeros((batch_size,), DType::I64, dev)?,
+            positions: Tensor::zeros((batch_size,), DType::I64, dev)?,
             block_tables: Tensor::zeros(
                 (batch_size, self.max_blocks_per_seq),
                 self.config.metadata_dtype,

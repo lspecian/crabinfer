@@ -51,9 +51,15 @@ impl CudaBackend {
         // We need to pass the CUDA include path for headers like cuda_fp16.h.
         let cuda_include = find_cuda_include_dir();
         let include_flag = format!("-I{cuda_include}");
+        let mut options = vec![include_flag];
+        // Target the actual device architecture. Without this NVRTC defaults to an old
+        // virtual arch where fp16 intrinsics like `__hmul` are undefined.
+        if let Some((major, minor)) = device_compute_capability(&device) {
+            options.push(format!("--gpu-architecture=compute_{major}{minor}"));
+        }
         let opts = candle_core::cuda_backend::cudarc::nvrtc::CompileOptions {
             use_fast_math: Some(true),
-            options: vec![include_flag],
+            options,
             ..Default::default()
         };
         let ptx = candle_core::cuda_backend::cudarc::nvrtc::safe::compile_ptx_with_opts(
@@ -97,6 +103,19 @@ impl CudaBackend {
                 e
             })
     }
+}
+
+/// Query the (major, minor) compute capability of a CUDA device.
+pub(crate) fn device_compute_capability(device: &candle_core::CudaDevice) -> Option<(i32, i32)> {
+    use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+    let ctx = device.cuda_stream().context().clone();
+    let major = ctx
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .ok()?;
+    let minor = ctx
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+        .ok()?;
+    Some((major, minor))
 }
 
 /// Find the CUDA toolkit include directory for NVRTC compilation.
