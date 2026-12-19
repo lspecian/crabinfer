@@ -425,6 +425,203 @@ mod cuda_tests {
         }
     }
 
+    /// Illegal op a [`CaptureSaboteur`] performs inside a capture.
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, Debug)]
+    enum Sabotage {
+        /// Synchronize the capturing stream before the forward: the capture is
+        /// invalidated and the forward's launches fail.
+        SyncBefore,
+        /// Run the forward, then synchronize: the forward reports success with
+        /// an output allocated inside the (now invalidated) capture.
+        SyncAfter,
+        /// Copy the input to the host: recorded as a device-to-host memcpy node
+        /// targeting a temporary host buffer (no capture error).
+        DeviceToHost,
+    }
+
+    /// Wraps a model and, while the CUDA stream is capturing, performs an
+    /// illegal op for the first `budget` captures.
+    struct CaptureSaboteur {
+        inner: Box<dyn ModelRunner>,
+        mode: Sabotage,
+        budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fired: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ModelRunner for CaptureSaboteur {
+        fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
+            use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureStatus;
+            use std::sync::atomic::Ordering;
+            if let Device::Cuda(cd) = input_ids.device() {
+                let capturing = !matches!(
+                    cd.cuda_stream().capture_status(),
+                    Ok(CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+                );
+                if capturing
+                    && self
+                        .budget
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(1))
+                        .is_ok()
+                {
+                    self.fired.fetch_add(1, Ordering::SeqCst);
+                    // Synchronizing a capturing stream fails with
+                    // CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED and invalidates it.
+                    match self.mode {
+                        Sabotage::SyncBefore => {
+                            let _ = cd.cuda_stream().synchronize();
+                        }
+                        Sabotage::SyncAfter => {
+                            let out = self.inner.forward(input_ids, ctx);
+                            let _ = cd.cuda_stream().synchronize();
+                            return out;
+                        }
+                        Sabotage::DeviceToHost => {
+                            let _ = input_ids.to_device(&Device::Cpu);
+                        }
+                    }
+                }
+            }
+            self.inner.forward(input_ids, ctx)
+        }
+        fn graph_capture(&self) -> crate::serving::models::GraphCapture {
+            self.inner.graph_capture()
+        }
+        fn embedding_table(&self) -> Option<&Tensor> {
+            self.inner.embedding_table()
+        }
+        fn clone_model(&self) -> Box<dyn ModelRunner> {
+            Box::new(CaptureSaboteur {
+                inner: self.inner.clone_model(),
+                mode: self.mode,
+                budget: self.budget.clone(),
+                fired: self.fired.clone(),
+            })
+        }
+        fn num_layers(&self) -> usize {
+            self.inner.num_layers()
+        }
+        fn num_kv_heads(&self) -> usize {
+            self.inner.num_kv_heads()
+        }
+        fn head_size(&self) -> usize {
+            self.inner.head_size()
+        }
+        fn num_heads(&self) -> usize {
+            self.inner.num_heads()
+        }
+        fn config(&self) -> &crate::serving::models::ModelConfig {
+            self.inner.config()
+        }
+        fn num_kv_layers(&self) -> usize {
+            self.inner.num_kv_layers()
+        }
+        fn supports_quantized_kv(&self) -> bool {
+            self.inner.supports_quantized_kv()
+        }
+    }
+
+    /// Greedy run of the engine (graphs on) with the first `budget` captures
+    /// sabotaged. Returns (outputs, graphs captured, replays, sabotages fired).
+    fn engine_greedy_sabotaged(dev: &Device, mode: Sabotage, budget: usize) -> (Vec<Vec<u32>>, u64, u64, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let inner = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, DType::F32).unwrap();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let model: Box<dyn ModelRunner> = Box::new(CaptureSaboteur {
+            inner,
+            mode,
+            budget: Arc::new(AtomicUsize::new(budget)),
+            fired: fired.clone(),
+        });
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let prompts: Vec<Vec<u32>> = ["hello world", "abc", "the quick brown fox", "1+1=", "zz"]
+            .iter()
+            .map(|p| tok.encode(*p, false).unwrap().get_ids().to_vec())
+            .collect();
+        let handle = EngineHandle::start(
+            model,
+            tok,
+            EOS_TOKEN_ID,
+            dev.clone(),
+            ServingEngineConfig {
+                max_num_seqs: 8,
+                max_num_batched_tokens: 256,
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: false,
+                enforce_eager: false,
+                serving_dtype: ServingDType::F32,
+                max_cuda_graph_batch_size: 8,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        let params = crate::serving::sequence::SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let outs = rt.block_on(async {
+            let mut rxs = Vec::new();
+            for p in &prompts {
+                rxs.push(handle.submit(p.clone(), params.clone()).unwrap());
+            }
+            let mut outs = Vec::new();
+            for mut rx in rxs {
+                let mut v = Vec::new();
+                while let Some(t) = rx.recv().await {
+                    assert_ne!(
+                        t.finish_reason,
+                        Some(crate::serving::sequence::FinishReason::Error),
+                        "engine forward failed after a failed capture"
+                    );
+                    v.push(t.token_id);
+                    if t.finish_reason.is_some() {
+                        break;
+                    }
+                }
+                outs.push(v);
+            }
+            outs
+        });
+        let captured = handle.cuda_graphs_captured();
+        let replays = handle.cuda_graph_replays();
+        handle.shutdown();
+        (outs, captured, replays, fired.load(Ordering::SeqCst))
+    }
+
+    /// A capture invalidated by an illegal op must leave the stream usable:
+    /// the bucket is marked non-capturable, the following forwards run eagerly
+    /// (or on other buckets' graphs) and the greedy output equals the eager
+    /// engine's. No sequence may finish with an error.
+    #[test]
+    fn engine_failed_capture_falls_back_to_eager() {
+        let _g = gpu_lock();
+        let _g2 = crate::serving::testing::gpu_test_lock();
+        let Some(dev) = cuda() else { return };
+        let (eager, _, _) = engine_greedy(&dev, ServingDType::F32, true);
+        for mode in [Sabotage::SyncAfter, Sabotage::SyncBefore] {
+            // First capture (warmup bs=1) fails; later buckets still capture.
+            let (one, captured1, replays1, fired1) = engine_greedy_sabotaged(&dev, mode, 1);
+            assert_eq!(fired1, 1, "{mode:?}");
+            assert!(captured1 >= 3, "{mode:?}: buckets 2, 4, 8 should still capture ({captured1})");
+            assert!(replays1 > 0, "{mode:?}");
+            assert_eq!(one, eager, "{mode:?}: output differs after one failed capture");
+            // Every capture fails: each bucket is tried once, then everything runs eager.
+            let (all, captured_all, replays_all, fired_all) =
+                engine_greedy_sabotaged(&dev, mode, usize::MAX);
+            // 4 warmup buckets plus at most one lazy attempt per other batch size
+            // (<= 8 distinct sizes): a failed bucket is never retried.
+            assert!((4..=8).contains(&fired_all), "{mode:?}: {fired_all} capture attempts");
+            assert_eq!((captured_all, replays_all), (0, 0), "{mode:?}");
+            assert_eq!(all, eager, "{mode:?}: output differs with all captures failing");
+        }
+    }
+
     // ─── Context-aware prefill on CUDA (13-01) ──────────────────────────
 
     /// Chunked (16) vs single-shot prefill of a 70-token prompt on CUDA:
@@ -828,3 +1025,4 @@ pub(crate) mod context_prefill {
         assert_eq!(argmax_agreement(&single, &chunked), 1.0, "per-position argmax differs");
     }
 }
+

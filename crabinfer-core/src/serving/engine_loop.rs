@@ -2007,11 +2007,12 @@ impl ServingEngineInner {
         self.sample_and_distribute(output, &logits)
     }
 
-    /// Record a failed capture attempt (bounds lazy retries).
+    /// Record a failed capture: the bucket becomes non-capturable and its
+    /// batches run eager from now on.
     #[cfg(feature = "cuda")]
     fn note_capture_failure(&mut self, batch_size: usize) {
         if let Some(g) = self.cuda_graph_cache.get_mut(batch_size) {
-            g.capture_failures += 1;
+            g.capture_failures = super::cuda_graphs::MAX_CAPTURE_ATTEMPTS;
         }
     }
 
@@ -2206,11 +2207,19 @@ impl ServingEngineInner {
                 entry.graph_exec = Some(graph);
                 Ok(())
             }
-            (Err(e), _) => {
+            (Err(e), graph) => {
                 tracing::warn!("Forward pass failed during graph capture: {e}");
+                drop(graph);
+                super::cuda_graphs::reset_after_failed_capture(&stream);
                 Err(e)
             }
-            (Ok(_), Err(e)) => Err(e),
+            (Ok(output), Err(e)) => {
+                // The output was allocated inside the failed capture: free it,
+                // then drain the error its free defers (else the next forward fails).
+                drop(output);
+                super::cuda_graphs::reset_after_failed_capture(&stream);
+                Err(e)
+            }
         }
     }
 

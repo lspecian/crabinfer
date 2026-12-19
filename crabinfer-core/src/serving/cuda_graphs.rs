@@ -180,13 +180,14 @@ pub struct CapturedGraph {
     #[cfg(not(feature = "cuda"))]
     pub graph_exec: Option<()>,
 
-    /// Failed capture attempts for this batch size (bounded lazy retries).
+    /// Failed capture attempts for this batch size. The engine sets it to
+    /// [`MAX_CAPTURE_ATTEMPTS`] on a failure (bucket non-capturable, runs eager).
     pub capture_failures: u32,
 }
 
-/// Capture attempts per batch size before giving up (transient failures,
-/// e.g. another thread's implicit synchronization invalidating a capture,
-/// get retried; models that can never capture stop paying for it).
+/// Capture attempts per batch size before giving up. The engine marks a
+/// bucket non-capturable after its first failed capture (it sets
+/// `capture_failures` to this value), so the batch size runs eager from then on.
 pub const MAX_CAPTURE_ATTEMPTS: u32 = 3;
 
 /// An instantiated CUDA graph captured from the serving stream.
@@ -209,6 +210,37 @@ fn cu_check(r: candle_core::cuda_backend::cudarc::driver::sys::CUresult, what: &
         Ok(())
     } else {
         candle_core::bail!("{what}: {r:?}")
+    }
+}
+
+/// Leave `stream` usable after a capture: end any capture still open on it
+/// (discarding that graph) and drain the errors cudarc deferred into the context.
+///
+/// cudarc records errors from `Drop` (a `cuMemFreeAsync` inside an invalidated
+/// capture, or later a free of a pointer allocated inside a capture whose graph
+/// was discarded) in the context and returns them from the *next* fallible call
+/// on any stream. A failed capture's caller must therefore drop everything
+/// allocated during the capture (the forward's output) and then call this
+/// again, or the next eager forward fails with that stale error.
+#[cfg(feature = "cuda")]
+pub fn reset_after_failed_capture(
+    stream: &std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
+) {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    let _ = stream.context().bind_to_thread();
+    // A stream stuck in capture would fail every later launch/sync on it.
+    if !matches!(
+        stream.capture_status(),
+        Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    ) {
+        let mut g: sys::CUgraph = std::ptr::null_mut();
+        unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut g) };
+        if !g.is_null() {
+            unsafe { sys::cuGraphDestroy(g) };
+        }
+    }
+    if let Err(e) = stream.context().check_err() {
+        tracing::debug!("CUDA errors deferred by a graph capture: {e}");
     }
 }
 
@@ -238,25 +270,7 @@ impl CudaGraphExecHandle {
             unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph) },
             "end_capture",
         );
-        // Make sure the stream really left capture mode; a stream stuck in
-        // capture would fail every later launch/sync on it.
-        if !matches!(
-            stream.capture_status(),
-            Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
-        ) {
-            let mut g2: sys::CUgraph = std::ptr::null_mut();
-            unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut g2) };
-            if !g2.is_null() {
-                unsafe { sys::cuGraphDestroy(g2) };
-            }
-        }
-        // cudarc records errors from `Drop` (e.g. a `cuMemFreeAsync` that hit
-        // an invalidated capture) in the context and returns them from the
-        // *next* fallible call. Drain them here so a failed capture cannot
-        // fail the following eager forward pass.
-        if let Err(e) = stream.context().check_err() {
-            tracing::debug!("CUDA errors recorded during graph capture: {e}");
-        }
+        reset_after_failed_capture(stream);
         if let Err(e) = end {
             if !graph.is_null() {
                 unsafe { sys::cuGraphDestroy(graph) };
@@ -598,7 +612,13 @@ impl CudaGraphCache {
                 tracing::info!("CUDA graph captured for batch_size={}", batch_size);
                 Ok(())
             }
-            (Err(e), _) | (Ok(_), Err(e)) => {
+            (output, graph) => {
+                let e = match (output, graph) {
+                    (Err(e), _) | (Ok(_), Err(e)) => e,
+                    (Ok(_), Ok(_)) => unreachable!(),
+                };
+                // Everything allocated inside the capture is dropped by now.
+                reset_after_failed_capture(&cuda_device);
                 tracing::warn!("CUDA graph capture failed for batch_size={}: {e}", batch_size);
                 Err(e)
             }
