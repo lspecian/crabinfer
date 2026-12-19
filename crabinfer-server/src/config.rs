@@ -85,6 +85,20 @@ pub struct CrabInferConfig {
     pub expert_adapt: Option<bool>,
     /// `expert_prefetch = true` (14-08, OFFL-07). Default false.
     pub expert_prefetch: Option<bool>,
+    // host KV tier (16-05)
+    /// `host_kv_cache_mib = "auto"` / `0` / an integer MiB.
+    #[serde(default, deserialize_with = "de_host_kv_mib")]
+    pub host_kv_cache_mib: Option<String>,
+    /// Free-RAM floor in MiB (default 4096).
+    pub host_ram_floor_mib: Option<u64>,
+    /// Host RAM limit in MiB for every accountant consumer.
+    pub host_ram_limit_mib: Option<u64>,
+    /// Minimum host-hit blocks worth restoring (TOML only; default 2).
+    pub host_kv_min_restore_blocks: Option<usize>,
+    /// Upper bound on the auto-pinned system-prompt prefix (default 32768).
+    pub pin_prefix_max_tokens: Option<usize>,
+    /// Auto-pin a shared system-prompt prefix (default true).
+    pub auto_pin_prefix: Option<bool>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -161,6 +175,17 @@ pub struct CliOverrides {
     pub expert_adapt: Option<bool>,
     /// `--expert-prefetch on|off`.
     pub expert_prefetch: Option<bool>,
+    // host KV tier (16-05)
+    /// `--host-kv-cache-mib auto|0|N`.
+    pub host_kv_cache_mib: Option<String>,
+    /// `--host-ram-floor-mib N`.
+    pub host_ram_floor_mib: Option<u64>,
+    /// `--host-ram-limit-mib N`.
+    pub host_ram_limit_mib: Option<u64>,
+    /// `--pin-prefix-max-tokens N`.
+    pub pin_prefix_max_tokens: Option<usize>,
+    /// `--no-auto-pin-prefix` (Some(false) when passed).
+    pub auto_pin_prefix: Option<bool>,
 }
 
 impl CrabInferConfig {
@@ -223,6 +248,12 @@ impl CrabInferConfig {
         merge!(expert_profile_save_secs);
         merge!(expert_adapt);
         merge!(expert_prefetch);
+        // host KV tier (16-05)
+        merge!(host_kv_cache_mib);
+        merge!(host_ram_floor_mib);
+        merge!(host_ram_limit_mib);
+        merge!(pin_prefix_max_tokens);
+        merge!(auto_pin_prefix);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -280,6 +311,14 @@ impl CrabInferConfig {
             // 14-08: adaptive swaps and next-layer prefetch ship default off.
             expert_adapt: self.expert_adapt.unwrap_or(false),
             expert_prefetch: self.expert_prefetch.unwrap_or(false),
+            // host KV tier (16-05)
+            host_kv_cache_mib: self.host_kv_cache_mib.clone(),
+            host_ram_floor_mib: self.host_ram_floor_mib.unwrap_or(crate::DEFAULT_HOST_RAM_FLOOR_MIB),
+            host_ram_limit_mib: self.host_ram_limit_mib,
+            host_kv_min_restore_blocks: self.host_kv_min_restore_blocks.unwrap_or(2),
+            pin_prefix_max_tokens: self.pin_prefix_max_tokens.unwrap_or(crate::DEFAULT_PIN_PREFIX_MAX_TOKENS),
+            auto_pin_prefix: self.auto_pin_prefix.unwrap_or(true),
+            host_ram_simulated_available_mib: None,
         }
     }
 }
@@ -335,8 +374,31 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_SPEC_DWELL` -- advanced: auto-selector dwell in steps (default 8)
 /// - `CRABINFER_MTP_DEPTH` -- MTP draft tokens per step (default 1)
 /// - `CRABINFER_REQUEST_TIMEOUT_SECS` -- per-request generation timeout (0 = none, default 120)
+/// - `CRABINFER_HOST_KV_CACHE_MIB` -- host KV tier size: auto, 0 or MiB (16-05)
+/// - `CRABINFER_HOST_RAM_FLOOR_MIB` -- free-RAM floor in MiB (default 4096)
+/// - `CRABINFER_HOST_RAM_LIMIT_MIB` -- host RAM limit in MiB for all accountant consumers
 pub fn apply_env_overrides(config: &mut ServerConfig) {
     use std::env;
+
+    // host KV tier (16-05)
+    if let Ok(v) = env::var("CRABINFER_HOST_KV_CACHE_MIB") {
+        match parse_host_kv_cache_mib(&v) {
+            Ok(_) => config.host_kv_cache_mib = Some(v.trim().to_string()),
+            Err(e) => tracing::warn!("ignoring CRABINFER_HOST_KV_CACHE_MIB: {e}"),
+        }
+    }
+    if let Ok(v) = env::var("CRABINFER_HOST_RAM_FLOOR_MIB") {
+        match v.trim().parse::<u64>() {
+            Ok(n) => config.host_ram_floor_mib = n,
+            Err(_) => tracing::warn!("ignoring invalid CRABINFER_HOST_RAM_FLOOR_MIB={v:?}"),
+        }
+    }
+    if let Ok(v) = env::var("CRABINFER_HOST_RAM_LIMIT_MIB") {
+        match v.trim().parse::<u64>() {
+            Ok(n) => config.host_ram_limit_mib = Some(n),
+            Err(_) => tracing::warn!("ignoring invalid CRABINFER_HOST_RAM_LIMIT_MIB={v:?}"),
+        }
+    }
 
     if let Ok(v) = env::var("CRABINFER_REQUEST_TIMEOUT_SECS") {
         match v.trim().parse() {
@@ -642,6 +704,94 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     }
     if let Some(v) = overrides.expert_prefetch {
         config.expert_prefetch = v;
+    }
+    // host KV tier (16-05)
+    if overrides.host_kv_cache_mib.is_some() {
+        config.host_kv_cache_mib = overrides.host_kv_cache_mib.clone();
+    }
+    if let Some(v) = overrides.host_ram_floor_mib {
+        config.host_ram_floor_mib = v;
+    }
+    if overrides.host_ram_limit_mib.is_some() {
+        config.host_ram_limit_mib = overrides.host_ram_limit_mib;
+    }
+    if let Some(v) = overrides.pin_prefix_max_tokens {
+        config.pin_prefix_max_tokens = v;
+    }
+    if let Some(v) = overrides.auto_pin_prefix {
+        config.auto_pin_prefix = v;
+    }
+}
+
+// ─── host KV tier (16-05) ─────────────────────────────────────────────────
+
+/// Parse `--host-kv-cache-mib`: `auto` or a non-negative integer MiB count.
+pub fn parse_host_kv_cache_mib(s: &str) -> Result<crate::HostKvSize, String> {
+    use crate::HostKvSize;
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return Ok(HostKvSize::Auto);
+    }
+    t.parse::<u64>()
+        .map(HostKvSize::Mib)
+        .map_err(|_| format!("--host-kv-cache-mib expects 'auto', 0 or a MiB count, got {s:?}"))
+}
+
+/// TOML `host_kv_cache_mib`: an integer or a string (`"auto"`, `"512"`).
+fn de_host_kv_mib<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        N(u64),
+        S(String),
+    }
+    let v = Option::<Raw>::deserialize(d)?;
+    match v {
+        None => Ok(None),
+        Some(Raw::N(n)) => Ok(Some(n.to_string())),
+        Some(Raw::S(s)) => {
+            parse_host_kv_cache_mib(&s).map_err(serde::de::Error::custom)?;
+            Ok(Some(s.trim().to_string()))
+        }
+    }
+}
+
+/// Host KV tier flags shared by `crabinfer-server` and `crabinfer serve`.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct HostKvArgs {
+    /// Host RAM tier for evicted prefix KV blocks (default auto on CUDA, 0 elsewhere)
+    #[arg(long, value_name = "auto|0|N", value_parser = validate_host_kv_cache_mib)]
+    pub host_kv_cache_mib: Option<String>,
+
+    /// Keep at least N MiB of RAM free; host KV tier and expert arena both honor it (default 4096)
+    #[arg(long, value_name = "N")]
+    pub host_ram_floor_mib: Option<u64>,
+
+    /// Upper bound in MiB on host RAM reserved by the host KV tier and the expert arena together
+    #[arg(long, value_name = "N")]
+    pub host_ram_limit_mib: Option<u64>,
+
+    /// Upper bound on the auto-pinned shared system-prompt prefix (default 32768)
+    #[arg(long, value_name = "N")]
+    pub pin_prefix_max_tokens: Option<usize>,
+
+    /// Do not auto-pin a shared system-prompt prefix in the host KV tier
+    #[arg(long)]
+    pub no_auto_pin_prefix: bool,
+}
+
+fn validate_host_kv_cache_mib(s: &str) -> Result<String, String> {
+    parse_host_kv_cache_mib(s).map(|_| s.trim().to_string())
+}
+
+impl HostKvArgs {
+    /// Copy the passed flags into `o`.
+    pub fn apply(&self, o: &mut CliOverrides) {
+        o.host_kv_cache_mib = self.host_kv_cache_mib.clone();
+        o.host_ram_floor_mib = self.host_ram_floor_mib;
+        o.host_ram_limit_mib = self.host_ram_limit_mib;
+        o.pin_prefix_max_tokens = self.pin_prefix_max_tokens;
+        o.auto_pin_prefix = self.no_auto_pin_prefix.then_some(false);
     }
 }
 
@@ -1276,6 +1426,62 @@ routing_policy = "cache-aware"
         std::env::remove_var("CRABINFER_KV_CACHE_MEMORY_BYTES");
         assert_eq!(sc.kv_cache_dtype, "int8");
         assert_eq!(sc.kv_cache_memory_bytes, Some(8192));
+    }
+
+    /// host KV tier keys (16-05): TOML < env < CLI, the same precedence as the other keys.
+    #[test]
+    fn host_kv_config_toml_env() {
+        let cfg: CrabInferConfig = toml::from_str(
+            "host_kv_cache_mib = \"auto\"\nhost_ram_floor_mib = 2048\nhost_ram_limit_mib = 16384\n\
+             host_kv_min_restore_blocks = 3\npin_prefix_max_tokens = 1024\nauto_pin_prefix = false\n",
+        )
+        .unwrap();
+        let mut sc = cfg.to_server_config();
+        assert_eq!(sc.host_kv_cache_mib.as_deref(), Some("auto"));
+        assert_eq!(sc.host_ram_floor_mib, 2048);
+        assert_eq!(sc.host_ram_limit_mib, Some(16384));
+        assert_eq!(sc.host_kv_min_restore_blocks, 3);
+        assert_eq!(sc.pin_prefix_max_tokens, 1024);
+        assert!(!sc.auto_pin_prefix);
+        // An integer TOML value works too; garbage is a parse error.
+        let n: CrabInferConfig = toml::from_str("host_kv_cache_mib = 512").unwrap();
+        assert_eq!(n.host_kv_cache_mib.as_deref(), Some("512"));
+        assert!(toml::from_str::<CrabInferConfig>("host_kv_cache_mib = \"lots\"").is_err());
+
+        std::env::set_var("CRABINFER_HOST_KV_CACHE_MIB", "256");
+        std::env::set_var("CRABINFER_HOST_RAM_FLOOR_MIB", "1024");
+        std::env::set_var("CRABINFER_HOST_RAM_LIMIT_MIB", "8192");
+        apply_env_overrides(&mut sc);
+        std::env::remove_var("CRABINFER_HOST_KV_CACHE_MIB");
+        std::env::remove_var("CRABINFER_HOST_RAM_FLOOR_MIB");
+        std::env::remove_var("CRABINFER_HOST_RAM_LIMIT_MIB");
+        assert_eq!(sc.host_kv_cache_mib.as_deref(), Some("256"), "env overrides TOML");
+        assert_eq!(sc.host_ram_floor_mib, 1024);
+        assert_eq!(sc.host_ram_limit_mib, Some(8192));
+
+        let mut o = CliOverrides::default();
+        HostKvArgs {
+            host_kv_cache_mib: Some("0".into()),
+            host_ram_floor_mib: Some(512),
+            host_ram_limit_mib: None,
+            pin_prefix_max_tokens: Some(64),
+            no_auto_pin_prefix: true,
+        }
+        .apply(&mut o);
+        apply_cli_overrides(&mut sc, &o);
+        assert_eq!(sc.host_kv_cache_mib.as_deref(), Some("0"), "CLI overrides env");
+        assert_eq!(sc.host_ram_floor_mib, 512);
+        assert_eq!(sc.host_ram_limit_mib, Some(8192), "unset CLI flag keeps env");
+        assert_eq!(sc.pin_prefix_max_tokens, 64);
+        assert!(!sc.auto_pin_prefix);
+
+        let mut merged = CrabInferConfig { host_ram_floor_mib: Some(1), ..Default::default() };
+        merged.merge_cli_overrides(&CliOverrides { host_ram_floor_mib: Some(9), ..Default::default() });
+        assert_eq!(merged.to_server_config().host_ram_floor_mib, 9);
+        // Defaults.
+        let d = CrabInferConfig::default().to_server_config();
+        assert_eq!(d.host_ram_floor_mib, 4096);
+        assert!(d.host_kv_cache_mib.is_none() && d.auto_pin_prefix);
     }
 
     #[test]

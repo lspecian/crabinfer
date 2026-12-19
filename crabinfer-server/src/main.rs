@@ -123,7 +123,7 @@ struct Cli {
     #[arg(long)]
     chat_template: Option<String>,
 
-    /// CPU swap space for KV cache in GiB (0 = disabled)
+    /// GiB of host RAM for the KV prefix tier (alias of --host-kv-cache-mib)
     #[arg(long)]
     swap_space: Option<f64>,
 
@@ -230,6 +230,11 @@ struct Cli {
     /// into the transient ring during the current layer (default off)
     #[arg(long, value_name = "on|off", value_parser = config::parse_on_off)]
     expert_prefetch: Option<bool>,
+
+    // host KV tier (16-05): --host-kv-cache-mib, --host-ram-floor-mib,
+    // --host-ram-limit-mib, --pin-prefix-max-tokens, --no-auto-pin-prefix
+    #[command(flatten)]
+    host_kv: config::HostKvArgs,
 }
 
 #[tokio::main]
@@ -313,8 +318,17 @@ async fn main() {
         expert_profile_save_secs: cli.expert_profile_save_secs,
         expert_adapt: cli.expert_adapt,
         expert_prefetch: cli.expert_prefetch,
+        ..Default::default()
     };
+    let mut overrides = overrides;
+    cli.host_kv.apply(&mut overrides);
     config::apply_cli_overrides(&mut server_config, &overrides);
+
+    // host KV tier (16-05): fail fast on conflicting --swap-space / --host-kv-cache-mib.
+    if let Err(e) = crabinfer_server::validate_host_kv_flags(&server_config) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 
     // Validate: model path is required (from TOML, env, or CLI)
     if server_config.model_path.is_empty() {
@@ -322,6 +336,9 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // global() is the process default; per-AppState accounting uses
+    // AppState.host_ram. Set it from the flags here (never in build_state).
+    crabinfer_server::apply_host_ram_flags_to_global(&server_config);
     if let Err(e) = crabinfer_server::run_server(server_config).await {
         eprintln!("Server error: {}", e);
         std::process::exit(1);

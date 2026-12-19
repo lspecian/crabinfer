@@ -137,6 +137,201 @@ pub struct ServerConfig {
     pub expert_adapt: bool,
     /// `--expert-prefetch on|off` (default off): next-layer prefetch (OFFL-07).
     pub expert_prefetch: bool,
+    // ── host KV tier (16-05) ──
+    /// `--host-kv-cache-mib auto|0|N` (None = flag unset: auto on CUDA, 0
+    /// elsewhere; `--swap-space G` sizes the tier when this is unset). See
+    /// [`resolve_host_kv_size`].
+    pub host_kv_cache_mib: Option<String>,
+    /// `--host-ram-floor-mib N` (default 4096): free RAM the host KV tier and
+    /// the expert arena must leave. Applied to this server's own accountant
+    /// (`AppState.host_ram`); `HostRamAccountant::global()` is the process
+    /// default, set from the flags only by the binaries.
+    pub host_ram_floor_mib: u64,
+    /// `--host-ram-limit-mib N`: cap on host RAM reserved through the
+    /// accountant by all consumers (None = no cap). Same scope as the floor.
+    pub host_ram_limit_mib: Option<u64>,
+    /// TOML `host_kv_min_restore_blocks` (default 2): fewest host-hit blocks worth restoring.
+    pub host_kv_min_restore_blocks: usize,
+    /// `--pin-prefix-max-tokens N` (default 32768): upper bound on the auto-pinned prefix.
+    pub pin_prefix_max_tokens: usize,
+    /// Auto-pin a shared system-prompt prefix (default true; `--no-auto-pin-prefix`).
+    pub auto_pin_prefix: bool,
+    /// Tests only: simulate this much available host RAM (MiB) in the
+    /// per-AppState accountant. Also allows `auto` tier sizing on CPU.
+    #[doc(hidden)]
+    pub host_ram_simulated_available_mib: Option<u64>,
+}
+
+// ─── host KV tier (16-05) ─────────────────────────────────────────────────
+
+/// Default `--host-ram-floor-mib` (4 GiB, = `DEFAULT_HOST_RAM_FLOOR`).
+pub const DEFAULT_HOST_RAM_FLOOR_MIB: u64 =
+    crabinfer_core::serving::host_ram::DEFAULT_HOST_RAM_FLOOR >> 20;
+/// Default `--pin-prefix-max-tokens`.
+pub const DEFAULT_PIN_PREFIX_MAX_TOKENS: usize = 32768;
+/// Host tier allocation chunk (and per-worker rounding unit).
+pub const HOST_KV_CHUNK_BYTES: u64 = 64 << 20;
+
+/// Parsed `--host-kv-cache-mib`: `auto` or an explicit MiB count (`0` = off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKvSize {
+    Auto,
+    Mib(u64),
+}
+
+/// Resolve the host KV tier size from `--host-kv-cache-mib` and its alias
+/// `--swap-space G` (GiB). Returns the size and its source label.
+///
+/// - Neither set: `Auto` on CUDA, `Mib(0)` elsewhere.
+/// - `auto` on a non-CUDA device resolves to `Mib(0)` (info log).
+/// - `--swap-space G` (G > 0) alone sizes the tier to `round(G * 1024)` MiB.
+/// - Both set: they must agree on the same MiB count, otherwise
+///   `"--swap-space and --host-kv-cache-mib disagree"`.
+/// - `--swap-space 0` is ignored.
+pub fn resolve_host_kv_size(
+    host: Option<&str>,
+    swap_space_gib: Option<f64>,
+    is_cuda: bool,
+) -> Result<(HostKvSize, &'static str), String> {
+    resolve_host_kv_size_logged(host, swap_space_gib, is_cuda, true)
+}
+
+fn resolve_host_kv_size_logged(
+    host: Option<&str>,
+    swap_space_gib: Option<f64>,
+    is_cuda: bool,
+    log: bool,
+) -> Result<(HostKvSize, &'static str), String> {
+    let swap_mib = match swap_space_gib {
+        Some(g) if g.is_finite() && g > 0.0 => Some((g * 1024.0).round() as u64),
+        Some(g) if !g.is_finite() || g < 0.0 => {
+            return Err(format!("--swap-space must be a non-negative number of GiB, got {g}"));
+        }
+        _ => None,
+    };
+    let host = host.map(config::parse_host_kv_cache_mib).transpose()?;
+    let auto = |src: &'static str| {
+        if is_cuda {
+            (HostKvSize::Auto, src)
+        } else {
+            if log {
+                tracing::info!("host KV tier: auto sizing applies to CUDA only; disabled on this device");
+            }
+            (HostKvSize::Mib(0), src)
+        }
+    };
+    match (host, swap_mib) {
+        (Some(h), Some(s)) => {
+            if h != HostKvSize::Mib(s) {
+                let hs = match h {
+                    HostKvSize::Auto => "auto".to_string(),
+                    HostKvSize::Mib(n) => n.to_string(),
+                };
+                return Err(format!(
+                    "--swap-space and --host-kv-cache-mib disagree (--swap-space {} GiB = {s} MiB, --host-kv-cache-mib {hs})",
+                    swap_space_gib.unwrap_or(0.0)
+                ));
+            }
+            Ok((h, "host-kv-cache-mib"))
+        }
+        (Some(HostKvSize::Auto), None) => Ok(auto("host-kv-cache-mib")),
+        (Some(h), None) => Ok((h, "host-kv-cache-mib")),
+        (None, Some(s)) => {
+            if log {
+                tracing::info!(
+                    "--swap-space sizes the host KV tier ({} GiB)",
+                    swap_space_gib.unwrap_or(0.0)
+                );
+            }
+            Ok((HostKvSize::Mib(s), "swap-space"))
+        }
+        (None, None) => {
+            if is_cuda {
+                Ok((HostKvSize::Auto, "auto-default"))
+            } else {
+                Ok((HostKvSize::Mib(0), "default-off"))
+            }
+        }
+    }
+}
+
+
+/// Check `--host-kv-cache-mib` / `--swap-space` without logging (the
+/// binaries call it before startup; [`build_state`] before the model load).
+pub fn validate_host_kv_flags(config: &ServerConfig) -> Result<(), String> {
+    let swap_gib = (config.swap_space != 0.0).then_some(config.swap_space);
+    resolve_host_kv_size_logged(config.host_kv_cache_mib.as_deref(), swap_gib, true, false).map(|_| ())
+}
+
+/// `auto` host KV budget: `min(8 GiB, 0.4 * (available - floor))` rounded
+/// down to 256 MiB; 0 when that is under 512 MiB.
+pub fn auto_host_kv_budget(available: u64, floor: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    let headroom = available.saturating_sub(floor);
+    let raw = ((headroom as u128 * 2) / 5) as u64;
+    let b = (raw.min(8 << 30) / (256 * MIB)) * (256 * MIB);
+    if b < 512 * MIB { 0 } else { b }
+}
+
+/// Per-worker share of the host KV budget: `total / workers`, rounded down to
+/// the 64 MiB chunk when at least one chunk; smaller budgets are kept as-is
+/// (rounded down to 4 KiB) so tests can pin a tiny tier.
+pub fn host_kv_per_worker(total: u64, workers: usize) -> u64 {
+    let w = total / workers.max(1) as u64;
+    if w >= HOST_KV_CHUNK_BYTES {
+        w / HOST_KV_CHUNK_BYTES * HOST_KV_CHUNK_BYTES
+    } else {
+        w / 4096 * 4096
+    }
+}
+
+/// Model identity for the host KV namespace (16-05): sha256 over the
+/// checkpoint identity plus the load-time options that change KV values
+/// (weight quantization, serving dtype).
+///
+/// - safetensors directory: the 14-07 expert-profile fingerprint (config.json,
+///   quantize_config.json, each shard's name, size and header).
+/// - GGUF file: the file size and its first 1 MiB (header + metadata + the
+///   start of the tensor index).
+pub fn host_kv_model_fingerprint(
+    model_path: &std::path::Path,
+    quantization: &str,
+    serving_dtype: &str,
+) -> std::io::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut h = Sha256::new();
+    h.update(b"crabinfer-host-kv-model\0");
+    if crabinfer_core::serving::safetensors_loader::is_safetensors_dir(model_path) {
+        let fp = crabinfer_core::serving::expert_offload::profile::fingerprint(model_path)?;
+        h.update(b"safetensors\0");
+        h.update(fp.as_bytes());
+    } else {
+        let mut f = std::fs::File::open(model_path)?;
+        let size = f.metadata()?.len();
+        let mut head = Vec::with_capacity(1 << 20);
+        (&mut f).take(1 << 20).read_to_end(&mut head)?;
+        h.update(b"gguf\0");
+        h.update(size.to_le_bytes());
+        h.update(&head);
+    }
+    h.update(b"\0quant=");
+    h.update(quantization.as_bytes());
+    h.update(b"\0dtype=");
+    h.update(serving_dtype.as_bytes());
+    Ok(h.finalize().to_vec())
+}
+
+/// Copy the host RAM flags into the process-default accountant
+/// (`HostRamAccountant::global()`), for code paths that are not handed the
+/// per-AppState instance. Called ONLY by the binaries right before
+/// [`run_server`]; [`build_state`] never touches the global, so tests that
+/// build several AppStates in one process do not leak floors into each other.
+/// global() is the process default; per-AppState accounting uses AppState.host_ram.
+pub fn apply_host_ram_flags_to_global(config: &ServerConfig) {
+    let g = crabinfer_core::serving::host_ram::HostRamAccountant::global();
+    g.set_free_floor(config.host_ram_floor_mib << 20);
+    g.set_cap(config.host_ram_limit_mib.map(|m| m << 20));
 }
 
 /// Start the CrabInfer API server with the given configuration.
@@ -267,10 +462,27 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
     if config.expert_offload && !config.serving {
         return Err("--expert-offload requires --serving (the PagedAttention serving engine)".into());
     }
-    let (engine, serving_engine, model_info, model_id, kv_budget, offload) = if config.serving {
-        load_serving_engine(config)?
+    // ── host KV tier (16-05): validate the size flags before the model load ──
+    validate_host_kv_flags(config)?;
+
+    // ── host RAM accountant (16-05): one per AppState, shared by the expert
+    // arena (OffloadConfig.host_ram) and every worker's host KV tier. Never
+    // the process-global one (see apply_host_ram_flags_to_global).
+    let host_ram = {
+        use crabinfer_core::serving::host_ram::HostRamAccountant;
+        let floor = config.host_ram_floor_mib << 20;
+        let cap = config.host_ram_limit_mib.map(|m| m << 20);
+        match config.host_ram_simulated_available_mib {
+            Some(m) => HostRamAccountant::shared_simulated(floor, cap, m << 20),
+            None => HostRamAccountant::shared(floor, cap),
+        }
+    };
+
+    let (engine, serving_engine, model_info, model_id, kv_budget, offload, host_kv) = if config.serving {
+        load_serving_engine(config, &host_ram)?
     } else {
-        load_legacy_engine(config)?
+        let (e, s, mi, id, kb, o) = load_legacy_engine(config)?;
+        (e, s, mi, id, kb, o, None)
     };
 
     tracing::info!(
@@ -314,6 +526,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         offload,
         request_timeout: (config.request_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(config.request_timeout_secs)),
+        host_ram,
+        host_kv,
     }))
 }
 
@@ -388,6 +602,13 @@ impl Default for ServerConfig {
             expert_profile_save_secs: config::DEFAULT_PROFILE_SAVE_SECS,
             expert_adapt: false,
             expert_prefetch: false,
+            host_kv_cache_mib: None,
+            host_ram_floor_mib: DEFAULT_HOST_RAM_FLOOR_MIB,
+            host_ram_limit_mib: None,
+            host_kv_min_restore_blocks: 2,
+            pin_prefix_max_tokens: DEFAULT_PIN_PREFIX_MAX_TOKENS,
+            auto_pin_prefix: true,
+            host_ram_simulated_available_mib: None,
         }
     }
 }
@@ -643,6 +864,7 @@ pub(crate) fn gguf_chat_template(ct: &candle_core::quantized::gguf_file::Content
 /// its own KV cache. KV cache blocks are split evenly across workers.
 fn load_serving_engine(
     config: &ServerConfig,
+    host_ram: &Arc<crabinfer_core::serving::host_ram::HostRamAccountant>,
 ) -> Result<
     (
         Option<Arc<CrabInferEngine>>,
@@ -651,6 +873,7 @@ fn load_serving_engine(
         String,
         Option<state::KvBudgetReport>,
         Option<state::OffloadState>,
+        Option<state::HostKvReport>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -752,6 +975,9 @@ fn load_serving_engine(
             };
         let model = if let Some(mut offload_cfg) = config::offload_config(config) {
             // Expert offload (Phase 14): routed experts go to the host arena.
+            // 16-05: the arena reserves from this server's accountant (the same
+            // Arc the host KV tier uses), never the process-global one.
+            offload_cfg.host_ram = Some(host_ram.clone());
             // OFFL-05: fingerprint the checkpoint and try the saved profile.
             profile_info = Some(load_expert_profile(config, model_path, &mut offload_cfg));
             if config.expert_cache_slots.is_none() {
@@ -925,7 +1151,7 @@ fn load_serving_engine(
                 let handle = EngineHandle::new_embedding_only(model, tokenizer);
                 let pool = WorkerPool::new(vec![handle]);
                 tracing::info!("Embedding-only serving engine started");
-                return Ok((None, Some(pool), model_info, model_id, None, None));
+                return Ok((None, Some(pool), model_info, model_id, None, None, None));
             }
         }
     }
@@ -1118,6 +1344,69 @@ fn load_serving_engine(
         weights_vram_bytes,
     };
 
+    // ── host KV tier (16-05): size it after the model (and expert arena) load ──
+    // The arena reservation is already committed, so `auto` sizes from the
+    // post-arena available RAM.
+    let (host_kv_engine, host_kv_report) = {
+        use crabinfer_core::serving::engine_loop::HostKvEngineConfig;
+        const MIB: u64 = 1 << 20;
+        let is_cuda = device.is_cuda();
+        let swap_gib = (config.swap_space != 0.0).then_some(config.swap_space);
+        let (size, source) = resolve_host_kv_size(
+            config.host_kv_cache_mib.as_deref(),
+            swap_gib,
+            is_cuda || config.host_ram_simulated_available_mib.is_some(),
+        )?;
+        let available_at_sizing = host_ram.available();
+        let floor = host_ram.free_floor();
+        let mut total = match size {
+            HostKvSize::Auto => auto_host_kv_budget(available_at_sizing, floor),
+            HostKvSize::Mib(n) => n.saturating_mul(MIB),
+        };
+        if total > 0 && config.disable_prefix_cache {
+            tracing::warn!("host KV tier needs the prefix cache; disabled");
+            total = 0;
+        }
+        let mut per_worker = host_kv_per_worker(total, num_workers);
+        let fingerprint = if per_worker > 0 {
+            match host_kv_model_fingerprint(model_path, &config.quantization, &format!("{resolved_serving_dtype:?}")) {
+                Ok(fp) => Some(fp),
+                Err(e) => {
+                    tracing::warn!("host KV tier: cannot fingerprint {}: {e}; tier disabled", model_path.display());
+                    per_worker = 0;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let total = per_worker * num_workers as u64;
+        tracing::info!(
+            "host KV tier: {} MiB ({source}), {} MiB/worker, floor {} MiB, pinned={is_cuda}",
+            total / MIB,
+            per_worker / MIB,
+            floor / MIB,
+        );
+        let engine_cfg = fingerprint.map(|fp| {
+            let mut hk = HostKvEngineConfig::new(per_worker, host_ram.clone());
+            hk.model_fingerprint = fp;
+            hk.want_pinned = is_cuda;
+            hk.chunk_bytes = HOST_KV_CHUNK_BYTES.min(per_worker);
+            hk.restore.min_restore_blocks = config.host_kv_min_restore_blocks;
+            hk.pin.enabled = config.auto_pin_prefix;
+            hk.pin.max_tokens = config.pin_prefix_max_tokens;
+            hk
+        });
+        let report = state::HostKvReport {
+            budget_bytes: total,
+            per_worker_bytes: per_worker,
+            source: source.to_string(),
+            pinned: is_cuda && total > 0,
+            available_at_sizing,
+        };
+        (engine_cfg, report)
+    };
+
     // ── Parse LoRA modules ──
     let lora_modules = if let Some(ref lora_str) = config.lora_modules {
         crabinfer_core::serving::lora::parse_lora_modules(lora_str)
@@ -1166,6 +1455,7 @@ fn load_serving_engine(
         tensor_parallel_size: config.tensor_parallel_size,
         pipeline_parallel_stages: config.pipeline_parallel_stages,
         extra_eos_token_ids: eos_token_ids[1..].to_vec(),
+        host_kv: host_kv_engine,
         ..ServingEngineConfig::default()
     };
 
@@ -1320,6 +1610,15 @@ fn load_serving_engine(
     let policy = parse_routing_policy(config.routing_policy.as_deref());
     let pool = WorkerPool::new_with_policy(handles, policy, config.block_size);
 
+    if let Some(ns) = pool.host_kv_namespace() {
+        tracing::info!(
+            "host KV namespace: {} (kv_mode={}, data_dtype={})",
+            ns.hex,
+            ns.kv_mode,
+            ns.data_dtype
+        );
+    }
+
     tracing::info!(
         "PagedAttention serving engine started ({} worker{})",
         pool.num_workers(),
@@ -1344,7 +1643,7 @@ fn load_serving_engine(
         )?;
     }
 
-    Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state))
+    Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state, Some(host_kv_report)))
 }
 
 /// Outcome of the startup expert-profile lookup.
@@ -1975,6 +2274,97 @@ async fn shutdown_signal(state: Arc<AppState>) {
             Ok(None) => {}
             Err(e) => tracing::warn!("expert profile save failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod host_kv_sizing_tests {
+    use super::*;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn host_kv_resolve_auto_cuda() {
+        assert_eq!(resolve_host_kv_size(None, None, true).unwrap().0, HostKvSize::Auto);
+        assert_eq!(resolve_host_kv_size(None, None, false).unwrap().0, HostKvSize::Mib(0));
+    }
+
+    #[test]
+    fn host_kv_resolve_flag() {
+        assert_eq!(resolve_host_kv_size(Some("512"), None, false).unwrap(), (HostKvSize::Mib(512), "host-kv-cache-mib"));
+        assert_eq!(resolve_host_kv_size(Some("0"), None, true).unwrap().0, HostKvSize::Mib(0));
+        assert_eq!(resolve_host_kv_size(Some("auto"), None, true).unwrap().0, HostKvSize::Auto);
+        assert_eq!(resolve_host_kv_size(Some("AUTO"), None, false).unwrap().0, HostKvSize::Mib(0));
+        assert!(resolve_host_kv_size(Some("abc"), None, true).is_err());
+        assert!(resolve_host_kv_size(Some("-5"), None, true).is_err());
+    }
+
+    #[test]
+    fn host_kv_resolve_swap_alias() {
+        assert_eq!(resolve_host_kv_size(None, Some(1.5), false).unwrap(), (HostKvSize::Mib(1536), "swap-space"));
+        assert_eq!(resolve_host_kv_size(Some("1536"), Some(1.5), false).unwrap().0, HostKvSize::Mib(1536));
+        let e = resolve_host_kv_size(Some("512"), Some(1.0), false).unwrap_err();
+        assert!(e.contains("--swap-space and --host-kv-cache-mib disagree"), "{e}");
+        let e = resolve_host_kv_size(Some("auto"), Some(1.0), true).unwrap_err();
+        assert!(e.contains("disagree"), "{e}");
+        // --swap-space 0 is ignored.
+        assert_eq!(resolve_host_kv_size(Some("512"), Some(0.0), false).unwrap().0, HostKvSize::Mib(512));
+        assert_eq!(resolve_host_kv_size(None, Some(0.0), true).unwrap().0, HostKvSize::Auto);
+        assert!(resolve_host_kv_size(None, Some(-1.0), true).is_err());
+        // validate_host_kv_flags uses the same rule.
+        let c = ServerConfig { swap_space: 1.0, host_kv_cache_mib: Some("512".into()), ..Default::default() };
+        assert!(validate_host_kv_flags(&c).unwrap_err().contains("disagree"));
+    }
+
+    #[test]
+    fn host_kv_auto_budget() {
+        assert_eq!(auto_host_kv_budget(25 * GIB, 4 * GIB), 8 * GIB);
+        assert_eq!(auto_host_kv_budget(6 * GIB, 4 * GIB), 768 * MIB);
+        assert_eq!(auto_host_kv_budget(5 * GIB, 4 * GIB), 0);
+        assert_eq!(auto_host_kv_budget(3 * GIB, 4 * GIB), 0);
+        assert_eq!(auto_host_kv_budget(64 * GIB, 0), 8 * GIB);
+    }
+
+    #[test]
+    fn host_kv_per_worker_split() {
+        // 8 GiB / 3 = 2730.67 MiB, rounded down to the 64 MiB chunk.
+        assert_eq!(host_kv_per_worker(8 * GIB, 3), 2688 * MIB);
+        assert_eq!(host_kv_per_worker(8 * GIB, 3) % HOST_KV_CHUNK_BYTES, 0);
+        assert_eq!(host_kv_per_worker(8 * GIB, 1), 8 * GIB);
+        // Sub-chunk explicit budgets still work.
+        assert_eq!(host_kv_per_worker(8 * MIB, 1), 8 * MIB);
+        assert_eq!(host_kv_per_worker(0, 4), 0);
+    }
+
+    #[test]
+    fn host_kv_floor_default() {
+        use crabinfer_core::serving::host_ram::{HostRamAccountant, DEFAULT_HOST_RAM_FLOOR};
+        let c = ServerConfig::default();
+        assert_eq!(c.host_ram_floor_mib, 4096);
+        assert_eq!(c.host_ram_floor_mib << 20, DEFAULT_HOST_RAM_FLOOR);
+        let a = HostRamAccountant::shared(c.host_ram_floor_mib << 20, c.host_ram_limit_mib.map(|m| m << 20));
+        assert_eq!(a.free_floor(), DEFAULT_HOST_RAM_FLOOR);
+        assert_eq!(a.cap(), None);
+        assert!(c.auto_pin_prefix);
+        assert_eq!(c.pin_prefix_max_tokens, 32768);
+        assert_eq!(c.host_kv_min_restore_blocks, 2);
+        assert!(c.host_kv_cache_mib.is_none());
+    }
+
+    #[test]
+    fn host_kv_model_fingerprint_gguf_and_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.gguf");
+        let b = dir.path().join("b.gguf");
+        std::fs::write(&a, vec![1u8; 4096]).unwrap();
+        std::fs::write(&b, vec![2u8; 4096]).unwrap();
+        let fa = host_kv_model_fingerprint(&a, "none", "F16").unwrap();
+        assert_eq!(fa.len(), 32);
+        assert_eq!(fa, host_kv_model_fingerprint(&a, "none", "F16").unwrap());
+        assert_ne!(fa, host_kv_model_fingerprint(&b, "none", "F16").unwrap());
+        assert_ne!(fa, host_kv_model_fingerprint(&a, "int8", "F16").unwrap());
+        assert_ne!(fa, host_kv_model_fingerprint(&a, "none", "BF16").unwrap());
+        assert!(host_kv_model_fingerprint(&dir.path().join("missing.gguf"), "none", "F16").is_err());
     }
 }
 

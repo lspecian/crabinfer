@@ -52,6 +52,9 @@ tokio-stream = "0.1"
 # System memory detection
 libc = "0.2"
 
+# Host KV model fingerprint (16-05)
+sha2 = "0.10"
+
 [dev-dependencies]
 crabinfer-core = { path = "../crabinfer-core", default-features = false, features = ["providers", "test-fixtures"] }
 tower = { version = "0.5", features = ["util"] }

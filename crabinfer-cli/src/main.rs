@@ -264,7 +264,7 @@ enum Commands {
         #[arg(long)]
         chat_template: Option<String>,
 
-        /// CPU swap space for KV cache in GiB (0 = disabled)
+        /// GiB of host RAM for the KV prefix tier (alias of --host-kv-cache-mib)
         #[arg(long)]
         swap_space: Option<f64>,
 
@@ -295,6 +295,10 @@ enum Commands {
         /// Number of pipeline parallel stages (default: 1 = disabled)
         #[arg(long)]
         pipeline_parallel_stages: Option<usize>,
+
+        // host KV tier (16-05)
+        #[command(flatten)]
+        host_kv: crabinfer_server::config::HostKvArgs,
     },
 }
 
@@ -510,6 +514,7 @@ fn main() {
             block_size,
             tensor_parallel_size,
             pipeline_parallel_stages,
+            host_kv,
         } => cmd_serve::run(
             config.as_deref(),
             model.as_deref(),
@@ -545,6 +550,7 @@ fn main() {
             block_size,
             tensor_parallel_size,
             pipeline_parallel_stages,
+            host_kv,
         ),
     }
 }

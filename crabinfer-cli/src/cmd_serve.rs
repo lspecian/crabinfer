@@ -36,6 +36,7 @@ pub fn run(
     block_size: Option<usize>,
     tensor_parallel_size: Option<usize>,
     pipeline_parallel_stages: Option<usize>,
+    host_kv: config::HostKvArgs,
 ) {
     // 1. Load TOML config
     let toml_cfg = match config::load_config(config_path.map(Path::new)) {
@@ -98,7 +99,15 @@ pub fn run(
         normalize_agent_headers: None,
         ..Default::default()
     };
+    let mut overrides = overrides;
+    host_kv.apply(&mut overrides);
     config::apply_cli_overrides(&mut server_config, &overrides);
+
+    // host KV tier (16-05): fail fast on conflicting --swap-space / --host-kv-cache-mib.
+    if let Err(e) = crabinfer_server::validate_host_kv_flags(&server_config) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 
     // Validate
     if server_config.model_path.is_empty() {
@@ -159,6 +168,9 @@ pub fn run(
         std::process::exit(1);
     });
 
+    // global() is the process default; per-AppState accounting uses
+    // AppState.host_ram. Set it from the flags here (never in build_state).
+    crabinfer_server::apply_host_ram_flags_to_global(&server_config);
     if let Err(e) = rt.block_on(crabinfer_server::run_server(server_config)) {
         eprintln!("Server error: {e}");
         std::process::exit(1);
