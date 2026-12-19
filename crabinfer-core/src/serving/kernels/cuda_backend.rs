@@ -9,7 +9,8 @@ use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 use candle_core::{DType, Device, Result, Tensor};
 use half::{bf16, f16};
 
-use super::backend::{KernelBackend, PagedAttentionConfig};
+use super::backend::{KernelBackend, KvQuantLayer, PagedAttentionConfig};
+use crate::serving::quantization::KvQuantMode;
 use super::BLOCK_SIZE;
 
 // ─── Embedded CUDA kernel source ──────────────────────────────────────────
@@ -331,6 +332,9 @@ impl KernelBackend for CudaBackend {
         context_lens: &Tensor,
         config: &PagedAttentionConfig,
     ) -> Result<()> {
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!("quantized cache passed to float kernel ({}); use the *_quant methods", self.name())
+        }
         let num_seqs = query.dims()[0];
         let num_heads = query.dims()[1];
         let head_size = config.head_size;
@@ -389,6 +393,9 @@ impl KernelBackend for CudaBackend {
         value_cache: &Tensor,
         slot_mapping: &Tensor,
     ) -> Result<()> {
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!("quantized cache passed to float kernel ({}); use the *_quant methods", self.name())
+        }
         let dims = key.dims();
         let num_tokens = dims[0];
         let num_heads = dims[1];
@@ -1121,6 +1128,9 @@ impl KernelBackend for CudaBackend {
         block_size: usize,
         out_dtype: DType,
     ) -> Result<(Tensor, Tensor)> {
+        if key_cache.dtype() == DType::U8 {
+            candle_core::bail!("quantized cache passed to float kernel ({}); use the *_quant methods", self.name())
+        }
         let cache_dtype = key_cache.dtype();
         let func_name = match cache_dtype {
             DType::F32 => "gather_kv_f32",
@@ -1219,6 +1229,368 @@ impl KernelBackend for CudaBackend {
         } else {
             Ok((k_out.to_dtype(out_dtype)?, v_out.to_dtype(out_dtype)?))
         }
+    }
+
+    // ─── int8 KV cache (13-04) ───────────────────────────────────────────
+
+    fn supports_kv_quant(&self, mode: KvQuantMode) -> bool {
+        mode == KvQuantMode::Int8
+    }
+
+    /// Launch-only: no host sync, no allocation (graph-capturable).
+    fn reshape_and_cache_quant(
+        &self,
+        key: &Tensor,
+        value: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        slot_mapping: &Tensor,
+    ) -> Result<()> {
+        let g = Int8Geom::check(self, "reshape_and_cache_quant", key_cache, value_cache, q)?;
+        let (num_tokens, num_heads, head_size) = key.dims3()?;
+        if num_heads != g.h || head_size != g.d || value.dims() != key.dims() {
+            candle_core::bail!(
+                "reshape_and_cache_quant: key {:?} / value {:?} do not match cache [_, {}, {}]",
+                key.dims(), value.dims(), g.h, g.d
+            );
+        }
+        if key.dtype() != value.dtype() {
+            candle_core::bail!("reshape_and_cache_quant: key/value dtypes differ");
+        }
+        if !key.is_contiguous() || !value.is_contiguous() || !slot_mapping.is_contiguous() {
+            candle_core::bail!("reshape_and_cache_quant: key, value and slot_mapping must be contiguous");
+        }
+        if slot_mapping.dtype() != DType::I32 {
+            candle_core::bail!("reshape_and_cache_quant: slot_mapping must be I32");
+        }
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        let func_name = match key.dtype() {
+            DType::F32 => "reshape_and_cache_int8_f32",
+            DType::F16 => "reshape_and_cache_int8_f16",
+            DType::BF16 => "reshape_and_cache_int8_bf16",
+            d => candle_core::bail!("reshape_and_cache_quant: unsupported activation dtype {d:?}"),
+        };
+        let func = self.get_func(func_name)?;
+        let cfg = LaunchConfig {
+            grid_dim: (num_tokens as u32, num_heads as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let arg_stride = (num_heads * head_size) as i32;
+        let (arg_h, arg_d, arg_b) = (g.h as i32, g.d as i32, g.b as i32);
+
+        let (k_st, k_lay) = key.storage_and_layout();
+        let (v_st, v_lay) = value.storage_and_layout();
+        let (kc_st, kc_lay) = key_cache.storage_and_layout();
+        let (vc_st, vc_lay) = value_cache.storage_and_layout();
+        let (ks_st, ks_lay) = q.k_scale.storage_and_layout();
+        let (vs_st, vs_lay) = q.v_scale.storage_and_layout();
+        let (sm_st, sm_lay) = slot_mapping.storage_and_layout();
+        let kc = as_cuda(&kc_st)?.as_cuda_slice::<u8>()?;
+        let vc = as_cuda(&vc_st)?.as_cuda_slice::<u8>()?;
+        let ks = as_cuda(&ks_st)?.as_cuda_slice::<f32>()?;
+        let vs = as_cuda(&vs_st)?.as_cuda_slice::<f32>()?;
+        let sm = as_cuda(&sm_st)?.as_cuda_slice::<i32>()?;
+        let kc_view = kc.slice(kc_lay.start_offset()..);
+        let vc_view = vc.slice(vc_lay.start_offset()..);
+        let ks_view = ks.slice(ks_lay.start_offset()..);
+        let vs_view = vs.slice(vs_lay.start_offset()..);
+        let sm_view = sm.slice(sm_lay.start_offset()..);
+        macro_rules! launch {
+            ($t:ty) => {{
+                let k = as_cuda(&k_st)?.as_cuda_slice::<$t>()?;
+                let v = as_cuda(&v_st)?.as_cuda_slice::<$t>()?;
+                let k_view = k.slice(k_lay.start_offset()..);
+                let v_view = v.slice(v_lay.start_offset()..);
+                let mut builder = func.builder();
+                builder.arg(&k_view);
+                builder.arg(&v_view);
+                builder.arg(&kc_view);
+                builder.arg(&vc_view);
+                builder.arg(&ks_view);
+                builder.arg(&vs_view);
+                builder.arg(&sm_view);
+                builder.arg(&arg_stride);
+                builder.arg(&arg_stride);
+                builder.arg(&arg_h);
+                builder.arg(&arg_d);
+                builder.arg(&arg_b);
+                unsafe { builder.launch(cfg) }
+                    .map_err(|e| candle_core::Error::Msg(format!("{func_name} launch: {e}")))?;
+            }};
+        }
+        match key.dtype() {
+            DType::F32 => launch!(f32),
+            DType::F16 => launch!(f16),
+            DType::BF16 => launch!(bf16),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Launch-only: no host sync, no allocation (graph-capturable).
+    fn paged_attention_quant(
+        &self,
+        output: &Tensor,
+        query: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        config: &PagedAttentionConfig,
+    ) -> Result<()> {
+        let g = Int8Geom::check(self, "paged_attention_quant", key_cache, value_cache, q)?;
+        let (num_seqs, num_heads, head_size) = query.dims3()?;
+        if head_size != g.d || config.head_size != g.d || config.num_kv_heads != g.h {
+            candle_core::bail!("paged_attention_quant: query/config do not match the cache geometry");
+        }
+        if head_size > 1024 {
+            candle_core::bail!("paged_attention_quant: head_size {head_size} > 1024");
+        }
+        if output.dtype() != query.dtype() || output.dims() != query.dims() {
+            candle_core::bail!("paged_attention_quant: output must match query dtype and shape");
+        }
+        for t in [output, query, block_tables, context_lens] {
+            if !t.is_contiguous() {
+                candle_core::bail!("paged_attention_quant: output, query, block_tables and context_lens must be contiguous");
+            }
+        }
+        if num_seqs == 0 {
+            return Ok(());
+        }
+        let func_name = match query.dtype() {
+            DType::F32 => "paged_attention_v1_int8_f32",
+            DType::F16 => "paged_attention_v1_int8_f16",
+            DType::BF16 => "paged_attention_v1_int8_bf16",
+            d => candle_core::bail!("paged_attention_quant: unsupported activation dtype {d:?}"),
+        };
+        let func = self.get_func(func_name)?;
+        let cfg = LaunchConfig {
+            grid_dim: (num_heads as u32, num_seqs as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let arg_hkv = g.h as i32;
+        let arg_scale = config.scale;
+        let arg_max_blocks = block_tables.dims()[1] as i32;
+        let arg_q_stride = (num_heads * head_size) as i32;
+        let arg_kv_block_stride = (g.h * g.d * g.b) as i32;
+        let arg_kv_head_stride = (g.d * g.b) as i32;
+        let arg_hs = g.d as i32;
+        let arg_bs = g.b as i32;
+
+        let (o_st, o_lay) = output.storage_and_layout();
+        let (qy_st, qy_lay) = query.storage_and_layout();
+        let (kc_st, kc_lay) = key_cache.storage_and_layout();
+        let (vc_st, vc_lay) = value_cache.storage_and_layout();
+        let (ks_st, ks_lay) = q.k_scale.storage_and_layout();
+        let (vs_st, vs_lay) = q.v_scale.storage_and_layout();
+        let (bt_st, bt_lay) = block_tables.storage_and_layout();
+        let (cl_st, cl_lay) = context_lens.storage_and_layout();
+        let kc = as_cuda(&kc_st)?.as_cuda_slice::<u8>()?;
+        let vc = as_cuda(&vc_st)?.as_cuda_slice::<u8>()?;
+        let ks = as_cuda(&ks_st)?.as_cuda_slice::<f32>()?;
+        let vs = as_cuda(&vs_st)?.as_cuda_slice::<f32>()?;
+        let bt = as_cuda(&bt_st)?.as_cuda_slice::<i32>()?;
+        let cl = as_cuda(&cl_st)?.as_cuda_slice::<i32>()?;
+        let kc_view = kc.slice(kc_lay.start_offset()..);
+        let vc_view = vc.slice(vc_lay.start_offset()..);
+        let ks_view = ks.slice(ks_lay.start_offset()..);
+        let vs_view = vs.slice(vs_lay.start_offset()..);
+        let bt_view = bt.slice(bt_lay.start_offset()..);
+        let cl_view = cl.slice(cl_lay.start_offset()..);
+        macro_rules! launch {
+            ($t:ty) => {{
+                let o = as_cuda(&o_st)?.as_cuda_slice::<$t>()?;
+                let qy = as_cuda(&qy_st)?.as_cuda_slice::<$t>()?;
+                let o_view = o.slice(o_lay.start_offset()..);
+                let qy_view = qy.slice(qy_lay.start_offset()..);
+                let mut builder = func.builder();
+                builder.arg(&o_view);
+                builder.arg(&qy_view);
+                builder.arg(&kc_view);
+                builder.arg(&vc_view);
+                builder.arg(&ks_view);
+                builder.arg(&vs_view);
+                builder.arg(&bt_view);
+                builder.arg(&cl_view);
+                builder.arg(&arg_hkv);
+                builder.arg(&arg_scale);
+                builder.arg(&arg_max_blocks);
+                builder.arg(&arg_q_stride);
+                builder.arg(&arg_kv_block_stride);
+                builder.arg(&arg_kv_head_stride);
+                builder.arg(&arg_hs);
+                builder.arg(&arg_bs);
+                unsafe { builder.launch(cfg) }
+                    .map_err(|e| candle_core::Error::Msg(format!("{func_name} launch: {e}")))?;
+            }};
+        }
+        match query.dtype() {
+            DType::F32 => launch!(f32),
+            DType::F16 => launch!(f16),
+            DType::BF16 => launch!(bf16),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Allocates its outputs and uploads tok_seq/tok_pos (like `gather_kv`);
+    /// no host sync.
+    fn gather_kv_quant(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_table: &Tensor,
+        ctx_lens: &[usize],
+        num_kv_heads: usize,
+        head_size: usize,
+        block_size: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let g = Int8Geom::check(self, "gather_kv_quant", key_cache, value_cache, q)?;
+        if (num_kv_heads, head_size, block_size) != (g.h, g.d, g.b) {
+            candle_core::bail!("gather_kv_quant: arguments do not match the cache geometry");
+        }
+        let func_name = match out_dtype {
+            DType::F32 => "gather_kv_int8_f32",
+            DType::F16 => "gather_kv_int8_f16",
+            DType::BF16 => "gather_kv_int8_bf16",
+            d => candle_core::bail!("gather_kv_quant: unsupported output dtype {d:?}"),
+        };
+        let dev = key_cache.device();
+        let total: usize = ctx_lens.iter().sum();
+        let k_out = Tensor::zeros((total, g.h, g.d), out_dtype, dev)?;
+        let v_out = Tensor::zeros((total, g.h, g.d), out_dtype, dev)?;
+        if total == 0 {
+            return Ok((k_out, v_out));
+        }
+        let mut tok_seq = Vec::with_capacity(total);
+        let mut tok_pos = Vec::with_capacity(total);
+        for (s, &n) in ctx_lens.iter().enumerate() {
+            for t in 0..n {
+                tok_seq.push(s as i32);
+                tok_pos.push(t as i32);
+            }
+        }
+        let tok_seq = Tensor::from_vec(tok_seq, total, dev)?;
+        let tok_pos = Tensor::from_vec(tok_pos, total, dev)?;
+        let block_table = if block_table.dtype() == DType::I32 {
+            block_table.contiguous()?
+        } else {
+            block_table.to_dtype(DType::I32)?.contiguous()?
+        };
+        let bt_stride = if block_table.rank() == 2 { block_table.dims()[1] } else { block_table.elem_count() };
+
+        let func = self.get_func(func_name)?;
+        let n = g.h * g.d;
+        let cfg = LaunchConfig {
+            grid_dim: (total as u32, 1, 1),
+            block_dim: (n.min(1024) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let arg_bt_stride = bt_stride as i32;
+        let (arg_h, arg_d, arg_b) = (g.h as i32, g.d as i32, g.b as i32);
+        {
+            let (ko_st, _) = k_out.storage_and_layout();
+            let (vo_st, _) = v_out.storage_and_layout();
+            let (kc_st, kc_lay) = key_cache.storage_and_layout();
+            let (vc_st, vc_lay) = value_cache.storage_and_layout();
+            let (ks_st, ks_lay) = q.k_scale.storage_and_layout();
+            let (vs_st, vs_lay) = q.v_scale.storage_and_layout();
+            let (bt_st, bt_lay) = block_table.storage_and_layout();
+            let (ts_st, ts_lay) = tok_seq.storage_and_layout();
+            let (tp_st, tp_lay) = tok_pos.storage_and_layout();
+            let kc = as_cuda(&kc_st)?.as_cuda_slice::<u8>()?;
+            let vc = as_cuda(&vc_st)?.as_cuda_slice::<u8>()?;
+            let ks = as_cuda(&ks_st)?.as_cuda_slice::<f32>()?;
+            let vs = as_cuda(&vs_st)?.as_cuda_slice::<f32>()?;
+            let bt = as_cuda(&bt_st)?.as_cuda_slice::<i32>()?;
+            let ts = as_cuda(&ts_st)?.as_cuda_slice::<i32>()?;
+            let tp = as_cuda(&tp_st)?.as_cuda_slice::<i32>()?;
+            let kc_view = kc.slice(kc_lay.start_offset()..);
+            let vc_view = vc.slice(vc_lay.start_offset()..);
+            let ks_view = ks.slice(ks_lay.start_offset()..);
+            let vs_view = vs.slice(vs_lay.start_offset()..);
+            let bt_view = bt.slice(bt_lay.start_offset()..);
+            let ts_view = ts.slice(ts_lay.start_offset()..);
+            let tp_view = tp.slice(tp_lay.start_offset()..);
+            macro_rules! launch {
+                ($t:ty) => {{
+                    let mut builder = func.builder();
+                    builder.arg(as_cuda(&ko_st)?.as_cuda_slice::<$t>()?);
+                    builder.arg(as_cuda(&vo_st)?.as_cuda_slice::<$t>()?);
+                    builder.arg(&kc_view);
+                    builder.arg(&vc_view);
+                    builder.arg(&ks_view);
+                    builder.arg(&vs_view);
+                    builder.arg(&bt_view);
+                    builder.arg(&arg_bt_stride);
+                    builder.arg(&ts_view);
+                    builder.arg(&tp_view);
+                    builder.arg(&arg_h);
+                    builder.arg(&arg_d);
+                    builder.arg(&arg_b);
+                    unsafe { builder.launch(cfg) }.map_err(|e| {
+                        candle_core::Error::Msg(format!("{func_name} launch: {e}"))
+                    })?;
+                }};
+            }
+            match out_dtype {
+                DType::F32 => launch!(f32),
+                DType::F16 => launch!(f16),
+                DType::BF16 => launch!(bf16),
+                _ => unreachable!(),
+            }
+        }
+        Ok((k_out, v_out))
+    }
+}
+
+/// Validated geometry `(H, D, B)` of an int8 cache layer on CUDA.
+struct Int8Geom {
+    h: usize,
+    d: usize,
+    b: usize,
+}
+
+impl Int8Geom {
+    fn check(
+        be: &CudaBackend,
+        op: &str,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+    ) -> Result<Self> {
+        match q.mode {
+            KvQuantMode::Int8 => {}
+            KvQuantMode::K8V4 => candle_core::bail!("{op}: k8v4 lands in plan 13-08"),
+            KvQuantMode::None => candle_core::bail!("{op} (none) not supported on {} backend", be.name()),
+        }
+        if key_cache.dtype() != DType::U8 || value_cache.dtype() != DType::U8 {
+            candle_core::bail!("{op}: int8 caches must be U8");
+        }
+        if q.k_scale.dtype() != DType::F32 || q.v_scale.dtype() != DType::F32 {
+            candle_core::bail!("{op}: int8 scale planes must be F32");
+        }
+        for t in [key_cache, value_cache, q.k_scale, q.v_scale] {
+            if !t.is_contiguous() {
+                candle_core::bail!("{op}: caches and scales must be contiguous");
+            }
+        }
+        let (n, h, d, b) = value_cache.dims4()?;
+        if key_cache.dims() != [n, h, d / 16, b, 16] || q.k_scale.dims() != [n, h, b] || q.v_scale.dims() != [n, h, b] {
+            candle_core::bail!(
+                "{op}: int8 plane shapes k {:?} v {:?} ks {:?} vs {:?} are inconsistent",
+                key_cache.dims(), value_cache.dims(), q.k_scale.dims(), q.v_scale.dims()
+            );
+        }
+        Ok(Self { h, d, b })
     }
 }
 
@@ -2643,6 +3015,349 @@ mod tests {
             cuda.paged_attention(&out, &qt, &kc_g[0], &vc_g[0], &btt, &cl, &config).unwrap();
             let o: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();
             assert_eq!(o, outs[0], "nondeterministic paged_attention_v1 output");
+        }
+    }
+
+    // ─── int8 KV kernels (13-04) ─────────────────────────────────────────
+
+    use crate::serving::kernels::kv_quant_ref::tests::{pseudo_random, Int8Planes};
+
+    /// Serializes the int8 kernel tests (they share the device with the
+    /// graph-capture tests; the command itself runs under the GPU flock).
+    static INT8_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn int8_lock() -> std::sync::MutexGuard<'static, ()> {
+        INT8_GPU.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn host_f32(t: &Tensor) -> Vec<f32> {
+        t.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    fn planes_to_cpu(p: &Int8Planes) -> Int8Planes {
+        Int8Planes {
+            k: p.k.to_device(&Device::Cpu).unwrap(),
+            v: p.v.to_device(&Device::Cpu).unwrap(),
+            ks: p.ks.to_device(&Device::Cpu).unwrap(),
+            vs: p.vs.to_device(&Device::Cpu).unwrap(),
+        }
+    }
+
+    /// Writes `ctx[s]` tokens per sequence through CUDA reshape_and_cache_quant
+    /// (activation dtype `dtype`) and the CPU reference (on the same rounded
+    /// values). Returns (cuda planes, cpu planes, flat block table, max_blocks).
+    #[allow(clippy::type_complexity)]
+    fn int8_fill(
+        cuda: &CudaBackend,
+        dev: &Device,
+        dtype: DType,
+        ctx: &[usize],
+        hkv: usize,
+        hs: usize,
+        seed: u64,
+    ) -> (Int8Planes, Int8Planes, Vec<i32>, usize) {
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let max_blocks = ctx.iter().map(|c| c.div_ceil(BLOCK_SIZE)).max().unwrap().max(1);
+        let num_blocks = max_blocks * ctx.len() + 1;
+        // Reverse/interleaved physical blocks so the table is non-trivial.
+        let mut bt = vec![0i32; ctx.len() * max_blocks];
+        for s in 0..ctx.len() {
+            for b in 0..max_blocks {
+                bt[s * max_blocks + b] = (num_blocks - 1 - (b * ctx.len() + s)) as i32;
+            }
+        }
+        let pg = Int8Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, dev);
+        let pc = Int8Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, &Device::Cpu);
+        for (s, &n) in ctx.iter().enumerate() {
+            // Per-token magnitudes spanning 1e-2..1e2 plus an outlier channel.
+            let mut k = pseudo_random(n * hkv * hs, seed + s as u64);
+            let mut v = pseudo_random(n * hkv * hs, seed + 100 + s as u64);
+            for t in 0..n * hkv {
+                let mag = 10f32.powf(((t * 7) % 5) as f32 - 2.0);
+                for d in 0..hs {
+                    k[t * hs + d] *= mag;
+                    // V stays O(1) so output-dtype rounding is below the decode tolerances.
+                    v[t * hs + d] *= mag.min(1.0) * 0.5;
+                }
+                k[t * hs + (t % hs)] *= 4.0;
+            }
+            let mut slots: Vec<i32> = (0..n)
+                .map(|t| bt[s * max_blocks + t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32)
+                .collect();
+            // One padding row per batch.
+            slots.push(-1);
+            k.extend(vec![9.0; hkv * hs]);
+            v.extend(vec![9.0; hkv * hs]);
+            let rows = n + 1;
+            let kt = Tensor::from_vec(k, (rows, hkv, hs), dev).unwrap().to_dtype(dtype).unwrap();
+            let vt = Tensor::from_vec(v, (rows, hkv, hs), dev).unwrap().to_dtype(dtype).unwrap();
+            let sm = Tensor::new(slots.as_slice(), dev).unwrap();
+            cuda.reshape_and_cache_quant(&kt, &vt, &pg.k, &pg.v, &pg.layer(), &sm).unwrap();
+            let kc = Tensor::from_vec(host_f32(&kt), (rows, hkv, hs), &Device::Cpu).unwrap();
+            let vc = Tensor::from_vec(host_f32(&vt), (rows, hkv, hs), &Device::Cpu).unwrap();
+            let smc = Tensor::new(slots.as_slice(), &Device::Cpu).unwrap();
+            cpu.reshape_and_cache_quant(&kc, &vc, &pc.k, &pc.v, &pc.layer(), &smc).unwrap();
+        }
+        (pg, pc, bt, max_blocks)
+    }
+
+    #[test]
+    fn cuda_int8_reshape_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            for hs in [16usize, 64, 128] {
+                let (pg, pc, _, _) = int8_fill(&cuda, &dev, dtype, &[17, 40, 1], 2, hs, 3);
+                let (gk, gv, gks, gvs) = planes_to_cpu(&pg).host();
+                let (ck, cv, cks, cvs) = pc.host();
+                let mut max_code = 0i32;
+                let mut code_mismatch = 0usize;
+                for (a, b) in gk.iter().zip(&ck).chain(gv.iter().zip(&cv)) {
+                    let dq = ((*a as i8) as i32 - (*b as i8) as i32).abs();
+                    max_code = max_code.max(dq);
+                    code_mismatch += (dq != 0) as usize;
+                }
+                let tol = if dtype == DType::F32 { 0 } else { 1 };
+                assert!(max_code <= tol, "{dtype:?} D={hs}: code diff {max_code} ({code_mismatch} codes)");
+                let mut max_rel = 0f32;
+                for (a, b) in gks.iter().zip(&cks).chain(gvs.iter().zip(&cvs)) {
+                    let rel = (a - b).abs() / b.abs().max(1e-30);
+                    max_rel = max_rel.max(if *b == 0.0 { (a - b).abs() } else { rel });
+                }
+                assert!(max_rel <= 1e-6, "{dtype:?} D={hs}: scale rel diff {max_rel}");
+                eprintln!("cuda_int8 reshape {dtype:?} D={hs}: code mismatches {code_mismatch}, max scale rel {max_rel:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_int8_paged_attention_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let (nh, hkv) = (4usize, 2usize);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let tol = if dtype == DType::F32 { 2e-3 } else { 2e-2 };
+            for hs in [16usize, 64, 128] {
+                for ctx in [[1usize, 16, 300], [17, 300, 16]] {
+                    let (pg, pc, bt, mb) = int8_fill(&cuda, &dev, dtype, &ctx, hkv, hs, 50 + hs as u64);
+                    let qh = pseudo_random(ctx.len() * nh * hs, 9 + hs as u64);
+                    let q = Tensor::from_vec(qh, (ctx.len(), nh, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+                    let cfg = PagedAttentionConfig {
+                        head_size: hs,
+                        num_kv_heads: hkv,
+                        scale: 1.0 / (hs as f32).sqrt(),
+                        max_context_len: 300,
+                    };
+                    let btg = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &dev).unwrap();
+                    let clg = Tensor::new(&ctx.map(|c| c as i32)[..], &dev).unwrap();
+                    let out = Tensor::zeros((ctx.len(), nh, hs), dtype, &dev).unwrap();
+                    cuda.paged_attention_quant(&out, &q, &pg.k, &pg.v, &pg.layer(), &btg, &clg, &cfg).unwrap();
+
+                    let qc = Tensor::from_vec(host_f32(&q), (ctx.len(), nh, hs), &Device::Cpu).unwrap();
+                    let btc = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &Device::Cpu).unwrap();
+                    let clc = Tensor::new(&ctx.map(|c| c as i32)[..], &Device::Cpu).unwrap();
+                    let outc = Tensor::zeros((ctx.len(), nh, hs), DType::F32, &Device::Cpu).unwrap();
+                    cpu.paged_attention_quant(&outc, &qc, &pc.k, &pc.v, &pc.layer(), &btc, &clc, &cfg).unwrap();
+                    let a = host_f32(&out);
+                    let b = host_f32(&outc);
+                    let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                    let mag = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    eprintln!("cuda_int8 paged_attention {dtype:?} D={hs} ctx={ctx:?}: max diff {diff:e} (|out| max {mag:.3})");
+                    assert!(diff <= tol, "{dtype:?} D={hs} ctx={ctx:?}: diff {diff} > {tol}");
+                    assert!(mag > 1e-3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_int8_gather_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let (hkv, hs) = (2usize, 64usize);
+        let ctx = [1usize, 17, 40];
+        let (pg, pc, bt, mb) = int8_fill(&cuda, &dev, DType::BF16, &ctx, hkv, hs, 21);
+        let btg = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &dev).unwrap();
+        let btc = Tensor::from_vec(bt, (ctx.len(), mb), &Device::Cpu).unwrap();
+        for out_dtype in [DType::F32, DType::F16, DType::BF16] {
+            let (k, v) = cuda
+                .gather_kv_quant(&pg.k, &pg.v, &pg.layer(), &btg, &ctx, hkv, hs, BLOCK_SIZE, out_dtype)
+                .unwrap();
+            assert_eq!(k.dtype(), out_dtype);
+            assert_eq!(k.dims(), &[58, hkv, hs]);
+            // CPU reference over the CUDA-written bytes, f32 then output-dtype rounding.
+            let pgc = planes_to_cpu(&pg);
+            let (k2, v2) = cpu
+                .gather_kv_quant(&pgc.k, &pgc.v, &pgc.layer(), &btc, &ctx, hkv, hs, BLOCK_SIZE, out_dtype)
+                .unwrap();
+            assert_eq!(host_f32(&k), host_f32(&k2), "{out_dtype:?} K");
+            assert_eq!(host_f32(&v), host_f32(&v2), "{out_dtype:?} V");
+            // And it matches the CPU-written cache (bf16 inputs may differ by one code on ties).
+            let (k3, _) = cpu
+                .gather_kv_quant(&pc.k, &pc.v, &pc.layer(), &btc, &ctx, hkv, hs, BLOCK_SIZE, DType::F32)
+                .unwrap();
+            let ks: Vec<f32> = pc.ks.flatten_all().unwrap().to_vec1().unwrap();
+            let smax = ks.iter().fold(0f32, |m, v| m.max(*v));
+            let diff = host_f32(&k).iter().zip(host_f32(&k3)).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(diff <= smax * 1.01 + 0.5, "{out_dtype:?}: gather vs cpu-written diff {diff}");
+        }
+    }
+
+    #[test]
+    fn cuda_int8_nonfinite_input() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (nh, hkv, hs, n) = (4usize, 2usize, 64usize, 20usize);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let p = Int8Planes::new(2, hkv, hs, BLOCK_SIZE, &dev);
+            let mut k = pseudo_random(n * hkv * hs, 1);
+            let v = pseudo_random(n * hkv * hs, 2);
+            k[5] = f32::NAN;
+            k[hs + 3] = f32::INFINITY;
+            k[3 * hs + 7] = f32::NEG_INFINITY;
+            let mut v = v;
+            v[2 * hs] = f32::NAN;
+            v[4 * hs + 1] = f32::INFINITY;
+            let kt = Tensor::from_vec(k, (n, hkv, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+            let vt = Tensor::from_vec(v, (n, hkv, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+            let slots: Vec<i32> = (0..n as i32).collect();
+            let sm = Tensor::new(slots.as_slice(), &dev).unwrap();
+            cuda.reshape_and_cache_quant(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+            let (_, _, ks, vs) = planes_to_cpu(&p).host();
+            assert!(ks.iter().chain(&vs).all(|s| s.is_finite()), "{dtype:?}: non-finite scale");
+            // Token 0 / head 1 holds +Inf and token 1 / head 1 holds -Inf:
+            // scale index (blk * H + h) * B + off = 16 and 17.
+            for si in [16usize, 17] {
+                assert!((ks[si] - 65504.0 / 127.0).abs() < 1e-2, "{dtype:?}: Inf scale {}", ks[si]);
+            }
+            let q = Tensor::from_vec(pseudo_random(nh * hs, 3), (1, nh, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+            let out = Tensor::zeros((1, nh, hs), dtype, &dev).unwrap();
+            let bt = Tensor::new(&[[0i32, 1]], &dev).unwrap();
+            let cl = Tensor::new(&[n as i32], &dev).unwrap();
+            let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: n };
+            cuda.paged_attention_quant(&out, &q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+            assert!(host_f32(&out).iter().all(|v| v.is_finite()), "{dtype:?}: non-finite attention output");
+            let (gk, _) = cuda.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[n], hkv, hs, BLOCK_SIZE, dtype).unwrap();
+            assert!(host_f32(&gk).iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn cuda_int8_supports() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        assert!(cuda.supports_kv_quant(KvQuantMode::Int8));
+        assert!(!cuda.supports_kv_quant(KvQuantMode::K8V4));
+        let p = Int8Planes::new(1, 1, 32, BLOCK_SIZE, &dev);
+        let k8 = KvQuantLayer { mode: KvQuantMode::K8V4, k_scale: &p.ks, v_scale: &p.vs };
+        let x = Tensor::zeros((1, 1, 32), DType::F32, &dev).unwrap();
+        let sm = Tensor::new(&[0i32], &dev).unwrap();
+        let e = cuda.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &k8, &sm).unwrap_err().to_string();
+        assert!(e.contains("13-08"), "{e}");
+    }
+
+    #[test]
+    fn cuda_int8_float_kernels_reject_u8_cache() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (h, d) = (1usize, 16usize);
+        let p = Int8Planes::new(2, h, d, BLOCK_SIZE, &dev);
+        let x = Tensor::zeros((1, h, d), DType::F16, &dev).unwrap();
+        let sm = Tensor::new(&[0i32], &dev).unwrap();
+        let bt = Tensor::new(&[[0i32]], &dev).unwrap();
+        let cl = Tensor::new(&[1i32], &dev).unwrap();
+        let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: h, scale: 1.0, max_context_len: 1 };
+        let msg = "quantized cache passed to float kernel";
+        let e1 = cuda.reshape_and_cache(&x, &x, &p.k, &p.v, &sm).unwrap_err().to_string();
+        let e2 = cuda.paged_attention(&x, &x, &p.k, &p.v, &bt, &cl, &cfg).unwrap_err().to_string();
+        let e3 = cuda.gather_kv(&p.k, &p.v, &bt, &[1], h, d, BLOCK_SIZE, DType::F16).unwrap_err().to_string();
+        for e in [e1, e2, e3] {
+            assert!(e.contains(msg), "{e}");
+        }
+    }
+
+    /// reshape_and_cache_quant + paged_attention_quant record into a CUDA
+    /// graph (no host copies, syncs or allocations) and replay correctly
+    /// with new inputs copied into the fixed buffers.
+    #[test]
+    fn cuda_int8_graph_capture() {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
+        let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (nh, hkv, hs) = (4usize, 2usize, 64usize);
+        let mk = |n: usize, seed: u64| -> Tensor {
+            Tensor::from_vec(pseudo_random(n * hkv * hs, seed), (n, hkv, hs), &dev)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+        };
+        let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: 64 };
+        let bt = Tensor::new(&[[3i32, 1, 0, 2]], &dev).unwrap();
+        let run_eager = |p: &Int8Planes, k: &Tensor, v: &Tensor, q: &Tensor, slot: i32, ctx: i32| -> Vec<f32> {
+            let sm = Tensor::new(&[slot], &dev).unwrap();
+            let cl = Tensor::new(&[ctx], &dev).unwrap();
+            let out = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
+            cuda.reshape_and_cache_quant(k, v, &p.k, &p.v, &p.layer(), &sm).unwrap();
+            cuda.paged_attention_quant(&out, q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+            host_f32(&out)
+        };
+        // Prefill 40 tokens, then two decode steps (slots for t=40, 41).
+        let slot_of = |t: usize| -> i32 { [3, 1, 0, 2][t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32 };
+        let prefill_slots: Vec<i32> = (0..40).map(slot_of).collect();
+        let pe = Int8Planes::new(4, hkv, hs, BLOCK_SIZE, &dev);
+        let pg = Int8Planes::new(4, hkv, hs, BLOCK_SIZE, &dev);
+        let (k0, v0) = (mk(40, 1), mk(40, 2));
+        let sm0 = Tensor::new(prefill_slots.as_slice(), &dev).unwrap();
+        for p in [&pe, &pg] {
+            cuda.reshape_and_cache_quant(&k0, &v0, &p.k, &p.v, &p.layer(), &sm0).unwrap();
+        }
+        let steps: Vec<(Tensor, Tensor, Tensor, i32, i32)> = (0..2)
+            .map(|i| {
+                let q = Tensor::from_vec(pseudo_random(nh * hs, 30 + i), (1, nh, hs), &dev)
+                    .unwrap()
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                (mk(1, 10 + i), mk(1, 20 + i), q, slot_of(40 + i as usize), 41 + i as i32)
+            })
+            .collect();
+        let eager: Vec<Vec<f32>> = steps.iter().map(|(k, v, q, s, c)| run_eager(&pe, k, v, q, *s, *c)).collect();
+
+        // Fixed buffers.
+        let (kb, vb) = (mk(1, 0), mk(1, 0));
+        let qb = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
+        let smb = Tensor::new(&[0i32], &dev).unwrap();
+        let clb = Tensor::new(&[1i32], &dev).unwrap();
+        let out = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
+        let Device::Cuda(cd) = &dev else { unreachable!() };
+        let stream = cd.cuda_stream();
+        dev.synchronize().unwrap();
+        stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+        let r1 = cuda.reshape_and_cache_quant(&kb, &vb, &pg.k, &pg.v, &pg.layer(), &smb);
+        let r2 = cuda.paged_attention_quant(&out, &qb, &pg.k, &pg.v, &pg.layer(), &bt, &clb, &cfg);
+        let graph = crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream)
+            .expect("int8 decode kernels must capture without host copies");
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(graph.num_nodes(), 2, "exactly the two kernel launches");
+        for ((k, v, q, s, c), want) in steps.iter().zip(&eager) {
+            let sm = Tensor::new(&[*s], &dev).unwrap();
+            let cl = Tensor::new(&[*c], &dev).unwrap();
+            for (dst, src) in [(&kb, k), (&vb, v), (&qb, q), (&smb, &sm), (&clb, &cl)] {
+                crate::serving::cuda_graphs::copy_tensor_data(dst, src).unwrap();
+            }
+            graph.launch().unwrap();
+            assert_eq!(&host_f32(&out), want, "graph replay differs from eager");
         }
     }
 }

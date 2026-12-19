@@ -482,10 +482,11 @@ pub(crate) mod tests {
         assert!(diff < 1e-5, "int8 decode vs float-on-dequant max diff {diff}");
         assert!(a.iter().any(|v| v.abs() > 1e-3));
         // f16 query/output path also runs (written in the output dtype).
-        let q16 = q.to_dtype(DType::F16).unwrap();
+        let qh: Vec<half::f16> = q.flatten_all().unwrap().to_vec1::<f32>().unwrap().into_iter().map(half::f16::from_f32).collect();
+        let q16 = Tensor::from_vec(qh, (ctx.len(), nh, d), &dev).unwrap();
         let out16 = Tensor::zeros((ctx.len(), nh, d), DType::F16, &dev).unwrap();
         cpu.paged_attention_quant(&out16, &q16, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
-        let c: Vec<f32> = out16.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let c: Vec<f32> = out16.flatten_all().unwrap().to_vec1::<half::f16>().unwrap().into_iter().map(f32::from).collect();
         let diff16 = a.iter().zip(&c).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         assert!(diff16 < 1e-2, "f16 path diff {diff16}");
     }
