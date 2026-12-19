@@ -9,15 +9,17 @@
 # Request wall time for 1 vs 2 is printed for information only.
 #
 # Usage: verify_prefix_reuse.sh --bin PATH --model PATH [--port 18081] [--fraction 0.5]
+#        [--max-num-batched-tokens N]   (small N exercises chunked prefill of the suffix)
 set -euo pipefail
 
-BIN=""; MODEL=""; PORT="18081"; FRACTION="0.5"
+BIN=""; MODEL=""; PORT="18081"; FRACTION="0.5"; EXTRA=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin) BIN="$2"; shift 2;;
     --model) MODEL="$2"; shift 2;;
     --port) PORT="$2"; shift 2;;
     --fraction) FRACTION="$2"; shift 2;;
+    --max-num-batched-tokens) EXTRA+=(--max-num-batched-tokens "$2"); shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
@@ -40,7 +42,7 @@ EOF
 
 start_server() {
   local log="$1"; shift
-  "$BIN" --model "$MODEL" --serving --gpu-memory-utilization "$FRACTION" --port "$PORT" "$@" >"$log" 2>&1 &
+  "$BIN" --model "$MODEL" --serving --gpu-memory-utilization "$FRACTION" --port "$PORT" ${EXTRA[@]+"${EXTRA[@]}"} "$@" >"$log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 180); do
     if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then return 0; fi
