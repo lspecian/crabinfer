@@ -846,25 +846,30 @@ mod cuda_tests {
         let _g = gpu_lock();
         let Some(dev) = cuda() else { return };
         let cpu = Device::Cpu;
-        let (_d1, m_gpu) = load(&dev, DType::F32);
-        let (_d2, m_cpu) = load(&cpu, DType::F32);
-        let b_gpu = detect_backend(Some(&dev));
-        let b_cpu = detect_backend(Some(&cpu));
-        let kv_gpu = alloc(m_gpu.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
-        let kv_cpu = alloc(m_cpu.as_ref(), KVCacheDType::Int8, DType::F32, &cpu);
-        let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &PROMPT, 0, &dev);
-        let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &PROMPT, 0, &cpu);
-        let mut worst = max_abs_diff(g.last().unwrap(), c.last().unwrap());
-        let mut tok = argmax(c.last().unwrap()) as u32;
-        for i in 0..4 {
-            let pos = PROMPT.len() + i;
-            let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &[tok], pos, &dev).remove(0);
-            let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &[tok], pos, &cpu).remove(0);
-            worst = worst.max(max_abs_diff(&g, &c));
-            tok = argmax(&c) as u32;
+        // Plain fixture, then the K-bias fixture with smoothing planes (13-06b).
+        for k_bias in [false, true] {
+            let loader = if k_bias { load_k_bias } else { load };
+            let (_d1, m_gpu) = loader(&dev, DType::F32);
+            let (_d2, m_cpu) = loader(&cpu, DType::F32);
+            let b_gpu = detect_backend(Some(&dev));
+            let b_cpu = detect_backend(Some(&cpu));
+            let kv_gpu = alloc(m_gpu.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+            let kv_cpu = alloc(m_cpu.as_ref(), KVCacheDType::Int8, DType::F32, &cpu);
+            assert_eq!(kv_gpu.k_smooth.is_empty(), !k_bias);
+            let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &PROMPT, 0, &dev);
+            let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &PROMPT, 0, &cpu);
+            let mut worst = max_abs_diff(g.last().unwrap(), c.last().unwrap());
+            let mut tok = argmax(c.last().unwrap()) as u32;
+            for i in 0..4 {
+                let pos = PROMPT.len() + i;
+                let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &[tok], pos, &dev).remove(0);
+                let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &[tok], pos, &cpu).remove(0);
+                worst = worst.max(max_abs_diff(&g, &c));
+                tok = argmax(&c) as u32;
+            }
+            eprintln!("int8 cuda vs cpu (k_bias {k_bias}): max|dlogit| {worst:.3e}");
+            assert!(worst <= 1e-2, "int8 CUDA vs CPU max|dlogit| {worst}");
         }
-        eprintln!("int8 cuda vs cpu: max|dlogit| {worst:.3e}");
-        assert!(worst <= 1e-2, "int8 CUDA vs CPU max|dlogit| {worst}");
     }
 
     /// A captured decode graph over int8 caches reproduces eager decode.
@@ -875,10 +880,13 @@ mod cuda_tests {
         use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
         let _g = gpu_lock();
         let Some(dev) = cuda() else { return };
-        for dtype in [DType::F32, DType::BF16] {
-            let (_d, model) = load(&dev, dtype);
+        // The K-bias fixture runs with smoothing planes (13-06b): fixed
+        // pointers, so the captured graph needs nothing extra.
+        for (dtype, k_bias) in [(DType::F32, false), (DType::BF16, false), (DType::F32, true), (DType::BF16, true)] {
+            let (_d, model) = if k_bias { load_k_bias(&dev, dtype) } else { load(&dev, dtype) };
             let backend = detect_backend(Some(&dev));
             let kv = alloc(model.as_ref(), KVCacheDType::Int8, dtype, &dev);
+            assert_eq!(kv.k_smooth.is_empty(), !k_bias);
             let n = PROMPT.len();
             step(model.as_ref(), backend.as_ref(), &kv, &PROMPT, 0, &dev);
             let eager1 = step(model.as_ref(), backend.as_ref(), &kv, &[16], n, &dev).remove(0);
@@ -910,7 +918,7 @@ mod cuda_tests {
                 graph.launch().unwrap();
                 let got: Vec<f32> = out.get(0).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();
                 let diff = max_abs_diff(&got, eager);
-                eprintln!("int8 {dtype:?} graph vs eager: max|diff| {diff:.3e}");
+                eprintln!("int8 {dtype:?} (k_bias {k_bias}) graph vs eager: max|diff| {diff:.3e}");
                 assert!(diff <= 1e-4, "{dtype:?}: int8 graph vs eager max|diff|={diff}");
             }
         }
