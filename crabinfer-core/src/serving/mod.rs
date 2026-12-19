@@ -17,6 +17,7 @@ pub mod engine_loop;
 pub mod fp8;
 pub mod gpu_memory;
 pub mod host_ram;
+pub mod host_kv;
 pub mod hub_download;
 pub mod kernels;
 pub mod kv_cache;
