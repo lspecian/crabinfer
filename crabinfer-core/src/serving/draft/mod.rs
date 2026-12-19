@@ -9,17 +9,20 @@
 //!
 //! Every `ForwardContext` built by Phase 15 code goes through
 //! [`RowsMeta::upload`] followed by `BatchInput::forward_context`; there are
-//! no `ForwardContext { .. }` literals in this module tree.
+//! no ForwardContext struct literals in this module tree.
 
 pub mod gate;
 pub mod metrics;
+pub mod model_draft;
 pub mod verify;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use candle_core::{Device, Result, Tensor};
 
-use super::engine_loop::BatchInput;
+use super::engine_loop::{BatchInput, Sampled, TokenLogprob};
+use super::scheduler::SchedulerOutput;
 use super::kernels::KernelBackend;
 use super::models::ModelRunner;
 use super::ngram_draft::NgramDraftConfig;
@@ -450,21 +453,29 @@ impl SpecRuntime {
         self.sources.iter().find(|s| s.kind() == kind).map_or(0, |s| s.max_k())
     }
 
-    /// Policy choice per sequence, clamped to the source's `max_k`, then the
-    /// batch cap (counted as `skipped{batch_cap}`).
-    pub fn choose_ks(&mut self, seq_ids: &[SeqId]) -> Vec<(DraftKind, usize)> {
+    /// Policy choice per sequence, clamped to the source's `max_k`, gated by
+    /// `skip` (counted as `skipped{reason}`), then the batch cap (counted as
+    /// `skipped{batch_cap}`).
+    pub fn choose_ks(
+        &mut self,
+        seq_ids: &[SeqId],
+        skip: &dyn Fn(SeqId, DraftKind) -> Option<SkipReason>,
+    ) -> Vec<(DraftKind, usize)> {
         let available = self.available();
-        let mut out: Vec<(DraftKind, usize)> = seq_ids
-            .iter()
-            .map(|&id| {
-                let (kind, k) = self.policy.choose(id, &available);
-                if kind == DraftKind::None {
-                    (DraftKind::None, 0)
-                } else {
-                    (kind, k.min(self.max_k_for(kind)))
-                }
-            })
-            .collect();
+        let mut out: Vec<(DraftKind, usize)> = Vec::with_capacity(seq_ids.len());
+        for &id in seq_ids {
+            let (kind, k) = self.policy.choose(id, &available);
+            if kind == DraftKind::None || k == 0 {
+                out.push((DraftKind::None, 0));
+                continue;
+            }
+            if let Some(reason) = skip(id, kind) {
+                self.metrics.record_skip(reason);
+                out.push((DraftKind::None, 0));
+                continue;
+            }
+            out.push((kind, k.min(self.max_k_for(kind))));
+        }
         let mut ks: Vec<usize> = out.iter().map(|x| x.1).collect();
         for _ in apply_batch_cap(&mut ks, self.config.max_verify_rows, self.config.max_num_batched_tokens) {
             self.metrics.record_skip(SkipReason::BatchCap);
@@ -475,6 +486,244 @@ impl SpecRuntime {
         out
     }
 }
+
+// ─── Engine coupling ─────────────────────────────────────────────────────
+
+/// What the spec runtime needs from the engine. Implemented by the serving
+/// engine; the runtime is taken out of the engine for the duration of a step.
+pub(crate) trait SpecEngineCx {
+    fn scheduler(&self) -> &Scheduler;
+    fn scheduler_mut(&mut self) -> &mut Scheduler;
+    fn draft_cx(&self, max_num_batched_tokens: usize) -> DraftCx<'_>;
+    fn is_guided(&self, seq_id: SeqId) -> bool;
+    /// The single verify target forward call site (12-06 swaps in its wrapper).
+    fn spec_target_forward(&mut self, meta: &RowsMeta) -> Result<Tensor>;
+    /// The single block-registration call site (12-06: guarded variant).
+    fn spec_register_blocks(&mut self, seq_id: SeqId);
+    /// Full-semantics sampling of one logits row (guided mask, logprobs).
+    fn sample_row(&mut self, seq_id: SeqId, row: &Tensor) -> Result<Option<Sampled>>;
+    /// Shared commit helper (guided advance, append, stop/EOS/max, send).
+    fn commit_token(
+        &mut self,
+        seq_id: SeqId,
+        token: u32,
+        logprob: Option<f32>,
+        top_logprobs: Option<Vec<TokenLogprob>>,
+    ) -> bool;
+}
+
+/// Outcome of [`SpecRuntime::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Every sequence ended up with k = 0: the engine runs the plain step
+    /// (graphs preserved) and then calls `observe`.
+    NoDrafts,
+    /// One verify forward ran and all state was committed.
+    Verified,
+}
+
+/// Engine invariant for a running, decoding sequence:
+/// `num_computed == all_tokens.len() - 1` and its blocks cover `num_computed`.
+pub(crate) fn seq_invariant(seq: &Sequence, block_size: usize) -> std::result::Result<(), String> {
+    let n = seq.num_computed_tokens();
+    let total = seq.num_tokens();
+    if n + 1 != total {
+        return Err(format!("seq {}: num_computed {n} != all_tokens {total} - 1", seq.id));
+    }
+    let cap = seq.blocks.block_ids.len() * block_size;
+    if cap < n {
+        return Err(format!("seq {}: blocks cover {cap} < num_computed {n}", seq.id));
+    }
+    Ok(())
+}
+
+impl SpecRuntime {
+    pub fn on_admit(&mut self, seq: &Sequence) {
+        for s in self.sources.iter_mut() {
+            s.on_admit(seq);
+        }
+    }
+
+    /// Finish, cancel, error and preempt.
+    pub fn on_remove(&mut self, seq_id: SeqId) {
+        for s in self.sources.iter_mut() {
+            s.on_remove(seq_id);
+        }
+        self.policy.on_remove(seq_id);
+    }
+
+    pub fn debug_check(&self, seq: &Sequence) -> std::result::Result<(), String> {
+        for s in &self.sources {
+            s.debug_check(seq)?;
+        }
+        Ok(())
+    }
+
+    /// Feed a target forward's outcome to every source (and the policy).
+    pub(crate) fn observe(&mut self, eng: &mut dyn SpecEngineCx, obs: &StepObservation) {
+        let mbt = self.config.max_num_batched_tokens;
+        for s in self.sources.iter_mut() {
+            let mut cx = eng.draft_cx(mbt);
+            if let Err(e) = s.observe(&mut cx, obs) {
+                tracing::warn!("draft source {:?} observe failed: {e}", s.kind());
+            }
+        }
+        if !obs.is_verify {
+            self.policy.record_cost(CostSample {
+                kind: DraftKind::None,
+                rows: obs.rows,
+                draft_nanos: 0,
+                forward_nanos: obs.forward_nanos,
+                is_verify: false,
+            });
+        }
+    }
+
+    /// One speculative step over an all-decode batch: gate + choose k, lookahead
+    /// allocation, propose per source, ONE verify forward, commit, observe.
+    pub(crate) fn step(&mut self, eng: &mut dyn SpecEngineCx, output: &SchedulerOutput) -> Result<StepOutcome> {
+        let ids: Vec<SeqId> = output.scheduled.iter().map(|s| s.seq_id).collect();
+        let n = ids.len();
+
+        // a. Gate + policy + batch cap.
+        let mut plan = {
+            let e: &dyn SpecEngineCx = &*eng;
+            let skip = |id: SeqId, kind: DraftKind| -> Option<SkipReason> {
+                let seq = e.scheduler().get_sequence(id)?;
+                gate::eligibility(kind, &seq.sampling_params, e.is_guided(id))
+            };
+            self.choose_ks(&ids, &skip)
+        };
+
+        // b. Lookahead slots for k+1 tokens, before any forward. Never fall
+        //    back mid-step: a failure means k = 0 for that sequence.
+        for (i, &id) in ids.iter().enumerate() {
+            let k = plan[i].1;
+            if k > 0 && eng.scheduler_mut().allocate_kv_slots(id, k + 1).is_none() {
+                plan[i] = (DraftKind::None, 0);
+                self.metrics.record_skip(SkipReason::LookaheadAlloc);
+            }
+        }
+
+        // c. Propose, once per source, timed.
+        let mut proposals: Vec<DraftProposal> = vec![DraftProposal::default(); n];
+        let mut src_nanos: Vec<(DraftKind, u64)> = Vec::new();
+        let mbt = self.config.max_num_batched_tokens;
+        for si in 0..self.sources.len() {
+            let kind = self.sources[si].kind();
+            let idxs: Vec<usize> = (0..n).filter(|&i| plan[i].0 == kind && plan[i].1 > 0).collect();
+            if idxs.is_empty() {
+                continue;
+            }
+            let req: Vec<(SeqId, usize)> = idxs.iter().map(|&i| (ids[i], plan[i].1)).collect();
+            let t = Instant::now();
+            let res = {
+                let mut cx = eng.draft_cx(mbt);
+                self.sources[si].propose(&mut cx, &req)
+            };
+            let nanos = t.elapsed().as_nanos() as u64;
+            self.metrics.record_draft_nanos(kind, nanos);
+            src_nanos.push((kind, nanos));
+            match res {
+                Ok(props) => {
+                    for (j, &i) in idxs.iter().enumerate() {
+                        let mut p = props.get(j).cloned().unwrap_or_default();
+                        p.tokens.truncate(plan[i].1);
+                        if let Some(pr) = &mut p.probs {
+                            pr.truncate(p.tokens.len());
+                        }
+                        if p.probs.as_ref().is_some_and(|pr| pr.len() != p.tokens.len()) {
+                            p.probs = None;
+                        }
+                        plan[i].1 = p.tokens.len();
+                        proposals[i] = p;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("draft source {kind:?} propose failed: {e}; k=0 this step");
+                    for &i in &idxs {
+                        plan[i].1 = 0;
+                    }
+                }
+            }
+        }
+
+        // d. Nothing to verify: plain step.
+        if plan.iter().all(|p| p.1 == 0) {
+            return Ok(StepOutcome::NoDrafts);
+        }
+
+        // e. ONE target forward over the expanded rows.
+        let mut triples = Vec::with_capacity(n);
+        for (i, &id) in ids.iter().enumerate() {
+            let seq = eng
+                .scheduler()
+                .get_sequence(id)
+                .ok_or_else(|| candle_core::Error::Msg(format!("spec: sequence {id} vanished")))?;
+            let t0 = *seq
+                .get_input_tokens_owned(1)
+                .first()
+                .ok_or_else(|| candle_core::Error::Msg(format!("spec: seq {id} has no pending token")))?;
+            triples.push((id, t0, proposals[i].tokens.clone()));
+        }
+        let (meta, ranges) = verify::build_expanded_rows(&triples, eng.scheduler())?;
+        let t = Instant::now();
+        let logits = verify::run_verify(eng, &meta)?;
+        // On-device argmax; copying R u32s is also the host sync.
+        let argmax: Vec<u32> = logits.argmax(candle_core::D::Minus1)?.to_vec1()?;
+        let forward_nanos = t.elapsed().as_nanos() as u64;
+        self.metrics.record_verify(forward_nanos);
+
+        // f + g. Accept and commit (the single commit/rollback point).
+        let committed = verify::apply_verify(
+            eng,
+            self.policy.as_mut(),
+            &self.metrics,
+            &verify::VerifyBatch { ids: &ids, plan: &plan, proposals: &proposals, ranges: &ranges },
+            &logits,
+            &argmax,
+        )?;
+
+        // h. Observe + cost samples.
+        let obs = StepObservation {
+            is_verify: true,
+            batch: &meta,
+            committed: &committed,
+            target_hidden: None,
+            forward_nanos,
+            rows: meta.num_rows(),
+        };
+        self.observe(eng, &obs);
+        for (kind, draft_nanos) in src_nanos {
+            self.policy.record_cost(CostSample {
+                kind,
+                rows: meta.num_rows(),
+                draft_nanos,
+                forward_nanos,
+                is_verify: true,
+            });
+        }
+
+        // i. Invariants.
+        #[cfg(debug_assertions)]
+        {
+            let bs = eng.scheduler().block_size();
+            for o in &committed {
+                if let Some(seq) = eng.scheduler().get_sequence(o.seq_id) {
+                    if seq.is_running() {
+                        if let Err(e) = seq_invariant(seq, bs).and_then(|_| self.debug_check(seq)) {
+                            debug_assert!(false, "spec invariant violated: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(StepOutcome::Verified)
+    }
+}
+
+#[cfg(test)]
+mod engine_tests;
 
 #[cfg(test)]
 mod tests {
@@ -584,7 +833,7 @@ mod tests {
             ..SpecConfig::default()
         };
         let mut rt = SpecRuntime::new(cfg, vec![Box::new(Fake(DraftKind::Model, 8))], metrics.clone());
-        let ks = rt.choose_ks(&[1, 2, 3]);
+        let ks = rt.choose_ks(&[1, 2, 3], &|_, _| None);
         let rows: usize = ks.iter().map(|(_, k)| k + 1).sum();
         assert!(rows <= 8, "{ks:?}");
         assert_eq!(ks[0], (DraftKind::Model, 5));
@@ -595,17 +844,17 @@ mod tests {
         // max_k clamps.
         let cfg = SpecConfig { mode: SpecMode::Fixed(DraftKind::Model), num_draft_tokens: 5, ..SpecConfig::default() };
         let mut rt = SpecRuntime::new(cfg, vec![Box::new(Fake(DraftKind::Model, 2))], metrics.clone());
-        assert_eq!(rt.choose_ks(&[1]), vec![(DraftKind::Model, 2)]);
+        assert_eq!(rt.choose_ks(&[1], &|_, _| None), vec![(DraftKind::Model, 2)]);
 
         // Unavailable fixed source -> None.
         let cfg = SpecConfig { mode: SpecMode::Fixed(DraftKind::Mtp), ..SpecConfig::default() };
         let mut rt = SpecRuntime::new(cfg, vec![Box::new(Fake(DraftKind::Model, 2))], metrics.clone());
-        assert_eq!(rt.choose_ks(&[1]), vec![(DraftKind::None, 0)]);
+        assert_eq!(rt.choose_ks(&[1], &|_, _| None), vec![(DraftKind::None, 0)]);
 
         // Auto picks the best available; registry helpers.
         let cfg = SpecConfig { mode: SpecMode::Auto, ..SpecConfig::default() };
         let mut rt = SpecRuntime::new(cfg, vec![Box::new(Fake(DraftKind::Model, 2))], metrics);
-        assert_eq!(rt.choose_ks(&[1]), vec![(DraftKind::Model, 2)]);
+        assert_eq!(rt.choose_ks(&[1], &|_, _| None), vec![(DraftKind::Model, 2)]);
         rt.add_source(Box::new(Fake(DraftKind::Ngram, 4)));
         assert_eq!(rt.available(), vec![DraftKind::Model, DraftKind::Ngram]);
         assert!(rt.source_mut(DraftKind::Ngram).is_some());

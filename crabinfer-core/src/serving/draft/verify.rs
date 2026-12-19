@@ -13,12 +13,13 @@
 
 use std::ops::Range;
 
-use candle_core::Result;
+use candle_core::{DType, Result, Tensor};
 
 use crate::serving::scheduler::Scheduler;
 use crate::serving::sequence::SeqId;
+use crate::serving::speculative;
 
-use super::RowsMeta;
+use super::{DraftKind, DraftProposal, ObservedSeq, RowsMeta, SourcePolicy, SpecEngineCx, SpecMetrics};
 
 /// Greedy acceptance: accept while `drafts[j] == argmax_rows[j]`; the final
 /// token is the target argmax after the last accepted draft.
@@ -54,6 +55,112 @@ pub fn build_expanded_rows(
         ranges.push(start..meta.num_rows());
     }
     Ok((meta, ranges))
+}
+
+/// The verify forward: exactly ONE target forward over all expanded rows
+/// (`is_all_decode: true`, R = sum(k_i + 1)), through the engine's single
+/// `spec_target_forward` call site (MERGE(12-06): the 12-06 wrapper).
+pub(crate) fn run_verify(eng: &mut dyn SpecEngineCx, meta: &RowsMeta) -> Result<Tensor> {
+    debug_assert!(meta.is_all_decode);
+    eng.spec_target_forward(meta)
+}
+
+/// Per-step verify inputs, indexed by scheduled sequence.
+pub(crate) struct VerifyBatch<'a> {
+    pub ids: &'a [SeqId],
+    pub plan: &'a [(DraftKind, usize)],
+    pub proposals: &'a [DraftProposal],
+    pub ranges: &'a [Range<usize>],
+}
+
+/// Sampled acceptance for the draft-model path (temperature-only target
+/// distribution, Leviathan accept/reject). Deterministic proposals (no
+/// probs) use a one-hot draft distribution, which is exact.
+fn sampled_accept(
+    logits: &Tensor,
+    range: Range<usize>,
+    temperature: f32,
+    prop: &DraftProposal,
+) -> Result<(usize, u32)> {
+    let k = prop.tokens.len();
+    let rows: Vec<Vec<f32>> = logits.narrow(0, range.start, k + 1)?.to_dtype(DType::F32)?.to_vec2()?;
+    let tp: Vec<Vec<f32>> = rows
+        .iter()
+        .map(|r| speculative::softmax_probs(&r.iter().map(|&l| l / temperature).collect::<Vec<_>>()))
+        .collect();
+    let dp: Vec<Vec<f32>> = match &prop.probs {
+        Some(p) => p.clone(),
+        None => prop
+            .tokens
+            .iter()
+            .map(|&t| {
+                let mut v = vec![0.0f32; tp[0].len()];
+                if let Some(x) = v.get_mut(t as usize) {
+                    *x = 1.0;
+                }
+                v
+            })
+            .collect(),
+    };
+    let r = speculative::accept_reject(&tp[..k], &dp, &prop.tokens, Some(&tp[k]));
+    Ok((r.num_accepted, r.final_token))
+}
+
+/// The single commit/rollback point of a speculative step (Pattern 6).
+///
+/// Per sequence: k = 0 rows are sampled with full semantics; otherwise the
+/// accepted drafts plus the final token are committed through the engine's
+/// `commit_token`, stopping at the first stop/EOS/max_tokens. Then
+/// `num_computed` advances by exactly the committed count (nothing advanced
+/// before the verify forward succeeded) and completed blocks are registered
+/// through the single `spec_register_blocks` call site.
+pub(crate) fn apply_verify(
+    eng: &mut dyn SpecEngineCx,
+    policy: &mut dyn SourcePolicy,
+    metrics: &SpecMetrics,
+    batch: &VerifyBatch,
+    logits: &Tensor,
+    argmax: &[u32],
+) -> Result<Vec<ObservedSeq>> {
+    let mut out = Vec::with_capacity(batch.ids.len());
+    for (i, &id) in batch.ids.iter().enumerate() {
+        let (kind, k) = batch.plan[i];
+        let range = batch.ranges[i].clone();
+        let Some(seq) = eng.scheduler().get_sequence(id) else { continue };
+        let first_pos = seq.num_computed_tokens();
+        let temperature = seq.sampling_params.temperature;
+        let mut committed: Vec<u32> = Vec::new();
+        if k == 0 {
+            let row = logits.get(range.start)?;
+            let Some(s) = eng.sample_row(id, &row)? else { continue };
+            eng.scheduler_mut().update_after_step(id, 1);
+            eng.spec_register_blocks(id);
+            eng.commit_token(id, s.token, s.logprob, s.top_logprobs);
+            committed.push(s.token);
+        } else {
+            let prop = &batch.proposals[i];
+            let (n_acc, fin) = if temperature < 1e-7 {
+                accept_greedy(&argmax[range.clone()], &prop.tokens)
+            } else {
+                sampled_accept(logits, range.clone(), temperature, prop)?
+            };
+            for t in prop.tokens[..n_acc].iter().copied().chain(std::iter::once(fin)) {
+                committed.push(t);
+                if eng.commit_token(id, t, None, None) {
+                    break;
+                }
+            }
+            eng.scheduler_mut().update_after_step(id, committed.len());
+            eng.spec_register_blocks(id);
+            policy.record(id, kind, k, n_acc);
+            if policy.last_switch(id).is_some() {
+                metrics.record_switch(kind);
+            }
+            metrics.record_step(kind, k as u64, n_acc as u64, committed.len() as u64, 0);
+        }
+        out.push(ObservedSeq { seq_id: id, first_pos, row_range: range, next_tokens: committed });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
