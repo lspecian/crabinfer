@@ -14,7 +14,10 @@ pub mod meta;
 pub use hardware::{HardwareInfo, PlanDevice};
 pub use meta::{ModelMeta, MoeMeta, WeightFormat};
 
-use crate::serving::quantization::{KVCacheDType, KvCacheSpec};
+use crate::serving::gpu_memory::{activation_reserve, MIN_BLOCKS_PER_WORKER};
+use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvQuantMode};
+
+const MIB: u64 = 1 << 20;
 
 /// CUDA context + cuBLAS/cuRAND + module overhead per process.
 /// Placeholder; 17-07 replaces it with the 3060 measurement (17-01 measured
@@ -125,3 +128,239 @@ impl OffloadBudget for NoOffload {
         Some("expert offload rows need Phase 14 (crabinfer-core expert_offload::budget)".to_string())
     }
 }
+
+/// VRAM the server may use: `total x utilization` minus what is already used
+/// on the device (the server's `MemoryBudget` subtracts all used memory).
+pub fn usable_vram(hw: &HardwareInfo, req: &PlanRequest) -> u64 {
+    let allowed = (hw.vram_total as f64 * req.gpu_memory_utilization) as u64;
+    allowed.saturating_sub(hw.vram_total.saturating_sub(hw.vram_free))
+}
+
+/// KV blocks for one row: per worker `max(ceil(ctx / block_size) x FULL_CONTEXT_SEQS,
+/// MIN_BLOCKS_PER_WORKER)` (the server's per-worker floor), times workers.
+pub fn kv_blocks(ctx: usize, req: &PlanRequest) -> usize {
+    let per_seq = ctx.div_ceil(req.block_size.max(1));
+    let seqs = req.max_num_seqs.clamp(1, FULL_CONTEXT_SEQS);
+    (per_seq * seqs).max(MIN_BLOCKS_PER_WORKER) * req.workers.max(1)
+}
+
+/// VRAM weights of the model under `wq`.
+fn weight_vram(m: &ModelMeta, wq: WeightQuant) -> u64 {
+    match (wq, m.weight_format) {
+        (WeightQuant::Int8Runtime, WeightFormat::F32) => m.weight_bytes_total / 4,
+        (WeightQuant::Int8Runtime, _) => m.weight_bytes_total / 2,
+        _ => m.weight_bytes_total,
+    }
+}
+
+/// VRAM need of a no-offload row: context overhead + `weights` + activation
+/// reserve + KV + reserve. Shared with offload providers (they pass the
+/// non-expert weights and their own block count).
+pub fn vram_need(m: &ModelMeta, req: &PlanRequest, weights: u64, kv: &KvCacheSpec, blocks: usize) -> u64 {
+    CUDA_CTX_OVERHEAD_BYTES
+        + weights
+        + activation_reserve(&m.kv_cfg, req.max_num_batched_tokens, req.workers) as u64
+        + (blocks * kv.bytes_per_block()) as u64
+        + req.reserve_mib * MIB
+}
+
+/// The context grid for `m`: request contexts <= max_position, plus
+/// max_position itself when it is below the largest requested value.
+fn context_grid(m: &ModelMeta, req: &PlanRequest) -> (Vec<usize>, Vec<usize>) {
+    let mut grid: Vec<usize> = req.contexts.iter().copied().filter(|&c| c > 0 && c <= m.max_position).collect();
+    let dropped: Vec<usize> = req.contexts.iter().copied().filter(|&c| c > m.max_position).collect();
+    if !dropped.is_empty() && !grid.contains(&m.max_position) {
+        grid.push(m.max_position);
+    }
+    grid.sort_unstable();
+    grid.dedup();
+    (grid, dropped)
+}
+
+fn unfit(wq: WeightQuant, kv: KVCacheDType, ctx: usize, notes: Vec<String>) -> PlanRow {
+    PlanRow {
+        weight_quant: wq,
+        kv,
+        max_model_len: ctx,
+        offload: OffloadChoice::None,
+        vram_need: 0,
+        ram_need: 0,
+        fits: false,
+        headroom_vram: 0,
+        headroom_ram: 0,
+        notes,
+    }
+}
+
+/// Enumerate weight quant x KV mode x context rows, then the offload rows of
+/// `offload` for MoE models (native weights, every valid KV mode and context).
+pub fn plan(m: &ModelMeta, hw: &HardwareInfo, req: &PlanRequest, offload: &dyn OffloadBudget) -> Vec<PlanRow> {
+    let usable = usable_vram(hw, req);
+    let ram_budget = hw.ram_budget();
+    let (grid, dropped) = context_grid(m, req);
+    let clip_note = (!dropped.is_empty()).then(|| {
+        format!("context grid clipped to max_position {} (dropped {:?})", m.max_position, dropped)
+    });
+    let is_moe = m.moe.is_some();
+    let mut rows = Vec::new();
+    let mut offload_rows = Vec::new();
+
+    for &wq in &req.weight_quant {
+        if wq == WeightQuant::Int8Runtime && !m.weight_format.is_float() {
+            continue;
+        }
+        for &kv in &req.kv_modes {
+            for &ctx in &grid {
+                let mut notes = Vec::new();
+                if ctx == m.max_position {
+                    notes.extend(clip_note.clone());
+                }
+                if kv.quant_mode() != KvQuantMode::None && !m.supports_quantized_kv {
+                    notes.push(format!("{kv:?} KV is not supported by the {:?} runner (MLA cache)", m.arch));
+                    rows.push(unfit(wq, kv, ctx, notes));
+                    continue;
+                }
+                let spec = match KvCacheSpec::new(kv, m.serving_dtype, &m.kv_cfg, m.num_kv_layers, req.block_size) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        notes.push(e);
+                        rows.push(unfit(wq, kv, ctx, notes));
+                        continue;
+                    }
+                };
+                if wq == WeightQuant::Int8Runtime {
+                    notes.push("estimate: runtime int8 halves linear weights".to_string());
+                }
+                let weights = weight_vram(m, wq);
+                let need = vram_need(m, req, weights, &spec, kv_blocks(ctx, req));
+                // No-offload rows commit no host RAM beyond the (mmap) load.
+                let ram_need = 0u64;
+                let fits = need <= usable && ram_need <= ram_budget;
+                if CUDA_CTX_OVERHEAD_BYTES + weights > usable {
+                    notes.push("weights exceed VRAM".to_string());
+                }
+                if is_moe {
+                    if let Some(n) = offload.missing_note() {
+                        notes.push(n);
+                    }
+                }
+                rows.push(PlanRow {
+                    weight_quant: wq,
+                    kv,
+                    max_model_len: ctx,
+                    offload: OffloadChoice::None,
+                    vram_need: need,
+                    ram_need,
+                    fits,
+                    headroom_vram: usable as i64 - need as i64,
+                    headroom_ram: ram_budget as i64 - ram_need as i64,
+                    notes,
+                });
+                if is_moe && wq == WeightQuant::Native {
+                    offload_rows.extend(offload.offload_rows(m, hw, req, &spec, ctx));
+                }
+            }
+        }
+    }
+    rows.extend(offload_rows);
+    rows
+}
+
+/// KV preference: float first, then int8, then k8v4.
+fn kv_rank(kv: KVCacheDType) -> u8 {
+    match kv.quant_mode() {
+        KvQuantMode::None => 0,
+        KvQuantMode::Int8 => 1,
+        KvQuantMode::K8V4 => 2,
+    }
+}
+
+/// Auto-fit choice among fitting rows with `max_model_len <= target_ctx`.
+/// Deterministic ranking (first key wins):
+/// 1. no offload before expert offload;
+/// 2. larger context (the largest <= min(target, max_position); rows are already clipped);
+/// 3. at the same context: float KV, then int8, then k8v4;
+/// 4. native weights before runtime int8;
+/// 5. fewer notes, then larger VRAM headroom, then input order.
+pub fn choose(rows: &[PlanRow], target_ctx: usize) -> Option<&PlanRow> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| r.fits && r.max_model_len <= target_ctx)
+        .min_by_key(|(i, r)| {
+            (
+                r.offload != OffloadChoice::None,
+                std::cmp::Reverse(r.max_model_len),
+                kv_rank(r.kv),
+                r.weight_quant != WeightQuant::Native,
+                r.notes.len(),
+                std::cmp::Reverse(r.headroom_vram),
+                *i,
+            )
+        })
+        .map(|(_, r)| r)
+}
+
+fn kv_label(kv: KVCacheDType, m: &ModelMeta) -> String {
+    match kv.quant_mode() {
+        KvQuantMode::None => format!("{:?}", kv.resolve(m.serving_dtype)).to_lowercase(),
+        KvQuantMode::Int8 => "int8".into(),
+        KvQuantMode::K8V4 => "k8v4".into(),
+    }
+}
+
+fn gib(b: u64) -> String {
+    format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
+}
+
+/// The `crabinfer plan` table (17-07's CLI prints it).
+pub fn format_table(rows: &[PlanRow], hw: &HardwareInfo, m: &ModelMeta) -> String {
+    use std::fmt::Write;
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    let mut s = String::new();
+    let _ = writeln!(s, "{}", hw.summary());
+    let moe = match &m.moe {
+        Some(x) => format!(
+            ", {} experts top-{}; weights {}: experts {}, other {}",
+            x.experts,
+            x.top_k,
+            gb(m.weight_bytes_total),
+            gb(m.expert_bytes_total),
+            gb(m.non_expert_bytes)
+        ),
+        None => format!("; weights {}", gb(m.weight_bytes_total)),
+    };
+    let _ = writeln!(
+        s,
+        "Model: {} ({:?}, {}, {} layers{moe}; max_position {})",
+        m.id,
+        m.arch,
+        m.weight_format.label(),
+        m.num_kv_layers,
+        m.max_position
+    );
+    let _ = writeln!(s, " {:<8}{:<6}{:>8}  {:<20} {:>10}  {:>9}  {:<4}  notes", "weights", "KV", "ctx", "offload", "VRAM need", "RAM need", "fits");
+    for r in rows {
+        let off = match &r.offload {
+            OffloadChoice::None => "none".to_string(),
+            OffloadChoice::Experts { n_cpu_moe, cache_slots } => format!("experts (cpu {n_cpu_moe}, cache {cache_slots})"),
+        };
+        let vram = if r.vram_need == 0 { "-".to_string() } else { gib(r.vram_need) };
+        let ram = if r.ram_need == 0 { "-".to_string() } else { gib(r.ram_need) };
+        let _ = writeln!(
+            s,
+            " {:<8}{:<6}{:>8}  {:<20} {:>10}  {:>9}  {:<4}  {}",
+            r.weight_quant.label(),
+            kv_label(r.kv, m),
+            r.max_model_len,
+            off,
+            vram,
+            ram,
+            if r.fits { "yes" } else { "no" },
+            r.notes.join("; ")
+        );
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests;
