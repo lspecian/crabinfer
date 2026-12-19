@@ -1041,3 +1041,66 @@ pub(crate) mod context_prefill {
     }
 }
 
+
+/// `max_model_len` must not exceed the context the model's RoPE tables cover
+/// (`ModelConfig::max_seq_len` = max_position_embeddings / GGUF context_length,
+/// already the scaled window for rope_scaling models such as YaRN).
+#[cfg(test)]
+mod max_model_len_tests {
+    use super::*;
+    use crate::serving::engine_loop::{EngineHandle, ServingEngineConfig};
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use candle_core::DType;
+    use tokenizers::Tokenizer;
+
+    fn start(max_model_len: Option<usize>) -> candle_core::Result<EngineHandle> {
+        let dev = Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model =
+            load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        EngineHandle::start(
+            model,
+            tok,
+            EOS_TOKEN_ID,
+            dev,
+            ServingEngineConfig {
+                max_num_seqs: 4,
+                max_num_batched_tokens: 4096,
+                block_size: 16,
+                num_kv_cache_blocks: Some(256),
+                enable_prefix_cache: false,
+                enforce_eager: true,
+                max_model_len,
+                ..ServingEngineConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn max_model_len_beyond_native_context_is_refused() {
+        let err = match start(Some(2 * MAX_POS)) {
+            Ok(h) => {
+                h.shutdown();
+                panic!("max_model_len {} > native {MAX_POS} was accepted", 2 * MAX_POS);
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains(&format!("{}", 2 * MAX_POS)) && err.contains(&format!("{MAX_POS}")),
+            "message must name both lengths: {err}"
+        );
+        assert!(err.contains("max-model-len") && err.contains("context"), "unclear message: {err}");
+    }
+
+    #[test]
+    fn max_model_len_within_native_context_is_accepted() {
+        for (req, want) in [(None, MAX_POS), (Some(MAX_POS), MAX_POS), (Some(64), 64)] {
+            let h = start(req).unwrap_or_else(|e| panic!("{req:?}: {e}"));
+            assert_eq!(h.max_model_len(), want, "{req:?}");
+            h.shutdown();
+        }
+    }
+}

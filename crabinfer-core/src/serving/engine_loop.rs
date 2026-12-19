@@ -152,6 +152,19 @@ impl Default for ServingEngineConfig {
     }
 }
 
+/// Refuse a `--max-model-len` longer than the model's native context
+/// (`native` = `ModelConfig::max_seq_len`, the RoPE table length).
+pub(crate) fn check_max_model_len(requested: usize, native: usize) -> CandleResult<()> {
+    if requested > native {
+        candle_core::bail!(
+            "--max-model-len {requested} exceeds the model's maximum context length of {native} \
+             tokens (max_position_embeddings / GGUF context_length, including any rope_scaling): \
+             RoPE tables only cover {native} positions. Use --max-model-len {native} or less."
+        );
+    }
+    Ok(())
+}
+
 /// Errors from the serving engine.
 #[derive(Debug)]
 pub enum EngineError {
@@ -517,8 +530,12 @@ impl EngineHandle {
 
         let mut model_config = model.config().clone();
 
-        // Apply max_model_len override if specified
+        // Apply max_model_len override if specified. Every runner precomputes
+        // RoPE tables for exactly `max_seq_len` positions (max_position_embeddings
+        // / GGUF context_length; the scaled window for rope_scaling models), so
+        // a longer window would index past the tables: refuse it.
         if let Some(max_len) = config.max_model_len {
+            check_max_model_len(max_len, model_config.max_seq_len)?;
             tracing::info!(
                 "Overriding model max_seq_len: {} → {}",
                 model_config.max_seq_len,
