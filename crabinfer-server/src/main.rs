@@ -174,6 +174,10 @@ struct Cli {
     /// Expert offload: CPU expert pool threads (default: physical cores minus one)
     #[arg(long, value_name = "N")]
     expert_cpu_threads: Option<usize>,
+
+    /// Expert offload: write the router's top-k ids per (step, MoE layer) as JSONL to PATH (policy replay)
+    #[arg(long, value_name = "PATH")]
+    dump_routing: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -246,6 +250,7 @@ async fn main() {
         offload_max_batch: cli.offload_max_batch,
         expert_pin_gib: cli.expert_pin_gib,
         expert_cpu_threads: cli.expert_cpu_threads,
+        dump_routing: cli.dump_routing.clone(),
     };
     config::apply_cli_overrides(&mut server_config, &overrides);
 

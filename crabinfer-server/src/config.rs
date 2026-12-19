@@ -67,6 +67,7 @@ pub struct CrabInferConfig {
     pub offload_max_batch: Option<usize>,
     pub expert_pin_gib: Option<f64>,
     pub expert_cpu_threads: Option<usize>,
+    pub dump_routing: Option<std::path::PathBuf>,
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -121,6 +122,8 @@ pub struct CliOverrides {
     pub expert_pin_gib: Option<f64>,
     /// `--expert-cpu-threads`.
     pub expert_cpu_threads: Option<usize>,
+    /// `--dump-routing PATH`.
+    pub dump_routing: Option<std::path::PathBuf>,
 }
 
 impl CrabInferConfig {
@@ -172,6 +175,7 @@ impl CrabInferConfig {
         merge!(offload_max_batch);
         merge!(expert_pin_gib);
         merge!(expert_cpu_threads);
+        merge!(dump_routing);
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -217,6 +221,7 @@ impl CrabInferConfig {
             offload_max_batch: self.offload_max_batch.unwrap_or(DEFAULT_OFFLOAD_MAX_BATCH),
             expert_pin_gib: self.expert_pin_gib,
             expert_cpu_threads: self.expert_cpu_threads,
+            dump_routing: self.dump_routing.clone(),
         }
     }
 }
@@ -530,6 +535,9 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     if overrides.expert_cpu_threads.is_some() {
         config.expert_cpu_threads = overrides.expert_cpu_threads;
     }
+    if overrides.dump_routing.is_some() {
+        config.dump_routing = overrides.dump_routing.clone();
+    }
 }
 
 // ─── Expert offload (Phase 14) ────────────────────────────────────────────
@@ -549,6 +557,7 @@ pub fn offload_config(config: &ServerConfig) -> Option<crabinfer_core::serving::
         max_batch: config.offload_max_batch.max(1),
         cpu_threads: config.expert_cpu_threads,
         pin_gib: config.expert_pin_gib,
+        dump_routing: config.dump_routing.clone(),
         ..Default::default()
     })
 }
