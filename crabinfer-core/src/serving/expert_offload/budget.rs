@@ -1,5 +1,4 @@
-//! Host RAM budget for the expert arena (OFFL-01) and a small process-wide
-//! host-RAM accountant shared with later host tiers (Phase 16 host KV, HKV-03).
+//! Host RAM budget for the expert arena (OFFL-01).
 //!
 //! Budget = `min(MemAvailable - floor, cgroup v2 (memory.max - memory.current) - floor)`.
 //! `--expert-pin-gib` only caps how much of the arena is pinned; the rest stays
@@ -7,16 +6,10 @@
 //! with `pin_user_pages(FOLL_LONGTERM)` and does not check it (Pitfall 3).
 //!
 //! # Accountant
-//! [`HostRamAccountant::global()`] tracks large host allocations that are reserved
-//! but whose pages may not be resident yet (so MemAvailable does not show them).
-//! - `try_reserve(label, bytes, &info)` succeeds when `bytes + pending <= budget(info)`
-//!   and returns a [`HostRamReservation`] that releases on drop.
-//! - `reservation.commit()` once the bytes are faulted in: MemAvailable now
-//!   reflects them, so they stop counting as pending (no double count).
-//! - `set_free_floor(bytes)` sets the free-RAM floor (default 4 GiB) used by
-//!   `try_reserve`; `plan_arena` callers should pass `free_floor()` as headroom.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! The host-RAM accountant ([`HostRamAccountant`], [`HostRamReservation`]) moved to
+//! [`crate::serving::host_ram`] (16-01), which is the single accountant shared with the
+//! host KV tier (HKV-03). It is re-exported here unchanged; `plan_arena` callers should
+//! pass the accountant's `free_floor()` as headroom so both use one floor.
 
 pub const GIB: u64 = 1 << 30;
 /// Free-RAM floor kept for the OS and the rest of the process (Strata Linux default).
@@ -187,158 +180,11 @@ pub fn log_budget(b: &ArenaBudget, info: &HostRamInfo) {
     );
 }
 
-// ─── Host RAM accountant (shared with Phase 16) ──────────────────────────
+// ─── Host RAM accountant ─────────────────────────────────────────────────
 
-/// Process-wide host-RAM reservations. See the module docs.
-pub struct HostRamAccountant {
-    /// Reserved, not yet resident (MemAvailable does not show them yet).
-    pending: AtomicU64,
-    /// Reserved and resident (already reflected in MemAvailable).
-    committed: AtomicU64,
-    floor: AtomicU64,
-}
-
-static GLOBAL_HOST_RAM: HostRamAccountant = HostRamAccountant::new();
-
-impl Default for HostRamAccountant {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HostRamAccountant {
-    pub const fn new() -> Self {
-        Self {
-            pending: AtomicU64::new(0),
-            committed: AtomicU64::new(0),
-            floor: AtomicU64::new(DEFAULT_HEADROOM),
-        }
-    }
-
-    pub fn global() -> &'static HostRamAccountant {
-        &GLOBAL_HOST_RAM
-    }
-
-    /// Free-RAM floor that reservations must leave (default 4 GiB).
-    pub fn set_free_floor(&self, bytes: u64) {
-        self.floor.store(bytes, Ordering::Relaxed);
-    }
-
-    pub fn free_floor(&self) -> u64 {
-        self.floor.load(Ordering::Relaxed)
-    }
-
-    /// All live reservations (pending + committed).
-    pub fn reserved_bytes(&self) -> u64 {
-        self.pending.load(Ordering::Relaxed) + self.committed.load(Ordering::Relaxed)
-    }
-
-    pub fn pending_bytes(&self) -> u64 {
-        self.pending.load(Ordering::Relaxed)
-    }
-
-    /// Bytes a new reservation could take now: `ram_budget(info, floor) - pending`.
-    pub fn reservable(&self, info: &HostRamInfo) -> u64 {
-        ram_budget(info, self.free_floor()).saturating_sub(self.pending_bytes())
-    }
-
-    /// Reserve `bytes` against a fresh `info` snapshot (`read_host_ram_info()`).
-    pub fn try_reserve(
-        &'static self,
-        label: &'static str,
-        bytes: u64,
-        info: &HostRamInfo,
-    ) -> Result<HostRamReservation, String> {
-        let budget = ram_budget(info, self.free_floor());
-        let mut cur = self.pending.load(Ordering::Acquire);
-        loop {
-            let fits = cur.checked_add(bytes).is_some_and(|n| n <= budget);
-            if !fits {
-                break;
-            }
-            match self.pending.compare_exchange_weak(
-                cur,
-                cur + bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(HostRamReservation { acct: self, label, bytes, committed: false }),
-                Err(v) => cur = v,
-            }
-        }
-        Err(cur).map_err(|p: u64| {
-                format!(
-                    "host RAM reservation '{label}' of {} refused: budget {} (MemAvailable {} minus floor {}), {} already pending",
-                    gib(bytes),
-                    gib(budget),
-                    gib(info.mem_available),
-                    gib(self.free_floor()),
-                    gib(p),
-                )
-            })
-    }
-}
-
-/// A host-RAM reservation; releases on drop.
-#[derive(Debug)]
-pub struct HostRamReservation {
-    acct: &'static HostRamAccountant,
-    label: &'static str,
-    bytes: u64,
-    committed: bool,
-}
-
-impl std::fmt::Debug for HostRamAccountant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostRamAccountant")
-            .field("pending", &self.pending.load(Ordering::Relaxed))
-            .field("committed", &self.committed.load(Ordering::Relaxed))
-            .field("floor", &self.free_floor())
-            .finish()
-    }
-}
-
-impl HostRamReservation {
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    pub fn label(&self) -> &'static str {
-        self.label
-    }
-
-    pub fn is_committed(&self) -> bool {
-        self.committed
-    }
-
-    /// The reserved memory is now resident (MemAvailable reflects it). Idempotent.
-    pub fn commit(&mut self) {
-        if !self.committed {
-            self.committed = true;
-            self.acct.committed.fetch_add(self.bytes, Ordering::AcqRel);
-            sat_sub(&self.acct.pending, self.bytes);
-        }
-    }
-}
-
-fn sat_sub(a: &AtomicU64, n: u64) {
-    let mut cur = a.load(Ordering::Acquire);
-    while let Err(v) =
-        a.compare_exchange_weak(cur, cur.saturating_sub(n), Ordering::AcqRel, Ordering::Acquire)
-    {
-        cur = v;
-    }
-}
-
-impl Drop for HostRamReservation {
-    fn drop(&mut self) {
-        if self.committed {
-            sat_sub(&self.acct.committed, self.bytes);
-        } else {
-            sat_sub(&self.acct.pending, self.bytes);
-        }
-    }
-}
+/// The single host-RAM accountant lives in `serving::host_ram` (16-01, HKV-03);
+/// re-exported here so all Phase 14 call sites and tests compile unchanged.
+pub use crate::serving::host_ram::{HostRamAccountant, HostRamReservation};
 
 #[cfg(test)]
 mod tests {
