@@ -988,6 +988,42 @@ mod cuda_tests {
         }
     }
 
+    /// k8v4 (13-08) on the head-64 fixture: same quantization on CUDA and
+    /// CPU through the model (single-shot and chunked prefill, which
+    /// gathers k8v4 context, then 4 decode steps); max |dlogit| <= 1e-2.
+    #[test]
+    fn tiny_llama_k8v4_cuda_matches_cpu_k8v4() {
+        use super::int8::*;
+        use crate::serving::quantization::KVCacheDType;
+        let _g = gpu_lock();
+        let Some(dev) = cuda() else { return };
+        let cpu = Device::Cpu;
+        let spec = TinyLlamaSpec::head64();
+        for (k_bias, chunk) in [(false, 70usize), (false, 16), (true, 16)] {
+            let (_d1, m_gpu) = load_spec(&dev, DType::F32, &spec, k_bias);
+            let (_d2, m_cpu) = load_spec(&cpu, DType::F32, &spec, k_bias);
+            let b_gpu = detect_backend(Some(&dev));
+            let b_cpu = detect_backend(Some(&cpu));
+            let kv_gpu = alloc(m_gpu.as_ref(), KVCacheDType::K8V4, DType::F32, &dev);
+            let kv_cpu = alloc(m_cpu.as_ref(), KVCacheDType::K8V4, DType::F32, &cpu);
+            assert_eq!(kv_gpu.k_smooth.is_empty(), !k_bias);
+            let ids = prompt_ids(70);
+            let g = prefill(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &ids, chunk, &dev);
+            let c = prefill(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &ids, chunk, &cpu);
+            let mut worst = max_abs_diff(g.last().unwrap(), c.last().unwrap());
+            let mut tok = argmax(c.last().unwrap()) as u32;
+            for i in 0..4 {
+                let pos = ids.len() + i;
+                let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &[tok], pos, &dev).remove(0);
+                let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &[tok], pos, &cpu).remove(0);
+                worst = worst.max(max_abs_diff(&g, &c));
+                tok = argmax(&c) as u32;
+            }
+            eprintln!("k8v4 cuda vs cpu head64 (k_bias {k_bias}, chunk {chunk}): max|dlogit| {worst:.3e}");
+            assert!(worst <= 1e-2, "k8v4 CUDA vs CPU max|dlogit| {worst}");
+        }
+    }
+
     /// A captured decode graph over int8 caches reproduces eager decode.
     #[test]
     fn tiny_llama_int8_graph_replay_matches_eager_decode() {
@@ -1611,6 +1647,18 @@ pub(crate) mod int8 {
     pub(crate) fn load_k_bias(dev: &Device, dtype: DType) -> (tempfile::TempDir, Box<dyn ModelRunner>) {
         let d = tempfile::tempdir().unwrap();
         super::write_tiny_llama_k_bias(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, dtype).unwrap();
+        (d, m)
+    }
+
+    /// A [`TinyLlamaSpec`] fixture (optionally with the outlier K bias).
+    pub(crate) fn load_spec(dev: &Device, dtype: DType, spec: &TinyLlamaSpec, k_bias: bool) -> (tempfile::TempDir, Box<dyn ModelRunner>) {
+        let d = tempfile::tempdir().unwrap();
+        if k_bias {
+            super::write_tiny_llama_k_bias_with(d.path(), spec).unwrap();
+        } else {
+            super::write_tiny_llama_with(d.path(), spec).unwrap();
+        }
         let m = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, dtype).unwrap();
         (d, m)
     }

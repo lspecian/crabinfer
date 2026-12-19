@@ -334,6 +334,29 @@ fn launch_copy_blocks<T: candle_core::cuda_backend::cudarc::driver::DeviceRepr +
     Ok(())
 }
 
+/// Launch a single-plane `copy_blocks_plane_*` kernel (13-08).
+fn launch_copy_plane<T: candle_core::cuda_backend::cudarc::driver::DeviceRepr + candle_core::cuda_backend::CudaDType>(
+    func: candle_core::cuda_backend::CudaFunc,
+    cfg: LaunchConfig,
+    plane: &Tensor,
+    block_mapping: &Tensor,
+    numel: i32,
+) -> Result<()> {
+    let (p_st, p_lay) = plane.storage_and_layout();
+    let (bm_st, bm_lay) = block_mapping.storage_and_layout();
+    let p = as_cuda(&p_st)?.as_cuda_slice::<T>()?;
+    let bm = as_cuda(&bm_st)?.as_cuda_slice::<i32>()?;
+    let p_view = p.slice(p_lay.start_offset()..);
+    let bm_view = bm.slice(bm_lay.start_offset()..);
+    let mut builder = func.builder();
+    builder.arg(&p_view);
+    builder.arg(&bm_view);
+    builder.arg(&numel);
+    unsafe { builder.launch(cfg) }
+        .map_err(|e| candle_core::Error::Msg(format!("CUDA launch copy_blocks_plane: {e}")))?;
+    Ok(())
+}
+
 impl KernelBackend for CudaBackend {
     fn name(&self) -> &'static str {
         "cuda"
@@ -1265,7 +1288,7 @@ impl KernelBackend for CudaBackend {
     // ─── int8 KV cache (13-04) ───────────────────────────────────────────
 
     fn supports_kv_quant(&self, mode: KvQuantMode) -> bool {
-        mode == KvQuantMode::Int8
+        matches!(mode, KvQuantMode::Int8 | KvQuantMode::K8V4)
     }
 
     /// Launch-only: no host sync, no allocation (graph-capturable).
@@ -1298,11 +1321,14 @@ impl KernelBackend for CudaBackend {
         if num_tokens == 0 {
             return Ok(());
         }
-        let func_name = match key.dtype() {
-            DType::F32 => "reshape_and_cache_int8_f32",
-            DType::F16 => "reshape_and_cache_int8_f16",
-            DType::BF16 => "reshape_and_cache_int8_bf16",
-            d => candle_core::bail!("reshape_and_cache_quant: unsupported activation dtype {d:?}"),
+        let func_name = match (g.mode, key.dtype()) {
+            (KvQuantMode::K8V4, DType::F32) => "reshape_and_cache_k8v4_f32",
+            (KvQuantMode::K8V4, DType::F16) => "reshape_and_cache_k8v4_f16",
+            (KvQuantMode::K8V4, DType::BF16) => "reshape_and_cache_k8v4_bf16",
+            (_, DType::F32) => "reshape_and_cache_int8_f32",
+            (_, DType::F16) => "reshape_and_cache_int8_f16",
+            (_, DType::BF16) => "reshape_and_cache_int8_bf16",
+            (_, d) => candle_core::bail!("reshape_and_cache_quant: unsupported activation dtype {d:?}"),
         };
         let func = self.get_func(func_name)?;
         let cfg = LaunchConfig {
@@ -1403,11 +1429,14 @@ impl KernelBackend for CudaBackend {
         if num_seqs == 0 {
             return Ok(());
         }
-        let func_name = match query.dtype() {
-            DType::F32 => "paged_attention_v1_int8_f32",
-            DType::F16 => "paged_attention_v1_int8_f16",
-            DType::BF16 => "paged_attention_v1_int8_bf16",
-            d => candle_core::bail!("paged_attention_quant: unsupported activation dtype {d:?}"),
+        let func_name = match (g.mode, query.dtype()) {
+            (KvQuantMode::K8V4, DType::F32) => "paged_attention_v1_k8v4_f32",
+            (KvQuantMode::K8V4, DType::F16) => "paged_attention_v1_k8v4_f16",
+            (KvQuantMode::K8V4, DType::BF16) => "paged_attention_v1_k8v4_bf16",
+            (_, DType::F32) => "paged_attention_v1_int8_f32",
+            (_, DType::F16) => "paged_attention_v1_int8_f16",
+            (_, DType::BF16) => "paged_attention_v1_int8_bf16",
+            (_, d) => candle_core::bail!("paged_attention_quant: unsupported activation dtype {d:?}"),
         };
         let func = self.get_func(func_name)?;
         let cfg = LaunchConfig {
@@ -1508,11 +1537,14 @@ impl KernelBackend for CudaBackend {
         if (num_kv_heads, head_size, block_size) != (g.h, g.d, g.b) {
             candle_core::bail!("gather_kv_quant: arguments do not match the cache geometry");
         }
-        let func_name = match out_dtype {
-            DType::F32 => "gather_kv_int8_f32",
-            DType::F16 => "gather_kv_int8_f16",
-            DType::BF16 => "gather_kv_int8_bf16",
-            d => candle_core::bail!("gather_kv_quant: unsupported output dtype {d:?}"),
+        let func_name = match (g.mode, out_dtype) {
+            (KvQuantMode::K8V4, DType::F32) => "gather_kv_k8v4_f32",
+            (KvQuantMode::K8V4, DType::F16) => "gather_kv_k8v4_f16",
+            (KvQuantMode::K8V4, DType::BF16) => "gather_kv_k8v4_bf16",
+            (_, DType::F32) => "gather_kv_int8_f32",
+            (_, DType::F16) => "gather_kv_int8_f16",
+            (_, DType::BF16) => "gather_kv_int8_bf16",
+            (_, d) => candle_core::bail!("gather_kv_quant: unsupported output dtype {d:?}"),
         };
         let dev = key_cache.device();
         let total: usize = ctx_lens.iter().sum();
@@ -1621,7 +1653,7 @@ impl KernelBackend for CudaBackend {
         q: &KvQuantLayer,
         block_mapping: &Tensor,
     ) -> Result<()> {
-        let _ = Int8Geom::check(self, "copy_blocks_quant", key_cache, value_cache, q)?;
+        let g = Int8Geom::check(self, "copy_blocks_quant", key_cache, value_cache, q)?;
         if block_mapping.dtype() != DType::I32 || !block_mapping.is_contiguous() {
             candle_core::bail!("copy_blocks_quant: block_mapping must be contiguous I32");
         }
@@ -1630,6 +1662,23 @@ impl KernelBackend for CudaBackend {
             return Ok(());
         }
         let num_blocks = key_cache.dims()[0];
+        if g.mode == KvQuantMode::K8V4 {
+            // k8v4 planes differ in elements per block: one launch per plane.
+            let cfg = |n: usize| LaunchConfig {
+                grid_dim: (num_pairs as u32, 1, 1),
+                block_dim: (n.clamp(1, 1024) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            for plane in [key_cache, value_cache] {
+                let n = plane.elem_count() / num_blocks;
+                launch_copy_plane::<u8>(self.get_func("copy_blocks_plane_u8")?, cfg(n), plane, block_mapping, n as i32)?;
+            }
+            for plane in [q.k_scale, q.v_scale] {
+                let n = plane.elem_count() / num_blocks;
+                launch_copy_plane::<f32>(self.get_func("copy_blocks_plane_f32")?, cfg(n), plane, block_mapping, n as i32)?;
+            }
+            return Ok(());
+        }
         let data_per_block = key_cache.elem_count() / num_blocks;
         let scale_per_block = q.k_scale.elem_count() / num_blocks;
         let cfg = |n: usize| LaunchConfig {
@@ -1656,11 +1705,13 @@ impl KernelBackend for CudaBackend {
     }
 }
 
-/// Validated geometry `(H, D, B)` of an int8 cache layer on CUDA.
+/// Validated geometry `(H, D, B)` of an int8 or k8v4 cache layer on CUDA.
 struct Int8Geom {
     h: usize,
     d: usize,
     b: usize,
+    /// `Int8` or `K8V4` (13-08).
+    mode: KvQuantMode,
 }
 
 impl Int8Geom {
@@ -1673,7 +1724,7 @@ impl Int8Geom {
     ) -> Result<Self> {
         match q.mode {
             KvQuantMode::Int8 => {}
-            KvQuantMode::K8V4 => candle_core::bail!("{op}: k8v4 lands in plan 13-08"),
+            KvQuantMode::K8V4 => {}
             KvQuantMode::None => candle_core::bail!("{op} (none) not supported on {} backend", be.name()),
         }
         if key_cache.dtype() != DType::U8 || value_cache.dtype() != DType::U8 {
@@ -1687,6 +1738,23 @@ impl Int8Geom {
                 candle_core::bail!("{op}: caches and scales must be contiguous");
             }
         }
+        if q.mode == KvQuantMode::K8V4 {
+            // k8v4: v [N,H,B,D/2], v_scale [N,H,B,D/32]; the kernels need whole
+            // 32-dim warps and one dim per decode thread (KvCacheSpec already
+            // enforces this; checked again before any launch).
+            let (n, h, b, half) = value_cache.dims4()?;
+            let d = half * 2;
+            if d == 0 || d % 32 != 0 || d > 256 {
+                candle_core::bail!("{op}: k8v4 requires head_size % 32 == 0 and head_size <= 256 (head_size = {d})");
+            }
+            if key_cache.dims() != [n, h, d / 16, b, 16] || q.k_scale.dims() != [n, h, b] || q.v_scale.dims() != [n, h, b, d / 32] {
+                candle_core::bail!(
+                    "{op}: k8v4 plane shapes k {:?} v {:?} ks {:?} vs {:?} are inconsistent",
+                    key_cache.dims(), value_cache.dims(), q.k_scale.dims(), q.v_scale.dims()
+                );
+            }
+            return Ok(Self { h, d, b, mode: q.mode });
+        }
         let (n, h, d, b) = value_cache.dims4()?;
         if key_cache.dims() != [n, h, d / 16, b, 16] || q.k_scale.dims() != [n, h, b] || q.v_scale.dims() != [n, h, b] {
             candle_core::bail!(
@@ -1694,7 +1762,7 @@ impl Int8Geom {
                 key_cache.dims(), value_cache.dims(), q.k_scale.dims(), q.v_scale.dims()
             );
         }
-        Ok(Self { h, d, b })
+        Ok(Self { h, d, b, mode: q.mode })
     }
 }
 
@@ -3518,13 +3586,15 @@ mod tests {
         let _g = int8_lock();
         let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
         assert!(cuda.supports_kv_quant(KvQuantMode::Int8));
-        assert!(!cuda.supports_kv_quant(KvQuantMode::K8V4));
+        assert!(cuda.supports_kv_quant(KvQuantMode::K8V4));
+        assert!(!cuda.supports_kv_quant(KvQuantMode::None));
+        // K8V4 over int8-shaped planes is refused by the k8v4 shape check (13-08).
         let p = Int8Planes::new(1, 1, 32, BLOCK_SIZE, &dev);
         let k8 = KvQuantLayer::new(KvQuantMode::K8V4, &p.ks, &p.vs);
         let x = Tensor::zeros((1, 1, 32), DType::F32, &dev).unwrap();
         let sm = Tensor::new(&[0i32], &dev).unwrap();
         let e = cuda.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &k8, &sm).unwrap_err().to_string();
-        assert!(e.contains("13-08"), "{e}");
+        assert!(e.contains("k8v4"), "{e}");
     }
 
     #[test]
@@ -3741,6 +3811,433 @@ mod tests {
             }
             graph.launch().unwrap();
             assert_eq!(&host_f32(&out), want, "graph replay differs from eager");
+        }
+    }
+    // ─── k8v4 KV kernels (13-08) ─────────────────────────────────────────
+
+    use crate::serving::kernels::kv_quant_ref::tests::K8v4Planes;
+
+    fn k8v4_to_cpu(p: &K8v4Planes) -> K8v4Planes {
+        K8v4Planes {
+            k: p.k.to_device(&Device::Cpu).unwrap(),
+            v: p.v.to_device(&Device::Cpu).unwrap(),
+            ks: p.ks.to_device(&Device::Cpu).unwrap(),
+            vs: p.vs.to_device(&Device::Cpu).unwrap(),
+            sm: p.sm.as_ref().map(|s| s.to_device(&Device::Cpu).unwrap()),
+        }
+    }
+
+    /// [`int8_fill_sm`] for k8v4 planes: CUDA write vs CPU reference write
+    /// on the same (dtype-rounded) inputs. V has per-token magnitudes and an
+    /// outlier channel per row (what the H32 rotation is for).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn k8v4_fill(
+        cuda: &CudaBackend,
+        dev: &Device,
+        dtype: DType,
+        ctx: &[usize],
+        hkv: usize,
+        hs: usize,
+        seed: u64,
+        smooth: Option<&[f32]>,
+    ) -> (K8v4Planes, K8v4Planes, Vec<i32>, usize) {
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let max_blocks = ctx.iter().map(|c| c.div_ceil(BLOCK_SIZE)).max().unwrap().max(1);
+        let num_blocks = max_blocks * ctx.len() + 1;
+        let mut bt = vec![0i32; ctx.len() * max_blocks];
+        for s in 0..ctx.len() {
+            for b in 0..max_blocks {
+                bt[s * max_blocks + b] = (num_blocks - 1 - (b * ctx.len() + s)) as i32;
+            }
+        }
+        let pg = K8v4Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, dev).with_smooth(smooth, hkv, hs, dev);
+        let pc = K8v4Planes::new(num_blocks, hkv, hs, BLOCK_SIZE, &Device::Cpu).with_smooth(smooth, hkv, hs, &Device::Cpu);
+        for (s, &n) in ctx.iter().enumerate() {
+            let mut k = pseudo_random(n * hkv * hs, seed + s as u64);
+            let mut v = pseudo_random(n * hkv * hs, seed + 100 + s as u64);
+            for t in 0..n * hkv {
+                let mag = 10f32.powf(((t * 7) % 5) as f32 - 2.0);
+                for d in 0..hs {
+                    k[t * hs + d] *= mag;
+                    v[t * hs + d] *= mag.min(1.0) * 0.5;
+                }
+                k[t * hs + (t % hs)] *= 4.0;
+                v[t * hs + (t * 5) % hs] *= 6.0;
+            }
+            let mut slots: Vec<i32> = (0..n)
+                .map(|t| bt[s * max_blocks + t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32)
+                .collect();
+            slots.push(-1);
+            k.extend(vec![9.0; hkv * hs]);
+            v.extend(vec![9.0; hkv * hs]);
+            let rows = n + 1;
+            let kt = Tensor::from_vec(k, (rows, hkv, hs), dev).unwrap().to_dtype(dtype).unwrap();
+            let vt = Tensor::from_vec(v, (rows, hkv, hs), dev).unwrap().to_dtype(dtype).unwrap();
+            let sm = Tensor::new(slots.as_slice(), dev).unwrap();
+            cuda.reshape_and_cache_quant(&kt, &vt, &pg.k, &pg.v, &pg.layer(), &sm).unwrap();
+            let kc = Tensor::from_vec(host_f32(&kt), (rows, hkv, hs), &Device::Cpu).unwrap();
+            let vc = Tensor::from_vec(host_f32(&vt), (rows, hkv, hs), &Device::Cpu).unwrap();
+            let smc = Tensor::new(slots.as_slice(), &Device::Cpu).unwrap();
+            cpu.reshape_and_cache_quant(&kc, &vc, &pc.k, &pc.v, &pc.layer(), &smc).unwrap();
+        }
+        (pg, pc, bt, max_blocks)
+    }
+
+    /// Max |code difference| over int8 K bytes and 4-bit V nibbles, and the
+    /// number of differing codes.
+    fn k8v4_code_diff(g: &K8v4Planes, c: &K8v4Planes) -> (i32, i32, usize) {
+        let (gk, gv, _, _) = g.host();
+        let (ck, cv, _, _) = c.host();
+        let mut n = 0usize;
+        let mut kd = 0i32;
+        for (a, b) in gk.iter().zip(&ck) {
+            let d = ((*a as i8) as i32 - (*b as i8) as i32).abs();
+            kd = kd.max(d);
+            n += (d != 0) as usize;
+        }
+        let mut vd = 0i32;
+        for (a, b) in gv.iter().zip(&cv) {
+            for sh in [0, 4] {
+                let d = (((a >> sh) & 0xF) as i32 - ((b >> sh) & 0xF) as i32).abs();
+                vd = vd.max(d);
+                n += (d != 0) as usize;
+            }
+        }
+        (kd, vd, n)
+    }
+
+    #[test]
+    fn cuda_k8v4_h32_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let n = 32 * 37;
+        let mut x = pseudo_random(n, 4242);
+        x.iter_mut().enumerate().for_each(|(i, v)| *v *= [1e-3f32, 1.0, 300.0][i / 32 % 3]);
+        let t = Tensor::from_vec(x.clone(), n, &dev).unwrap();
+        {
+            let (st, lay) = t.storage_and_layout();
+            let sl = as_cuda(&st).unwrap().as_cuda_slice::<f32>().unwrap();
+            let view = sl.slice(lay.start_offset()..);
+            let func = cuda.get_func("kvq_h32_test").unwrap();
+            let arg_n = n as i32;
+            let mut b = func.builder();
+            b.arg(&view);
+            b.arg(&arg_n);
+            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            unsafe { b.launch(cfg) }.unwrap();
+        }
+        let got = host_f32(&t);
+        let mut worst = 0f32;
+        for (r, row) in x.chunks_exact(32).enumerate() {
+            let mut want: [f32; 32] = row.try_into().unwrap();
+            crate::serving::kernels::kv_quant_ref::h32(&mut want);
+            for (a, b) in got[r * 32..(r + 1) * 32].iter().zip(&want) {
+                let e = (a - b).abs() / b.abs().max(1e-30);
+                worst = worst.max(if *b == 0.0 { (a - b).abs() } else { e });
+            }
+        }
+        eprintln!("cuda_k8v4 h32 vs cpu: max rel diff {worst:e}");
+        assert!(worst <= 1e-6, "warp h32 != cpu h32 ({worst})");
+    }
+
+    #[test]
+    fn cuda_k8v4_reshape_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            for hs in [64usize, 128, 256] {
+                for smooth in [false, true] {
+                    let s = smooth.then(|| smooth_factors(2, hs, 90 + hs as u64));
+                    let (pg, pc, _, _) = k8v4_fill(&cuda, &dev, dtype, &[17, 40, 1], 2, hs, 3, s.as_deref());
+                    let pgc = k8v4_to_cpu(&pg);
+                    let (kd, vd, n) = k8v4_code_diff(&pgc, &pc);
+                    let (_, _, gks, gvs) = pgc.host();
+                    let (_, _, cks, cvs) = pc.host();
+                    let mut max_rel = 0f32;
+                    for (a, b) in gks.iter().zip(&cks).chain(gvs.iter().zip(&cvs)) {
+                        max_rel = max_rel.max(if *b == 0.0 { (a - b).abs() } else { (a - b).abs() / b.abs() });
+                    }
+                    eprintln!("cuda_k8v4 reshape {dtype:?} D={hs} smooth={smooth}: K code diff {kd}, V code diff {vd} ({n} codes), max scale rel {max_rel:e}");
+                    assert!(kd <= 1 && vd <= 1, "{dtype:?} D={hs}: code diff K {kd} V {vd}");
+                    assert!(max_rel <= 1e-6, "{dtype:?} D={hs}: scale rel diff {max_rel}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_k8v4_paged_attention_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let (nh, hkv) = (4usize, 2usize);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let tol = if dtype == DType::F32 { 2e-3 } else { 2e-2 };
+            for hs in [64usize, 128] {
+                for smooth in [false, true] {
+                    let ctx = [1usize, 17, 300];
+                    let s = smooth.then(|| smooth_factors(hkv, hs, 80 + hs as u64));
+                    let (pg, pc, bt, mb) = k8v4_fill(&cuda, &dev, dtype, &ctx, hkv, hs, 50 + hs as u64, s.as_deref());
+                    let q = Tensor::from_vec(pseudo_random(ctx.len() * nh * hs, 9 + hs as u64), (ctx.len(), nh, hs), &dev)
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                    let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 1.0 / (hs as f32).sqrt(), max_context_len: 300 };
+                    let btg = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &dev).unwrap();
+                    let clg = Tensor::new(&ctx.map(|c| c as i32)[..], &dev).unwrap();
+                    let out = Tensor::zeros((ctx.len(), nh, hs), dtype, &dev).unwrap();
+                    cuda.paged_attention_quant(&out, &q, &pg.k, &pg.v, &pg.layer(), &btg, &clg, &cfg).unwrap();
+                    let qc = Tensor::from_vec(host_f32(&q), (ctx.len(), nh, hs), &Device::Cpu).unwrap();
+                    let btc = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &Device::Cpu).unwrap();
+                    let clc = Tensor::new(&ctx.map(|c| c as i32)[..], &Device::Cpu).unwrap();
+                    // CPU reference over the CUDA-written bytes (isolates the
+                    // decode kernel) and over the CPU-written cache.
+                    let pgc = k8v4_to_cpu(&pg);
+                    let mut diffs = [0f32; 2];
+                    let mut mag = 0f32;
+                    for (i, p) in [&pgc, &pc].into_iter().enumerate() {
+                        let outc = Tensor::zeros((ctx.len(), nh, hs), DType::F32, &Device::Cpu).unwrap();
+                        cpu.paged_attention_quant(&outc, &qc, &p.k, &p.v, &p.layer(), &btc, &clc, &cfg).unwrap();
+                        let (a, b) = (host_f32(&out), host_f32(&outc));
+                        diffs[i] = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                        mag = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    }
+                    eprintln!(
+                        "cuda_k8v4 paged_attention {dtype:?} D={hs} smooth={smooth} ctx={ctx:?}: max diff {:e} (same bytes) {:e} (cpu-written), |out| max {mag:.3}",
+                        diffs[0], diffs[1]
+                    );
+                    assert!(diffs[0] <= tol, "{dtype:?} D={hs}: diff {} > {tol}", diffs[0]);
+                    assert!(diffs[1] <= tol, "{dtype:?} D={hs}: cpu-written diff {} > {tol}", diffs[1]);
+                    assert!(mag > 1e-3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_k8v4_gather_matches_cpu() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let cpu = crate::serving::kernels::CpuBackend::new();
+        let hkv = 2usize;
+        let ctx = [1usize, 17, 40];
+        for hs in [64usize, 128] {
+            for smooth in [false, true] {
+                let s = smooth.then(|| smooth_factors(hkv, hs, 11));
+                let (pg, pc, bt, mb) = k8v4_fill(&cuda, &dev, DType::BF16, &ctx, hkv, hs, 21, s.as_deref());
+                let btg = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &dev).unwrap();
+                let btc = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &Device::Cpu).unwrap();
+                let pgc = k8v4_to_cpu(&pg);
+                for out_dtype in [DType::F32, DType::F16, DType::BF16] {
+                    let (k, v) = cuda.gather_kv_quant(&pg.k, &pg.v, &pg.layer(), &btg, &ctx, hkv, hs, BLOCK_SIZE, out_dtype).unwrap();
+                    assert_eq!(k.dtype(), out_dtype);
+                    assert_eq!(v.dims(), &[58, hkv, hs]);
+                    let (k2, v2) = cpu.gather_kv_quant(&pgc.k, &pgc.v, &pgc.layer(), &btc, &ctx, hkv, hs, BLOCK_SIZE, out_dtype).unwrap();
+                    assert_eq!(host_f32(&k), host_f32(&k2), "D={hs} {out_dtype:?} K");
+                    let (a, b) = (host_f32(&v), host_f32(&v2));
+                    let vdiff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                    assert!(vdiff <= 1e-6, "D={hs} {out_dtype:?}: V gather diff {vdiff}");
+                    // Original basis: close to the CPU-written cache's values.
+                    let (_, v3) = cpu.gather_kv_quant(&pc.k, &pc.v, &pc.layer(), &btc, &ctx, hkv, hs, BLOCK_SIZE, DType::F32).unwrap();
+                    let vs: Vec<f32> = pc.vs.flatten_all().unwrap().to_vec1().unwrap();
+                    let smax = vs.iter().fold(0f32, |m, v| m.max(*v));
+                    let d3 = a.iter().zip(host_f32(&v3)).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                    assert!(d3 <= smax * 1.01 + 1e-2, "D={hs} {out_dtype:?}: gather vs cpu-written V diff {d3}");
+                    if out_dtype == DType::F32 {
+                        eprintln!("cuda_k8v4 gather D={hs} smooth={smooth}: V max diff {vdiff:e} (same bytes), {d3:e} (cpu-written)");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_k8v4_nonfinite_input() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (nh, hkv, hs, n) = (4usize, 2usize, 64usize, 20usize);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let p = K8v4Planes::new(2, hkv, hs, BLOCK_SIZE, &dev);
+            let mut k = pseudo_random(n * hkv * hs, 1);
+            let mut v = pseudo_random(n * hkv * hs, 2);
+            k[5] = f32::NAN;
+            k[hs + 3] = f32::INFINITY;
+            v[2 * hs] = f32::NAN;
+            v[4 * hs + 1] = f32::INFINITY;
+            v[6 * hs + 40] = f32::NEG_INFINITY;
+            let kt = Tensor::from_vec(k, (n, hkv, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+            let vt = Tensor::from_vec(v, (n, hkv, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+            let slots: Vec<i32> = (0..n as i32).collect();
+            let sm = Tensor::new(slots.as_slice(), &dev).unwrap();
+            cuda.reshape_and_cache_quant(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+            let (_, _, ks, vs) = k8v4_to_cpu(&p).host();
+            assert!(ks.iter().chain(&vs).all(|s| s.is_finite()), "{dtype:?}: non-finite scale");
+            let q = Tensor::from_vec(pseudo_random(nh * hs, 3), (1, nh, hs), &dev).unwrap().to_dtype(dtype).unwrap();
+            let out = Tensor::zeros((1, nh, hs), dtype, &dev).unwrap();
+            let bt = Tensor::new(&[[0i32, 1]], &dev).unwrap();
+            let cl = Tensor::new(&[n as i32], &dev).unwrap();
+            let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: n };
+            cuda.paged_attention_quant(&out, &q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+            assert!(host_f32(&out).iter().all(|v| v.is_finite()), "{dtype:?}: non-finite attention output");
+            let (gk, gv) = cuda.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[n], hkv, hs, BLOCK_SIZE, DType::F32).unwrap();
+            assert!(host_f32(&gk).iter().chain(host_f32(&gv).iter()).all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn cuda_k8v4_rejects_bad_geometry() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        for hs in [48usize, 288] {
+            let p = K8v4Planes::new(1, 1, hs, BLOCK_SIZE, &dev);
+            let x = Tensor::zeros((1, 1, hs), DType::F32, &dev).unwrap();
+            let sm = Tensor::new(&[0i32], &dev).unwrap();
+            let e = cuda.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &p.layer(), &sm).unwrap_err().to_string();
+            assert!(e.contains("head_size % 32 == 0 and head_size <= 256"), "{e}");
+        }
+    }
+
+    /// An all-ones smoothing plane is bit-identical to no plane (k8v4).
+    #[test]
+    fn cuda_k8v4_smooth_ones_is_identity() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (nh, hkv, hs) = (4usize, 2usize, 64usize);
+        let ctx = [17usize, 40];
+        let ones = vec![1.0f32; hkv * hs];
+        let (p0, _, bt, mb) = k8v4_fill(&cuda, &dev, DType::BF16, &ctx, hkv, hs, 5, None);
+        let (p1, _, _, _) = k8v4_fill(&cuda, &dev, DType::BF16, &ctx, hkv, hs, 5, Some(&ones));
+        assert!(k8v4_to_cpu(&p0).host() == k8v4_to_cpu(&p1).host());
+        let q = Tensor::from_vec(pseudo_random(ctx.len() * nh * hs, 6), (ctx.len(), nh, hs), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+        let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: 40 };
+        let btg = Tensor::from_vec(bt, (ctx.len(), mb), &dev).unwrap();
+        let clg = Tensor::new(&ctx.map(|c| c as i32)[..], &dev).unwrap();
+        let run = |p: &K8v4Planes| {
+            let out = Tensor::zeros((ctx.len(), nh, hs), DType::BF16, &dev).unwrap();
+            cuda.paged_attention_quant(&out, &q, &p.k, &p.v, &p.layer(), &btg, &clg, &cfg).unwrap();
+            let (k, v) = cuda.gather_kv_quant(&p.k, &p.v, &p.layer(), &btg, &ctx, hkv, hs, BLOCK_SIZE, DType::F32).unwrap();
+            (host_f32(&out), host_f32(&k), host_f32(&v))
+        };
+        assert_eq!(run(&p0), run(&p1));
+    }
+
+    /// copy_blocks_quant copies all four k8v4 planes (each with its own
+    /// elements per block): gathering the copies equals the source.
+    #[test]
+    fn cuda_k8v4_copy_blocks_quant() {
+        let Some(dev) = cuda_device() else { eprintln!("SKIP: no CUDA device"); return; };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (hkv, hs, n) = (2usize, 64usize, 20usize);
+        let p = K8v4Planes::new(8, hkv, hs, BLOCK_SIZE, &dev);
+        let k = Tensor::from_vec(pseudo_random(n * hkv * hs, 1), (n, hkv, hs), &dev).unwrap();
+        let v = Tensor::from_vec(pseudo_random(n * hkv * hs, 2), (n, hkv, hs), &dev).unwrap();
+        let slots: Vec<i32> = (0..n as i32).map(|t| [3, 0][t as usize / BLOCK_SIZE] * BLOCK_SIZE as i32 + t % BLOCK_SIZE as i32).collect();
+        cuda.reshape_and_cache_quant(&k, &v, &p.k, &p.v, &p.layer(), &Tensor::new(slots.as_slice(), &dev).unwrap()).unwrap();
+        cuda.copy_blocks_quant(&p.k, &p.v, &p.layer(), &Tensor::new(&[3i32, 5, 0, 6], &dev).unwrap()).unwrap();
+        let gather = |t: [i32; 2]| {
+            let bt = Tensor::new(&[t], &dev).unwrap();
+            let (a, b) = cuda.gather_kv_quant(&p.k, &p.v, &p.layer(), &bt, &[n], hkv, hs, BLOCK_SIZE, DType::F32).unwrap();
+            (host_f32(&a), host_f32(&b))
+        };
+        let (a, b) = (gather([3, 0]), gather([5, 6]));
+        assert_eq!(a, b, "copied k8v4 blocks differ from the source");
+        assert!(a.1.iter().any(|&x| x != 0.0));
+    }
+
+    /// k8v4 write + decode record into a CUDA graph as exactly two kernel
+    /// nodes and replay equals eager (plain and with K smoothing).
+    #[test]
+    fn cuda_k8v4_graph_capture() {
+        k8v4_graph_capture_case(false);
+    }
+
+    #[test]
+    fn cuda_k8v4_smooth_graph_capture() {
+        k8v4_graph_capture_case(true);
+    }
+
+    fn k8v4_graph_capture_case(smooth: bool) {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUstreamCaptureMode;
+        let Ok(dev) = crate::serving::cuda_graphs::new_capturable_cuda_device(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        };
+        let _g = int8_lock();
+        let cuda = CudaBackend::new_with_device(Some(&dev), 0).unwrap();
+        let (nh, hkv, hs) = (4usize, 2usize, 64usize);
+        let mk = |n: usize, seed: u64| -> Tensor {
+            Tensor::from_vec(pseudo_random(n * hkv * hs, seed), (n, hkv, hs), &dev).unwrap().to_dtype(DType::BF16).unwrap()
+        };
+        let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: 64 };
+        let bt = Tensor::new(&[[3i32, 1, 0, 2]], &dev).unwrap();
+        let run_eager = |p: &K8v4Planes, k: &Tensor, v: &Tensor, q: &Tensor, slot: i32, ctx: i32| -> Vec<f32> {
+            let sm = Tensor::new(&[slot], &dev).unwrap();
+            let cl = Tensor::new(&[ctx], &dev).unwrap();
+            let out = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
+            cuda.reshape_and_cache_quant(k, v, &p.k, &p.v, &p.layer(), &sm).unwrap();
+            cuda.paged_attention_quant(&out, q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+            host_f32(&out)
+        };
+        let slot_of = |t: usize| -> i32 { [3, 1, 0, 2][t / BLOCK_SIZE] * BLOCK_SIZE as i32 + (t % BLOCK_SIZE) as i32 };
+        let prefill_slots: Vec<i32> = (0..40).map(slot_of).collect();
+        let sf = smooth.then(|| smooth_factors(hkv, hs, 77));
+        let pe = K8v4Planes::new(4, hkv, hs, BLOCK_SIZE, &dev).with_smooth(sf.as_deref(), hkv, hs, &dev);
+        let pg = K8v4Planes::new(4, hkv, hs, BLOCK_SIZE, &dev).with_smooth(sf.as_deref(), hkv, hs, &dev);
+        let (k0, v0) = (mk(40, 1), mk(40, 2));
+        let sm0 = Tensor::new(prefill_slots.as_slice(), &dev).unwrap();
+        for p in [&pe, &pg] {
+            cuda.reshape_and_cache_quant(&k0, &v0, &p.k, &p.v, &p.layer(), &sm0).unwrap();
+        }
+        let steps: Vec<(Tensor, Tensor, Tensor, i32, i32)> = (0..2)
+            .map(|i| {
+                let q = Tensor::from_vec(pseudo_random(nh * hs, 30 + i), (1, nh, hs), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+                (mk(1, 10 + i), mk(1, 20 + i), q, slot_of(40 + i as usize), 41 + i as i32)
+            })
+            .collect();
+        let eager: Vec<Vec<f32>> = steps.iter().map(|(k, v, q, s, c)| run_eager(&pe, k, v, q, *s, *c)).collect();
+        let (kb, vb) = (mk(1, 0), mk(1, 0));
+        let qb = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
+        let smb = Tensor::new(&[0i32], &dev).unwrap();
+        let clb = Tensor::new(&[1i32], &dev).unwrap();
+        let out = Tensor::zeros((1, nh, hs), DType::BF16, &dev).unwrap();
+        let Device::Cuda(cd) = &dev else { unreachable!() };
+        let stream = cd.cuda_stream();
+        let mut attempt = 0;
+        let graph = loop {
+            attempt += 1;
+            dev.synchronize().unwrap();
+            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).unwrap();
+            let r1 = cuda.reshape_and_cache_quant(&kb, &vb, &pg.k, &pg.v, &pg.layer(), &smb);
+            let r2 = cuda.paged_attention_quant(&out, &qb, &pg.k, &pg.v, &pg.layer(), &bt, &clb, &cfg);
+            match crate::serving::cuda_graphs::CudaGraphExecHandle::end_capture(&stream) {
+                Ok(g) => {
+                    r1.unwrap();
+                    r2.unwrap();
+                    break g;
+                }
+                Err(e) if attempt < 5 && e.to_string().contains("INVALIDATED") => {
+                    eprintln!("cuda_k8v4 graph capture attempt {attempt} invalidated by concurrent work; retrying");
+                }
+                Err(e) => panic!("k8v4 decode kernels must capture without host copies: {e}"),
+            }
+        };
+        assert_eq!(graph.num_nodes(), 2, "exactly the two kernel launches");
+        for ((k, v, q, s, c), want) in steps.iter().zip(&eager) {
+            let sm = Tensor::new(&[*s], &dev).unwrap();
+            let cl = Tensor::new(&[*c], &dev).unwrap();
+            for (dst, src) in [(&kb, k), (&vb, v), (&qb, q), (&smb, &sm), (&clb, &cl)] {
+                crate::serving::cuda_graphs::copy_tensor_data(dst, src).unwrap();
+            }
+            graph.launch().unwrap();
+            assert_eq!(&host_f32(&out), want, "k8v4 graph replay differs from eager");
         }
     }
 }
