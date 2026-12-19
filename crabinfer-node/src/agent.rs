@@ -134,10 +134,14 @@ impl ToolRegistry {
             .map_err(to_napi_error)?;
         Ok(count as u32)
     }
+}
 
+// Gated in its own impl block (see KnowledgeBase::with_openai).
+#[cfg(feature = "providers")]
+#[napi]
+impl ToolRegistry {
     /// Connect to an MCP HTTP server and register its tools.
     /// Returns the number of tools registered.
-    #[cfg(feature = "providers")]
     #[napi]
     pub fn connect_mcp_http(&mut self, url: String) -> Result<u32> {
         let client = crabinfer_core::mcp::McpHttpClient::connect(&url)
