@@ -53,6 +53,11 @@ struct Cli {
     #[arg(long)]
     spec: Option<String>,
 
+    /// MTP draft tokens per step for models with MTP layers (default 1;
+    /// clamped to 1..=3*num_mtp_layers; depth > 1 is experimental)
+    #[arg(long)]
+    mtp_depth: Option<usize>,
+
     /// Disable CUDA graphs and use eager execution (for debugging)
     #[arg(long)]
     enforce_eager: bool,
@@ -169,6 +174,7 @@ async fn main() {
         draft_model: cli.draft_model,
         num_draft_tokens: cli.num_draft_tokens,
         spec: cli.spec,
+        mtp_depth: cli.mtp_depth,
         enforce_eager: if cli.enforce_eager { Some(true) } else { None },
         gpu_memory_utilization: cli.gpu_memory_utilization,
         max_num_seqs: cli.max_num_seqs,

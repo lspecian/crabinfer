@@ -14,6 +14,8 @@
 pub mod gate;
 pub mod metrics;
 pub mod model_draft;
+pub mod mtp;
+pub mod ngram;
 pub mod verify;
 
 use std::sync::Arc;
@@ -270,7 +272,8 @@ pub struct StepObservation<'a> {
     /// this is still the host metadata of the batch.
     pub batch: &'a RowsMeta,
     pub committed: &'a [ObservedSeq],
-    /// Always `None` in 15-01; 15-03 fills it (pre-final-norm, `[rows, hidden]`).
+    /// Pre-final-norm target hidden `[rows, hidden]`, present when a source
+    /// `needs_hidden()` (MTP) and the forward ran eager.
     pub target_hidden: Option<&'a Tensor>,
     /// Wall time of the target forward including the host sync.
     pub forward_nanos: u64,
@@ -497,7 +500,8 @@ pub(crate) trait SpecEngineCx {
     fn draft_cx(&self, max_num_batched_tokens: usize) -> DraftCx<'_>;
     fn is_guided(&self, seq_id: SeqId) -> bool;
     /// The single verify target forward call site (12-06 swaps in its wrapper).
-    fn spec_target_forward(&mut self, meta: &RowsMeta) -> Result<Tensor>;
+    /// `want_hidden`: run `forward_with_hidden` (MTP) and return the hidden.
+    fn spec_target_forward(&mut self, meta: &RowsMeta, want_hidden: bool) -> Result<(Tensor, Option<Tensor>)>;
     /// The single block-registration call site (12-06: guarded variant).
     fn spec_register_blocks(&mut self, seq_id: SeqId);
     /// Full-semantics sampling of one logits row (guided mask, logprobs).
@@ -668,7 +672,7 @@ impl SpecRuntime {
         }
         let (meta, ranges) = verify::build_expanded_rows(&triples, eng.scheduler())?;
         let t = Instant::now();
-        let logits = verify::run_verify(eng, &meta)?;
+        let (logits, hidden) = verify::run_verify(eng, &meta, self.needs_hidden())?;
         // On-device argmax; copying R u32s is also the host sync.
         let argmax: Vec<u32> = logits.argmax(candle_core::D::Minus1)?.to_vec1()?;
         let forward_nanos = t.elapsed().as_nanos() as u64;
@@ -689,7 +693,7 @@ impl SpecRuntime {
             is_verify: true,
             batch: &meta,
             committed: &committed,
-            target_hidden: None,
+            target_hidden: hidden.as_ref(),
             forward_nanos,
             rows: meta.num_rows(),
         };

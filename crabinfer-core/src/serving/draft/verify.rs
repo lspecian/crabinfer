@@ -61,9 +61,11 @@ pub fn build_expanded_rows(
 /// (`is_all_decode: true`, R = sum(k_i + 1)), through the engine's single
 /// `spec_target_forward` call site (the engine routes it through 12-06's
 /// `forward_target`: MoE stats + poisoned rows).
-pub(crate) fn run_verify(eng: &mut dyn SpecEngineCx, meta: &RowsMeta) -> Result<Tensor> {
+/// With `want_hidden` the same single forward is `forward_with_hidden`
+/// (MTP catch-up consumes the hidden rows; still ONE target forward).
+pub(crate) fn run_verify(eng: &mut dyn SpecEngineCx, meta: &RowsMeta, want_hidden: bool) -> Result<(Tensor, Option<Tensor>)> {
     debug_assert!(meta.is_all_decode);
-    eng.spec_target_forward(meta)
+    eng.spec_target_forward(meta, want_hidden)
 }
 
 /// Per-step verify inputs, indexed by scheduled sequence.

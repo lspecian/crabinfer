@@ -31,6 +31,9 @@ pub struct ServerConfig {
     /// `model` when `draft_model_path` is set and `off` otherwise
     /// (see [`ServerConfig::resolve_spec_mode`]).
     pub spec: Option<String>,
+    /// MTP draft tokens per step (`--mtp-depth`, default 1; clamped to
+    /// 1..=3*num_mtp_layers by the engine). Depth > 1 is experimental.
+    pub mtp_depth: usize,
     /// Disable CUDA graphs and use eager execution (for debugging).
     pub enforce_eager: bool,
     /// Fraction of GPU memory to use for KV cache (0.0-1.0, default 0.90).
@@ -210,6 +213,7 @@ impl Default for ServerConfig {
             draft_model_path: None,
             num_draft_tokens: 4,
             spec: None,
+            mtp_depth: 1,
             enforce_eager: false,
             gpu_memory_utilization: 0.90,
             max_num_seqs: 64,
@@ -561,13 +565,15 @@ fn load_serving_engine(
     let kv_dtype_bytes = kv_cache_dtype
         .resolve(resolved_serving_dtype)
         .size_in_bytes();
+    // The target cache has num_kv_layers() layers (target + MTP layers).
+    let kv_model_config = kv_layer_config(model.as_ref());
     let bytes_per_block = crabinfer_core::serving::gpu_memory::kv_block_bytes(
-        &model_config,
+        &kv_model_config,
         kv_dtype_bytes,
         config.block_size,
     );
     let reserve = crabinfer_core::serving::gpu_memory::activation_reserve(
-        &model_config,
+        &kv_model_config,
         config.max_num_batched_tokens,
         num_workers,
     );
@@ -717,12 +723,15 @@ fn load_serving_engine(
 
     // ── Speculative drafting setup ──
     // Every worker gets a SpecRuntime with the resolved mode; only worker 0
-    // gets the draft model (the Model source). 15-03 adds ngram/MTP sources.
+    // gets the draft model (the Model source). The engine adds the ngram
+    // source (ngram/auto) and the MTP source (any mode but off, MTP models)
+    // on every worker.
     use crabinfer_core::serving::draft::SpecConfig;
     use crabinfer_core::serving::engine_loop::SpecSetup;
     let spec_config = SpecConfig {
         mode: spec_mode,
         num_draft_tokens: config.num_draft_tokens.max(1) as usize,
+        mtp_depth: config.mtp_depth.max(1),
         max_num_batched_tokens: config.max_num_batched_tokens,
         ..SpecConfig::default()
     };
@@ -824,6 +833,12 @@ fn load_serving_engine(
     );
 
     Ok((None, Some(pool), model_info, model_id, Some(kv_report)))
+}
+
+/// Model config with `num_layers = model.num_kv_layers()` (target layers plus
+/// MTP layers): the KV budget must count every allocated cache layer.
+pub fn kv_layer_config(model: &dyn crabinfer_core::serving::models::ModelRunner) -> crabinfer_core::serving::models::ModelConfig {
+    crabinfer_core::serving::models::ModelConfig { num_layers: model.num_kv_layers(), ..model.config().clone() }
 }
 
 /// Load the draft model for the `model` speculation source.
@@ -1208,5 +1223,32 @@ mod tests {
         assert_ne!(got, split_draft_blocks);
         assert!(got * draft_bpb <= split_draft_blocks * target_bpb);
         assert_eq!(super::draft_kv_blocks(5, target_bpb, 0), 0);
+    }
+
+    /// The KV budget counts the MTP cache layer (num_kv_layers), and is
+    /// unchanged for models without MTP.
+    #[test]
+    fn mtp_budget_counts_extra_layer() {
+        use crabinfer_core::serving::gpu_memory::kv_block_bytes;
+        use crabinfer_core::serving::models::ModelConfig;
+        use crabinfer_core::serving::quantization::QuantizationMethod;
+        use crabinfer_core::serving::safetensors_loader::load_model_from_safetensors;
+        use crabinfer_core::serving::testing::{tiny_llama, tiny_mimo};
+        let dev = candle_core::Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        tiny_mimo::write_tiny_mimo(d.path(), tiny_mimo::TinyMimoVariant::BigramIdentity).unwrap();
+        let m = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, candle_core::DType::F32).unwrap();
+        let cfg = super::kv_layer_config(m.as_ref());
+        assert_eq!(cfg.num_layers, tiny_mimo::NUM_LAYERS + 1);
+        let want = ModelConfig { num_layers: tiny_mimo::NUM_LAYERS + 1, ..m.config().clone() };
+        assert_eq!(kv_block_bytes(&cfg, 4, 16), kv_block_bytes(&want, 4, 16));
+        assert!(kv_block_bytes(&cfg, 4, 16) > kv_block_bytes(m.config(), 4, 16));
+
+        let d = tempfile::tempdir().unwrap();
+        tiny_llama::write_tiny_llama(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, candle_core::DType::F32).unwrap();
+        let cfg = super::kv_layer_config(m.as_ref());
+        assert_eq!(cfg.num_layers, tiny_llama::NUM_LAYERS);
+        assert_eq!(kv_block_bytes(&cfg, 4, 16), kv_block_bytes(m.config(), 4, 16));
     }
 }

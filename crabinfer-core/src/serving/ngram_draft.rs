@@ -256,6 +256,11 @@ impl NgramDrafter {
         self.histories.remove(&seq_id);
     }
 
+    /// A sequence's token history (`None` if unknown).
+    pub fn history(&self, seq_id: u64) -> Option<&[u32]> {
+        self.histories.get(&seq_id).map(|h| h.as_slice())
+    }
+
     /// Number of active sequences.
     pub fn num_sequences(&self) -> usize {
         self.indices.len()
