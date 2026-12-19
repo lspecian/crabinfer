@@ -24,7 +24,7 @@
 #
 # Usage: verify_kv_quant.sh --check chunked|blocks|vram [--kv MODE (default int8)]
 #        [--model PATH] [--model-dtype f32] [--server-bin PATH]
-#        [--server-features cuda] [--expect-fa2] [--port 18093] [--tokens 64]
+#        [--server-features cuda] [--expect-fa2] [--gpu-util 0.8 (chunked)] [--port 18093] [--tokens 64]
 #   Without --server-bin, crabinfer-server is built (release, --no-default-features
 #   --features <server-features>) into ${CARGO_TARGET_DIR:-target}/release.
 #   --expect-fa2 (chunked): every arm must raise
@@ -41,6 +41,9 @@ KV="int8"
 MODEL_DTYPE="f32"
 FEATURES="cuda"
 EXPECT_FA2=0
+# chunked: headroom for the single-shot ~8K prefill (full-vocab logits for every
+# prompt token); at the server default 0.9 a 6 GB GPU OOMs for fp16 and int8 alike.
+CHUNKED_GPU_UTIL="0.8"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) CHECK="$2"; shift 2;;
@@ -52,6 +55,7 @@ while [[ $# -gt 0 ]]; do
     --model-dtype) MODEL_DTYPE="$2"; shift 2;;
     --server-features) FEATURES="$2"; shift 2;;
     --expect-fa2) EXPECT_FA2=1; shift;;
+    --gpu-util) CHUNKED_GPU_UTIL="$2"; shift 2;;
     *) echo "unknown arg $1" >&2; exit 2;;
   esac
 done
@@ -140,7 +144,8 @@ check_chunked() {
   # Prefix caching off: the sizing probes share the prompt, and a prefix hit
   # would turn arm B into "cached prefix + short suffix" instead of a
   # single-shot prefill.
-  local common=(--dtype "$MODEL_DTYPE" --kv "$KV" --max-model-len 8192 --enforce-eager --disable-prefix-cache)
+  local common=(--dtype "$MODEL_DTYPE" --kv "$KV" --max-model-len 8192 --enforce-eager --disable-prefix-cache
+                --gpu-memory-utilization "$CHUNKED_GPU_UTIL")
   echo "== chunked check: --kv $KV, --dtype $MODEL_DTYPE, required identical prefix $MIN_PREFIX/$TOKENS"
   local lo=7600 hi=8100
 
