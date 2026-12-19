@@ -109,6 +109,12 @@ pub struct KVCacheBlock {
     /// Number of tokens currently stored in this block (0..block_size).
     pub num_tokens: usize,
 
+    /// What the host KV tier verifies this block against (salt id, parent hash,
+    /// token ids). Set only by `cache_block_with_meta` (when a host tier is
+    /// installed); a block with a hash AND meta is offered to the demotion sink
+    /// when it is reused. Cleared together with `block_hash`.
+    pub meta: Option<std::sync::Arc<crate::serving::host_kv::BlockMeta>>,
+
     // Doubly-linked free list pointers (indices into the block pool array).
     pub(crate) prev_free: usize,
     pub(crate) next_free: usize,
@@ -121,6 +127,7 @@ impl KVCacheBlock {
             ref_count: 0,
             block_hash: None,
             num_tokens: 0,
+            meta: None,
             prev_free: NO_LINK,
             next_free: NO_LINK,
         }

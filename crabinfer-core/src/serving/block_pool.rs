@@ -3,10 +3,57 @@
 //! Manages a fixed-size pool of physical blocks, providing O(1) allocation,
 //! O(1) freeing, and content-hash-based prefix caching with LRU eviction.
 //!
-//! Design follows vLLM V1's BlockPool, simplified for unified memory
-//! (no CPU/GPU swap — Apple Silicon shares a single memory pool).
+//! Design follows vLLM V1's BlockPool. With a host KV tier installed (Phase 16,
+//! [`HostKvSink`]), a prefix-cached block that is about to be reused is first
+//! offered to the tier (enqueue-at-evict demotion), so evicted prefixes get a
+//! second home in host RAM and can be restored on a later hit.
+
+use std::sync::Arc;
 
 use super::block::{BlockHash, BlockHashMap, BlockId, FreeBlockQueue, KVCacheBlock};
+use super::host_kv::{BlockMeta, SharedHostKv};
+
+/// Receives prefix-cached blocks right before their hash is dropped for reuse.
+///
+/// Called from [`BlockPool::allocate`] (and therefore from every allocation path:
+/// admission, decode growth, speculative steps and copy-on-write) for each popped
+/// block that has BOTH a hash and metadata. A refusal or failure inside the sink
+/// never fails the allocation.
+pub trait DemotionSink: Send {
+    fn demote(&mut self, block_id: BlockId, hash: BlockHash, meta: &BlockMeta);
+    /// The prefix cache was reset (weights changed): drop every demoted entry.
+    fn reset(&mut self) {}
+}
+
+/// Demotion sink over the shared host KV runtime.
+///
+/// The copy is enqueued IMMEDIATELY (not deferred to a later sync point): every
+/// later GPU write to this block id (reshape_and_cache of its next owner, a CoW
+/// copy_blocks, an H2D restore) is enqueued after the D2H read on the same
+/// serving stream, so stream order makes the read see the old contents
+/// (research Pattern 2).
+///
+/// Locking: `demote` locks the runtime mutex. The scheduler therefore NEVER holds
+/// a `MutexGuard` of the same runtime across a `KVCacheManager` / `BlockPool`
+/// call (any allocation may land here); a re-entrant lock would deadlock. A
+/// poisoned lock is treated as "skip".
+pub struct HostKvSink(pub SharedHostKv);
+
+impl DemotionSink for HostKvSink {
+    fn demote(&mut self, block_id: BlockId, hash: BlockHash, meta: &BlockMeta) {
+        if let Ok(mut rt) = self.0.lock() {
+            rt.demote(block_id, hash, meta);
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            let rt = &mut *guard;
+            let copier = &rt.copier;
+            rt.tier.clear(&|| copier.sync());
+        }
+    }
+}
 
 /// Configuration for the block pool.
 #[derive(Debug, Clone)]
@@ -35,6 +82,8 @@ pub struct BlockPool {
     prefix_cache_misses: u64,
     /// Total prompt tokens served from the prefix cache (sum over hits).
     prefix_cache_hit_tokens: u64,
+    /// Host KV tier demotion sink (None = no tier, behavior unchanged).
+    demotion: Option<Box<dyn DemotionSink>>,
 }
 
 impl BlockPool {
@@ -48,7 +97,18 @@ impl BlockPool {
             prefix_cache_hits: 0,
             prefix_cache_misses: 0,
             prefix_cache_hit_tokens: 0,
+            demotion: None,
         }
+    }
+
+    /// Install (or remove) the demotion sink.
+    pub fn set_demotion_sink(&mut self, sink: Option<Box<dyn DemotionSink>>) {
+        self.demotion = sink;
+    }
+
+    /// Whether a demotion sink is installed.
+    pub fn has_demotion_sink(&self) -> bool {
+        self.demotion.is_some()
     }
 
     /// Number of tokens per block.
@@ -79,7 +139,8 @@ impl BlockPool {
     /// Allocate `n` new blocks from the free pool.
     ///
     /// Blocks are taken from the LRU end of the free queue. If a block has
-    /// a cached hash (prefix cache entry), the hash is evicted before reuse.
+    /// a cached hash (prefix cache entry), the hash is evicted before reuse;
+    /// a block with a hash AND metadata is first offered to the demotion sink.
     ///
     /// Returns None if not enough free blocks are available.
     pub fn allocate(&mut self, n: usize) -> Option<Vec<BlockId>> {
@@ -89,7 +150,7 @@ impl BlockPool {
 
         let block_ids = self.free_queue.popleft_n(n);
         for &block_id in &block_ids {
-            self.evict_cached_block(block_id);
+            self.demote_then_evict(block_id);
             let block = self.free_queue.get_mut(block_id);
             block.ref_count = 1;
             block.num_tokens = 0;
@@ -146,7 +207,23 @@ impl BlockPool {
             self.hash_map.remove(&old_hash, block_id);
         }
         block.block_hash = Some(hash);
+        // Legacy registration carries no metadata: never demoted.
+        block.meta = None;
         self.hash_map.insert(hash, block_id);
+    }
+
+    /// [`Self::cache_block`] plus the host-tier metadata (replaces any old meta).
+    pub fn cache_block_with_meta(&mut self, block_id: BlockId, hash: BlockHash, meta: Arc<BlockMeta>) {
+        if !self.config.enable_prefix_cache {
+            return;
+        }
+        self.cache_block(block_id, hash);
+        self.free_queue.get_mut(block_id).meta = Some(meta);
+    }
+
+    /// Host-tier metadata of a block, if registered with it.
+    pub fn block_meta(&self, block_id: BlockId) -> Option<Arc<BlockMeta>> {
+        self.free_queue.get(block_id).meta.clone()
     }
 
     /// Look up the longest prefix cache hit for a sequence of block hashes.
@@ -269,11 +346,16 @@ impl BlockPool {
                 self.hash_map.remove(&hash, block.block_id);
             }
         }
-        // Clear hashes on all blocks
+        // Clear hashes (and host-tier metadata) on all blocks
         for i in 0..self.config.num_blocks {
-            self.free_queue.get_mut(i).block_hash = None;
+            let b = self.free_queue.get_mut(i);
+            b.block_hash = None;
+            b.meta = None;
         }
         self.hash_map.clear();
+        if let Some(sink) = self.demotion.as_mut() {
+            sink.reset();
+        }
     }
 
     /// Increment the reference count on a block (for CoW sharing).
@@ -331,9 +413,22 @@ impl BlockPool {
         self.free_queue.get(block_id)
     }
 
-    /// Evict a cached block's hash entry before reusing the physical block.
+    /// Offer a popped block to the demotion sink (hash AND meta required), then
+    /// drop its hash. The sink runs BEFORE the hash is dropped.
+    fn demote_then_evict(&mut self, block_id: BlockId) {
+        if let Some(sink) = self.demotion.as_mut() {
+            let b = self.free_queue.get(block_id);
+            if let (Some(hash), Some(meta)) = (b.block_hash, b.meta.clone()) {
+                sink.demote(block_id, hash, &meta);
+            }
+        }
+        self.evict_cached_block(block_id);
+    }
+
+    /// Evict a cached block's hash entry (and metadata) before reusing the physical block.
     fn evict_cached_block(&mut self, block_id: BlockId) {
         let block = self.free_queue.get_mut(block_id);
+        block.meta = None;
         if let Some(hash) = block.block_hash.take() {
             self.hash_map.remove(&hash, block_id);
         }
@@ -739,5 +834,221 @@ mod tests {
 
         let (hit_blocks, _) = pool.find_prefix_cache_hit(&[hash0]);
         assert!(hit_blocks.is_empty());
+    }
+
+    // ─── Demotion sink (16-09) ──────────────────────────────────────────
+
+    use std::sync::Mutex;
+
+    type Calls = Arc<Mutex<Vec<(BlockId, BlockHash, BlockMeta)>>>;
+
+    struct Rec(Calls, Arc<Mutex<usize>>);
+    impl DemotionSink for Rec {
+        fn demote(&mut self, block_id: BlockId, hash: BlockHash, meta: &BlockMeta) {
+            self.0.lock().unwrap().push((block_id, hash, meta.clone()));
+        }
+        fn reset(&mut self) {
+            *self.1.lock().unwrap() += 1;
+        }
+    }
+
+    fn rec_pool(n: usize) -> (BlockPool, Calls, Arc<Mutex<usize>>) {
+        let mut pool = BlockPool::new(test_config(n));
+        let calls: Calls = Arc::default();
+        let resets = Arc::new(Mutex::new(0));
+        pool.set_demotion_sink(Some(Box::new(Rec(calls.clone(), resets.clone()))));
+        (pool, calls, resets)
+    }
+
+    fn m(i: u32) -> Arc<BlockMeta> {
+        Arc::new(BlockMeta { salt_id: 0, parent: None, tokens: (0..16).map(|t| t + i * 100).collect() })
+    }
+
+    #[test]
+    fn demotion_called_before_hash_drop() {
+        let (mut pool, calls, _) = rec_pool(4);
+        let b = pool.allocate(2).unwrap();
+        assert_eq!(b, vec![0, 1]);
+        let h1 = BlockHash::from_tokens(&[1, 2, 3], None);
+        pool.set_block_tokens(1, 16);
+        pool.cache_block_with_meta(1, h1, m(1));
+        pool.free(&b);
+        assert!(calls.lock().unwrap().is_empty(), "free never demotes");
+        let all = pool.allocate(4).unwrap();
+        assert_eq!(all.len(), 4);
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1, "exactly the hashed+meta block");
+        assert_eq!((c[0].0, c[0].1), (1, h1));
+        assert_eq!(c[0].2, *m(1));
+        drop(c);
+        assert_eq!(pool.get_block(1).block_hash, None);
+        assert!(pool.get_block(1).meta.is_none());
+        assert!(pool.lookup_prefix_cache_hit(&[h1]).0.is_empty(), "hash_map has no h1");
+    }
+
+    #[test]
+    fn demotion_skips_unhashed() {
+        let (mut pool, calls, _) = rec_pool(4);
+        let b = pool.allocate(3).unwrap();
+        // Block 0: legacy cache_block (hash, no meta). Block 1: nothing. Block 2: meta
+        // set then legacy re-cache (meta cleared).
+        pool.cache_block(0, BlockHash(10));
+        pool.cache_block_with_meta(2, BlockHash(12), m(2));
+        pool.cache_block(2, BlockHash(13));
+        assert!(pool.block_meta(2).is_none(), "legacy cache_block clears meta");
+        pool.free(&b);
+        pool.allocate(4).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn demotion_rescued_block_not_offered() {
+        // A cached block rescued by touch() (prefix hit) is not popped, so not demoted.
+        let (mut pool, calls, _) = rec_pool(4);
+        let b = pool.allocate(1).unwrap();
+        pool.cache_block_with_meta(b[0], BlockHash(7), m(7));
+        pool.free(&b);
+        pool.touch(&b);
+        pool.allocate(3).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(pool.get_block(b[0]).block_hash, Some(BlockHash(7)));
+    }
+
+    #[test]
+    fn demotion_cow_path() {
+        let (mut pool, calls, _) = rec_pool(3);
+        let b = pool.allocate(2).unwrap();
+        pool.cache_block_with_meta(b[1], BlockHash(21), m(21));
+        pool.free(&b[1..]);
+        pool.touch(&b[..1]); // block 0 shared: ref 2
+        // Free queue is [2, 1]: take 2 so the hashed block 1 is the LRU head.
+        let other = pool.allocate(1).unwrap();
+        assert_eq!(other, vec![2]);
+        let new = pool.cow_allocate(b[0]).expect("cow copy");
+        assert_eq!(new, 1);
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].0, c[0].1), (1, BlockHash(21)));
+    }
+
+    #[test]
+    fn cache_block_replaces_meta() {
+        let (mut pool, calls, _) = rec_pool(2);
+        let b = pool.allocate(1).unwrap();
+        pool.cache_block_with_meta(b[0], BlockHash(1), m(1));
+        pool.cache_block_with_meta(b[0], BlockHash(2), m(2));
+        assert_eq!(*pool.block_meta(b[0]).unwrap(), *m(2));
+        assert!(pool.lookup_prefix_cache_hit(&[BlockHash(1)]).0.is_empty());
+        pool.free(&b);
+        pool.allocate(2).unwrap();
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].1, c[0].2.clone()), (BlockHash(2), (*m(2)).clone()));
+        drop(c);
+        assert!(pool.block_meta(b[0]).is_none(), "evict clears meta");
+        assert!(pool.get_block(b[0]).block_hash.is_none(), "evict clears hash");
+    }
+
+    #[test]
+    fn cache_block_with_meta_disabled_prefix_cache() {
+        let mut pool = BlockPool::new(BlockPoolConfig { block_size: 16, num_blocks: 2, enable_prefix_cache: false });
+        let b = pool.allocate(1).unwrap();
+        pool.cache_block_with_meta(b[0], BlockHash(1), m(1));
+        assert!(pool.block_meta(b[0]).is_none());
+        assert!(pool.get_block(b[0]).block_hash.is_none());
+    }
+
+    #[test]
+    fn reset_clears_meta() {
+        let (mut pool, calls, resets) = rec_pool(4);
+        let b = pool.allocate(2).unwrap();
+        pool.cache_block_with_meta(b[0], BlockHash(1), m(1));
+        pool.cache_block_with_meta(b[1], BlockHash(2), m(2));
+        pool.free(&b);
+        pool.reset_prefix_cache();
+        assert_eq!(*resets.lock().unwrap(), 1, "sink reset with the prefix cache");
+        for i in 0..4 {
+            assert!(pool.get_block(i).meta.is_none());
+            assert!(pool.get_block(i).block_hash.is_none());
+        }
+        pool.allocate(4).unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "no stale meta reaches the sink");
+    }
+
+    #[test]
+    fn host_kv_sink_roundtrip() {
+        use crate::serving::host_kv::copier::RecordingCopier;
+        let rt = test_support::cpu_host_runtime(4, 8);
+        let mut pool = BlockPool::new(test_config(4));
+        pool.set_demotion_sink(Some(Box::new(HostKvSink(rt.clone()))));
+        assert!(pool.has_demotion_sink());
+        let b = pool.allocate(2).unwrap();
+        let h1 = BlockHash(0xABC);
+        pool.cache_block_with_meta(b[1], h1, m(1));
+        pool.free(&b);
+        pool.allocate(4).unwrap();
+        let mut g = rt.lock().unwrap();
+        assert!(g.tier.contains(h1));
+        let s = g.tier.slot(g.tier.slot_of(h1).unwrap());
+        let host = unsafe { std::slice::from_raw_parts(s.ptr, s.len) }.to_vec();
+        let any: &mut dyn std::any::Any = &mut *g.copier;
+        let rc = any.downcast_mut::<RecordingCopier>().unwrap();
+        assert_eq!(host, rc.device_blocks[b[1]], "fake device bytes demoted");
+        assert_eq!(rc.d2h_calls, vec![vec![b[1]]]);
+        assert_eq!(g.tier.stats().snapshot().demoted_blocks, 1);
+        drop(g);
+        // Prefix-cache reset clears the tier through the sink.
+        pool.reset_prefix_cache();
+        assert_eq!(rt.lock().unwrap().tier.len(), 0);
+    }
+
+    #[test]
+    fn host_kv_sink_poisoned_lock_is_skip() {
+        let rt = test_support::cpu_host_runtime(4, 8);
+        let r2 = rt.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = r2.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(rt.is_poisoned());
+        let mut pool = BlockPool::new(test_config(2));
+        pool.set_demotion_sink(Some(Box::new(HostKvSink(rt))));
+        let b = pool.allocate(1).unwrap();
+        pool.cache_block_with_meta(b[0], BlockHash(5), m(5));
+        pool.free(&b);
+        assert_eq!(pool.allocate(2).unwrap().len(), 2, "allocation never fails");
+    }
+}
+
+/// Test helpers shared with the kv_cache and scheduler tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use candle_core::Device;
+
+    use crate::serving::host_kv::copier::RecordingCopier;
+    use crate::serving::host_kv::{HostKvConfig, HostKvRuntime, HostKvTier, SharedHostKv, SlotLayout, TierNamespace};
+    use crate::serving::host_ram::HostRamAccountant;
+
+    /// Slot bytes of the test layout.
+    pub const SLOT: u64 = 8192;
+
+    pub fn layout() -> SlotLayout {
+        SlotLayout::new(2, vec![2048, 2048])
+    }
+
+    /// CPU-heap tier of `budget_slots` 8 KiB slots (chunks of 4 slots) over a
+    /// RecordingCopier with `num_blocks` fake device blocks.
+    pub fn cpu_host_runtime(num_blocks: usize, budget_slots: u64) -> SharedHostKv {
+        let cfg = HostKvConfig {
+            budget_bytes: budget_slots * SLOT,
+            chunk_bytes: 4 * SLOT,
+            want_pinned: false,
+            max_pinned_fraction: 0.25,
+        };
+        let acct = HostRamAccountant::shared_simulated(0, None, 1 << 40);
+        let tier = HostKvTier::new(TierNamespace(16), layout(), cfg, acct, &Device::Cpu);
+        let copier = RecordingCopier::new(layout(), num_blocks);
+        HostKvRuntime::new(tier, Box::new(copier)).into_shared()
     }
 }

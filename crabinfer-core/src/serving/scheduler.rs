@@ -9,7 +9,11 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::block::BlockHash;
+use std::sync::Arc;
+
+use super::block::{BlockHash, BlockId};
+use super::block_pool::{DemotionSink, HostKvSink};
+use super::host_kv::{self, BlockMeta, RestorePolicy, SharedHostKv, SkipReason, SlotRef};
 use super::kv_cache::{KVCacheConfig, KVCacheManager};
 use super::sequence::{FinishReason, SeqId, Sequence, SequenceStatus};
 
@@ -167,6 +171,116 @@ pub struct Scheduler {
 
     /// KV-mode tag mixed into block hashes (0 = float KV, legacy hashes).
     kv_hash_tag: u64,
+
+    /// Host KV tier (Phase 16). None = no tier, admission unchanged.
+    host: Option<SharedHostKv>,
+
+    /// Prompt tokens actually scheduled for compute (excludes prefix hits).
+    prompt_tokens_computed: u64,
+}
+
+/// One block of an admission-time prefix plan, in chain order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixHit {
+    /// Resident on the GPU (prefix cache).
+    Gpu(BlockId),
+    /// Only in the host tier: restored into a fresh GPU block.
+    Host(SlotRef),
+}
+
+/// Result of [`Scheduler::lookup_prefix_plan`].
+#[derive(Debug, Default)]
+struct PrefixPlan {
+    hits: Vec<PrefixHit>,
+    hashes: Vec<BlockHash>,
+    /// The GPU chain stopped short and a tier exists (counts one host lookup).
+    consulted_host: bool,
+    /// Copy of the tier's restore policy (read under the lookup lock).
+    policy: Option<RestorePolicy>,
+    slot_bytes: u64,
+}
+
+impl PrefixPlan {
+    fn num_host(&self) -> usize {
+        self.hits.iter().filter(|h| matches!(h, PrefixHit::Host(_))).count()
+    }
+
+    fn first_host(&self) -> Option<usize> {
+        self.hits.iter().position(|h| matches!(h, PrefixHit::Host(_)))
+    }
+
+    fn truncate(&mut self, n: usize) {
+        self.hits.truncate(n);
+        self.hashes.truncate(n);
+    }
+
+    fn host_hashes(&self) -> Vec<BlockHash> {
+        self.hits
+            .iter()
+            .zip(&self.hashes)
+            .filter(|(h, _)| matches!(h, PrefixHit::Host(_)))
+            .map(|(_, &x)| x)
+            .collect()
+    }
+
+    fn gpu_ids(&self) -> Vec<BlockId> {
+        self.hits
+            .iter()
+            .filter_map(|h| match h {
+                PrefixHit::Gpu(b) => Some(*b),
+                PrefixHit::Host(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Holds planned host entries for the duration of ONE admission attempt; the
+/// entries cannot be evicted or their slots recycled (by demotions triggered by
+/// this admission's own allocations) until released.
+///
+/// Released exactly once: explicitly via [`HeldGuard::release_locked`] inside the
+/// restore critical section, or by `Drop` on every other exit path. `Drop` locks
+/// the runtime briefly, so a `HeldGuard` must only be dropped while NO
+/// `MutexGuard` of the same runtime is alive (std mutexes are not re-entrant).
+struct HeldGuard {
+    rt: SharedHostKv,
+    hashes: Vec<BlockHash>,
+    released: bool,
+}
+
+impl HeldGuard {
+    /// Lock briefly and hold `hashes`; returns the guard and how many were present.
+    fn hold(rt: &SharedHostKv, hashes: Vec<BlockHash>) -> (Self, usize) {
+        let n = {
+            let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+            g.tier.hold(&hashes)
+        };
+        (Self { rt: rt.clone(), hashes, released: false }, n)
+    }
+
+    /// Release inside an existing critical section.
+    fn release_locked(&mut self, rt: &mut host_kv::HostKvRuntime) {
+        if !std::mem::replace(&mut self.released, true) {
+            rt.tier.release(&self.hashes);
+        }
+    }
+}
+
+impl Drop for HeldGuard {
+    fn drop(&mut self) {
+        if !std::mem::replace(&mut self.released, true) {
+            let mut g = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+            g.tier.release(&self.hashes);
+        }
+    }
+}
+
+/// Block sizing of one admission for a given plan.
+#[derive(Debug, Clone, Copy)]
+struct AdmitSizing {
+    hit_tokens: usize,
+    num_tokens: usize,
+    free_needed: usize,
 }
 
 impl Scheduler {
@@ -183,7 +297,36 @@ impl Scheduler {
             next_arrival_order: 0,
             next_seq_id: 1,
             kv_hash_tag: 0,
+            host: None,
+            prompt_tokens_computed: 0,
         }
+    }
+
+    /// Install (or remove) the host KV tier. Installs a [`HostKvSink`] on the
+    /// block pool so evicted prefix blocks are demoted, and enables the
+    /// GPU-then-host admission lookup. Block metadata is recorded for blocks
+    /// registered from now on.
+    pub fn set_host_tier(&mut self, rt: Option<SharedHostKv>) {
+        let sink = rt.clone().map(|r| Box::new(HostKvSink(r)) as Box<dyn DemotionSink>);
+        self.kv_cache.set_demotion_sink(sink);
+        self.host = rt;
+    }
+
+    /// The installed host KV tier, if any.
+    pub fn host_tier(&self) -> Option<&SharedHostKv> {
+        self.host.as_ref()
+    }
+
+    /// Prompt tokens scheduled for compute so far (prefix-cache and host-tier
+    /// hits excluded; decode tokens never counted).
+    pub fn prompt_tokens_computed(&self) -> u64 {
+        self.prompt_tokens_computed
+    }
+
+    /// Invalidate the prefix cache: GPU hashes, block metadata and (through the
+    /// demotion sink) the host tier.
+    pub fn reset_prefix_cache(&mut self) {
+        self.kv_cache.reset_prefix_cache();
     }
 
     /// Set the KV-mode block-hash tag (`KvCacheSpec::hash_tag()`). Must be set
@@ -547,11 +690,21 @@ impl Scheduler {
             // Admission-time prefix cache lookup: a sequence with no computed KV
             // (new, or preempted and freed) reuses cached full prompt blocks.
             let fresh_admission = seq.num_computed_tokens() == 0;
-            let (hit_blocks, hit_hashes) = if fresh_admission {
-                self.lookup_prefix_cache(seq_id)
+            let plan = if fresh_admission {
+                self.lookup_prefix_plan(seq_id)
             } else {
-                (Vec::new(), Vec::new())
+                PrefixPlan::default()
             };
+            if plan.num_host() > 0 {
+                // Host tier hits: restore path (16-09). Returns false to stop
+                // admitting (the sequence stays at the front of the queue).
+                if self.admit_with_host_plan(seq_id, plan, output, remaining_budget, remaining_seqs, &mut newly_running) {
+                    continue;
+                }
+                break;
+            }
+            let consulted_host = plan.consulted_host;
+            let (hit_blocks, hit_hashes) = (plan.gpu_ids(), plan.hashes);
             let seq = &self.sequences[&seq_id];
             let block_size = self.kv_cache.block_size();
             let hit_tokens = hit_blocks.len() * block_size;
@@ -615,6 +768,12 @@ impl Scheduler {
                 seq.block_hashes = hit_hashes;
                 seq.num_prefix_cached_tokens = hit_tokens;
                 self.kv_cache.record_prefix_lookup(hit_tokens);
+                if consulted_host {
+                    if let Some(rt) = &self.host {
+                        let stats = rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats();
+                        stats.record_lookup(false);
+                    }
+                }
             }
 
             seq.status = SequenceStatus::Running;
@@ -649,6 +808,10 @@ impl Scheduler {
     }
 
     /// Preempt a running sequence by swapping KV cache blocks to CPU.
+    ///
+    /// Superseded by the host KV tier (Phase 16): preempted prompt blocks keep
+    /// hashes, are demoted on eviction and restored on readmission. Kept for
+    /// API compatibility; it has no callers.
     ///
     /// Returns the block IDs that need to be swapped out. The engine loop
     /// should call `SwapManager::prepare_swap_out()` and execute the copies.
@@ -708,28 +871,33 @@ impl Scheduler {
         Some(new_blocks)
     }
 
-    /// Admission-time prefix cache lookup for a sequence.
+    /// Admission-time prefix lookup for a sequence: the interleaved GPU-then-host
+    /// plan over the single salted hash chain.
     ///
     /// Hashes the prompt's full blocks with the same salted chain as
-    /// `register_completed_blocks` and returns the longest cached prefix as
-    /// `(block_ids, hashes)`. At most `(num_tokens - 1) / block_size` blocks are
-    /// reused so at least one token is always recomputed (logits for sampling).
-    /// Does not touch the blocks or the hit/miss counters.
-    fn lookup_prefix_cache(&self, seq_id: SeqId) -> (Vec<super::block::BlockId>, Vec<BlockHash>) {
+    /// `register_completed_blocks` and walks it block by block: a GPU prefix-cache
+    /// hit, else (with a host tier) a verified host hit (`lookup_verified` against
+    /// salt id, parent hash and token ids), else stop. At most
+    /// `(num_tokens - 1) / block_size` blocks are reused so at least one token is
+    /// always recomputed (logits for sampling). Touches nothing, holds nothing and
+    /// updates no counter. The host lock is taken once for the walk, after every
+    /// kv_cache lookup (the lock is never held across a kv_cache call).
+    fn lookup_prefix_plan(&self, seq_id: SeqId) -> PrefixPlan {
+        let mut plan = PrefixPlan::default();
         let seq = match self.sequences.get(&seq_id) {
             Some(s) => s,
-            None => return (Vec::new(), Vec::new()),
+            None => return plan,
         };
         if !self.kv_cache.prefix_cache_enabled() {
-            return (Vec::new(), Vec::new());
+            return plan;
         }
         let block_size = self.kv_cache.block_size();
         let max_blocks = (seq.prompt_tokens.len() / block_size)
             .min(seq.num_tokens().saturating_sub(1) / block_size);
         if max_blocks == 0 {
-            return (Vec::new(), Vec::new());
+            return plan;
         }
-        let mut hashes = salted_block_hash_chain(
+        let hashes = salted_block_hash_chain(
             &seq.prompt_tokens,
             block_size,
             seq.sampling_params.cache_salt.as_deref(),
@@ -738,9 +906,325 @@ impl Scheduler {
             0,
             max_blocks,
         );
-        let (cached_blocks, _num_tokens) = self.kv_cache.lookup_computed_blocks(&hashes);
-        hashes.truncate(cached_blocks.len());
-        (cached_blocks, hashes)
+        let Some(rt) = &self.host else {
+            // No tier: the classic longest GPU prefix.
+            let (cached_blocks, _num_tokens) = self.kv_cache.lookup_computed_blocks(&hashes);
+            plan.hashes = hashes[..cached_blocks.len()].to_vec();
+            plan.hits = cached_blocks.into_iter().map(PrefixHit::Gpu).collect();
+            return plan;
+        };
+        // GPU hit per chain position (no lock held).
+        let gpu: Vec<Option<BlockId>> = (0..hashes.len())
+            .map(|i| self.kv_cache.lookup_computed_blocks(&hashes[i..=i]).0.first().copied())
+            .collect();
+        if gpu.iter().all(Option::is_some) {
+            plan.hits = gpu.into_iter().flatten().map(PrefixHit::Gpu).collect();
+            plan.hashes = hashes;
+            return plan;
+        }
+        let sid = host_kv::salt_id(
+            seq.sampling_params.cache_salt.as_deref(),
+            seq.sampling_params.lora_adapter.as_deref(),
+        );
+        // (L1) one short critical section: verified host lookups, no hold.
+        let Ok(g) = rt.lock() else {
+            // Poisoned runtime: behave as if there were no tier.
+            let n = gpu.iter().take_while(|b| b.is_some()).count();
+            plan.hits = gpu.into_iter().take(n).flatten().map(PrefixHit::Gpu).collect();
+            plan.hashes = hashes[..n].to_vec();
+            return plan;
+        };
+        plan.consulted_host = true;
+        plan.policy = Some(g.restore.clone());
+        plan.slot_bytes = g.tier.layout().slot_bytes as u64;
+        for (i, &h) in hashes.iter().enumerate() {
+            let hit = match gpu[i] {
+                Some(b) => PrefixHit::Gpu(b),
+                None => {
+                    let parent = i.checked_sub(1).map(|p| hashes[p]);
+                    let toks = &seq.prompt_tokens[i * block_size..(i + 1) * block_size];
+                    match g.tier.lookup_verified(h, sid, parent, toks) {
+                        Some(slot) => PrefixHit::Host(slot),
+                        None => break,
+                    }
+                }
+            };
+            plan.hits.push(hit);
+            plan.hashes.push(h);
+        }
+        drop(g);
+        plan
+    }
+
+    /// Sizing of an admission of `seq_id` with `plan` (see schedule_waiting).
+    fn admit_sizing(&self, seq_id: SeqId, plan: &PrefixPlan, budget: usize) -> AdmitSizing {
+        let seq = &self.sequences[&seq_id];
+        let block_size = self.kv_cache.block_size();
+        let hit_tokens = plan.hits.len() * block_size;
+        let num_uncomputed = seq.num_uncomputed_tokens().saturating_sub(hit_tokens);
+        let num_tokens = num_uncomputed.min(budget);
+        let total_tokens_after = seq.num_computed_tokens() + hit_tokens + num_tokens;
+        let blocks_needed = total_tokens_after.div_ceil(block_size);
+        let existing_blocks = seq.blocks.num_blocks() + plan.hits.len();
+        let new_blocks_needed = blocks_needed.saturating_sub(existing_blocks);
+        let rescued = plan
+            .hits
+            .iter()
+            .filter(|h| matches!(h, PrefixHit::Gpu(b) if self.kv_cache.block_ref_count(*b) == 0))
+            .count();
+        AdmitSizing { hit_tokens, num_tokens, free_needed: new_blocks_needed + rescued + plan.num_host() }
+    }
+
+    /// Drop plan entries from the tail while the admission does not fit and the
+    /// plan still contains a host entry (a GPU-only plan sizes exactly as before
+    /// the host tier). Returns the sizing if it fits.
+    fn fit_plan(&self, seq_id: SeqId, plan: &mut PrefixPlan, budget: usize) -> Option<AdmitSizing> {
+        loop {
+            let sz = self.admit_sizing(seq_id, plan, budget);
+            if sz.free_needed == 0 || self.kv_cache.can_allocate(sz.free_needed) {
+                return Some(sz);
+            }
+            if plan.num_host() == 0 {
+                return None;
+            }
+            let n = plan.hits.len() - 1;
+            plan.truncate(n);
+        }
+    }
+
+    /// Host restore policy gate: truncate at the first host entry if the
+    /// restore is not worth it. Returns the skip reason.
+    fn apply_restore_policy(plan: &mut PrefixPlan, block_size: usize) -> Option<SkipReason> {
+        let n = plan.num_host();
+        if n == 0 {
+            return None;
+        }
+        let policy = plan.policy.clone().unwrap_or_default();
+        match policy.should_restore(n, n as u64 * plan.slot_bytes, n * block_size) {
+            Ok(()) => None,
+            Err(r) => {
+                let cut = plan.first_host().unwrap_or(plan.hits.len());
+                plan.truncate(cut);
+                Some(r)
+            }
+        }
+    }
+
+    /// Host metadata of block `i` of `seq_id`'s salted chain.
+    fn block_meta_for(&self, seq_id: SeqId, i: usize, hashes: &[BlockHash]) -> Arc<BlockMeta> {
+        let seq = &self.sequences[&seq_id];
+        let bs = self.kv_cache.block_size();
+        Arc::new(BlockMeta {
+            salt_id: host_kv::salt_id(
+                seq.sampling_params.cache_salt.as_deref(),
+                seq.sampling_params.lora_adapter.as_deref(),
+            ),
+            parent: i.checked_sub(1).map(|p| hashes[p]),
+            tokens: seq.prompt_tokens[i * bs..(i + 1) * bs].into(),
+        })
+    }
+
+    /// Admission of the front waiting sequence with a plan that has host hits.
+    ///
+    /// Order (16-09): size + tail-truncate the plan and apply the restore policy
+    /// (no hold yet, so `break` paths need no release); hold the FINAL host
+    /// hashes (L1b); touch the GPU hits BEFORE allocating fresh blocks, so a
+    /// restore allocation cannot evict a block this admission planned to reuse;
+    /// allocate the fresh blocks (may demote other blocks: no lock is held);
+    /// enqueue the restore and release the hold (L2); push hits in chain order and
+    /// allocate the rest; register the restored hashes only after everything
+    /// succeeded. On a restore failure the plan is cut at the first host entry and
+    /// every GPU hit at or beyond the cut is freed again; the GPU-only prefix is
+    /// admitted. Returns false if the sequence cannot be admitted now (it stays
+    /// at the front of the waiting queue and nothing is held or leaked).
+    fn admit_with_host_plan(
+        &mut self,
+        seq_id: SeqId,
+        mut plan: PrefixPlan,
+        output: &mut SchedulerOutput,
+        remaining_budget: &mut usize,
+        remaining_seqs: &mut usize,
+        newly_running: &mut Vec<SeqId>,
+    ) -> bool {
+        let block_size = self.kv_cache.block_size();
+        let rt = self.host.clone().expect("host plan without a tier");
+        let consulted_host = plan.consulted_host;
+        let mut skip = Self::apply_restore_policy(&mut plan, block_size);
+        let Some(mut sz) = self.fit_plan(seq_id, &mut plan, *remaining_budget) else {
+            return false;
+        };
+        if skip.is_none() {
+            // Truncation may have shrunk the host part below the policy.
+            if let Some(r) = Self::apply_restore_policy(&mut plan, block_size) {
+                skip = Some(r);
+                match self.fit_plan(seq_id, &mut plan, *remaining_budget) {
+                    Some(s) => sz = s,
+                    None => return false,
+                }
+            }
+        }
+        if sz.num_tokens == 0 {
+            // Fully covered (cannot happen with the max_blocks cap); like today.
+            self.waiting.pop_front();
+            return true;
+        }
+
+        // (L1b) hold the final host hashes right before the GPU touch.
+        let host_hashes = plan.host_hashes();
+        let mut held = None;
+        if !host_hashes.is_empty() {
+            let (g, n) = HeldGuard::hold(&rt, host_hashes.clone());
+            if n != host_hashes.len() {
+                // Defensive: an entry vanished between L1 and L1b (nothing on this
+                // thread mutates the tier in between). Fall back to the GPU prefix.
+                drop(g);
+                let cut = plan.first_host().unwrap_or(plan.hits.len());
+                plan.truncate(cut);
+                match self.fit_plan(seq_id, &mut plan, *remaining_budget) {
+                    Some(s) => sz = s,
+                    None => return false,
+                }
+            } else {
+                held = Some(g);
+            }
+        }
+
+        // From here on the sequence is admitted or pushed back.
+        self.waiting.pop_front();
+
+        // (b) touch GPU hits first.
+        let gpu_ids = plan.gpu_ids();
+        self.kv_cache.touch(&gpu_ids);
+
+        // (c) fresh blocks for the host hits (no lock held: may demote).
+        let n_host = plan.num_host();
+        let mut fresh: Vec<BlockId> = Vec::new();
+        if n_host > 0 {
+            match self.kv_cache.allocate_blocks(n_host) {
+                Some(f) => fresh = f,
+                None => {
+                    self.kv_cache.free_blocks(&gpu_ids);
+                    drop(held);
+                    self.waiting.push_front(seq_id);
+                    return false;
+                }
+            }
+        }
+
+        // (d) restore + release in one critical section (L2).
+        let mut restored_ok = true;
+        if n_host > 0 {
+            let items: Vec<(SlotRef, BlockHash, BlockId)> = {
+                let mut k = 0;
+                plan.hits
+                    .iter()
+                    .zip(&plan.hashes)
+                    .filter_map(|(hit, &h)| match hit {
+                        PrefixHit::Host(s) => {
+                            let b = fresh[k];
+                            k += 1;
+                            Some((*s, h, b))
+                        }
+                        PrefixHit::Gpu(_) => None,
+                    })
+                    .collect()
+            };
+            let res = {
+                let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                let r = g.restore(&items, block_size);
+                if let Some(h) = held.as_mut() {
+                    h.release_locked(&mut g);
+                }
+                r
+            };
+            drop(held);
+            if let Err(e) = res {
+                tracing::debug!("host KV: restore at admission failed, recomputing: {e}");
+                restored_ok = false;
+                // Fresh blocks were never registered: back to the free queue.
+                self.kv_cache.free_blocks(&fresh);
+                fresh.clear();
+                let cut = plan.first_host().unwrap_or(plan.hits.len());
+                let beyond: Vec<BlockId> = plan.hits[cut..]
+                    .iter()
+                    .filter_map(|h| match h {
+                        PrefixHit::Gpu(b) => Some(*b),
+                        PrefixHit::Host(_) => None,
+                    })
+                    .collect();
+                self.kv_cache.free_blocks(&beyond);
+                plan.truncate(cut);
+                sz = self.admit_sizing(seq_id, &plan, *remaining_budget);
+            }
+        } else {
+            drop(held);
+        }
+
+        // (e) hit blocks in chain order, then the rest of the allocation.
+        let hit_blocks: Vec<BlockId> = {
+            let mut k = 0;
+            plan.hits
+                .iter()
+                .map(|h| match h {
+                    PrefixHit::Gpu(b) => *b,
+                    PrefixHit::Host(_) => {
+                        let b = fresh[k];
+                        k += 1;
+                        b
+                    }
+                })
+                .collect()
+        };
+        let hit_tokens = sz.hit_tokens;
+        let num_tokens = sz.num_tokens;
+        let seq = self.sequences.get_mut(&seq_id).unwrap();
+        seq.blocks.num_computed_tokens += hit_tokens;
+        if self
+            .kv_cache
+            .allocate_slots_with_restored(&mut seq.blocks, num_tokens, &hit_blocks)
+            .is_none()
+        {
+            // Frees touched GPU hits and the (unregistered) fresh blocks.
+            self.kv_cache.free(&mut seq.blocks);
+            self.waiting.push_front(seq_id);
+            return false;
+        }
+
+        // Register the restored blocks only now.
+        let restored: Vec<(usize, BlockId)> = plan
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| matches!(h, PrefixHit::Host(_)))
+            .map(|(i, _)| i)
+            .zip(fresh.iter().copied())
+            .collect();
+        for (i, b) in &restored {
+            let meta = self.block_meta_for(seq_id, *i, &plan.hashes);
+            self.kv_cache.cache_block_with_meta(*b, plan.hashes[*i], block_size, meta);
+        }
+
+        let seq = self.sequences.get_mut(&seq_id).unwrap();
+        seq.block_hashes = plan.hashes.clone();
+        seq.num_prefix_cached_tokens = hit_tokens;
+        self.kv_cache.record_prefix_lookup(hit_tokens);
+        {
+            let stats = rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats();
+            if consulted_host {
+                stats.record_lookup(restored_ok && !restored.is_empty());
+            }
+            if let Some(r) = skip {
+                stats.record_skip(r);
+            }
+        }
+
+        let seq = self.sequences.get_mut(&seq_id).unwrap();
+        seq.status = SequenceStatus::Running;
+        newly_running.push(seq_id);
+        output.scheduled.push(ScheduledSequence { seq_id, num_tokens, is_first_schedule: true });
+        *remaining_budget = remaining_budget.saturating_sub(num_tokens);
+        *remaining_seqs = remaining_seqs.saturating_sub(1);
+        true
     }
 
     /// Prefix cache lookups that reused at least one block (one per admission).
@@ -763,6 +1247,10 @@ impl Scheduler {
     /// Called by the engine loop after each step to update computed token counts.
     pub fn update_after_step(&mut self, seq_id: SeqId, num_tokens_computed: usize) {
         if let Some(seq) = self.sequences.get_mut(&seq_id) {
+            let before = seq.blocks.num_computed_tokens;
+            let p = seq.prompt_tokens.len();
+            self.prompt_tokens_computed +=
+                (p.min(before + num_tokens_computed) - p.min(before)) as u64;
             seq.blocks.num_computed_tokens += num_tokens_computed;
         }
     }
@@ -832,9 +1320,37 @@ impl Scheduler {
             .map(|(i, hash)| (block_ids[already_registered + i], hash))
             .collect();
 
+        // Host-tier metadata (only with a tier installed: no overhead otherwise).
+        let metas: Option<Vec<Arc<BlockMeta>>> = self.host.as_ref().map(|_| {
+            let sid = self.sequences.get(&seq_id).map_or(0, |seq| {
+                host_kv::salt_id(
+                    seq.sampling_params.cache_salt.as_deref(),
+                    seq.sampling_params.lora_adapter.as_deref(),
+                )
+            });
+            let mut parent = prev_hash;
+            new_entries
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, hash))| {
+                    let start = (already_registered + i) * block_size;
+                    let m = Arc::new(BlockMeta {
+                        salt_id: sid,
+                        parent,
+                        tokens: prompt_tokens[start..start + block_size].into(),
+                    });
+                    parent = Some(hash);
+                    m
+                })
+                .collect()
+        });
+
         // Register each new entry with the KV cache, then push to seq.block_hashes.
-        for (block_id, hash) in new_entries {
-            self.kv_cache.cache_block(block_id, hash, block_size);
+        for (i, (block_id, hash)) in new_entries.into_iter().enumerate() {
+            match &metas {
+                Some(m) => self.kv_cache.cache_block_with_meta(block_id, hash, block_size, m[i].clone()),
+                None => self.kv_cache.cache_block(block_id, hash, block_size),
+            }
             // Re-acquire seq after each cache_block call to satisfy borrow checker.
             if let Some(seq) = self.sequences.get_mut(&seq_id) {
                 seq.block_hashes.push(hash);
@@ -2136,5 +2652,592 @@ mod tests {
             hashes[1], expected_hash1,
             "hash[1] must be computed from tokens[16..32] chained on hash[0]"
         );
+    }
+
+    // ─── Host KV tier (16-09) ───────────────────────────────────────────
+
+    use crate::serving::host_kv::copier::RecordingCopier;
+    use crate::serving::host_kv::{
+        HostKvConfig, HostKvRuntime, HostKvStatsSnapshot, HostKvTier, HostSlot, KvBlockCopier, SlotLayout,
+        TierNamespace,
+    };
+    use crate::serving::host_ram::HostRamAccountant;
+
+    /// RecordingCopier plus an h2d-only failure switch (RecordingCopier's
+    /// `fail_next` would be consumed by demotions during the admission).
+    struct TestCopier {
+        rec: RecordingCopier,
+        fail_h2d_next: bool,
+    }
+
+    impl KvBlockCopier for TestCopier {
+        fn d2h(&mut self, items: &[(BlockId, HostSlot)]) -> candle_core::Result<u64> {
+            self.rec.d2h(items)
+        }
+        fn h2d(&mut self, items: &[(HostSlot, BlockId)]) -> candle_core::Result<u64> {
+            if std::mem::take(&mut self.fail_h2d_next) {
+                candle_core::bail!("TestCopier: injected h2d failure");
+            }
+            self.rec.h2d(items)
+        }
+        fn sync(&self) -> candle_core::Result<()> {
+            self.rec.sync()
+        }
+        fn layout(&self) -> &SlotLayout {
+            self.rec.layout()
+        }
+        fn can_enqueue(&self) -> Result<(), SkipReason> {
+            self.rec.can_enqueue()
+        }
+        fn name(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    const SB: u64 = 8192;
+    const NB: usize = 24;
+
+    fn host_rt(budget_slots: u64, chunk_slots: u64) -> SharedHostKv {
+        let layout = SlotLayout::new(2, vec![2048, 2048]);
+        let cfg = HostKvConfig {
+            budget_bytes: budget_slots * SB,
+            chunk_bytes: chunk_slots * SB,
+            want_pinned: false,
+            max_pinned_fraction: 0.25,
+        };
+        let acct = HostRamAccountant::shared_simulated(0, None, 1 << 40);
+        let tier = HostKvTier::new(TierNamespace(9), layout.clone(), cfg, acct, &candle_core::Device::Cpu);
+        let copier = TestCopier { rec: RecordingCopier::new(layout, NB), fail_h2d_next: false };
+        HostKvRuntime::new(tier, Box::new(copier)).into_shared()
+    }
+
+    fn host_sched_with(budget_slots: u64, chunk_slots: u64, max_batched: usize) -> (Scheduler, SharedHostKv) {
+        let config = SchedulerConfig {
+            max_num_batched_tokens: max_batched,
+            max_num_seqs: 8,
+            kv_cache: test_kv_config(NB),
+            watermark_low: 0.80,
+            watermark_high: 0.95,
+        };
+        let mut s = Scheduler::new(config);
+        let rt = host_rt(budget_slots, chunk_slots);
+        s.set_host_tier(Some(rt.clone()));
+        assert!(s.host_tier().is_some());
+        (s, rt)
+    }
+
+    fn host_sched() -> (Scheduler, SharedHostKv) {
+        host_sched_with(64, 4, 256)
+    }
+
+    fn with_copier<R>(rt: &SharedHostKv, f: impl FnOnce(&mut TestCopier) -> R) -> R {
+        let mut g = rt.lock().unwrap();
+        let any: &mut dyn std::any::Any = &mut *g.copier;
+        f(any.downcast_mut::<TestCopier>().expect("TestCopier"))
+    }
+
+    fn st(rt: &SharedHostKv) -> HostKvStatsSnapshot {
+        rt.lock().unwrap().tier.stats().snapshot()
+    }
+
+    fn held(rt: &SharedHostKv) -> usize {
+        rt.lock().unwrap().tier.held_count()
+    }
+
+    fn dev(rt: &SharedHostKv, b: BlockId) -> Vec<u8> {
+        with_copier(rt, |c| c.rec.device_blocks[b].clone())
+    }
+
+    fn h2d_calls(rt: &SharedHostKv) -> Vec<Vec<BlockId>> {
+        with_copier(rt, |c| c.rec.h2d_calls.clone())
+    }
+
+    fn toks(base: u32, n: usize) -> Vec<u32> {
+        (base..base + n as u32).collect()
+    }
+
+    fn salted(salt: &str) -> SamplingParams {
+        SamplingParams { cache_salt: Some(salt.into()), ..SamplingParams::default() }
+    }
+
+    fn chain(p: &[u32], salt: Option<&str>) -> Vec<BlockHash> {
+        salted_block_hash_chain(p, 16, salt, 0, None, 0, p.len() / 16)
+    }
+
+    /// Admit `prompt`, run its whole (possibly chunked) prefill, register, finish.
+    fn prefill_and_finish(s: &mut Scheduler, prompt: Vec<u32>, params: SamplingParams) -> Vec<BlockId> {
+        let n = prompt.len();
+        let id = s.add_request(prompt, params);
+        for _ in 0..100 {
+            let out = s.schedule();
+            if let Some(x) = out.scheduled.iter().find(|x| x.seq_id == id) {
+                s.update_after_step(id, x.num_tokens);
+                s.register_completed_blocks(id);
+            }
+            if s.get_sequence(id).unwrap().num_computed_tokens() >= n {
+                break;
+            }
+        }
+        assert!(s.get_sequence(id).unwrap().num_computed_tokens() >= n, "prefill did not finish");
+        let blocks = s.get_sequence(id).unwrap().blocks.block_ids.clone();
+        s.finish_sequence(id, FinishReason::MaxTokens);
+        let out = s.schedule();
+        assert!(out.finished.contains(&id));
+        s.remove_finished(id);
+        blocks
+    }
+
+    /// B and C (180 tokens each) reuse every free block, evicting earlier prefixes.
+    fn flood(s: &mut Scheduler) {
+        prefill_and_finish(s, toks(2000, 180), SamplingParams::default());
+        prefill_and_finish(s, toks(3000, 180), SamplingParams::default());
+    }
+
+    /// Admit `prompt` and run one schedule(); returns (id, tokens scheduled for it).
+    fn admit(s: &mut Scheduler, prompt: Vec<u32>, params: SamplingParams) -> (SeqId, usize) {
+        let id = s.add_request(prompt, params);
+        let out = s.schedule();
+        let n = out.scheduled.iter().find(|x| x.seq_id == id).map_or(0, |x| x.num_tokens);
+        (id, n)
+    }
+
+    fn block_ids(s: &Scheduler, id: SeqId) -> Vec<BlockId> {
+        s.get_sequence(id).unwrap().blocks.block_ids.clone()
+    }
+
+    #[test]
+    fn host_tier_demote_on_flood() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        let a_blocks = prefill_and_finish(&mut s, a.clone(), default_params());
+        assert_eq!(a_blocks.len(), 7);
+        assert_eq!(st(&rt).demoted_blocks, 0);
+        flood(&mut s);
+        assert_eq!(st(&rt).demoted_blocks, 6, "A's 6 full blocks demoted (the partial one has no hash)");
+        let g = rt.lock().unwrap();
+        for h in chain(&a, None).iter().take(6) {
+            assert!(g.tier.contains(*h));
+        }
+        assert_eq!(g.tier.held_count(), 0);
+    }
+
+    #[test]
+    fn host_tier_restore_on_readmit() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        let a_blocks = prefill_and_finish(&mut s, a.clone(), default_params());
+        let orig: Vec<Vec<u8>> = a_blocks[..6].iter().map(|&b| dev(&rt, b)).collect();
+        flood(&mut s);
+        let hits_before = s.prefix_cache_hit_tokens();
+        // Cold A, B and C each consulted the (empty or missing) tier once.
+        assert_eq!((st(&rt).lookups, st(&rt).hits), (3, 0));
+        let (id, n) = admit(&mut s, a.clone(), default_params());
+        assert_eq!(n, 4, "only the last 4 tokens are computed");
+        let seq = s.get_sequence(id).unwrap();
+        assert_eq!(seq.num_computed_tokens(), 96, "capped at (100-1)/16 = 6 blocks");
+        assert_eq!(seq.num_prefix_cached_tokens, 96);
+        let ids = block_ids(&s, id);
+        assert_eq!(ids.len(), 7);
+        let snap = st(&rt);
+        assert_eq!((snap.restored_blocks, snap.restored_tokens), (6, 96));
+        assert_eq!((snap.lookups, snap.hits), (4, 1));
+        assert_eq!(h2d_calls(&rt).last().unwrap(), &ids[..6].to_vec(), "one restore, chain order");
+        for i in 0..6 {
+            assert_eq!(dev(&rt, ids[i]), orig[i], "restored block {i} == A's original bytes");
+        }
+        assert_eq!(s.prefix_cache_hit_tokens(), hits_before + 96);
+        let ch = chain(&a, None);
+        for i in 0..6 {
+            assert_eq!(s.kv_cache().block_hash(ids[i]), Some(ch[i]), "restored hash registered");
+            let m = s.kv_cache().block_meta(ids[i]).expect("restored meta");
+            assert_eq!(m.parent, i.checked_sub(1).map(|p| ch[p]));
+        }
+        assert_eq!(held(&rt), 0);
+        // Finish it; a third identical request hits on the GPU, no new h2d.
+        s.update_after_step(id, 4);
+        s.register_completed_blocks(id);
+        s.finish_sequence(id, FinishReason::MaxTokens);
+        s.schedule();
+        s.remove_finished(id);
+        let calls = h2d_calls(&rt).len();
+        let (id3, n3) = admit(&mut s, a, default_params());
+        assert_eq!(n3, 4);
+        assert_eq!(&block_ids(&s, id3)[..6], &ids[..6], "GPU hits on the restored blocks");
+        assert_eq!(h2d_calls(&rt).len(), calls, "no new h2d");
+        assert_eq!(st(&rt).lookups, 4, "an all-GPU hit does not consult the tier");
+    }
+
+    #[test]
+    fn host_tier_interleaved() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        let a_blocks = prefill_and_finish(&mut s, a.clone(), default_params());
+        assert_eq!(a_blocks[..6], [0, 1, 2, 3, 4, 5]);
+        let orig: Vec<Vec<u8>> = (0..6).map(|b| dev(&rt, b)).collect();
+        // A running sequence holds blocks 0-2; evict the rest (3-5 go to the tier).
+        s.kv_cache_mut().touch(&[0, 1, 2]);
+        let holder = s.kv_cache_mut().allocate_blocks(21).unwrap();
+        s.kv_cache_mut().free_blocks(&holder);
+        assert_eq!(st(&rt).demoted_blocks, 3);
+        let id = s.add_request(a, default_params());
+        let plan = s.lookup_prefix_plan(id);
+        assert!(plan.consulted_host);
+        assert_eq!(plan.hits.len(), 6);
+        assert_eq!(plan.hits[..3], [PrefixHit::Gpu(0), PrefixHit::Gpu(1), PrefixHit::Gpu(2)]);
+        assert!(plan.hits[3..].iter().all(|h| matches!(h, PrefixHit::Host(_))));
+        let out = s.schedule();
+        assert_eq!(out.scheduled.iter().find(|x| x.seq_id == id).unwrap().num_tokens, 4);
+        let ids = block_ids(&s, id);
+        assert_eq!(ids[..3], [0, 1, 2], "chain order kept");
+        assert_eq!(h2d_calls(&rt).last().unwrap(), &ids[3..6].to_vec());
+        for i in 0..6 {
+            assert_eq!(dev(&rt, ids[i]), orig[i], "block {i}");
+        }
+        assert_eq!(s.kv_cache().block_ref_count(0), 2, "holder + this sequence");
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_salt_isolation() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), salted("s1"));
+        flood(&mut s);
+        let before = st(&rt);
+        let (id2, n2) = admit(&mut s, a.clone(), salted("s2"));
+        assert_eq!(n2, 100, "s2 recomputes everything");
+        let after = st(&rt);
+        assert_eq!(after.lookups, before.lookups + 1);
+        assert_eq!(after.hits, before.hits);
+        assert_eq!(after.restored_blocks, before.restored_blocks);
+        s.update_after_step(id2, 100);
+        s.register_completed_blocks(id2);
+        s.finish_sequence(id2, FinishReason::MaxTokens);
+        s.schedule();
+        s.remove_finished(id2);
+        let (_id3, n3) = admit(&mut s, a, salted("s1"));
+        assert_eq!(n3, 4, "s1 restores its own blocks");
+        assert_eq!(st(&rt).restored_blocks, before.restored_blocks + 6);
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_lora_isolation() {
+        // The GPU chain does not include the LoRA adapter, but the host entry's
+        // salt id does: a different adapter never restores another's blocks.
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        let lx = SamplingParams { lora_adapter: Some("x".into()), ..SamplingParams::default() };
+        let ly = SamplingParams { lora_adapter: Some("y".into()), ..SamplingParams::default() };
+        prefill_and_finish(&mut s, a.clone(), lx.clone());
+        flood(&mut s);
+        let (_id, n) = admit(&mut s, a.clone(), ly);
+        assert_eq!(n, 100);
+        assert_eq!(st(&rt).restored_blocks, 0);
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_verification_guard() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        flood(&mut s);
+        let ch = chain(&a, None);
+        {
+            // Same hash, wrong tokens (a colliding or corrupted entry).
+            let mut g = rt.lock().unwrap();
+            g.tier.remove(ch[3]);
+            let bad = BlockMeta { salt_id: 0, parent: Some(ch[2]), tokens: vec![7u32; 16].into() };
+            assert!(matches!(g.tier.insert(ch[3], &bad), host_kv::InsertOutcome::Inserted(_)));
+        }
+        let (id, n) = admit(&mut s, a, default_params());
+        assert_eq!(s.get_sequence(id).unwrap().num_computed_tokens(), 48, "stops at the bad block");
+        assert_eq!(n, 52);
+        assert_eq!(st(&rt).restored_blocks, 3);
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_capacity_truncation() {
+        let (mut s, rt) = host_sched_with(64, 4, 32);
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        flood(&mut s);
+        let holders = s.kv_cache_mut().allocate_blocks(19).unwrap();
+        assert_eq!(s.num_free_blocks(), 5);
+        let (id, n) = admit(&mut s, a, default_params());
+        // 6 hits need 7 free blocks; 3 hits + 32 budgeted tokens need exactly 5.
+        assert_eq!(s.get_sequence(id).unwrap().num_computed_tokens(), 48);
+        assert_eq!(n, 32);
+        assert_eq!(st(&rt).restored_blocks, 3);
+        assert_eq!(block_ids(&s, id).len(), 5);
+        assert_eq!(s.num_free_blocks() + holders.len() + block_ids(&s, id).len(), NB, "no leaked blocks");
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_no_evict_planned_gpu_hits() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        let orig: Vec<Vec<u8>> = (0..6).map(|b| dev(&rt, b)).collect();
+        // Evict 6,5,4,3 (LRU order); 2,1,0 stay cached at the head of the free queue.
+        let holder = s.kv_cache_mut().allocate_blocks(21).unwrap();
+        assert!(!holder.contains(&0) && !holder.contains(&2));
+        s.kv_cache_mut().free_blocks(&holder);
+        for b in 0..3 {
+            assert_eq!(s.kv_cache().block_ref_count(b), 0, "GPU hit {b} is free (ref 0)");
+        }
+        let (id, n) = admit(&mut s, a, default_params());
+        assert_eq!(n, 4);
+        let ids = block_ids(&s, id);
+        assert_eq!(ids[..3], [0, 1, 2]);
+        let fresh = h2d_calls(&rt).last().unwrap().clone();
+        assert!(fresh.iter().all(|b| *b > 2), "restore blocks never reuse planned GPU hits: {fresh:?}");
+        assert_eq!(fresh, ids[3..6].to_vec());
+        for i in 0..6 {
+            assert_eq!(dev(&rt, ids[i]), orig[i], "block {i}");
+        }
+    }
+
+    #[test]
+    fn host_tier_min_blocks() {
+        let (mut s, rt) = host_sched();
+        rt.lock().unwrap().restore.min_restore_blocks = 4;
+        let a = toks(1000, 60); // 3 full blocks
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        flood(&mut s);
+        let (id, n) = admit(&mut s, a, default_params());
+        assert_eq!(n, 60, "full recompute");
+        assert_eq!(s.get_sequence(id).unwrap().num_computed_tokens(), 0);
+        let snap = st(&rt);
+        assert_eq!(snap.restored_blocks, 0);
+        assert_eq!(snap.skipped(SkipReason::MinBlocks), 1);
+        assert_eq!((snap.lookups, snap.hits), (4, 0), "A, B, C cold + this admission; no hit");
+        assert_eq!(held(&rt), 0);
+    }
+
+    fn blocked_setup() -> (Scheduler, SharedHostKv, Vec<u32>, Vec<BlockId>) {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        flood(&mut s);
+        let holders = s.kv_cache_mut().allocate_blocks(19).unwrap();
+        (s, rt, a, holders)
+    }
+
+    #[test]
+    fn host_tier_cannot_admit_break() {
+        let (mut s, rt, a, _holders) = blocked_setup();
+        let calls = h2d_calls(&rt).len();
+        let id = s.add_request(a.clone(), default_params());
+        let out = s.schedule();
+        assert!(out.scheduled.is_empty());
+        assert_eq!(s.num_waiting(), 1);
+        assert_eq!(s.get_sequence(id).unwrap().status, SequenceStatus::Waiting);
+        assert_eq!(held(&rt), 0);
+        assert_eq!(h2d_calls(&rt).len(), calls, "no restore enqueued");
+        let mut g = rt.lock().unwrap();
+        let ch = chain(&a, None);
+        for h in &ch[..6] {
+            assert!(g.tier.contains(*h) && !g.tier.is_held(*h));
+        }
+        // Still evictable: a shrink to 0 frees every chunk.
+        let rt2 = &mut *g;
+        let copier = &rt2.copier;
+        assert!(rt2.tier.shrink_to(0, &|| copier.sync()) > 0);
+        assert_eq!(rt2.tier.len(), 0);
+    }
+
+    #[test]
+    fn host_tier_repeated_schedule_while_waiting() {
+        let (mut s, rt, a, holders) = blocked_setup();
+        let before = st(&rt);
+        let len = rt.lock().unwrap().tier.len();
+        let id = s.add_request(a, default_params());
+        for _ in 0..20 {
+            assert!(s.schedule().scheduled.is_empty());
+            assert_eq!(held(&rt), 0);
+            assert_eq!(rt.lock().unwrap().tier.len(), len);
+        }
+        assert_eq!(st(&rt).lookups, before.lookups, "not counted while waiting");
+        assert_eq!(s.prefix_cache_misses() + s.prefix_cache_hits(), 3, "GPU counters untouched too");
+        s.kv_cache_mut().free_blocks(&holders);
+        let out = s.schedule();
+        assert_eq!(out.scheduled.iter().find(|x| x.seq_id == id).unwrap().num_tokens, 4);
+        let after = st(&rt);
+        assert_eq!(after.lookups, before.lookups + 1, "counted once, on admission");
+        assert_eq!(after.restored_blocks, before.restored_blocks + 6);
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_failure_path() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        flood(&mut s);
+        with_copier(&rt, |c| c.fail_h2d_next = true);
+        let (id, n) = admit(&mut s, a, default_params());
+        assert_eq!(n, 100, "falls back to recompute");
+        let seq = s.get_sequence(id).unwrap();
+        assert_eq!(seq.status, SequenceStatus::Running);
+        assert_eq!(seq.num_computed_tokens(), 0);
+        let ids = block_ids(&s, id);
+        assert_eq!(ids.len(), 7);
+        for b in &ids {
+            assert_eq!(s.kv_cache().block_hash(*b), None, "nothing registered");
+        }
+        let snap = st(&rt);
+        assert_eq!(snap.restored_blocks, 0);
+        assert_eq!(snap.skipped(SkipReason::CopyError), 1);
+        assert_eq!(s.num_free_blocks(), NB - 7, "fresh restore blocks returned");
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_interleaved_failure() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 90); // 5 full blocks
+        let a_blocks = prefill_and_finish(&mut s, a.clone(), default_params());
+        assert_eq!(a_blocks, vec![0, 1, 2, 3, 4, 5]);
+        s.kv_cache_mut().touch(&[0, 1, 3]);
+        let holder = s.kv_cache_mut().allocate_blocks(21).unwrap();
+        s.kv_cache_mut().free_blocks(&holder);
+        let id = s.add_request(a, default_params());
+        let plan = s.lookup_prefix_plan(id);
+        assert_eq!(plan.hits.len(), 5);
+        assert!(matches!(
+            plan.hits[..],
+            [PrefixHit::Gpu(0), PrefixHit::Gpu(1), PrefixHit::Host(_), PrefixHit::Gpu(3), PrefixHit::Host(_)]
+        ));
+        with_copier(&rt, |c| c.fail_h2d_next = true);
+        let out = s.schedule();
+        assert_eq!(out.scheduled.iter().find(|x| x.seq_id == id).unwrap().num_tokens, 58);
+        let ids = block_ids(&s, id);
+        assert_eq!(ids[..2], [0, 1], "GPU prefix before the cut kept");
+        assert_eq!(ids.len(), 6);
+        assert_eq!(s.kv_cache().block_ref_count(3), 1, "touched g3 freed again");
+        assert_eq!(s.kv_cache().block_ref_count(0), 2);
+        // Distinct allocated blocks: holder-touched {0,1,3} + 4 new for the sequence.
+        assert_eq!(s.num_free_blocks(), NB - 7);
+        assert_eq!(held(&rt), 0);
+        assert_eq!(st(&rt).skipped(SkipReason::CopyError), 1);
+    }
+
+    #[test]
+    fn host_tier_planned_slots_not_recycled() {
+        let (mut s, rt) = host_sched_with(6, 6, 256);
+        let a = toks(1000, 100);
+        let a_blocks = prefill_and_finish(&mut s, a.clone(), default_params());
+        let orig: Vec<Vec<u8>> = a_blocks[..6].iter().map(|&b| dev(&rt, b)).collect();
+        flood(&mut s);
+        {
+            let g = rt.lock().unwrap();
+            assert_eq!(g.tier.len(), 6);
+            assert_eq!(g.tier.capacity_bytes(), 6 * SB, "tier full with exactly A's blocks");
+        }
+        let before = st(&rt);
+        let (id, n) = admit(&mut s, a, default_params());
+        assert_eq!(n, 4);
+        let after = st(&rt);
+        // allocate_blocks(6) for the restore pops 18 (partial, unhashed) and B's
+        // hashed 17..13: the tier is full of held entries, so those 5 demotions are
+        // refused (Budget), never evictions of planned entries.
+        assert_eq!(after.skipped(SkipReason::Budget) - before.skipped(SkipReason::Budget), 5);
+        // The hold ends with the restore (L2). The remainder allocation afterwards
+        // pops one more hashed block, which may evict an already restored entry
+        // (its H2D was enqueued first, so stream order protects it).
+        assert!(after.evictions - before.evictions <= 1);
+        assert_eq!(after.restored_blocks, 6);
+        let ids = block_ids(&s, id);
+        for i in 0..6 {
+            assert_eq!(dev(&rt, ids[i]), orig[i], "restored block {i} byte-for-byte");
+        }
+        assert_eq!(held(&rt), 0);
+    }
+
+    #[test]
+    fn host_tier_demotion_during_admission() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let (mut s, rt) = host_sched();
+            let a = toks(1000, 100);
+            prefill_and_finish(&mut s, a.clone(), default_params());
+            flood(&mut s);
+            let hashed: Vec<bool> =
+                (0..NB).map(|b| s.kv_cache().block_hash(b).is_some() && s.kv_cache().block_meta(b).is_some()).collect();
+            let before = st(&rt).demoted_blocks;
+            let (id, n) = admit(&mut s, a, default_params());
+            assert_eq!(n, 4);
+            let popped = block_ids(&s, id).iter().filter(|&&b| hashed[b]).count();
+            assert!(popped > 0, "the restore allocation popped hashed blocks");
+            assert_eq!(st(&rt).demoted_blocks, before + popped as u64);
+            assert_eq!(held(&rt), 0);
+            tx.send(()).unwrap();
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(()) => h.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                h.join().unwrap(); // propagate the panic
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("deadlock: admission did not finish in 10 s"),
+        }
+    }
+
+    #[test]
+    fn reset_clears_tier() {
+        let (mut s, rt) = host_sched();
+        let a = toks(1000, 100);
+        let a_blocks = prefill_and_finish(&mut s, a, default_params());
+        flood(&mut s);
+        assert!(rt.lock().unwrap().tier.len() > 0);
+        s.reset_prefix_cache();
+        assert_eq!(rt.lock().unwrap().tier.len(), 0);
+        for b in 0..NB {
+            assert!(s.kv_cache().block_hash(b).is_none() && s.kv_cache().block_meta(b).is_none());
+        }
+        let _ = a_blocks;
+    }
+
+    #[test]
+    fn host_tier_uninstall() {
+        let (mut s, rt) = host_sched();
+        s.set_host_tier(None);
+        assert!(s.host_tier().is_none());
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        assert!(s.kv_cache().block_meta(0).is_none(), "no meta without a tier");
+        flood(&mut s);
+        assert_eq!(st(&rt).demoted_blocks, 0);
+        let (_id, n) = admit(&mut s, a, default_params());
+        assert_eq!(n, 100);
+    }
+
+    #[test]
+    fn prompt_tokens_computed() {
+        let (mut s, _rt) = host_sched();
+        let a = toks(1000, 100);
+        prefill_and_finish(&mut s, a.clone(), default_params());
+        assert_eq!(s.prompt_tokens_computed(), 100, "cold A");
+        flood(&mut s);
+        assert_eq!(s.prompt_tokens_computed(), 460);
+        let (id, n) = admit(&mut s, a, default_params());
+        assert_eq!(n, 4);
+        s.update_after_step(id, 4);
+        assert_eq!(s.prompt_tokens_computed(), 464, "restored A adds 100 - 96");
+        s.update_after_step(id, 1);
+        s.update_after_step(id, 1);
+        assert_eq!(s.prompt_tokens_computed(), 464, "decode tokens not counted");
+        // Without a tier, a GPU prefix hit also reduces it.
+        let mut g = test_scheduler(32);
+        let p: Vec<u32> = (0u32..40).collect();
+        run_and_finish(&mut g, p.clone(), default_params());
+        let id2 = g.add_request(p, default_params());
+        let out = g.schedule();
+        let n2 = out.scheduled.iter().find(|x| x.seq_id == id2).unwrap().num_tokens;
+        g.update_after_step(id2, n2);
+        assert_eq!(g.prompt_tokens_computed(), 40 + 8);
     }
 }
