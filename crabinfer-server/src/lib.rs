@@ -643,11 +643,8 @@ fn load_serving_engine(
         bytes_per_block,
         kv_plan.kv_mode,
     );
-    if split.floor_override {
-        tracing::warn!(
-            "KV budget too small for the minimum block floor; overriding to {target_blocks} blocks/worker (may exceed --gpu-memory-utilization)"
-        );
-    } else {
+    // kv_blocks_for refuses budgets below the block floor (floor_override).
+    {
         let allocated = num_workers * target_blocks * bytes_per_block
             + draft_info.unwrap_or(0) * draft_bytes_per_block.unwrap_or(0);
         if allocated > split.kv_bytes {
@@ -925,7 +922,56 @@ pub fn kv_blocks_for(
         .with_kv_bytes_override(config.kv_cache_memory_bytes.map(|b| b as usize));
     let split = budget.split(bytes_per_block, config.workers.max(1), draft_frac);
     let kv_mode = kv_mode_label(&spec);
+    if split.floor_override {
+        return Err(kv_floor_error(config, &split, bytes_per_block, &kv_mode, draft_frac));
+    }
     Ok(KvBlockPlan { spec, bytes_per_block, kv_mode, split })
+}
+
+/// Startup error for a KV budget below the per-worker (or draft) block
+/// floor. Raising it to the floor silently would allocate memory the budget
+/// does not have and leave too few blocks to admit requests.
+fn kv_floor_error(
+    config: &ServerConfig,
+    split: &crabinfer_core::serving::gpu_memory::KvSplit,
+    bytes_per_block: usize,
+    kv_mode: &str,
+    draft_frac: Option<f64>,
+) -> String {
+    use crabinfer_core::serving::gpu_memory::{MIN_BLOCKS_PER_WORKER, MIN_DRAFT_BLOCKS};
+    let workers = config.workers.max(1);
+    let bpb = bytes_per_block.max(1);
+    let f = draft_frac.unwrap_or(0.0);
+    let draft_bytes = (split.kv_bytes as f64 * f) as usize;
+    let target_blocks = (split.kv_bytes - draft_bytes) / bpb / workers;
+    // Bytes that satisfy both floors under the same split.
+    let target_need = MIN_BLOCKS_PER_WORKER * bpb * workers;
+    let mut need = (target_need as f64 / (1.0 - f)).ceil() as usize;
+    if f > 0.0 {
+        need = need.max((MIN_DRAFT_BLOCKS as f64 * bpb as f64 / f).ceil() as usize);
+    }
+    let what = if target_blocks < MIN_BLOCKS_PER_WORKER {
+        format!("{target_blocks} blocks/worker, below the minimum of {MIN_BLOCKS_PER_WORKER}")
+    } else {
+        format!(
+            "{} draft blocks, below the minimum of {MIN_DRAFT_BLOCKS}",
+            draft_bytes / bpb
+        )
+    };
+    let source = match config.kv_cache_memory_bytes {
+        Some(n) => format!("pinned by --kv-cache-memory-bytes {n}"),
+        None => format!(
+            "--gpu-memory-utilization {} minus memory in use minus the activation reserve",
+            config.gpu_memory_utilization
+        ),
+    };
+    format!(
+        "KV cache budget too small: {} bytes ({source}) holds {what} \
+         ({bpb} bytes/block, --kv {kv_mode}, {workers} worker(s)). At least {need} bytes are needed. \
+         Raise --gpu-memory-utilization or --kv-cache-memory-bytes, lower --max-num-batched-tokens \
+         (activation reserve) or --workers, or use a smaller --kv mode (int8, k8v4).",
+        split.kv_bytes
+    )
 }
 
 /// Model config with `num_layers = model.num_kv_layers()` (target layers plus
@@ -1395,5 +1441,62 @@ mod tests {
 
         let err = super::kv_blocks_for(&mk("fp8", None), &mc, 6, candle_core::DType::F16, &budget, None).unwrap_err();
         assert!(err.contains("sm_89"), "{err}");
+    }
+
+    /// Regression: a KV budget below the 16-block floor used to be silently
+    /// raised to 16 blocks (WARN only); the server then started and timed
+    /// requests out with 200 and 0 tokens. It must refuse at startup.
+    #[test]
+    fn kv_budget_below_floor_refuses_startup() {
+        use crabinfer_core::serving::gpu_memory::{MemoryBudget, MIN_BLOCKS_PER_WORKER};
+        use crabinfer_core::serving::models::ModelConfig;
+        let mc = ModelConfig {
+            hidden_size: 512,
+            intermediate_size: 1024,
+            num_heads: 8,
+            num_kv_heads: 4,
+            num_layers: 6,
+            head_size: 64,
+            vocab_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_dim: 64,
+            max_seq_len: 1024,
+        };
+        let budget = MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0);
+        let mk = |bytes: u64, workers: usize| super::ServerConfig {
+            kv_cache_dtype: "fp16".to_string(),
+            kv_cache_memory_bytes: Some(bytes),
+            workers,
+            ..super::ServerConfig::default()
+        };
+        let ok = super::kv_blocks_for(&mk(1 << 24, 1), &mc, 6, candle_core::DType::F16, &budget, None).unwrap();
+        let bpb = ok.bytes_per_block;
+        assert!(!ok.split.floor_override);
+
+        // Exactly the floor is accepted.
+        let floor = (MIN_BLOCKS_PER_WORKER * bpb) as u64;
+        let p = super::kv_blocks_for(&mk(floor, 1), &mc, 6, candle_core::DType::F16, &budget, None).unwrap();
+        assert_eq!(p.split.blocks_per_worker, MIN_BLOCKS_PER_WORKER);
+
+        // One byte short: refuse, naming the budget, the block math and the flags.
+        let err = super::kv_blocks_for(&mk(floor - 1, 1), &mc, 6, candle_core::DType::F16, &budget, None)
+            .unwrap_err();
+        assert!(err.contains(&format!("{}", floor - 1)), "budget missing: {err}");
+        assert!(err.contains("15 blocks"), "block count missing: {err}");
+        assert!(err.contains(&format!("{floor}")), "required bytes missing: {err}");
+        for flag in ["--kv-cache-memory-bytes", "--gpu-memory-utilization", "--max-num-batched-tokens", "--workers", "--kv"] {
+            assert!(err.contains(flag), "{flag} missing: {err}");
+        }
+
+        // The floor is per worker: 2 workers need twice the bytes.
+        let err = super::kv_blocks_for(&mk(floor, 2), &mc, 6, candle_core::DType::F16, &budget, None).unwrap_err();
+        assert!(err.contains("8 blocks"), "{err}");
+        assert!(err.contains(&format!("{}", 2 * floor)), "{err}");
+
+        // A draft share below MIN_DRAFT_BLOCKS also refuses.
+        let err = super::kv_blocks_for(&mk(floor * 2, 1), &mc, 6, candle_core::DType::F16, &budget, Some(0.01))
+            .unwrap_err();
+        assert!(err.contains("draft"), "{err}");
     }
 }
