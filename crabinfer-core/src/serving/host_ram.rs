@@ -809,4 +809,56 @@ mod tests {
         let d = format!("{a:?}");
         assert!(d.contains("HostRamAccountant") && d.contains("floor") && !d.contains("probe"), "{d}");
     }
+
+    #[test]
+    fn host_ram_snapshot_values() {
+        let (p, _) = probe(10 * GIB);
+        let a = HostRamAccountant::shared_with_probe(4 * GIB, Some(20 * GIB), p);
+        let _h = a.try_reserve_shared(HostRamConsumer::HostKv, GIB).unwrap();
+        let _e = a.try_reserve_shared(HostRamConsumer::ExpertArena, 2 * GIB).unwrap();
+        assert!(a.try_reserve_shared(HostRamConsumer::HostKv, 6 * GIB).is_err());
+        let s = a.snapshot();
+        assert_eq!(s.reserved_host_kv, GIB);
+        assert_eq!(s.reserved_expert_arena, 2 * GIB);
+        assert_eq!(s.reserved_other, 0);
+        assert_eq!(s.refusals_floor, 1);
+        assert_eq!(s.refusals_cap, 0);
+        assert_eq!(s.floor, 4 * GIB);
+        assert_eq!(s.cap, Some(20 * GIB));
+        assert_eq!(s.available, 10 * GIB);
+        assert_eq!(s.pending, 3 * GIB);
+    }
+
+    #[test]
+    fn host_ram_prometheus_text_series() {
+        let (p, _) = probe(10 * GIB);
+        let a = HostRamAccountant::shared_with_probe(4 * GIB, None, p);
+        let _h = a.try_reserve_shared(HostRamConsumer::HostKv, GIB).unwrap();
+        let _e = a.try_reserve_shared(HostRamConsumer::ExpertArena, 2 * GIB).unwrap();
+        assert!(a.try_reserve_shared(HostRamConsumer::HostKv, 6 * GIB).is_err());
+        let t = a.snapshot().prometheus_text();
+        for want in [
+            "# TYPE crabinfer_host_ram_reserved_bytes gauge",
+            "crabinfer_host_ram_reserved_bytes{consumer=\"host_kv\"} 1073741824\n",
+            "crabinfer_host_ram_reserved_bytes{consumer=\"expert_arena\"} 2147483648\n",
+            "crabinfer_host_ram_reserved_bytes{consumer=\"other\"} 0\n",
+            "crabinfer_host_ram_floor_bytes 4294967296\n",
+            "crabinfer_host_ram_available_bytes 10737418240\n",
+            "# TYPE crabinfer_host_ram_refusals_total counter",
+            "crabinfer_host_ram_refusals_total{reason=\"floor\"} 1\n",
+            "crabinfer_host_ram_refusals_total{reason=\"cap\"} 0\n",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        assert!(!t.contains("crabinfer_host_ram_limit_bytes"), "{t}");
+        // Every sample line is `name[{labels}] <integer>`.
+        for l in t.lines().filter(|l| !l.starts_with('#')) {
+            let v = l.rsplit(' ').next().unwrap();
+            assert!(v.parse::<u64>().is_ok(), "{l}");
+        }
+        a.set_cap(Some(8 * GIB));
+        let t = a.snapshot().prometheus_text();
+        assert!(t.contains("# TYPE crabinfer_host_ram_limit_bytes gauge"), "{t}");
+        assert!(t.contains("crabinfer_host_ram_limit_bytes 8589934592\n"), "{t}");
+    }
 }

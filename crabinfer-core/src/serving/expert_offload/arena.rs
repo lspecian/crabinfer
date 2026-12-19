@@ -620,10 +620,7 @@ mod tests {
     mod cuda {
         use super::*;
         use crate::serving::swap::PinnedAccountant;
-        use std::sync::Mutex;
-
-        /// Serializes the tests that read the process-wide pinned gauge.
-        static GAUGE: Mutex<()> = Mutex::new(());
+        use crate::serving::testing::gpu_test_lock;
 
         fn dev() -> Device {
             Device::new_cuda(0).expect("CUDA device")
@@ -659,7 +656,7 @@ mod tests {
 
         #[test]
         fn cuda_pin_and_account() {
-            let _g = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = gpu_test_lock();
             let d = dev();
             let l = layout_3x8mib();
             assert_eq!(l.num_chunks(), 3);
@@ -694,7 +691,7 @@ mod tests {
 
         #[test]
         fn cuda_pin_partial() {
-            let _g = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = gpu_test_lock();
             let d = dev();
             let l = layout_3x8mib();
             let base = PinnedAccountant::global().bytes();
@@ -720,7 +717,7 @@ mod tests {
 
         #[test]
         fn cuda_pin_failure_fallback() {
-            let _g = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = gpu_test_lock();
             let d = dev();
             let l = layout_3x8mib();
             let base = PinnedAccountant::global().bytes();
@@ -745,7 +742,7 @@ mod tests {
         #[test]
         #[ignore]
         fn cuda_pin_beyond_memlock() {
-            let _g = GAUGE.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = gpu_test_lock();
             let Some(lim) = crate::serving::expert_offload::budget::read_memlock_soft() else {
                 eprintln!("RLIMIT_MEMLOCK unlimited; nothing to check");
                 return;
