@@ -32,6 +32,8 @@ pub struct CrabInferConfig {
     pub num_draft_tokens: Option<u32>,
     /// Speculation mode: auto|off|ngram|mtp|model (None = model with a draft, else off).
     pub spec: Option<String>,
+    /// MTP draft tokens per step (default 1).
+    pub mtp_depth: Option<usize>,
     pub enforce_eager: Option<bool>,
     pub gpu_memory_utilization: Option<f64>,
     pub max_num_seqs: Option<usize>,
@@ -69,6 +71,8 @@ pub struct CliOverrides {
     pub num_draft_tokens: Option<u32>,
     /// Speculation mode: auto|off|ngram|mtp|model (None = model with a draft, else off).
     pub spec: Option<String>,
+    /// MTP draft tokens per step (default 1).
+    pub mtp_depth: Option<usize>,
     pub enforce_eager: Option<bool>,
     pub gpu_memory_utilization: Option<f64>,
     pub max_num_seqs: Option<usize>,
@@ -112,6 +116,7 @@ impl CrabInferConfig {
         merge!(draft_model);
         merge!(num_draft_tokens);
         merge!(spec);
+        merge!(mtp_depth);
         merge!(enforce_eager);
         merge!(gpu_memory_utilization);
         merge!(max_num_seqs);
@@ -148,6 +153,7 @@ impl CrabInferConfig {
             draft_model_path: self.draft_model.clone(),
             num_draft_tokens: self.num_draft_tokens.unwrap_or(4),
             spec: self.spec.clone(),
+            mtp_depth: self.mtp_depth.unwrap_or(1).max(1),
             enforce_eager: self.enforce_eager.unwrap_or(false),
             gpu_memory_utilization: self.gpu_memory_utilization.unwrap_or(0.90),
             max_num_seqs: self.max_num_seqs.unwrap_or(64),
@@ -218,6 +224,7 @@ pub fn load_config(path: Option<&Path>) -> Result<CrabInferConfig, Box<dyn std::
 /// - `CRABINFER_SWAP_SPACE` -- CPU swap space for KV cache in GiB (0 = disabled)
 /// - `CRABINFER_ROUTING_POLICY` -- request routing policy: round-robin or cache-aware
 /// - `CRABINFER_SPEC` -- speculation mode: auto|off|ngram|mtp|model
+/// - `CRABINFER_MTP_DEPTH` -- MTP draft tokens per step (default 1)
 pub fn apply_env_overrides(config: &mut ServerConfig) {
     use std::env;
 
@@ -303,6 +310,12 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
     if let Ok(v) = env::var("CRABINFER_SPEC") {
         config.spec = Some(v);
     }
+    if let Ok(v) = env::var("CRABINFER_MTP_DEPTH") {
+        match v.trim().parse::<usize>() {
+            Ok(d) if d >= 1 => config.mtp_depth = d,
+            _ => tracing::warn!("ignoring invalid CRABINFER_MTP_DEPTH={v:?} (expected an integer >= 1)"),
+        }
+    }
 }
 
 /// Apply CLI overrides to a fully-resolved [`ServerConfig`].
@@ -342,6 +355,9 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     }
     if overrides.spec.is_some() {
         config.spec = overrides.spec.clone();
+    }
+    if let Some(v) = overrides.mtp_depth {
+        config.mtp_depth = v.max(1);
     }
     if let Some(v) = overrides.enforce_eager {
         config.enforce_eager = v;
@@ -698,5 +714,22 @@ routing_policy = "cache-aware"
         for opt in ["off", "auto", "ngram", "mtp", "model"] {
             assert!(err.contains(opt), "{err}");
         }
+    }
+
+    #[test]
+    fn test_mtp_depth_toml_cli_env() {
+        assert_eq!(ServerConfig::default().mtp_depth, 1);
+        let mut cfg: CrabInferConfig = toml::from_str("mtp_depth = 2\n").unwrap();
+        assert_eq!(cfg.to_server_config().mtp_depth, 2);
+        let overrides = CliOverrides { mtp_depth: Some(3), ..Default::default() };
+        cfg.merge_cli_overrides(&overrides);
+        assert_eq!(cfg.to_server_config().mtp_depth, 3);
+        let mut sc = ServerConfig::default();
+        apply_cli_overrides(&mut sc, &CliOverrides { mtp_depth: Some(0), ..Default::default() });
+        assert_eq!(sc.mtp_depth, 1, "depth is at least 1");
+        std::env::set_var("CRABINFER_MTP_DEPTH", "2");
+        apply_env_overrides(&mut sc);
+        std::env::remove_var("CRABINFER_MTP_DEPTH");
+        assert_eq!(sc.mtp_depth, 2);
     }
 }

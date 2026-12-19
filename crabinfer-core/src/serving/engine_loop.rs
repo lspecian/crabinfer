@@ -535,6 +535,11 @@ impl EngineHandle {
             }
         }
 
+        // KV cache layers: target layers plus any MTP layers (written at
+        // `num_layers + mtp_idx`). Budget and allocation both count them.
+        let num_kv_layers = model.num_kv_layers();
+        let kv_model_config = super::models::ModelConfig { num_layers: num_kv_layers, ..model_config.clone() };
+
         // Determine number of KV cache blocks
         let num_blocks = match config.num_kv_cache_blocks {
             Some(n) => {
@@ -544,7 +549,7 @@ impl EngineHandle {
             None => {
                 // Auto-calculate based on available memory
                 let profile = super::gpu_memory::profile_gpu_memory(
-                    &model_config,
+                    &kv_model_config,
                     &device,
                     config.gpu_memory_utilization,
                     config.max_num_batched_tokens,
@@ -565,7 +570,7 @@ impl EngineHandle {
 
         // Allocate KV cache tensors
         let kv_caches = allocate_kv_caches(
-            model_config.num_layers,
+            num_kv_layers,
             num_blocks,
             model_config.num_kv_heads,
             model_config.head_size,
@@ -578,7 +583,7 @@ impl EngineHandle {
             "Allocated {} KV cache blocks ({} tokens capacity, {} layers)",
             num_blocks,
             num_blocks * config.block_size,
-            model_config.num_layers,
+            num_kv_layers,
         );
 
         // Create scheduler
@@ -587,7 +592,7 @@ impl EngineHandle {
             num_blocks,
             num_kv_heads: model_config.num_kv_heads,
             head_size: model_config.head_size,
-            num_layers: model_config.num_layers,
+            num_layers: num_kv_layers,
             enable_prefix_cache: config.enable_prefix_cache,
             dtype_bytes: kv_dtype_bytes,
         };
@@ -624,11 +629,23 @@ impl EngineHandle {
         let spec_runtime = spec.map(|s| {
             let mut cfg = s.config;
             cfg.max_num_batched_tokens = config.max_num_batched_tokens;
-            let sources: Vec<Box<dyn DraftSource>> = s
+            let mut sources: Vec<Box<dyn DraftSource>> = s
                 .draft
                 .into_iter()
                 .map(|d| Box::new(spec_draft::model_draft::ModelDraft::new(d)) as Box<dyn DraftSource>)
                 .collect();
+            // N-gram source: selected explicitly or available to Auto.
+            if matches!(cfg.mode, SpecMode::Fixed(DraftKind::Ngram) | SpecMode::Auto) {
+                sources.push(Box::new(spec_draft::ngram::NgramDraft::new(cfg.ngram.clone())));
+            }
+            // MTP source: present whenever the model has MTP layers and
+            // speculation is on, whatever source is selected, so its catch-up
+            // runs over every target-computed position.
+            let n_mtp = model.num_mtp_layers();
+            if cfg.mode != SpecMode::Off && n_mtp > 0 {
+                cfg.mtp_depth = cfg.mtp_depth.clamp(1, 3 * n_mtp);
+                sources.push(Box::new(spec_draft::mtp::MtpDraft::new(cfg.mtp_depth, &spec_metrics)));
+            }
             tracing::info!("Speculative drafting: mode {:?}, k={}", cfg.mode, cfg.num_draft_tokens);
             SpecRuntime::new(cfg, sources, spec_metrics.clone())
         });
@@ -723,6 +740,9 @@ impl EngineHandle {
             shutdown: shutdown.clone(),
             spec_runtime,
             last_forward: (0, 0),
+            capture_hidden: false,
+            last_hidden: None,
+            hidden_graph_logged: false,
             backend,
             kv_blocks_used: kv_blocks_used.clone(),
             num_waiting: num_waiting.clone(),
@@ -1276,6 +1296,13 @@ pub(crate) struct ServingEngineInner {
     pub(crate) spec_runtime: Option<SpecRuntime>,
     /// (wall nanos incl. host sync, rows) of the last plain-step target forward.
     last_forward: (u64, usize),
+    /// Set by `run_step_observed` when a draft source needs the target hidden
+    /// state: `run_step` then runs eager `forward_with_hidden`.
+    capture_hidden: bool,
+    /// Pre-final-norm hidden of the last eager plain step (when captured).
+    last_hidden: Option<Tensor>,
+    /// One-time log for "graph replay skipped: hidden state needed".
+    hidden_graph_logged: bool,
     /// Kernel backend for paged attention dispatch (Metal/CUDA/CPU).
     backend: Box<dyn KernelBackend>,
     /// Shared counter for KV cache blocks in use (read by EngineHandle).
@@ -1503,7 +1530,12 @@ impl ServingEngineInner {
         }
         meta.is_all_decode = output.scheduled.iter().all(|s| s.num_tokens == 1);
         self.last_forward = (0, 0);
-        self.run_step(output)?;
+        self.capture_hidden = rt.needs_hidden();
+        self.last_hidden = None;
+        let r = self.run_step(output);
+        self.capture_hidden = false;
+        let hidden = self.last_hidden.take();
+        r?;
         let committed: Vec<ObservedSeq> = pre
             .into_iter()
             .map(|(seq_id, first_pos, out_len, row_range)| ObservedSeq {
@@ -1522,7 +1554,7 @@ impl ServingEngineInner {
             is_verify: false,
             batch: &meta,
             committed: &committed,
-            target_hidden: None,
+            target_hidden: hidden.as_ref(),
             forward_nanos,
             rows,
         };
@@ -1646,6 +1678,12 @@ impl ServingEngineInner {
         } else {
             false
         }
+    }
+
+    /// The paged KV cache layers (tests).
+    #[cfg(test)]
+    pub(crate) fn kv_caches_for_test(&self) -> &[(Tensor, Tensor)] {
+        &self.kv_caches
     }
 
     /// One run-loop iteration for tests (never blocks). True if it did work.
@@ -1782,8 +1820,14 @@ impl ServingEngineInner {
         let batch_size = output.scheduled.len();
 
         // Try CUDA graph replay for pure decode steps
+        // Graph output is logits only (no hidden state): run eager when a
+        // draft source needs the hidden (MTP; Pitfall 9).
+        if self.capture_hidden && !self.hidden_graph_logged && self.cuda_graph_cache.is_enabled() {
+            self.hidden_graph_logged = true;
+            tracing::debug!("CUDA graph replay skipped: MTP drafting needs the target hidden state (eager)");
+        }
         #[cfg(feature = "cuda")]
-        if is_pure_decode && self.cuda_graph_cache.is_enabled() {
+        if is_pure_decode && self.cuda_graph_cache.is_enabled() && !self.capture_hidden {
             // Exact batch size only (see CudaGraphCache::copy_inputs).
             let captured = self
                 .cuda_graph_cache
@@ -1810,12 +1854,15 @@ impl ServingEngineInner {
         let batch = self.build_batch(output)?;
         let owners = self.batch_owners(output);
         let t_fwd = std::time::Instant::now();
+        // forward_target runs forward_with_hidden when capture_hidden is set
+        // (hidden stored in last_hidden).
         let logits = self.forward_target(&batch, RowOwners::Segments(&owners))?;
         self.note_forward(t_fwd, batch.query_start_loc.last().copied().unwrap_or(0))?;
 
         // On CUDA, try capturing a graph for this batch size if we don't have one
         #[cfg(feature = "cuda")]
         if is_pure_decode
+            && !self.capture_hidden
             && self.cuda_graph_cache.is_enabled()
             && batch_size <= self.cuda_graph_cache.config().max_capture_batch_size
             && self.cuda_graph_cache.get(batch_size).map_or(true, |g| {
@@ -2234,7 +2281,15 @@ impl ServingEngineInner {
         self.poisoned.clear();
         let result = {
             let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
-            self.model.forward(&batch.input_ids, &ctx)
+            if self.capture_hidden {
+                // MTP: pre-final-norm hidden for the draft catch-up.
+                self.model.forward_with_hidden(&batch.input_ids, &ctx).map(|(logits, hidden)| {
+                    self.last_hidden = hidden;
+                    logits
+                })
+            } else {
+                self.model.forward(&batch.input_ids, &ctx)
+            }
         };
         match result {
             Ok(logits) => {
@@ -2417,12 +2472,18 @@ impl spec_draft::SpecEngineCx for ServingEngineInner {
     }
 
     // 12-06 forward wrapper: MoE stats + poisoned rows (owners by KV slot).
-    fn spec_target_forward(&mut self, meta: &RowsMeta) -> CandleResult<Tensor> {
+    // With `want_hidden` the same single forward is `forward_with_hidden`.
+    fn spec_target_forward(&mut self, meta: &RowsMeta, want_hidden: bool) -> CandleResult<(Tensor, Option<Tensor>)> {
         let batch = meta.upload(&self.device)?;
-        self.forward_target(
+        self.capture_hidden = want_hidden;
+        self.last_hidden = None;
+        let r = self.forward_target(
             &batch,
             RowOwners::Slots { positions: &meta.positions, slots: &meta.slots },
-        )
+        );
+        self.capture_hidden = false;
+        let hidden = self.last_hidden.take();
+        Ok((r?, hidden))
     }
 
     // 12-06: the guarded registration (refuses poisoned sequences).

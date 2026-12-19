@@ -198,6 +198,11 @@ enum Commands {
         #[arg(long)]
         spec: Option<String>,
 
+        /// MTP draft tokens per step for models with MTP layers (default 1;
+        /// clamped to 1..=3*num_mtp_layers; depth > 1 is experimental)
+        #[arg(long)]
+        mtp_depth: Option<usize>,
+
         /// Disable CUDA graphs and use eager execution (for debugging)
         #[arg(long)]
         enforce_eager: bool,
@@ -457,6 +462,7 @@ fn main() {
             draft_model,
             num_draft_tokens,
             spec,
+            mtp_depth,
             enforce_eager,
             gpu_memory_utilization,
             max_num_seqs,
@@ -486,6 +492,7 @@ fn main() {
             draft_model,
             num_draft_tokens,
             spec,
+            mtp_depth,
             enforce_eager,
             gpu_memory_utilization,
             max_num_seqs,
