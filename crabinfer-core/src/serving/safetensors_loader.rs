@@ -213,78 +213,156 @@ pub enum ModelArchitecture {
     Qwen2,
     /// Qwen3 and Qwen3.5 — Llama-compatible with QKV biases, QK normalization, and optional sliding window.
     Qwen3,
+    /// Qwen1.5-MoE / Qwen2-MoE: qkv bias, gated shared expert, softmax top-k router.
+    Qwen2Moe,
+    /// Qwen3-MoE (e.g. Qwen3-30B-A3B): per-head QK norm, no bias, no shared expert.
+    Qwen3Moe,
+    /// OLMoE: full-width QK norm, no bias, no shared expert.
+    Olmoe,
     /// Standard BERT encoder (BertModel, RoBERTa, gte-small, etc.)
     Bert,
     /// NomicBert encoder (nomic-embed-text-v1.5) — custom RoPE+SwiGLU architecture.
     NomicBert,
 }
 
+/// What one [`ArchRule`] looks at. Arch patterns are matched against the
+/// lowercased `architectures` entries, model-type patterns against the
+/// lowercased `model_type`.
+#[derive(Debug, Clone, Copy)]
+enum ArchMatch {
+    ArchContains(&'static str),
+    ArchEquals(&'static str),
+    ModelTypeEquals(&'static str),
+    ModelTypeContains(&'static str),
+}
+
+/// Outcome of a matching rule.
+#[derive(Debug, Clone, Copy)]
+enum Detected {
+    Arch(ModelArchitecture),
+    /// Recognized but unsupported: fail the load with this reason.
+    Reject(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArchRule {
+    on: ArchMatch,
+    then: Detected,
+}
+
+const fn rule(on: ArchMatch, then: Detected) -> ArchRule {
+    ArchRule { on, then }
+}
+
+const DELTANET: &str = "unsupported architecture (DeltaNet hybrid: linear-attention layers are not implemented)";
+
+/// Ordered architecture rules; the first match wins. The table runs over every
+/// `architectures` entry first (most reliable), then over `model_type`.
+/// Specific rules (rejections, MoE variants) must come before the broad
+/// `qwen2` / `qwen3` substring rules.
+const ARCH_RULES: &[ArchRule] = {
+    use ArchMatch::*;
+    use Detected::{Arch, Reject};
+    use ModelArchitecture as M;
+    &[
+        // ── Rejections (DeltaNet hybrids would otherwise load as dense Qwen3) ──
+        // `Qwen3_5MoeForCausalLM`.to_lowercase() == "qwen3_5moeforcausallm".
+        rule(ArchContains("qwen3_5moe"), Reject(DELTANET)),
+        rule(ArchContains("qwen3next"), Reject(DELTANET)),
+        rule(ModelTypeContains("qwen3_5_moe"), Reject(DELTANET)), // + qwen3_5_moe_text
+        rule(ModelTypeEquals("qwen3_next"), Reject(DELTANET)),
+        // ── MoE variants (before the dense qwen2/qwen3 substring rules) ──
+        rule(ArchContains("qwen3moe"), Arch(M::Qwen3Moe)),
+        rule(ArchContains("qwen2moe"), Arch(M::Qwen2Moe)),
+        rule(ArchContains("olmoe"), Arch(M::Olmoe)),
+        rule(ModelTypeEquals("qwen3_moe"), Arch(M::Qwen3Moe)),
+        rule(ModelTypeEquals("qwen2_moe"), Arch(M::Qwen2Moe)),
+        rule(ModelTypeEquals("olmoe"), Arch(M::Olmoe)),
+        // Phase 15: MiMo (MiMoForCausalLM / "mimo") rule goes here, before the qwen2 rules.
+        // ── Existing rules, original order ──
+        // NomicBert before Bert (more specific).
+        rule(ArchContains("nomicbert"), Arch(M::NomicBert)),
+        rule(ArchEquals("bertmodel"), Arch(M::Bert)),
+        rule(ArchEquals("robertamodel"), Arch(M::Bert)),
+        // Qwen3/3.5 before Qwen2 ("qwen3" doesn't contain "qwen2", kept for clarity).
+        rule(ArchContains("qwen3"), Arch(M::Qwen3)),
+        rule(ArchContains("qwen2"), Arch(M::Qwen2)),
+        rule(ArchContains("phi3"), Arch(M::Phi3)),
+        rule(ArchContains("phifor"), Arch(M::Phi3)),
+        rule(ArchContains("deepseekv2"), Arch(M::DeepSeekV2)),
+        rule(ArchContains("deepseekv3"), Arch(M::DeepSeekV2)),
+        rule(ArchContains("mistral"), Arch(M::Mistral)),
+        rule(ModelTypeEquals("nomic_bert"), Arch(M::NomicBert)),
+        rule(ModelTypeEquals("nomicbert"), Arch(M::NomicBert)),
+        rule(ModelTypeEquals("bert"), Arch(M::Bert)),
+        rule(ModelTypeEquals("roberta"), Arch(M::Bert)),
+        rule(ModelTypeEquals("qwen3"), Arch(M::Qwen3)),
+        rule(ModelTypeEquals("qwen3_5"), Arch(M::Qwen3)),
+        rule(ModelTypeEquals("qwen3.5"), Arch(M::Qwen3)),
+        rule(ModelTypeEquals("qwen2"), Arch(M::Qwen2)),
+        rule(ModelTypeEquals("qwen2_5"), Arch(M::Qwen2)),
+        rule(ModelTypeEquals("qwen2.5"), Arch(M::Qwen2)),
+        rule(ModelTypeContains("phi3"), Arch(M::Phi3)),
+        rule(ModelTypeEquals("phi"), Arch(M::Phi3)),
+        rule(ModelTypeContains("deepseek"), Arch(M::DeepSeekV2)),
+        rule(ModelTypeContains("mistral"), Arch(M::Mistral)),
+    ]
+};
+
 impl ModelArchitecture {
-    /// Detect architecture from config.json fields.
+    /// Detect architecture from config.json fields; unsupported (rejected)
+    /// architectures fall back to Llama. Loaders must use [`Self::detect_checked`].
     pub fn detect(architectures: &[String], model_type: Option<&str>) -> Self {
-        // Check architectures array first (most reliable)
+        Self::detect_checked(architectures, model_type).unwrap_or(Self::Llama)
+    }
+
+    /// Detect architecture via [`ARCH_RULES`]. Recognized-but-unsupported
+    /// architectures are an error; anything unmatched defaults to Llama
+    /// (Llama, Yi, Gemma, CodeLlama, ...).
+    pub fn detect_checked(architectures: &[String], model_type: Option<&str>) -> Result<Self> {
+        let decide = |name: &str, then: Detected| match then {
+            Detected::Arch(a) => Ok(a),
+            Detected::Reject(reason) => Err(candle_core::Error::Msg(format!(
+                "unsupported architecture {name}: {reason}"
+            ))),
+        };
         for arch in architectures {
-            let arch_lower = arch.to_lowercase();
-            // NomicBert must be checked BEFORE Bert (more specific)
-            if arch_lower.contains("nomicbert") {
-                return Self::NomicBert;
-            }
-            if arch_lower == "bertmodel" || arch_lower == "robertamodel" {
-                return Self::Bert;
-            }
-            // Qwen3/3.5 must be checked before Qwen2 (since "qwen3" doesn't contain "qwen2")
-            if arch_lower.contains("qwen3") {
-                return Self::Qwen3;
-            }
-            if arch_lower.contains("qwen2") {
-                return Self::Qwen2;
-            }
-            if arch_lower.contains("phi3") || arch_lower.contains("phifor") {
-                return Self::Phi3;
-            }
-            if arch_lower.contains("deepseekv2") || arch_lower.contains("deepseekv3") {
-                return Self::DeepSeekV2;
-            }
-            if arch_lower.contains("mistral") {
-                return Self::Mistral;
+            let lower = arch.to_lowercase();
+            for r in ARCH_RULES {
+                let hit = match r.on {
+                    ArchMatch::ArchContains(p) => lower.contains(p),
+                    ArchMatch::ArchEquals(p) => lower == p,
+                    _ => false,
+                };
+                if hit {
+                    return decide(arch, r.then);
+                }
             }
         }
-
-        // Fall back to model_type
         if let Some(mt) = model_type {
-            let mt_lower = mt.to_lowercase();
-            // NomicBert before Bert (more specific)
-            if mt_lower == "nomic_bert" || mt_lower == "nomicbert" {
-                return Self::NomicBert;
-            }
-            if mt_lower == "bert" || mt_lower == "roberta" {
-                return Self::Bert;
-            }
-            // Qwen3/3.5 before Qwen2
-            if mt_lower == "qwen3" || mt_lower == "qwen3_5" || mt_lower == "qwen3.5" {
-                return Self::Qwen3;
-            }
-            if mt_lower == "qwen2" || mt_lower == "qwen2_5" || mt_lower == "qwen2.5" {
-                return Self::Qwen2;
-            }
-            if mt_lower.contains("phi3") || mt_lower == "phi" {
-                return Self::Phi3;
-            }
-            if mt_lower.contains("deepseek") {
-                return Self::DeepSeekV2;
-            }
-            if mt_lower.contains("mistral") {
-                return Self::Mistral;
+            let lower = mt.to_lowercase();
+            for r in ARCH_RULES {
+                let hit = match r.on {
+                    ArchMatch::ModelTypeEquals(p) => lower == p,
+                    ArchMatch::ModelTypeContains(p) => lower.contains(p),
+                    _ => false,
+                };
+                if hit {
+                    return decide(mt, r.then);
+                }
             }
         }
-
-        // Default to Llama (handles Llama, Yi, Gemma, CodeLlama, etc.)
-        Self::Llama
+        Ok(Self::Llama)
     }
 
     /// Returns true for encoder-only embedding models that don't use paged KV cache.
     pub fn is_embedding_only(&self) -> bool {
         matches!(self, Self::Bert | Self::NomicBert)
+    }
+
+    /// Mixture-of-experts architectures (experts stay CPU-resident at load on CUDA).
+    pub fn is_moe(&self) -> bool {
+        matches!(self, Self::DeepSeekV2 | Self::Qwen2Moe | Self::Qwen3Moe | Self::Olmoe)
     }
 }
 
@@ -970,6 +1048,30 @@ pub(crate) fn load_proj_auto(
     load_linear(weights, &format!("{prefix}.weight"), device, quantization, dtype)
 }
 
+/// Routed-expert weight of a MoE checkpoint (`model.layers.{i}.mlp.experts.{e}.*`).
+/// Shared experts (`mlp.shared_expert(s).*`) and routers (`mlp.gate.*`) do not match.
+pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
+    name.contains(".mlp.experts.")
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOADED_DEVICES: std::cell::RefCell<Vec<(String, Device)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_loaded_devices(weights: &HashMap<String, Tensor>) {
+    let v = weights.iter().map(|(n, t)| (n.clone(), t.device().clone())).collect();
+    LOADED_DEVICES.with(|d| *d.borrow_mut() = v);
+}
+
+/// Test hook: `(name, device)` of every weights-map entry of the most recent
+/// load on this thread, as loaded (before any model constructor ran).
+#[cfg(test)]
+pub(crate) fn last_loaded_weight_devices() -> Vec<(String, Device)> {
+    LOADED_DEVICES.with(|d| d.borrow().clone())
+}
+
 /// Load a model from a directory containing safetensors files and config.json.
 ///
 /// The directory should contain:
@@ -1005,6 +1107,17 @@ pub fn load_model_from_safetensors_with_backend(
             config_path.display()
         ))
     })?;
+    // ── Detect model architecture (before any tensor is loaded: rejections fail
+    // fast, and MoE expert residency below depends on it) ──
+    let arch_probe: HfArchitectureProbe = serde_json::from_str(&config_text).map_err(|e| {
+        candle_core::Error::Msg(format!("Failed to parse config.json architectures: {e}"))
+    })?;
+    let architecture = ModelArchitecture::detect_checked(
+        &arch_probe.architectures,
+        arch_probe.model_type.as_deref(),
+    )?;
+    tracing::info!("Detected model architecture: {:?}", architecture);
+
     let hf_config: HfConfig = serde_json::from_str(&config_text).map_err(|e| {
         candle_core::Error::Msg(format!("Failed to parse config.json: {e}"))
     })?;
@@ -1092,9 +1205,17 @@ pub fn load_model_from_safetensors_with_backend(
     // Load tensors into a HashMap. When the target device is CUDA, load I32/I16
     // tensors directly to GPU (candle fork now has const_set_i32/i16 kernels from
     // Plan 01). Non-CUDA builds or other dtypes load to CPU first.
+    //
+    // MoE on CUDA: routed expert tensors (`*.mlp.experts.*`) stay on the CPU,
+    // whatever the quantization. The executor uploads them exactly once (stacked
+    // or per expert) and this map is dropped after construction, so per-expert
+    // GPU copies here would coexist with the executor's copy (~2x expert VRAM).
+    let experts_on_cpu = device.is_cuda() && architecture.is_moe();
     let mut weights: HashMap<String, Tensor> = HashMap::new();
     for (name, _view) in tensors.tensors() {
-        let tensor = if device.is_cuda() {
+        let tensor = if experts_on_cpu && is_routed_expert_tensor(&name) {
+            tensors.load(&name, &Device::Cpu)?
+        } else if device.is_cuda() {
             // Direct GPU loading — no CPU roundtrip (requires I32/I16 CUDA kernels from Plan 01)
             match tensors.load(&name, device) {
                 Ok(t) => t,
@@ -1114,6 +1235,8 @@ pub fn load_model_from_safetensors_with_backend(
     }
 
     tracing::info!("Loaded {} tensors from safetensors", weights.len());
+    #[cfg(test)]
+    record_loaded_devices(&weights);
 
     // ── GPTQ v1 zero-point convention ──
     // AutoGPTQ / GPTQModel "gptq" (v1) checkpoints store `zero - 1` in qzeros; the
@@ -1129,16 +1252,6 @@ pub fn load_model_from_safetensors_with_backend(
         }
         tracing::info!("GPTQ v1 checkpoint: normalized zero points (+1) for {fixed} layers");
     }
-
-    // ── Detect model architecture ──
-    let arch_probe: HfArchitectureProbe = serde_json::from_str(&config_text).map_err(|e| {
-        candle_core::Error::Msg(format!("Failed to parse config.json architectures: {e}"))
-    })?;
-    let architecture = ModelArchitecture::detect(
-        &arch_probe.architectures,
-        arch_probe.model_type.as_deref(),
-    );
-    tracing::info!("Detected model architecture: {:?}", architecture);
 
     // ── Dispatch to architecture-specific loader ──
     match architecture {
@@ -1234,6 +1347,11 @@ pub fn load_model_from_safetensors_with_backend(
             }
 
             return Ok(Box::new(model));
+        }
+        ModelArchitecture::Qwen2Moe | ModelArchitecture::Qwen3Moe | ModelArchitecture::Olmoe => {
+            return Err(candle_core::Error::Msg(format!(
+                "{architecture:?}: MoE model loader not wired yet (12-04 Task 2)"
+            )));
         }
         ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3 => {
             let is_qwen3 = architecture == ModelArchitecture::Qwen3;
@@ -2007,6 +2125,71 @@ mod tests {
     }
 
     // ── Qwen HfConfig parsing tests ─────────────────────────────────────
+
+    fn archs(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn detect_qwen2_moe() {
+        let a = ModelArchitecture::detect_checked(&archs(&["Qwen2MoeForCausalLM"]), Some("qwen2_moe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Qwen2Moe);
+        assert_eq!(ModelArchitecture::detect(&[], Some("qwen2_moe")), ModelArchitecture::Qwen2Moe);
+        assert!(a.is_moe() && !a.is_embedding_only());
+    }
+
+    #[test]
+    fn detect_qwen3_moe() {
+        let a = ModelArchitecture::detect_checked(&archs(&["Qwen3MoeForCausalLM"]), Some("qwen3_moe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Qwen3Moe);
+        assert_eq!(ModelArchitecture::detect(&[], Some("qwen3_moe")), ModelArchitecture::Qwen3Moe);
+    }
+
+    #[test]
+    fn detect_olmoe() {
+        let a = ModelArchitecture::detect_checked(&archs(&["OlmoeForCausalLM"]), Some("olmoe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Olmoe);
+        assert_eq!(ModelArchitecture::detect(&[], Some("olmoe")), ModelArchitecture::Olmoe);
+        // Dense OLMo is not OLMoE.
+        assert_eq!(ModelArchitecture::detect(&archs(&["OlmoForCausalLM"]), Some("olmo")), ModelArchitecture::Llama);
+    }
+
+    #[test]
+    fn reject_qwen3_5_moe() {
+        for (a, mt) in [
+            (archs(&["Qwen3_5MoeForCausalLM"]), Some("qwen3_5_moe")),
+            (archs(&["Qwen3_5MoeForConditionalGeneration"]), Some("qwen3_5_moe")),
+            (Vec::new(), Some("qwen3_5_moe")),
+            (Vec::new(), Some("qwen3_5_moe_text")),
+        ] {
+            let e = ModelArchitecture::detect_checked(&a, mt).unwrap_err().to_string();
+            assert!(e.contains("unsupported") && e.contains("DeltaNet"), "{a:?} {mt:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn reject_qwen3_next() {
+        for (a, mt) in [(archs(&["Qwen3NextForCausalLM"]), Some("qwen3_next")), (Vec::new(), Some("qwen3_next"))] {
+            let e = ModelArchitecture::detect_checked(&a, mt).unwrap_err().to_string();
+            assert!(e.contains("unsupported"), "{a:?} {mt:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn arch_entry_wins_over_model_type() {
+        // Precedence: architectures array first, model_type second.
+        let a = ModelArchitecture::detect_checked(&archs(&["Qwen2ForCausalLM"]), Some("qwen3_moe")).unwrap();
+        assert_eq!(a, ModelArchitecture::Qwen2);
+    }
+
+    #[test]
+    fn routed_expert_tensor_names() {
+        assert!(is_routed_expert_tensor("model.layers.0.mlp.experts.3.gate_proj.weight"));
+        assert!(is_routed_expert_tensor("model.layers.0.mlp.experts.3.down_proj.qweight"));
+        assert!(!is_routed_expert_tensor("model.layers.0.mlp.shared_expert.gate_proj.weight"));
+        assert!(!is_routed_expert_tensor("model.layers.0.mlp.shared_experts.up_proj.weight"));
+        assert!(!is_routed_expert_tensor("model.layers.0.mlp.gate.weight"));
+    }
 
     #[test]
     fn test_hf_config_qwen2_fields() {
