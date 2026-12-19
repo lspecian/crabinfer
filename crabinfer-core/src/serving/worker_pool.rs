@@ -368,7 +368,7 @@ impl WorkerPool {
     ) -> Result<(), String> {
         let vocab = super::guided::build_vocabulary(
             self.workers[0].tokenizer(),
-            self.workers[0].eos_token_id(),
+            &[self.workers[0].eos_token_id()],
         )?;
         let cache = super::guided::IndexCache::new_default(vocab);
         super::guided::create_guided_state(constraint, &cache)?;

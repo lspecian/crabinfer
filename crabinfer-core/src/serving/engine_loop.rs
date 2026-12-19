@@ -823,11 +823,19 @@ impl EngineHandle {
         ];
         let buffer_pool = TensorBufferPool::new(&pool_specs, &device)?;
 
-        // Build vocabulary for guided decoding (graceful degradation on failure)
-        let index_cache = match guided::build_vocabulary(&tokenizer, eos_token_id) {
+        let mut eos_token_ids = vec![eos_token_id];
+        for &id in &config.extra_eos_token_ids {
+            if !eos_token_ids.contains(&id) {
+                eos_token_ids.push(id);
+            }
+        }
+
+        // Build vocabulary for guided decoding (graceful degradation on failure).
+        // Every model stop id is EOS to the guided FSM.
+        let index_cache = match guided::build_vocabulary(&tokenizer, &eos_token_ids) {
             Ok(vocab) => {
                 tracing::info!("Guided decoding vocabulary built ({} tokens)", vocab.len());
-                Some(IndexCache::new_default(vocab))
+                Some(IndexCache::new_default(vocab).with_extra_eos_token_ids(&eos_token_ids))
             }
             Err(e) => {
                 tracing::warn!("Guided decoding unavailable: vocabulary build failed: {e}");
@@ -836,12 +844,6 @@ impl EngineHandle {
         };
 
         let live = super::lifecycle::LiveToken::new();
-        let mut eos_token_ids = vec![eos_token_id];
-        for &id in &config.extra_eos_token_ids {
-            if !eos_token_ids.contains(&id) {
-                eos_token_ids.push(id);
-            }
-        }
         let engine = ServingEngineInner {
             scheduler,
             model,
@@ -4194,11 +4196,14 @@ mod kv_quant_engine_tests {
     /// Greedy tokens and finish reasons of one request (max 3 tokens) on the
     /// zero-logit ShapeModel, with primary eos `eos` and model-level extras.
     fn run_eos(eos: u32, extra: Vec<u32>) -> Vec<(u32, Option<FinishReason>)> {
+        run_eos_with(eos, extra, SamplingParams { temperature: 0.0, max_tokens: 3, ..SamplingParams::default() })
+    }
+
+    fn run_eos_with(eos: u32, extra: Vec<u32>, params: SamplingParams) -> Vec<(u32, Option<FinishReason>)> {
         let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
         let c = ServingEngineConfig { extra_eos_token_ids: extra, ..cfg(KVCacheDType::Auto) };
         let (mut eng, handle) =
             EngineHandle::build_engine(Box::new(ShapeModel::new(16, 0, true)), tok, eos, Device::Cpu, c, None).unwrap();
-        let params = SamplingParams { temperature: 0.0, max_tokens: 3, ..SamplingParams::default() };
         let mut rx = handle.submit(vec![1, 2, 3], params).unwrap();
         let mut out = Vec::new();
         for _ in 0..16 {
@@ -4224,6 +4229,24 @@ mod kv_quant_engine_tests {
         assert_ne!(t, 1000);
         assert_eq!(run_eos(1000, vec![t]), vec![(t, Some(FinishReason::EndOfSequence))]);
         assert_eq!(run_eos(t, vec![1000]), vec![(t, Some(FinishReason::EndOfSequence))]);
+    }
+
+    /// Guided decoding treats every model stop id like EOS: an extra stop id
+    /// whose text the grammar would accept is masked until the DFA is final,
+    /// then allowed (and ends the sequence). Zero logits: greedy takes the
+    /// highest allowed id, so before the fix "b" (= extra stop 1) ended the
+    /// sequence after one token, mid-grammar.
+    #[test]
+    fn guided_treats_extra_eos_token_ids_as_eos() {
+        use crate::serving::guided::GuidedConstraint;
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 8,
+            guided_constraint: Some(GuidedConstraint::Regex("[ab]{2}".to_string())),
+            ..SamplingParams::default()
+        };
+        let out = run_eos_with(1000, vec![1], params);
+        assert_eq!(out, vec![(0, None), (0, None), (1, Some(FinishReason::EndOfSequence))]);
     }
 
     #[test]

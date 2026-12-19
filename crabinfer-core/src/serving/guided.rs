@@ -29,27 +29,50 @@ pub enum GuidedConstraint {
 pub struct GuidedState {
     index: Arc<Index>,
     current_state: StateId,
+    /// Model stop ids, the vocabulary's EOS first (empty: EOS only). The
+    /// others are excluded from the DFA (`build_vocabulary`) and treated
+    /// exactly like the EOS here.
+    stop_ids: Arc<[u32]>,
 }
 
 impl GuidedState {
     /// Create a new guided state starting at the initial DFA state.
     pub fn new(index: Arc<Index>) -> Self {
+        Self::with_stop_ids(index, Arc::from([]))
+    }
+
+    /// Like `new`, with the model stop ids (`stop_ids[0]` = the vocabulary's
+    /// `eos_token_id`; the rest count as EOS too).
+    pub fn with_stop_ids(index: Arc<Index>, stop_ids: Arc<[u32]>) -> Self {
         let current_state = index.initial_state();
         Self {
             index,
             current_state,
+            stop_ids,
         }
     }
 
-    /// Get allowed token IDs at the current DFA state.
+    /// Get allowed token IDs at the current DFA state (every model stop id
+    /// wherever the EOS is allowed, i.e. in final states).
     /// Returns `None` if the state has no transitions (dead end).
     pub fn allowed_tokens(&self) -> Option<Vec<u32>> {
-        self.index.allowed_tokens(&self.current_state)
+        let mut allowed = self.index.allowed_tokens(&self.current_state)?;
+        if let Some((eos, extra)) = self.stop_ids.split_first() {
+            if !extra.is_empty() && allowed.contains(eos) {
+                allowed.extend_from_slice(extra);
+            }
+        }
+        Some(allowed)
     }
 
     /// Advance the DFA state after a token is sampled.
     /// Returns `true` if the transition was valid, `false` if no valid transition exists.
+    /// An extra stop id advances exactly like the EOS.
     pub fn advance(&mut self, token_id: u32) -> bool {
+        let token_id = match self.stop_ids.split_first() {
+            Some((&eos, extra)) if extra.contains(&token_id) => eos,
+            _ => token_id,
+        };
         match self.index.next_state(&self.current_state, &token_id) {
             Some(next) => {
                 self.current_state = next;
@@ -74,7 +97,7 @@ impl GuidedState {
     /// A fresh state on the same DFA (tests).
     #[cfg(test)]
     pub(crate) fn restarted(&self) -> GuidedState {
-        GuidedState::new(self.index.clone())
+        GuidedState::with_stop_ids(self.index.clone(), self.stop_ids.clone())
     }
 
     /// Check if there are valid non-EOS continuations from the current state.
@@ -121,6 +144,9 @@ pub const DEFAULT_MAX_ENTRIES: usize = 256;
 pub struct IndexCache {
     cache: Mutex<LruCache<String, Arc<Index>>>,
     vocabulary: Arc<Vocabulary>,
+    /// Model stop ids, `vocabulary.eos_token_id()` first (handed to every
+    /// `GuidedState`, see `with_extra_eos_token_ids`).
+    stop_ids: Arc<[u32]>,
     stats: CacheStats,
     max_entries: usize,
 }
@@ -132,6 +158,7 @@ impl IndexCache {
         Self {
             cache: Mutex::new(LruCache::new(cap)),
             vocabulary: Arc::new(vocabulary),
+            stop_ids: Arc::from([]),
             stats: CacheStats::new(),
             max_entries,
         }
@@ -140,6 +167,21 @@ impl IndexCache {
     /// Create a new cache with the default capacity of 256.
     pub fn new_default(vocabulary: Vocabulary) -> Self {
         Self::new(vocabulary, DEFAULT_MAX_ENTRIES)
+    }
+
+    /// Treat every id in `stop_ids` as EOS in the states this cache creates
+    /// (the vocabulary's own EOS is skipped). Pass the same ids given to
+    /// `build_vocabulary`, which keeps them out of the DFA.
+    pub fn with_extra_eos_token_ids(mut self, stop_ids: &[u32]) -> Self {
+        let eos = self.vocabulary.eos_token_id();
+        let mut ids = vec![eos];
+        for &id in stop_ids {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        self.stop_ids = ids.into();
+        self
     }
 
     /// Returns the configured maximum number of entries.
@@ -179,17 +221,22 @@ impl IndexCache {
 /// Build an outlines-core `Vocabulary` from a tokenizers `Tokenizer`.
 ///
 /// Extracts all token-to-id mappings from the tokenizer and constructs
-/// a Vocabulary suitable for Index construction. The eos_token_id is
-/// excluded from the mapping (as required by outlines-core).
+/// a Vocabulary suitable for Index construction. `eos_token_ids` are the
+/// model stop ids, primary EOS first: the first becomes the vocabulary's
+/// EOS and all of them are excluded from the mapping (outlines-core manages
+/// the EOS separately; the others are mapped onto it by `GuidedState`, see
+/// `IndexCache::with_extra_eos_token_ids`), so a stop token's text can never
+/// satisfy the grammar mid-output.
 pub fn build_vocabulary(
     tokenizer: &tokenizers::Tokenizer,
-    eos_token_id: u32,
+    eos_token_ids: &[u32],
 ) -> Result<Vocabulary, String> {
+    let &eos_token_id = eos_token_ids.first().ok_or("build_vocabulary: no eos token id")?;
     let vocab = tokenizer.get_vocab(true);
     let mut vocabulary = Vocabulary::new(eos_token_id);
     for (token_str, token_id) in vocab {
-        // Skip the EOS token -- outlines-core manages it separately
-        if token_id == eos_token_id {
+        // Skip the stop tokens -- treated as EOS, never as DFA transitions
+        if eos_token_ids.contains(&token_id) {
             continue;
         }
         if let Err(e) = vocabulary.try_insert(token_str, token_id) {
@@ -218,7 +265,7 @@ pub fn create_guided_state(
             .get_or_create(pattern)
             .map_err(|e| format!("Failed to build Index from regex: {e}"))?,
     };
-    Ok(GuidedState::new(index))
+    Ok(GuidedState::with_stop_ids(index, cache.stop_ids.clone()))
 }
 
 /// Apply guided decoding mask: set disallowed token logits to NEG_INFINITY.
@@ -420,6 +467,45 @@ mod tests {
                 i
             );
         }
+    }
+
+    /// Every model stop id is EOS to the guided FSM (Qwen2.5 lists
+    /// [<|im_end|>, <|endoftext|>]): the extra ids are never DFA transitions
+    /// (their text must not satisfy the grammar mid-output, which would end
+    /// the sequence there) and are allowed exactly where the primary EOS is.
+    #[test]
+    fn test_extra_eos_token_ids_treated_as_eos() {
+        let json = r#"{
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "a",
+                      "vocab": {"\"": 0, "a": 1, "<|im_end|>": 2, "<|endoftext|>": 3}}
+        }"#;
+        let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap();
+        let (eos, extra) = (2u32, 3u32);
+        let vocab = build_vocabulary(&tok, &[eos, extra]).unwrap();
+        let cache = IndexCache::new_default(vocab).with_extra_eos_token_ids(&[eos, extra]);
+        // A JSON-string-like regex whose body accepts the stop tokens' text.
+        let constraint = GuidedConstraint::Regex(r#""[^"]*""#.to_string());
+        let mut st = create_guided_state(&constraint, &cache).unwrap();
+        let sorted = |st: &GuidedState| {
+            let mut v = st.allowed_tokens().unwrap_or_default();
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(&st), vec![0]);
+        assert!(st.advance(0));
+        // Inside the string: not final, so no stop id at all.
+        assert_eq!(sorted(&st), vec![0, 1], "extra stop id allowed mid-grammar");
+        assert!(st.advance(1));
+        assert!(st.advance(0));
+        assert!(st.is_complete());
+        // Final: every stop id is allowed, like the primary EOS.
+        assert_eq!(sorted(&st), vec![eos, extra]);
+        let mut via_eos = st.clone();
+        let mut via_extra = st.clone();
+        assert_eq!(via_eos.advance(eos), via_extra.advance(extra));
+        assert!(via_eos.same_position(&via_extra));
     }
 
     #[test]
