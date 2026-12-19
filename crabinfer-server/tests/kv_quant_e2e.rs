@@ -1,0 +1,216 @@
+//! HTTP-level tests for KV cache quantization (`--kv`) through the real
+//! server state and router: startup refusals, the pinned KV byte budget
+//! (`--kv-cache-memory-bytes`) and the KV mode / bytes-per-block gauges.
+//! CPU only, no network. int8 / k8v4 serving is added by 13-06 / 13-09.
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use crabinfer_core::serving::gpu_memory::MemoryBudget;
+use crabinfer_core::serving::models::ModelConfig;
+use crabinfer_core::serving::quantization::{KVCacheDType, KvCacheSpec};
+use crabinfer_core::serving::testing::tiny_llama::{self, write_tiny_llama};
+use crabinfer_core::serving::testing::tiny_moe::write_tiny_moe;
+use crabinfer_server::state::AppState;
+use crabinfer_server::{build_state, config, kv_blocks_for, routes, ServerConfig};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+// ── helpers ──
+
+fn base_config(dir: &std::path::Path, kv: &str, kv_bytes: Option<u64>) -> ServerConfig {
+    ServerConfig {
+        model_path: dir.to_string_lossy().to_string(),
+        serving: true,
+        cpu: true,
+        workers: 1,
+        enforce_eager: true,
+        block_size: 16,
+        max_num_seqs: 4,
+        max_num_batched_tokens: 256,
+        kv_cache_dtype: kv.to_string(),
+        kv_cache_memory_bytes: kv_bytes,
+        ..ServerConfig::default()
+    }
+}
+
+/// Tiny dense Llama (2 layers, 4q/2kv heads, head 16) served with `kv`.
+fn dense_state(dir: &std::path::Path, kv: &str, kv_bytes: Option<u64>) -> Result<Arc<AppState>, String> {
+    write_tiny_llama(dir).map_err(|e| e.to_string())?;
+    build_state(&base_config(dir, kv, kv_bytes)).map_err(|e| e.to_string())
+}
+
+/// Tiny DeepSeek-V2 MLA MoE served with `kv`.
+fn mla_state(dir: &std::path::Path, kv: &str) -> Result<Arc<AppState>, String> {
+    write_tiny_moe(dir).map_err(|e| e.to_string())?;
+    build_state(&base_config(dir, kv, None)).map_err(|e| e.to_string())
+}
+
+fn tiny_llama_config() -> ModelConfig {
+    ModelConfig {
+        hidden_size: tiny_llama::HIDDEN,
+        intermediate_size: tiny_llama::INTER,
+        num_heads: tiny_llama::NUM_HEADS,
+        num_kv_heads: tiny_llama::NUM_KV_HEADS,
+        num_layers: tiny_llama::NUM_LAYERS,
+        head_size: tiny_llama::HEAD_SIZE,
+        vocab_size: tiny_llama::VOCAB,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10000.0,
+        rope_dim: tiny_llama::HEAD_SIZE,
+        max_seq_len: tiny_llama::MAX_POS,
+    }
+}
+
+async fn post_json(state: &Arc<AppState>, path: &str, body: Value) -> (StatusCode, Value) {
+    let app = routes::create_router(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 24).await.unwrap();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+async fn get_text(state: &Arc<AppState>, path: &str) -> (StatusCode, String) {
+    let app = routes::create_router(state.clone());
+    let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 24).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn metric(text: &str, name: &str) -> Option<f64> {
+    text.lines()
+        .find(|l| !l.starts_with('#') && l.split_whitespace().next() == Some(name))
+        .and_then(|l| l.split_whitespace().last())
+        .and_then(|v| v.parse().ok())
+}
+
+fn expect_err(r: Result<Arc<AppState>, String>) -> String {
+    match r {
+        Ok(_) => panic!("build_state unexpectedly succeeded"),
+        Err(e) => e,
+    }
+}
+
+// ── refusals ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_fp8() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = expect_err(dense_state(dir.path(), "fp8", None));
+    assert!(err.contains("sm_89"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_int8_on_mla() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = expect_err(mla_state(dir.path(), "int8"));
+    assert!(err.contains("does not route through PagedAttentionLayer quant dispatch"), "{err}");
+    assert!(err.contains("deepseek_v2"), "arch name from config.json: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_k8v4_head16() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = expect_err(dense_state(dir.path(), "k8v4", None));
+    assert!(err.contains("head_size"), "{err}");
+}
+
+#[test]
+fn refuses_conflicting_flags() {
+    // Same resolution main.rs and `crabinfer serve` use for --kv / --kv-cache-dtype.
+    let err = config::resolve_kv_flags(Some("int8"), Some("fp16")).unwrap_err();
+    assert!(err.contains("--kv and --kv-cache-dtype disagree"), "{err}");
+    assert_eq!(
+        config::resolve_kv_flags(Some("int8"), Some("int8")).unwrap().as_deref(),
+        Some("int8")
+    );
+}
+
+// ── budget and gauges ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_override_sets_blocks_auto() {
+    let mc = tiny_llama_config();
+    let bpb = KvCacheSpec::new(KVCacheDType::Auto, candle_core::DType::F32, &mc, mc.num_layers, 16)
+        .unwrap()
+        .bytes_per_block();
+    let pinned = 64 * bpb as u64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dense_state(dir.path(), "auto", Some(pinned)).expect("build_state");
+    let report = state.kv_budget.clone().expect("kv budget report");
+    assert_eq!(report.kv_mode, "f32");
+    assert_eq!(report.bytes_per_block, bpb as u64);
+    assert_eq!(report.budget_bytes, pinned);
+    assert_eq!(report.blocks_per_worker, 64);
+
+    let (status, body) = post_json(
+        &state,
+        "/v1/chat/completions",
+        json!({"model": "x", "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 4, "temperature": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let text = body["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    assert!(!text.is_empty(), "body: {body}");
+
+    let (_, m) = get_text(&state, "/metrics").await;
+    assert!(m.contains("# TYPE crabinfer_kv_cache_dtype gauge"), "{m}");
+    assert!(m.contains("crabinfer_kv_cache_dtype{dtype=\"f32\"} 1"), "{m}");
+    assert_eq!(metric(&m, "crabinfer_kv_bytes_per_block"), Some(report.bytes_per_block as f64));
+    assert_eq!(metric(&m, "crabinfer_kv_cache_blocks_total"), Some(64.0));
+    let budget = metric(&m, "crabinfer_kv_budget_bytes").expect("budget gauge");
+    let allocated = metric(&m, "crabinfer_kv_allocated_bytes").expect("allocated gauge");
+    assert_eq!(budget, pinned as f64);
+    assert!(allocated <= budget, "allocated {allocated} > budget {budget}");
+}
+
+/// Same pinned budget, fp16 vs int8: the server's block plan (no allocation)
+/// gives int8 ~1.9x the blocks at D=64 and 1.6x at head 16 (scales count).
+#[test]
+fn budget_ratio_fp16_vs_int8_startup() {
+    let budget = MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0);
+    let pinned = 64u64 << 20;
+    let plan = |kv: &str, mc: &ModelConfig| {
+        let cfg = ServerConfig {
+            kv_cache_dtype: kv.to_string(),
+            kv_cache_memory_bytes: Some(pinned),
+            ..ServerConfig::default()
+        };
+        kv_blocks_for(&cfg, mc, mc.num_layers, candle_core::DType::F16, &budget, None).unwrap()
+    };
+    let d64 = ModelConfig {
+        hidden_size: 512,
+        num_heads: 8,
+        num_kv_heads: 4,
+        num_layers: 8,
+        head_size: 64,
+        rope_dim: 64,
+        ..tiny_llama_config()
+    };
+    for (mc, min_ratio) in [(d64, 1.85), (tiny_llama_config(), 1.55)] {
+        let f16 = plan("fp16", &mc);
+        let i8 = plan("int8", &mc);
+        assert_eq!(f16.kv_mode, "fp16");
+        assert_eq!(i8.kv_mode, "int8");
+        assert_eq!(f16.split.kv_bytes, pinned as usize);
+        assert!(i8.split.blocks_per_worker * i8.bytes_per_block <= pinned as usize);
+        let ratio = i8.split.blocks_per_worker as f64 / f16.split.blocks_per_worker as f64;
+        assert!(ratio >= min_ratio, "head {}: int8/fp16 = {ratio}", mc.head_size);
+    }
+}
+
+// ── int8 serving (13-06) ──
+
+// ── k8v4 serving (13-09) ──

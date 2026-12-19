@@ -65,6 +65,18 @@ pub fn pinned_gauge_text() -> String {
     )
 }
 
+/// KV mode and bytes-per-block gauges (from the startup KvBudgetReport).
+pub fn kv_mode_gauge_text(kv_mode: &str, bytes_per_block: u64) -> String {
+    format!(
+        "# HELP crabinfer_kv_cache_dtype KV cache mode as resolved at startup (label dtype).\n\
+         # TYPE crabinfer_kv_cache_dtype gauge\n\
+         crabinfer_kv_cache_dtype{{dtype=\"{kv_mode}\"}} 1\n\
+         # HELP crabinfer_kv_bytes_per_block KV cache bytes per block (data + scale planes, all layers).\n\
+         # TYPE crabinfer_kv_bytes_per_block gauge\n\
+         crabinfer_kv_bytes_per_block {bytes_per_block}\n"
+    )
+}
+
 pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let m = &state.metrics;
     let requests_total = m.requests_total.load(Ordering::Relaxed);
@@ -146,6 +158,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                  crabinfer_kv_allocated_bytes {allocated}\n",
                 b.budget_bytes
             ));
+            out.push_str(&kv_mode_gauge_text(&b.kv_mode, b.bytes_per_block));
         }
         out.push_str(&format!(
             "# HELP crabinfer_cuda_graphs_enabled 1 if CUDA graph capture is enabled for the served model.\n\
@@ -383,5 +396,19 @@ mod pinned_tests {
         assert!(t.contains("# TYPE crabinfer_pinned_host_bytes gauge"));
         let v = t.lines().last().unwrap().split_whitespace().last().unwrap();
         assert!(v.parse::<u64>().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod kv_mode_tests {
+    use super::*;
+
+    #[test]
+    fn metrics_exposes_kv_mode_gauges() {
+        let t = kv_mode_gauge_text("int8", 4352);
+        assert!(t.contains("# TYPE crabinfer_kv_cache_dtype gauge"));
+        assert!(t.contains("crabinfer_kv_cache_dtype{dtype=\"int8\"} 1\n"), "{t}");
+        assert!(t.contains("# TYPE crabinfer_kv_bytes_per_block gauge"));
+        assert!(t.contains("crabinfer_kv_bytes_per_block 4352\n"), "{t}");
     }
 }
