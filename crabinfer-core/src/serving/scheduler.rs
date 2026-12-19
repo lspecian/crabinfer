@@ -109,11 +109,13 @@ impl SchedulerOutput {
 ///
 /// The single hashing path shared by admission-time lookup and
 /// `register_completed_blocks`, so both produce identical hashes. `prev` is the
-/// hash of block `from_block - 1` (None when `from_block == 0`).
+/// hash of block `from_block - 1` (None when `from_block == 0`). `kv_tag` is
+/// the KV-mode tag (`KvCacheSpec::hash_tag()`, 0 for float caches).
 fn salted_block_hash_chain(
     prompt_tokens: &[u32],
     block_size: usize,
     salt: Option<&str>,
+    kv_tag: u64,
     prev: Option<BlockHash>,
     from_block: usize,
     to_block: usize,
@@ -123,10 +125,11 @@ fn salted_block_hash_chain(
     (from_block..to_block)
         .map(|block_idx| {
             let start = block_idx * block_size;
-            let hash = BlockHash::from_tokens_salted(
+            let hash = BlockHash::from_tokens_keyed(
                 &prompt_tokens[start..start + block_size],
                 prev,
                 salt,
+                kv_tag,
             );
             prev = Some(hash);
             hash
@@ -161,6 +164,9 @@ pub struct Scheduler {
 
     /// Monotonic counter for sequence IDs.
     next_seq_id: SeqId,
+
+    /// KV-mode tag mixed into block hashes (0 = float KV, legacy hashes).
+    kv_hash_tag: u64,
 }
 
 impl Scheduler {
@@ -176,7 +182,19 @@ impl Scheduler {
             sequences: HashMap::new(),
             next_arrival_order: 0,
             next_seq_id: 1,
+            kv_hash_tag: 0,
         }
+    }
+
+    /// Set the KV-mode block-hash tag (`KvCacheSpec::hash_tag()`). Must be set
+    /// before any request is admitted; 0 keeps the legacy float-KV hashes.
+    pub fn set_kv_hash_tag(&mut self, tag: u64) {
+        self.kv_hash_tag = tag;
+    }
+
+    /// The KV-mode block-hash tag in use.
+    pub fn kv_hash_tag(&self) -> u64 {
+        self.kv_hash_tag
     }
 
     /// Add a new request to the scheduler.
@@ -715,6 +733,7 @@ impl Scheduler {
             &seq.prompt_tokens,
             block_size,
             seq.sampling_params.cache_salt.as_deref(),
+            self.kv_hash_tag,
             None,
             0,
             max_blocks,
@@ -763,8 +782,8 @@ impl Scheduler {
     /// The `(block_idx + 1) * block_size > num_computed` guard skips partial blocks.
     ///
     /// # Salt semantics
-    /// Delegates entirely to `BlockHash::from_tokens_salted`. When `cache_salt` is
-    /// `None`, the call is equivalent to `BlockHash::from_tokens` (backward compat).
+    /// Delegates to `BlockHash::from_tokens_keyed` with the scheduler's KV-mode
+    /// tag. With `cache_salt == None` and tag 0 it equals `BlockHash::from_tokens`.
     pub fn register_completed_blocks(&mut self, seq_id: SeqId) {
         let block_size = self.kv_cache.block_size();
 
@@ -802,6 +821,7 @@ impl Scheduler {
             &prompt_tokens,
             block_size,
             salt.as_deref(),
+            self.kv_hash_tag,
             prev_hash,
             already_registered,
             end_block,
@@ -1086,6 +1106,43 @@ mod tests {
     }
 
     #[test]
+    fn kv_tag_scheduler_registers_keyed_hashes_and_admission_hits() {
+        use crate::serving::quantization::KV_TAG_INT8_V1;
+        let prompt: Vec<u32> = (0u32..40).collect(); // 2 full blocks + 8
+        for (tag, salt) in [(KV_TAG_INT8_V1, None), (KV_TAG_INT8_V1, Some("t")), (0, None)] {
+            let mut sched = test_scheduler(32);
+            sched.set_kv_hash_tag(tag);
+            assert_eq!(sched.kv_hash_tag(), tag);
+            let mut params = default_params();
+            params.cache_salt = salt.map(str::to_string);
+            let id = sched.add_request(prompt.clone(), params.clone());
+            let out = sched.schedule();
+            let n = out.scheduled.iter().find(|s| s.seq_id == id).unwrap().num_tokens;
+            sched.update_after_step(id, n);
+            sched.register_completed_blocks(id);
+            let h0 = BlockHash::from_tokens_keyed(&prompt[..16], None, salt, tag);
+            let h1 = BlockHash::from_tokens_keyed(&prompt[16..32], Some(h0), salt, tag);
+            assert_eq!(sched.get_sequence(id).unwrap().block_hashes, vec![h0, h1]);
+            if tag == 0 {
+                let legacy = BlockHash::from_tokens_salted(&prompt[..16], None, salt);
+                assert_eq!(h0, legacy);
+            } else {
+                assert_ne!(h0, BlockHash::from_tokens_salted(&prompt[..16], None, salt));
+            }
+            sched.finish_sequence(id, FinishReason::MaxTokens);
+            sched.schedule();
+            sched.remove_finished(id);
+
+            // Admission-time lookup uses the same tagged chain and hits.
+            let id_b = sched.add_request(prompt.clone(), params);
+            let out = sched.schedule();
+            let s = out.scheduled.iter().find(|s| s.seq_id == id_b).unwrap();
+            assert_eq!(s.num_tokens, 8, "tag {tag:#x}: 32 cached tokens reused");
+            assert_eq!(sched.prefix_cache_hit_tokens(), 32);
+        }
+    }
+
+    #[test]
     fn prefix_reuse_register_continues_chain() {
         let mut sched = test_scheduler(32);
         let prompt: Vec<u32> = (0u32..56).collect(); // 3 full blocks + 8
@@ -1100,7 +1157,7 @@ mod tests {
         sched.register_completed_blocks(id_b);
         let seq = sched.get_sequence(id_b).unwrap();
         // 2 hit hashes + 1 newly registered block, same chain as a cold run.
-        let want = salted_block_hash_chain(&prompt, 16, None, None, 0, 3);
+        let want = salted_block_hash_chain(&prompt, 16, None, 0, None, 0, 3);
         assert_eq!(seq.block_hashes, want);
 
         // A third request now hits all 3 blocks.
@@ -1612,7 +1669,7 @@ mod tests {
         }
         let seq = sched.get_sequence(b).unwrap();
         assert_eq!(seq.num_computed_tokens(), 60);
-        assert_eq!(seq.block_hashes, salted_block_hash_chain(&prompt, 16, None, None, 0, 3));
+        assert_eq!(seq.block_hashes, salted_block_hash_chain(&prompt, 16, None, 0, None, 0, 3));
         // Hit counted once despite multiple steps.
         assert_eq!(sched.prefix_cache_hits(), 1);
     }

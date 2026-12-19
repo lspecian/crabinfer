@@ -236,6 +236,8 @@ pub struct EngineHandle {
     spec_metrics: Arc<SpecMetrics>,
     /// MoE step counters (updated by the engine loop, 12-06).
     moe_metrics: Arc<MoeMetrics>,
+    /// KV-mode block-hash tag the scheduler uses (`KvCacheSpec::hash_tag`).
+    kv_hash_tag: u64,
 }
 
 /// Speculative decoding setup for [`EngineHandle::start_with_spec`].
@@ -393,6 +395,7 @@ impl Clone for EngineHandle {
             embedding_model: self.embedding_model.clone(),
             spec_metrics: self.spec_metrics.clone(),
             moe_metrics: self.moe_metrics.clone(),
+            kv_hash_tag: self.kv_hash_tag,
         }
     }
 }
@@ -769,6 +772,7 @@ impl EngineHandle {
             embedding_model: None,
             spec_metrics,
             moe_metrics,
+            kv_hash_tag: 0,
         };
         Ok((engine, handle))
     }
@@ -821,6 +825,7 @@ impl EngineHandle {
             embedding_model: Some(Arc::new(Mutex::new(model))),
             spec_metrics: Arc::new(SpecMetrics::new()),
             moe_metrics: Arc::new(MoeMetrics::default()),
+            kv_hash_tag: 0,
         }
     }
 
@@ -928,6 +933,12 @@ impl EngineHandle {
     /// Number of decode steps served by CUDA graph replay so far.
     pub fn cuda_graph_replays(&self) -> u64 {
         self.cuda_graph_replays.load(Ordering::Relaxed)
+    }
+
+    /// KV-mode block-hash tag (0 for float KV caches). `WorkerPool` mixes it
+    /// into routing hashes so they equal the scheduler's registered hashes.
+    pub fn kv_hash_tag(&self) -> u64 {
+        self.kv_hash_tag
     }
 
     /// MoE step counters (all zero for dense models).
