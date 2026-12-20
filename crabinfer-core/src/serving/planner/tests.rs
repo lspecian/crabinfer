@@ -61,7 +61,7 @@ fn moe_30b_a3b() -> ModelMeta {
         weight_bytes_total: 17_100_000_000,
         expert_bytes_total: 15_200_000_000,
         non_expert_bytes: 1_900_000_000,
-        moe: Some(MoeMeta { layers: 48, experts: 128, top_k: 8, expert_bytes: 15_200_000_000 / (48 * 128) }),
+        moe: Some(MoeMeta { layers: 48, experts: 128, top_k: 8, expert_bytes: 15_200_000_000 / (48 * 128), expert_shape: Some((2048, 768)) }),
         weight_format: WeightFormat::Gptq,
         serving_dtype: DType::BF16,
         supports_quantized_kv: true,
@@ -300,4 +300,89 @@ fn format_table_layout() {
     assert_eq!(lines.len(), 3 + rows.len());
     assert!(t.contains("experts (cpu 48, cache 412)"));
     assert!(t.contains("bf16") && t.contains("int8") && t.contains("weights exceed VRAM"));
+}
+
+// ─── 17-07: Phase 14 offload rows ─────────────────────────────────────────
+
+fn offload_rows_of(m: &ModelMeta, hw: &HardwareInfo) -> Vec<PlanRow> {
+    plan(m, hw, &PlanRequest::default(), &Phase14OffloadBudget)
+        .into_iter()
+        .filter(|r| r.offload != OffloadChoice::None)
+        .collect()
+}
+
+#[test]
+fn offload_rows_moe() {
+    use crate::serving::expert_offload::budget as eb;
+    let m = moe_30b_a3b();
+    let hw = hw6();
+    let rows = offload_rows_of(&m, &hw);
+    assert!(!rows.is_empty());
+    let fit = rows
+        .iter()
+        .find(|r| r.fits && matches!(r.offload, OffloadChoice::Experts { cache_slots, .. } if cache_slots > 0))
+        .expect("a fitting offload row with cache slots");
+    // RAM need is Phase 14's arena reservation for the experts (Q4_0, ExpertShape::expert_bytes).
+    let per_slot = crate::serving::expert_offload::ExpertShape { hidden: 2048, inter: 768 }.expert_bytes() as u64;
+    assert_eq!(per_slot, 2_654_208);
+    let arena = eb::plan_arena(per_slot * 48 * 128, &hw.ram, None, hw.ram_floor).unwrap();
+    assert_eq!(fit.ram_need, arena.arena_bytes);
+    // Cache slots are plan_vram_cache's for the same inputs.
+    let req = PlanRequest::default();
+    let spec = KvCacheSpec::new(fit.kv, m.serving_dtype, &m.kv_cfg, m.num_kv_layers, req.block_size).unwrap();
+    let t = offload::vram_terms(&m, &hw, &req, &spec, fit.max_model_len);
+    let planned = eb::plan_vram_cache(Some(t.free_for_cache), eb::DEFAULT_VRAM_FLOOR, 0, t.activations, eb::MARGIN, per_slot, None);
+    let OffloadChoice::Experts { n_cpu_moe, cache_slots } = fit.offload.clone() else { unreachable!() };
+    assert_eq!(cache_slots, planned.slots.min((48 - n_cpu_moe) * 128));
+    assert_eq!(t.batch, 4);
+    assert_eq!(t.kv_blocks, crate::serving::gpu_memory::offload_kv_blocks(4, fit.max_model_len, 16));
+    assert!(fit.notes.iter().any(|n| n.contains("single worker, batch cap 4")), "{:?}", fit.notes);
+    // n_cpu_moe grid {0, 12, 24, 48}; all-CPU rows have 0 slots.
+    let grid: std::collections::BTreeSet<usize> = rows
+        .iter()
+        .map(|r| match r.offload {
+            OffloadChoice::Experts { n_cpu_moe, .. } => n_cpu_moe,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(grid.into_iter().collect::<Vec<_>>(), vec![0, 12, 24, 48]);
+    assert!(rows.iter().all(|r| match r.offload {
+        OffloadChoice::Experts { n_cpu_moe: 48, cache_slots } => cache_slots == 0,
+        _ => true,
+    }));
+    // choose() at 16K picks an offload row (no-offload rows cannot hold 17 GB of weights).
+    let all = plan(&m, &hw, &PlanRequest::default(), &Phase14OffloadBudget);
+    let c = choose(&all, 16384).expect("a choice");
+    assert!(matches!(c.offload, OffloadChoice::Experts { .. }), "{c:?}");
+    // VRAM need = overhead + non-expert + KV + activations + floor + cache, within the device.
+    let OffloadChoice::Experts { cache_slots, .. } = c.offload.clone() else { unreachable!() };
+    let spec = KvCacheSpec::new(c.kv, m.serving_dtype, &m.kv_cfg, m.num_kv_layers, 16).unwrap();
+    let t = offload::vram_terms(&m, &hw, &req, &spec, c.max_model_len);
+    assert_eq!(
+        c.vram_need,
+        CUDA_CTX_OVERHEAD_BYTES + m.non_expert_bytes + t.kv_bytes + t.activations + t.floor + cache_slots as u64 * per_slot
+    );
+    assert!(c.vram_need <= hw.vram_total);
+}
+
+#[test]
+fn offload_rows_dense() {
+    assert!(offload_rows_of(&dense_05b(), &hw6()).is_empty());
+    assert!(offload_rows_of(&dense_7b_gptq(), &hw6()).is_empty());
+}
+
+#[test]
+fn ram_budget_used() {
+    let m = moe_30b_a3b();
+    let mut hw = hw6();
+    assert!(offload_rows_of(&m, &hw).iter().any(|r| r.fits));
+    hw.ram_reserved_elsewhere = 20 << 30;
+    let rows = offload_rows_of(&m, &hw);
+    assert!(rows.iter().all(|r| !r.fits), "20 GiB reserved elsewhere leaves no room for a 16 GB arena");
+    assert!(rows.iter().all(|r| r.notes.iter().any(|n| n.contains("reserved by other consumers"))), "{:?}", rows[0].notes);
+    // Not enough RAM at all: Phase 14's plan_arena refusal becomes a note.
+    let small = HardwareInfo::fixed(6144, 8192);
+    let rows = offload_rows_of(&m, &small);
+    assert!(rows.iter().all(|r| !r.fits));
+    assert!(rows[0].notes.iter().any(|n| n.contains("exceeds host RAM budget")), "{:?}", rows[0].notes);
 }

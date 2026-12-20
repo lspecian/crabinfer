@@ -45,6 +45,13 @@ pub const NVIDIA_SMI_QUERY: &[&str] = &[
     "--format=csv,noheader,nounits",
 ];
 
+/// GPU 0 driver-reserved VRAM (MiB). nvidia-smi's memory.total includes it, CUDA's
+/// total (cudaMemGetInfo, which `--gpu-memory-utilization` applies to) does not:
+/// 6144 total, 340 reserved, CUDA total 5806 MiB on the RTX 3060 Laptop (17-07,
+/// docs/validation/autofit-3060.md). Separate query: older drivers lack the field.
+pub const NVIDIA_SMI_RESERVED_QUERY: &[&str] =
+    &["nvidia-smi", "--query-gpu=memory.reserved", "--format=csv,noheader,nounits"];
+
 /// Parsed GPU 0 line: (name, total MiB, free MiB, (major, minor)).
 pub type GpuLine = (String, u64, u64, (u32, u32));
 
@@ -90,7 +97,13 @@ impl HardwareInfo {
     pub fn detect_with(acct: &HostRamAccountant, runner: CmdRunner) -> HardwareInfo {
         let gpu = runner(NVIDIA_SMI_QUERY).as_deref().and_then(parse_nvidia_smi);
         let (device, vram_total, vram_free) = match gpu {
-            Some((name, total, free, sm)) => (PlanDevice::Cuda { name, sm }, total * MIB, free * MIB),
+            Some((name, total, free, sm)) => {
+                let reserved = runner(NVIDIA_SMI_RESERVED_QUERY)
+                    .and_then(|o| o.lines().map(str::trim).find(|l| !l.is_empty()).and_then(|l| l.parse::<u64>().ok()))
+                    .filter(|r| *r < total)
+                    .unwrap_or(0);
+                (PlanDevice::Cuda { name, sm }, (total - reserved) * MIB, free * MIB)
+            }
             None => (PlanDevice::Cpu, 0, 0),
         };
         HardwareInfo {
@@ -185,6 +198,9 @@ mod tests {
         let acct = HostRamAccountant::new();
         acct.set_free_floor(1 << 30);
         let h = HardwareInfo::detect_with(&acct, |argv| {
+            if argv == NVIDIA_SMI_RESERVED_QUERY {
+                return None; // driver without memory.reserved
+            }
             assert_eq!(argv, NVIDIA_SMI_QUERY);
             Some("NVIDIA GeForce RTX 3060 Laptop GPU, 6144, 6000, 8.6\n".into())
         });
@@ -193,6 +209,25 @@ mod tests {
         assert_eq!(h.vram_free, 6000 * MIB);
         assert_eq!(h.ram_floor, 1 << 30);
         assert_eq!(h.ram_reserved_elsewhere, 0);
+    }
+
+    #[test]
+    fn hardware_detect_subtracts_reserved() {
+        let acct = HostRamAccountant::new();
+        let h = HardwareInfo::detect_with(&acct, |argv| {
+            Some(if argv == NVIDIA_SMI_RESERVED_QUERY {
+                "340\n".into()
+            } else {
+                "NVIDIA GeForce RTX 3060 Laptop GPU, 6144, 5788, 8.6\n".into()
+            })
+        });
+        assert_eq!(h.vram_total, (6144 - 340) * MIB, "CUDA-visible total");
+        assert_eq!(h.vram_free, 5788 * MIB);
+        // Garbage or reserved >= total: ignored.
+        let h = HardwareInfo::detect_with(&acct, |argv| {
+            Some(if argv == NVIDIA_SMI_RESERVED_QUERY { "[N/A]".into() } else { "G, 6144, 5788, 8.6".into() })
+        });
+        assert_eq!(h.vram_total, 6144 * MIB);
     }
 
     #[test]

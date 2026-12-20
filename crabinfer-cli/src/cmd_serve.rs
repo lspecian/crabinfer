@@ -36,7 +36,11 @@ pub fn run(
     block_size: Option<usize>,
     tensor_parallel_size: Option<usize>,
     pipeline_parallel_stages: Option<usize>,
+    // [17-10 lifecycle]
+    lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
     host_kv: config::HostKvArgs,
+    // [17-07 autofit]
+    autofit: crabinfer_server::autofit::AutofitArgs,
 ) {
     // 1. Load TOML config
     let toml_cfg = match config::load_config(config_path.map(Path::new)) {
@@ -98,12 +102,17 @@ pub fn run(
         pipeline_parallel_stages,
         normalize_agent_headers: None,
         // [17-10 lifecycle]
+        lazy: lifecycle.lazy_override(),
+        idle_unload_secs: lifecycle.idle_unload,
+        load_timeout_secs: lifecycle.load_timeout,
+        auto_load: lifecycle.auto_load_override(),
 
         ..Default::default()
     };
     let mut overrides = overrides;
     host_kv.apply(&mut overrides);
     // [17-07 autofit]
+    autofit.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 

@@ -8,6 +8,7 @@ mod cmd_mcp;
 mod cmd_models;
 mod cmd_run;
 mod cmd_serve;
+mod cmd_plan;
 
 use clap::{Parser, Subcommand};
 
@@ -23,6 +24,8 @@ enum Commands {
     /// Show device capabilities and recommended models
     Info,
     // [17-07 plan]
+    /// What fits on this machine: weight quant x KV x context x expert offload rows (metadata only)
+    Plan(cmd_plan::PlanArgs),
 
 
     /// One-shot inference
@@ -299,11 +302,17 @@ enum Commands {
         #[arg(long)]
         pipeline_parallel_stages: Option<usize>,
         // [17-10 lifecycle]
+        // --lazy, --idle-unload, --load-timeout, --no-auto-load (17-10)
+        #[command(flatten)]
+        lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
 
         // host KV tier (16-05)
         #[command(flatten)]
         host_kv: crabinfer_server::config::HostKvArgs,
         // [17-07 autofit]
+        // --auto-fit, --auto-fit-target-ctx (17-07)
+        #[command(flatten)]
+        autofit: crabinfer_server::autofit::AutofitArgs,
 
     },
     // [17-08 connect]
@@ -420,6 +429,7 @@ fn main() {
     match cli.command {
         Commands::Info => cmd_info::run(),
         // [17-07 plan]
+        Commands::Plan(a) => std::process::exit(cmd_plan::run(&a)),
 
         Commands::Run {
             model,
@@ -527,9 +537,11 @@ fn main() {
             tensor_parallel_size,
             pipeline_parallel_stages,
             // [17-10 lifecycle]
+            lifecycle,
 
             host_kv,
             // [17-07 autofit]
+            autofit,
 
         } => cmd_serve::run(
             config.as_deref(),
@@ -567,9 +579,11 @@ fn main() {
             tensor_parallel_size,
             pipeline_parallel_stages,
             // [17-10 lifecycle]
+            lifecycle,
 
             host_kv,
             // [17-07 autofit]
+            autofit,
 
         ),
         // [17-08 connect]
