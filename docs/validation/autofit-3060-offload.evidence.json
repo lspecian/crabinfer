@@ -1,0 +1,36 @@
+{
+  "commit": "cfc0f7138f64fe020c721e989a849940398fe22e",
+  "tree_clean": true,
+  "models": [
+    {
+      "id": "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+      "row": {
+        "weights": "native",
+        "kv": "k8v4",
+        "max_model_len": 16384,
+        "offload": {
+          "n_cpu_moe": 0,
+          "cache_slots": 68
+        },
+        "vram_need": 6000242688,
+        "ram_need": 16307453952,
+        "fits": true,
+        "headroom_vram": 68915200,
+        "headroom_ram": 9136828416,
+        "notes": [
+          "single worker, batch cap 4"
+        ]
+      },
+      "predicted": 6000242688,
+      "measured": 4611637248,
+      "tolerance": 691745587.1999999,
+      "chat_ok": true,
+      "oom": false,
+      "pass": false,
+      "reason": "|predicted - measured| 1324 MiB > tolerance 660 MiB",
+      "server_chosen": "weights native, KV k8v4, ctx 16384, expert offload"
+    }
+  ],
+  "verdict": "FAIL",
+  "reason": "Qwen/Qwen3-30B-A3B-GPTQ-Int4: |predicted - measured| 1324 MiB > tolerance 660 MiB"
+}
