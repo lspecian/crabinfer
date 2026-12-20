@@ -100,7 +100,7 @@ def default_config():
                                PLANNING + "/phases/04-production-infrastructure/04-VERIFICATION.md"],
                      "absent": {"pattern": "update_guided_cache_stats", "dir": "crabinfer-server/src"},
                      "what": "01/04 VERIFICATION.md present; no update_guided_cache_stats in crabinfer-server/src"},
-        "FOUND-06": {"kind": "human", "plan": "11-07", "doc": "docs/validation/h100-v1.1.md",
+        "FOUND-06": {"kind": "human", "plan": "11-07", "doc": "docs/validation/h100-validation-v1.1.md",
                      "what": "11-07 H100 validation record"},
         "KVQ-02": {"kind": "verdict_doc", "doc": v + "kv-quality-int8.md", "pass_re": r"^Verdict: PASS\b",
                    "partial_re": r"partial", "what": "int8 gate result of record (last `Verdict:` line)"},
@@ -117,19 +117,11 @@ def default_config():
         "KVQ-04": ("partial", "owner decision 2026-12-19: k8v4 ships experimental; the k8v4 gate FAILs "
                    "on the v1 chunked check; requirement stays Partial (accepted deferral)"),
     }
-    pending_quiet_gpu = [
-        {"ids": ["HKV-03"], "plan": "16-07",
-         "what": "Qwen3-30B host-KV + expert-arena offload check "
-                 "(`scripts/verify_host_kv.sh --check offload --allow-offload`)"},
-        {"ids": ["OPS-02"], "plan": "17-05", "what": "30B offload rows of the 3060 load/unload loop"},
-        {"ids": ["OPS-06"], "plan": "17-07", "what": "30B offload row of the 3060 auto-fit check"},
-        {"ids": ["KVQ-02"], "plan": "13-07", "what": "int8 KV quality gate re-run at HEAD"},
-    ]
-    pending_h100 = [
-        {"ids": ["FOUND-06"], "plan": "11-07", "what": "H100 runtime validation run (paid rental, human-gated)"},
-        {"ids": ["MOE-02"], "plan": "12-08", "what": "real DeepSeek-V2-Lite-Chat check on the H100 (Task 3)"},
-        {"ids": ["DRAFT-03"], "plan": "15-08", "what": "H100 MiMo-7B-RL bf16 MTP run (Task 2)"},
-    ]
+    # Both windows ran on 2026-12-20: the quiet-GPU checks on the 3060 (HKV-03, OPS-02,
+    # OPS-06 PASS; KVQ-02 re-run documented, PASS of record kept by owner decision) and the
+    # H100 bundle (FOUND-06, MOE-02, DRAFT-03 PASS). Nothing is pending any more.
+    pending_quiet_gpu = []
+    pending_h100 = []
     return {
         "pending_h100": pending_h100,
         "classes": classes, "evidence": evidence, "artifacts": artifacts,
