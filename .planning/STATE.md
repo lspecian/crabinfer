@@ -1,78 +1,43 @@
 ---
 gsd_state_version: 1.0
-milestone: v1.0
-milestone_name: milestone
+milestone: v1.1
+milestone_name: MoE & Local Efficiency
 status: planning
-stopped_at: Completed 10-02-PLAN.md (multi-arch Marlin activation — loader wiring for Phi3/Mistral/DeepSeekV2)
-last_updated: "2026-07-01T21:50:42.098Z"
-last_activity: 2026-03-12 — Roadmap created, phases derived from 27 v1 requirements
+stopped_at: Completed 11-04-PLAN.md
+last_updated: "2026-12-19T00:55:38.233Z"
+last_activity: 2026-11-24 - v1.1 roadmap created (7 phases, 47/47 requirements mapped)
 progress:
-  total_phases: 12
-  completed_phases: 12
-  total_plans: 34
-  completed_plans: 37
-  percent: 25
+  total_phases: 7
+  completed_phases: 0
+  total_plans: 7
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-03-12)
+See: .planning/PROJECT.md (updated 2026-11-24)
 
-**Core value:** Ship every CUDA/Linux feature buildable on RTX 3060, closing gap with vLLM for single-GPU deployments
-**Current focus:** Phase 1 — Model Loading and Quantization
+**Core value:** Ship every CUDA/Linux feature buildable on RTX 3060, closing gap with vLLM for single-GPU deployments; v1.1 extends to large MoE models and agent workloads
+**Current focus:** Phase 11 - Foundations, Debt & Harness
 
 ## Current Position
 
-Phase: 1 of 4 (Model Loading and Quantization)
-Plan: 0 of TBD in current phase
-Status: Ready to plan
-Last activity: 2026-03-12 — Roadmap created, phases derived from 27 v1 requirements
+Phase: 11 of 17 (Foundations, Debt & Harness)
+Plan: 11-01..11-04 complete (fixture+harness; pinned gauge; MemoryBudget; Anthropic normalization)
+Status: In progress
+Last activity: 2026-11-24 - v1.1 roadmap created (7 phases, 47/47 requirements mapped)
 
-Progress: [███░░░░░░░] 25%
+Progress: [..........] 0% (v1.1)
 
 ## Performance Metrics
 
-**Velocity:**
-- Total plans completed: 0
-- Average duration: -
-- Total execution time: 0 hours
+**Velocity (v1.1):**
+- Total plans completed: 1 (11-01: 25min, 2 tasks, 8 files)
 
-**By Phase:**
-
-| Phase | Plans | Total | Avg/Plan |
-|-------|-------|-------|----------|
-| - | - | - | - |
-
-**Recent Trend:**
-- Last 5 plans: -
-- Trend: -
-
-*Updated after each plan completion*
-| Phase 01 P02 | 8 | 2 tasks | 4 files |
-| Phase 01-model-loading-and-quantization P00 | 15 | 1 tasks | 5 files |
-| Phase 01-model-loading-and-quantization P01 | 12min | 2 tasks | 5 files |
-| Phase 04 P02 | 6 | 2 tasks | 6 files |
-| Phase 01.1 P00 | 2min | 2 tasks | 2 files |
-| Phase 01.1 P02 | 33 | 2 tasks | 3 files |
-| Phase 01.2 P00 | 2min | 2 tasks | 3 files |
-| Phase 01.2 P03 | 8 | 1 tasks | 2 files |
-| Phase 03-guided-decoding P03 | 7 | 2 tasks | 5 files |
-| Phase 03-guided-decoding P04 | 7 | 2 tasks | 8 files |
-| Phase 05-wiring-fixes P02 | 3min | 1 tasks | 2 files |
-| Phase 05-wiring-fixes P01 | 3min | 1 tasks | 1 files |
-| Phase 06-embedding-model-loader P01 | 6 | 2 tasks | 3 files |
-| Phase 06-embedding-model-loader P02 | 8 | 1 tasks | 3 files |
-| Phase 07-server-wiring-last-mile P01 | 12 | 2 tasks | 3 files |
-| Phase 07-server-wiring-last-mile P04 | 7 | 1 tasks | 1 files |
-| Phase 07-server-wiring-last-mile P02 | 4min | 2 tasks | 4 files |
-| Phase 07-server-wiring-last-mile P03 | 3min | 2 tasks | 4 files |
-| Phase 08-fused-kernel-coverage P01 | 9min | 3 tasks | 4 files |
-| Phase 09-cache-salt-engine-bridge P01 | 20min | 3 tasks | 2 files |
-| Phase 09-cache-salt-engine-bridge P02 | 5min | 2 tasks | 1 files |
-| Phase 10-multi-arch-marlin-activation P01 | 8min | 3 tasks | 3 files |
-| Phase 10-multi-arch-marlin-activation P02 | 2min | 1 tasks | 1 files |
+*v1.0 per-plan history archived in milestones/v1.0-ROADMAP.md*
 
 ## Accumulated Context
 
@@ -129,6 +94,10 @@ Recent decisions affecting current work:
 - [Phase 09-cache-salt-engine-bridge]: PCCH-01 (storage) and PCCH-02 (routing) use same from_tokens_salted with same cache_salt — both hash domains align
 - [Phase 10-multi-arch-marlin-activation]: activate_marlin placed in per-model files (not safetensors_loader.rs) because DeepSeek MoeLayer fields and Phi3 qkv_proj are private to their modules
 - [Phase 10-multi-arch-marlin-activation]: Activation block copied verbatim from Qwen reference — identical guard structure ensures consistency across all 5 architectures
+- [Phase 11]: Tiny-MoE fixture: DeepSeekV2 format, char-level WordLevel tokenizer, vocab 128, max_pos 1024; build_state() split from run_server
+
+- [Phase 11-01]: Tiny-MoE fixture is DeepSeekV2 format, char-level tokenizer (vocab 128); build_state() split from run_server for in-process HTTP tests
+- [Phase 11-01]: detect_backend returns CpuBackend for CPU devices even in cuda builds
 
 ### Pending Todos
 
@@ -141,13 +110,29 @@ None yet.
 
 ### Blockers/Concerns
 
-- Phase 3 (Guided Decoding) depends only on Phase 1 (not Phase 2) — can be parallelized if needed
-- Marlin kernel (QLOAD-03) is the highest-risk item: PTX-level optimization targeting sm_86
-- CUDA graph capture fix (Phase 1.1) needs GPU hardware to test — requires another Vast.ai session
-- BF16 support (Phase 1.2) can be developed and partially tested locally
+- v1.1 Phase 14 (Expert Offload) is highest risk; 6GB hit rates unmeasured, so start with a measurement spike
+- Phases 12, 14, 15 carry research flags (run /gsd:research-phase first)
+- Phase 12 and 13 can run in parallel; Phase 15 is the reorder candidate if 14 slips
+- Qwen2/3-MoE currently misdetected as dense Qwen (safetensors_loader.rs:236); fixed in Phase 12
+- MTP test checkpoint (MiMo-7B candidate) unverified before Phase 15
 
 ## Session Continuity
 
-Last session: 2026-07-01T21:43:29.328Z
-Stopped at: Completed 10-02-PLAN.md (multi-arch Marlin activation — loader wiring for Phi3/Mistral/DeepSeekV2)
+Last session: 2026-12-19T00:55:38.231Z
+Stopped at: Completed 11-06-PLAN.md (marlin 3060 check FAIL, see deferred-items.md)
 Resume file: None
+
+### Carry-forward for Phase 12 (found in 11-01)
+- DeepSeek `sdpa_attention` (deepseek.rs MLA) attends only within the current chunk and never reads the paged KV cache → decode steps attend only to themselves; logits finite but semantically wrong. MUST be fixed in Phase 12 alongside MOE-02 routing correctness (add a greedy-vs-reference test).
+- (11-02) `--swap-space` is a no-op in the server: SwapManager::new has no callers outside swap.rs. Phase 16 (host KV tier) must wire the real pinned path; PinnedAccountant is ready.
+
+## Progress log (2026-12-19)
+- Phase 11: code complete; VERIFICATION = human_needed (only FOUND-06 H100 run pending — bundle with 15-08/12-08 H100 items, needs Luis's cost approval).
+- Merged to v1.1-impl: 11-05 (prefix reuse + chunked prefill continuation), RopeStyle fix, Marlin server activation, Qwen bias-add graph capture, 12-01.
+- Execution model: per-phase worktrees crabinfer-wt-{12,13,15} on wt/{N}; plans start with `git merge v1.1-impl`; orchestrator merges each finished plan. GPU lock /tmp/crabinfer-gpu.lock.
+- Carry-forward for Phase 16: `--swap-space` still no-op in server; HKV must add a server e2e showing nonzero then zero pinned bytes.
+- Known gaps logged: AWQ packing likely wrong (12-07 adds AWQ grouped parity), Marlin under graph capture untested (GPTQ/AWQ run eager).
+
+## 2026-12-20: v1.1 complete
+
+All phases 11-17 done; milestone audit 46/47 green (KVQ-04 partial by owner decision), approved by Luis. PR #1 (v1.1-impl -> main) open. Candle fork commits (ios-metal-fix up to f1bc1bba) still unpushed. Next: merge PR, then /gsd:complete-milestone and v1.2 planning (see v1.2 follow-ups in the PR body).

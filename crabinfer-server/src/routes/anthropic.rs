@@ -1,9 +1,11 @@
 use crate::chat_template::apply_chat_template;
+use crate::engine_slot::{EngineLease, LeasedStream, SseBody};
 use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::anthropic::*;
 use crate::types::common::ChatMessage;
 use super::openai::resolve_architecture;
+use super::timeout::{anthropic_stream_error, Deadline, TimedOut};
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -12,33 +14,64 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
 
+/// Build the templated chat messages for a request: normalized system prompt
+/// (billing-header lines stripped when enabled) followed by the flattened
+/// conversation. Shared by the streaming and non-streaming paths.
+fn build_messages(req: &MessagesRequest, state: &AppState) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(req.messages.len() + 1);
+    if let Some(ref system) = req.system {
+        let (text, changed) =
+            crate::prompt_normalize::normalize_system(system, state.normalize_agent_headers);
+        if changed {
+            state
+                .metrics
+                .prompt_normalized_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(text) = text {
+            messages.push(ChatMessage {
+                role: "system".to_string(),
+                content: Some(text.into()),
+                tool_call_id: None,
+                tool_calls: None,
+                name: None,
+            });
+        }
+    }
+    messages.extend(req.messages.iter().map(AnthropicMessage::to_chat_message));
+    messages
+}
+
+/// Undoes `inc_request`'s running count when the request ends (drop), on
+/// every path of `/v1/messages`; streams move it into their producer task.
+struct RunningGuard(Arc<AppState>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.metrics.dec_running();
+    }
+}
+
 /// POST /v1/messages
 pub async fn messages(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MessagesRequest>,
 ) -> Result<axum::response::Response, ServerError> {
     state.metrics.inc_request();
+    let running = RunningGuard(state.clone());
 
     if req.stream == Some(true) {
-        return Ok(messages_stream(state, req).await?.into_response());
+        return Ok(messages_stream(state, req, running).await?.into_response());
     }
 
-    // Prepend system message if provided
-    let mut messages = Vec::new();
-    if let Some(ref system) = req.system {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: Some(system.clone().into()),
-            tool_call_id: None,
-            tool_calls: None,
-            name: None,
-        });
-    }
-    messages.extend(req.messages.iter().cloned());
+    let messages = build_messages(&req, &state);
 
     // ── Serving engine path (continuous batching) ──
-    if let Some(ref engine) = state.serving_engine {
-        return serving_messages(&state, engine, &messages, &req).await;
+    if let Some(slot) = state.slot.as_ref() {
+        let lease = slot.acquire().await.inspect_err(|_| state.metrics.inc_error())?;
+        let r = serving_messages(&state, &lease.pool, &messages, &req).await;
+        drop(running);
+        return r;
     }
 
     // ── Legacy engine path ──
@@ -89,7 +122,7 @@ pub async fn messages(
             type_field: "text".to_string(),
             text: result,
         }],
-        model: state.model_id.clone(),
+        model: state.model_id(),
         stop_reason: "end_turn".to_string(),
         usage: AnthropicUsage {
             input_tokens,
@@ -116,6 +149,9 @@ async fn serving_messages(
         .encode(&prompt)
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
     let input_tokens = prompt_tokens.len() as u32;
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, &messages, &prompt_tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
 
     let max_tokens = req.max_tokens as usize;
     let temperature = req.temperature.unwrap_or(0.7);
@@ -131,17 +167,38 @@ async fn serving_messages(
         max_tokens,
         lora_adapter,
         cache_salt: req.cache_salt.clone(),
+        pin_prefix_tokens,
         ..SamplingParams::default()
     };
 
     let mut rx = engine
         .submit(prompt_tokens, params)
-        .map_err(|e| ServerError::internal(format!("engine error: {e}")))?;
+        .map_err(ServerError::from_engine)?;
 
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut stop_reason = "end_turn".to_string();
+    let deadline = Deadline::start(state.request_timeout);
 
-    while let Some(tok) = rx.recv().await {
+    loop {
+        let tok = match deadline.recv(&mut rx).await {
+            Ok(Some(tok)) => tok,
+            Ok(None) => break,
+            Err(TimedOut) => {
+                // Dropping rx cancels the sequence on the engine's next step.
+                drop(rx);
+                tracing::warn!(
+                    "Messages request timed out after {:?} ({} tokens generated)",
+                    deadline.timeout(),
+                    generated_ids.len()
+                );
+                state.metrics.inc_error();
+                return Err(ServerError::request_timeout(deadline.timeout(), input_tokens, generated_ids.len() as u32));
+            }
+        };
+        if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+            state.metrics.inc_error();
+            return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+        }
         generated_ids.push(tok.token_id);
         if let Some(reason) = tok.finish_reason {
             stop_reason = finish_reason_to_anthropic(reason).to_string();
@@ -170,7 +227,7 @@ async fn serving_messages(
             type_field: "text".to_string(),
             text: completion_text,
         }],
-        model: state.model_id.clone(),
+        model: state.model_id(),
         stop_reason,
         usage: AnthropicUsage {
             input_tokens,
@@ -185,26 +242,17 @@ async fn serving_messages(
 async fn messages_stream(
     state: Arc<AppState>,
     req: MessagesRequest,
+    running: RunningGuard,
 ) -> Result<
-    Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
-    // Prepend system message if provided
-    let mut messages = Vec::new();
-    if let Some(ref system) = req.system {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: Some(system.clone().into()),
-            tool_call_id: None,
-            tool_calls: None,
-            name: None,
-        });
-    }
-    messages.extend(req.messages.iter().cloned());
+    let messages = build_messages(&req, &state);
 
     // ── Serving engine path ──
-    if let Some(ref engine) = state.serving_engine {
-        return serving_messages_stream(state.clone(), engine.clone(), messages, req).await;
+    if let Some(slot) = state.slot.as_ref() {
+        let lease = slot.acquire().await.inspect_err(|_| state.metrics.inc_error())?;
+        return serving_messages_stream(state.clone(), lease, messages, req, running).await;
     }
 
     // ── Legacy engine path ──
@@ -214,7 +262,7 @@ async fn messages_stream(
         .ok_or_else(|| ServerError::internal("no engine available"))?;
 
     let architecture = resolve_architecture(&state);
-    let model_id = state.model_id.clone();
+    let model_id = state.model_id();
 
     let prompt = apply_chat_template(&architecture, &messages);
     let max_tokens = req.max_tokens;
@@ -230,6 +278,7 @@ async fn messages_stream(
     let engine = Arc::clone(engine);
 
     tokio::spawn(async move {
+        let _running = running;
         let _lock = state.inference_lock.lock().await;
 
         let engine_reset = Arc::clone(&engine);
@@ -357,29 +406,34 @@ async fn messages_stream(
         }
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(rx), None)).keep_alive(KeepAlive::default()))
 }
 
 /// Streaming messages via the serving engine.
 async fn serving_messages_stream(
     state: Arc<AppState>,
-    engine: crabinfer_core::serving::worker_pool::WorkerPool,
+    lease: EngineLease,
     messages: Vec<ChatMessage>,
     req: MessagesRequest,
+    running: RunningGuard,
 ) -> Result<
-    Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
     use crabinfer_core::serving::sequence::SamplingParams;
 
+    let engine = &lease.pool;
     let architecture = resolve_architecture(&state);
-    let model_id = state.model_id.clone();
+    let model_id = state.model_id();
     let prompt = apply_chat_template(&architecture, &messages);
 
     let prompt_tokens = engine
         .encode(&prompt)
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
     let input_tokens = prompt_tokens.len() as u32;
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, &messages, &prompt_tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
 
     let max_tokens = req.max_tokens as usize;
     let temperature = req.temperature.unwrap_or(0.7);
@@ -395,12 +449,13 @@ async fn serving_messages_stream(
         max_tokens,
         lora_adapter,
         cache_salt: req.cache_salt.clone(),
+        pin_prefix_tokens,
         ..SamplingParams::default()
     };
 
     let mut rx = engine
         .submit(prompt_tokens, params)
-        .map_err(|e| ServerError::internal(format!("engine error: {e}")))?;
+        .map_err(ServerError::from_engine)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -408,9 +463,12 @@ async fn serving_messages_stream(
         .as_secs();
     let msg_id = format!("msg_{}", now);
 
+    // The task keeps only the receiver and the tokenizer; the lease lives in the SSE body.
+    let detok = lease.detokenizer();
     let (tx, sse_rx) = tokio::sync::mpsc::channel(32);
 
     tokio::spawn(async move {
+        let _running = running;
         // 1. message_start
         let start_event = MessageStartEvent {
             type_field: "message_start".to_string(),
@@ -451,9 +509,32 @@ async fn serving_messages_stream(
         // 3. content_block_delta (stream tokens from serving engine)
         let mut output_tokens = 0u32;
         let mut stop_reason = "end_turn".to_string();
+        let deadline = Deadline::start(state.request_timeout);
 
-        while let Some(tok) = rx.recv().await {
-            let text = engine.decode(&[tok.token_id]).unwrap_or_default();
+        loop {
+            let tok = match deadline.recv(&mut rx).await {
+                Ok(Some(tok)) => tok,
+                Ok(None) => break,
+                Err(TimedOut) => {
+                    // Cancel the engine-side sequence, then end the stream
+                    // with an Anthropic error event (no message_delta).
+                    drop(rx);
+                    tracing::warn!(
+                        "Streaming messages request timed out after {:?} ({output_tokens} tokens generated)",
+                        deadline.timeout()
+                    );
+                    state.metrics.inc_error();
+                    let _ = tx.send(Ok(anthropic_stream_error(deadline.timeout(), input_tokens, output_tokens))).await;
+                    return;
+                }
+            };
+            // An engine error carries a sentinel token, not output.
+            let text = if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                tracing::error!("streaming request failed: model forward pass error");
+                String::new()
+            } else {
+                detok.decode(&[tok.token_id]).unwrap_or_default()
+            };
             output_tokens += 1;
 
             let is_done = tok.finish_reason.is_some();
@@ -525,7 +606,7 @@ async fn serving_messages_stream(
         }
     });
 
-    Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(sse_rx), Some(lease))).keep_alive(KeepAlive::default()))
 }
 
 /// Map FinishReason to Anthropic stop_reason string.
@@ -540,6 +621,7 @@ fn finish_reason_to_anthropic(
         FinishReason::ToolCalls => "tool_use",
         FinishReason::Cancelled => "end_turn",
         FinishReason::Preempted => "end_turn",
+        FinishReason::Error => "error",
     }
 }
 

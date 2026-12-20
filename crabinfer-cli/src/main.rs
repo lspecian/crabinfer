@@ -2,11 +2,13 @@ mod cmd_assistant;
 mod cmd_auth;
 mod cmd_bench;
 mod cmd_chat;
+mod cmd_connect; // [17-08 connect]
 mod cmd_info;
 mod cmd_mcp;
 mod cmd_models;
 mod cmd_run;
 mod cmd_serve;
+mod cmd_plan;
 
 use clap::{Parser, Subcommand};
 
@@ -21,6 +23,10 @@ struct Cli {
 enum Commands {
     /// Show device capabilities and recommended models
     Info,
+    // [17-07 plan]
+    /// What fits on this machine: weight quant x KV x context x expert offload rows (metadata only)
+    Plan(cmd_plan::PlanArgs),
+
 
     /// One-shot inference
     Run {
@@ -182,7 +188,7 @@ enum Commands {
         #[arg(long)]
         serving: bool,
 
-        /// Path to a draft model GGUF for speculative decoding (requires --serving)
+        /// Path to a draft model (GGUF file or HF safetensors directory) for speculative decoding (requires --serving)
         #[arg(long)]
         draft_model: Option<String>,
 
@@ -190,9 +196,39 @@ enum Commands {
         #[arg(long)]
         num_draft_tokens: Option<u32>,
 
+        /// Speculation mode: auto|off|ngram|mtp|model (default: auto, which
+        /// picks n-gram, MTP, the --draft-model or none per request from
+        /// measured acceptance and cost). ngram/mtp speculate greedy requests only;
+        /// the model source also speculates sampled requests with
+        /// temperature-only scaling (top_p/top_k/penalties are ignored on that
+        /// path, as in v1.0)
+        #[arg(long)]
+        spec: Option<String>,
+
+        /// MTP draft tokens per step for models with MTP layers (default 1;
+        /// clamped to 1..=3*num_mtp_layers; depth > 1 is experimental)
+        #[arg(long)]
+        mtp_depth: Option<usize>,
+
         /// Disable CUDA graphs and use eager execution (for debugging)
         #[arg(long)]
         enforce_eager: bool,
+
+        /// Safetensors: stage weights on the host and upload them per tensor while
+        /// layers are built, so peak VRAM during load is about the final weight size
+        #[arg(long)]
+        weights_via_host: bool,
+
+        /// Safetensors: keep the embedding table in host RAM (token lookup on the
+        /// CPU, rows uploaded per step). Saves vocab*hidden*4 bytes of VRAM; disables
+        /// CUDA graphs
+        #[arg(long)]
+        embeddings_on_host: bool,
+
+        /// Safetensors: keep an untied F16/BF16 lm_head in half precision instead of
+        /// FP32 (saves vocab*hidden*2 bytes; half logits tie more often)
+        #[arg(long)]
+        half_lm_head: bool,
 
         /// Fraction of GPU memory to use for KV cache (0.0-1.0)
         #[arg(long)]
@@ -214,9 +250,17 @@ enum Commands {
         #[arg(long)]
         quantization: Option<String>,
 
-        /// KV cache data type: auto, fp16, bf16
+        /// KV cache data type: auto, fp16, bf16, int8, k8v4 (same values as --kv)
         #[arg(long)]
         kv_cache_dtype: Option<String>,
+
+        /// KV cache mode: auto, fp16, bf16, int8, k8v4. int8 ~1.9x and k8v4 ~2.4x the KV blocks of fp16 (k8v4 is experimental; int8 is the validated quantized mode). fp8 is not supported on this target.
+        #[arg(long, value_name = "MODE")]
+        kv: Option<String>,
+
+        /// Pin the KV cache byte budget (overrides the VRAM/RAM-derived budget)
+        #[arg(long, value_name = "N")]
+        kv_cache_memory_bytes: Option<u64>,
 
         /// Maximum model context length (overrides model default)
         #[arg(long)]
@@ -226,7 +270,7 @@ enum Commands {
         #[arg(long)]
         chat_template: Option<String>,
 
-        /// CPU swap space for KV cache in GiB (0 = disabled)
+        /// GiB of host RAM for the KV prefix tier (alias of --host-kv-cache-mib)
         #[arg(long)]
         swap_space: Option<f64>,
 
@@ -257,7 +301,24 @@ enum Commands {
         /// Number of pipeline parallel stages (default: 1 = disabled)
         #[arg(long)]
         pipeline_parallel_stages: Option<usize>,
+        // [17-10 lifecycle]
+        // --lazy, --idle-unload, --load-timeout, --no-auto-load (17-10)
+        #[command(flatten)]
+        lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
+
+        // host KV tier (16-05)
+        #[command(flatten)]
+        host_kv: crabinfer_server::config::HostKvArgs,
+        // [17-07 autofit]
+        // --auto-fit, --auto-fit-target-ctx (17-07)
+        #[command(flatten)]
+        autofit: crabinfer_server::autofit::AutofitArgs,
+
     },
+    // [17-08 connect]
+    /// Point Claude Code, OpenCode or Codex CLI at the local server (prints by default; --write applies)
+    Connect(cmd_connect::ConnectArgs),
+
 }
 
 #[derive(Subcommand)]
@@ -367,6 +428,9 @@ fn main() {
 
     match cli.command {
         Commands::Info => cmd_info::run(),
+        // [17-07 plan]
+        Commands::Plan(a) => std::process::exit(cmd_plan::run(&a)),
+
         Commands::Run {
             model,
             prompt,
@@ -448,13 +512,20 @@ fn main() {
             serving,
             draft_model,
             num_draft_tokens,
+            spec,
+            mtp_depth,
             enforce_eager,
+            weights_via_host,
+            embeddings_on_host,
+            half_lm_head,
             gpu_memory_utilization,
             max_num_seqs,
             max_num_batched_tokens,
             disable_prefix_cache,
             quantization,
             kv_cache_dtype,
+            kv,
+            kv_cache_memory_bytes,
             max_model_len,
             chat_template,
             swap_space,
@@ -465,6 +536,13 @@ fn main() {
             block_size,
             tensor_parallel_size,
             pipeline_parallel_stages,
+            // [17-10 lifecycle]
+            lifecycle,
+
+            host_kv,
+            // [17-07 autofit]
+            autofit,
+
         } => cmd_serve::run(
             config.as_deref(),
             model.as_deref(),
@@ -476,13 +554,20 @@ fn main() {
             serving,
             draft_model,
             num_draft_tokens,
+            spec,
+            mtp_depth,
             enforce_eager,
+            weights_via_host,
+            embeddings_on_host,
+            half_lm_head,
             gpu_memory_utilization,
             max_num_seqs,
             max_num_batched_tokens,
             disable_prefix_cache,
             quantization.as_deref(),
             kv_cache_dtype.as_deref(),
+            kv.as_deref(),
+            kv_cache_memory_bytes,
             max_model_len,
             chat_template,
             swap_space,
@@ -493,6 +578,16 @@ fn main() {
             block_size,
             tensor_parallel_size,
             pipeline_parallel_stages,
+            // [17-10 lifecycle]
+            lifecycle,
+
+            host_kv,
+            // [17-07 autofit]
+            autofit,
+
         ),
+        // [17-08 connect]
+        Commands::Connect(args) => std::process::exit(cmd_connect::run(args)),
+
     }
 }

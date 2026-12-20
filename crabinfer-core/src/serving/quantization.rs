@@ -88,7 +88,14 @@ pub enum KVCacheDType {
     /// FP8 E4M3 — 4x memory savings vs F32 (1 byte per element).
     /// Stores KV cache in 8-bit floating point with per-head scaling factors.
     /// Enables 2x longer context vs FP16 at the cost of slight accuracy loss.
+    ///
+    /// Parseable so the engine can reject it with a specific message
+    /// (see [`KvCacheSpec::new`]); not implemented.
     Fp8E4M3,
+    /// INT8 K and V with one f32 scale per token-head for each (plan 13-02 layout).
+    Int8,
+    /// INT8 K (per token-head scale) and 4-bit V (per 32-element group scale).
+    K8V4,
 }
 
 impl Default for KVCacheDType {
@@ -107,7 +114,16 @@ impl KVCacheDType {
             Self::Auto => default,
             Self::F16 => DType::F16,
             Self::BF16 => DType::BF16,
-            Self::Fp8E4M3 => DType::U8,
+            Self::Fp8E4M3 | Self::Int8 | Self::K8V4 => DType::U8,
+        }
+    }
+
+    /// The quantized-KV mode this dtype selects (`None` for float caches).
+    pub fn quant_mode(&self) -> KvQuantMode {
+        match self {
+            Self::Int8 => KvQuantMode::Int8,
+            Self::K8V4 => KvQuantMode::K8V4,
+            _ => KvQuantMode::None,
         }
     }
 
@@ -121,13 +137,13 @@ impl KVCacheDType {
         match self {
             Self::Auto => default_dtype_bytes,
             Self::F16 | Self::BF16 => 2,
-            Self::Fp8E4M3 => 1,
+            Self::Fp8E4M3 | Self::Int8 | Self::K8V4 => 1,
         }
     }
 
     /// Whether this dtype requires separate scale tensors for quantization.
     pub fn needs_scales(&self) -> bool {
-        matches!(self, Self::Fp8E4M3)
+        matches!(self, Self::Fp8E4M3 | Self::Int8 | Self::K8V4)
     }
 }
 
@@ -138,6 +154,8 @@ impl std::fmt::Display for KVCacheDType {
             Self::F16 => write!(f, "fp16"),
             Self::BF16 => write!(f, "bf16"),
             Self::Fp8E4M3 => write!(f, "fp8"),
+            Self::Int8 => write!(f, "int8"),
+            Self::K8V4 => write!(f, "k8v4"),
         }
     }
 }
@@ -151,8 +169,239 @@ impl std::str::FromStr for KVCacheDType {
             "fp16" | "f16" | "half" => Ok(Self::F16),
             "bf16" | "bfloat16" => Ok(Self::BF16),
             "fp8" | "fp8e4m3" | "fp8_e4m3" => Ok(Self::Fp8E4M3),
-            other => Err(format!("unknown KV cache dtype: {other} (valid: auto, fp16, bf16, fp8)")),
+            "int8" | "i8" => Ok(Self::Int8),
+            "k8v4" => Ok(Self::K8V4),
+            other => Err(format!(
+                "unknown KV cache dtype: {other} (valid: auto, fp16, bf16, int8, k8v4, fp8)"
+            )),
         }
+    }
+}
+
+// ─── Quantized KV cache spec ─────────────────────────────────────────────
+
+/// Quantization mode of the paged KV cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvQuantMode {
+    /// Float cache (the serving / KV float dtype), no scale planes.
+    None,
+    /// INT8 K and V, f32 scale per token-head.
+    Int8,
+    /// INT8 K (f32 scale per token-head), 4-bit V (f32 scale per 32-element group).
+    K8V4,
+}
+
+impl KvQuantMode {
+    /// Short name used in logs and errors (`none`, `int8`, `k8v4`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Int8 => "int8",
+            Self::K8V4 => "k8v4",
+        }
+    }
+}
+
+impl std::fmt::Display for KvQuantMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Block-hash tag for INT8 KV caches (layout v1).
+///
+/// Mixed into the first block's hash so prefix-cache entries from different
+/// KV layouts never alias. Bump the version if the on-device layout ever changes.
+pub const KV_TAG_INT8_V1: u64 = 0x4b56_4938_0000_0001;
+/// Block-hash tag for K8V4 KV caches (layout v1). Bump the version if the
+/// on-device layout ever changes.
+pub const KV_TAG_K8V4_V1: u64 = 0x4b56_4b34_0000_0001;
+
+/// Values per V scale group in K8V4 mode.
+pub const K8V4_V_GROUP: usize = 32;
+
+/// Error returned for `--kv fp8`.
+pub const FP8_KV_UNSUPPORTED: &str = "FP8 KV requires sm_89+ and is not implemented; use --kv int8";
+
+/// One KV cache tensor per layer, described per block.
+#[derive(Debug, Clone)]
+pub struct PlaneSpec {
+    /// `"k"`, `"v"`, `"k_scale"` or `"v_scale"`.
+    pub name: &'static str,
+    /// Shape of ONE block (the allocated tensor is `[num_blocks, ..shape]`).
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+}
+
+impl PlaneSpec {
+    /// Bytes of this plane for one block of one layer.
+    pub fn bytes(&self) -> usize {
+        self.shape.iter().product::<usize>() * self.dtype.size_in_bytes()
+    }
+}
+
+/// Allocated KV cache planes: data planes per layer plus, for quantized
+/// modes, the f32 scale planes per layer.
+pub struct KvPlanes {
+    pub caches: Vec<(Tensor, Tensor)>,
+    pub scales: Option<Vec<(Tensor, Tensor)>>,
+}
+
+/// Borrowed view of the quantized-KV state passed alongside the data caches.
+#[derive(Clone, Copy)]
+pub struct KvQuantView<'a> {
+    pub mode: KvQuantMode,
+    /// Per-layer `(k_scale, v_scale)`.
+    pub scales: &'a [(Tensor, Tensor)],
+    /// Per-layer static K smoothing planes, F32 `[num_kv_heads, head_size]`
+    /// (13-06b, see `serving::kv_smooth`). Empty, shorter than the layer
+    /// count, or `None` for a layer means no smoothing for that layer.
+    pub k_smooth: &'a [Option<Tensor>],
+}
+
+impl<'a> KvQuantView<'a> {
+    /// A view without K smoothing.
+    pub fn new(mode: KvQuantMode, scales: &'a [(Tensor, Tensor)]) -> Self {
+        Self { mode, scales, k_smooth: &[] }
+    }
+
+    /// The K smoothing plane of `layer`, if any.
+    pub fn k_smooth_for(&self, layer: usize) -> Option<&'a Tensor> {
+        self.k_smooth.get(layer).and_then(|s| s.as_ref())
+    }
+}
+
+/// Single source of truth for the paged KV cache layout, byte budget and
+/// block-hash tag.
+///
+/// Plane layouts per layer (B = block_size, D = head_size, H = num_kv_heads,
+/// N = num_blocks):
+/// - None:  k `[N,H,D/x,B,x]` (x = 16/sizeof(dtype)), v `[N,H,D,B]`
+/// - Int8:  k U8 `[N,H,D/16,B,16]`, v U8 `[N,H,D,B]`, k_scale F32 `[N,H,B]`, v_scale F32 `[N,H,B]`
+/// - K8V4:  k U8 `[N,H,D/16,B,16]`, v U8 `[N,H,B,D/2]`, k_scale F32 `[N,H,B]`, v_scale F32 `[N,H,B,D/32]`
+#[derive(Debug, Clone)]
+pub struct KvCacheSpec {
+    pub mode: KvQuantMode,
+    /// Float dtype for `None`, `U8` for quantized modes.
+    pub data_dtype: DType,
+    pub num_layers: usize,
+    pub num_kv_heads: usize,
+    pub head_size: usize,
+    pub block_size: usize,
+}
+
+impl KvCacheSpec {
+    /// Build the spec. `num_kv_layers` must be `model.num_kv_layers()`
+    /// (MTP runners allocate extra KV layers), not `cfg.num_layers`.
+    pub fn new(
+        kv: KVCacheDType,
+        serving_dtype: DType,
+        cfg: &super::models::ModelConfig,
+        num_kv_layers: usize,
+        block_size: usize,
+    ) -> std::result::Result<Self, String> {
+        if kv == KVCacheDType::Fp8E4M3 {
+            return Err(FP8_KV_UNSUPPORTED.to_string());
+        }
+        let mode = kv.quant_mode();
+        let d = cfg.head_size;
+        match mode {
+            KvQuantMode::None => {}
+            KvQuantMode::Int8 => {
+                if d == 0 || d % 16 != 0 {
+                    return Err(format!(
+                        "--kv int8 requires head_size % 16 == 0 (head_size = {d})"
+                    ));
+                }
+            }
+            KvQuantMode::K8V4 => {
+                if d == 0 || d % K8V4_V_GROUP != 0 || d > 256 {
+                    return Err(format!(
+                        "--kv k8v4 requires head_size % 32 == 0 and head_size <= 256 (head_size = {d}); use --kv int8"
+                    ));
+                }
+            }
+        }
+        let data_dtype = match mode {
+            KvQuantMode::None => kv.resolve(serving_dtype),
+            _ => DType::U8,
+        };
+        Ok(Self {
+            mode,
+            data_dtype,
+            num_layers: num_kv_layers,
+            num_kv_heads: cfg.num_kv_heads,
+            head_size: d,
+            block_size,
+        })
+    }
+
+    /// Whether this spec stores quantized data plus scale planes.
+    pub fn is_quantized(&self) -> bool {
+        self.mode != KvQuantMode::None
+    }
+
+    /// Per-layer planes, each described for ONE block.
+    pub fn planes(&self) -> Vec<PlaneSpec> {
+        let (h, d, b) = (self.num_kv_heads, self.head_size, self.block_size);
+        match self.mode {
+            KvQuantMode::None => {
+                let x = 16 / self.data_dtype.size_in_bytes();
+                vec![
+                    PlaneSpec { name: "k", shape: vec![h, d / x, b, x], dtype: self.data_dtype },
+                    PlaneSpec { name: "v", shape: vec![h, d, b], dtype: self.data_dtype },
+                ]
+            }
+            KvQuantMode::Int8 => vec![
+                PlaneSpec { name: "k", shape: vec![h, d / 16, b, 16], dtype: DType::U8 },
+                PlaneSpec { name: "v", shape: vec![h, d, b], dtype: DType::U8 },
+                PlaneSpec { name: "k_scale", shape: vec![h, b], dtype: DType::F32 },
+                PlaneSpec { name: "v_scale", shape: vec![h, b], dtype: DType::F32 },
+            ],
+            KvQuantMode::K8V4 => vec![
+                PlaneSpec { name: "k", shape: vec![h, d / 16, b, 16], dtype: DType::U8 },
+                PlaneSpec { name: "v", shape: vec![h, b, d / 2], dtype: DType::U8 },
+                PlaneSpec { name: "k_scale", shape: vec![h, b], dtype: DType::F32 },
+                PlaneSpec { name: "v_scale", shape: vec![h, b, d / K8V4_V_GROUP], dtype: DType::F32 },
+            ],
+        }
+    }
+
+    /// Bytes of one block across all layers and all planes (data + scales).
+    pub fn bytes_per_block(&self) -> usize {
+        self.planes().iter().map(PlaneSpec::bytes).sum::<usize>() * self.num_layers
+    }
+
+    /// Block-hash tag: 0 for float caches (hashes unchanged), else a
+    /// per-mode, per-layout-version constant.
+    pub fn hash_tag(&self) -> u64 {
+        match self.mode {
+            KvQuantMode::None => 0,
+            KvQuantMode::Int8 => KV_TAG_INT8_V1,
+            KvQuantMode::K8V4 => KV_TAG_K8V4_V1,
+        }
+    }
+
+    /// Allocate zeroed planes for `num_blocks` blocks on `device`.
+    ///
+    /// For `None` the shapes are identical to `engine_loop::allocate_kv_caches`.
+    pub fn allocate(&self, num_blocks: usize, device: &Device) -> Result<KvPlanes> {
+        let planes = self.planes();
+        let alloc = |p: &PlaneSpec| -> Result<Tensor> {
+            let mut shape = Vec::with_capacity(p.shape.len() + 1);
+            shape.push(num_blocks);
+            shape.extend_from_slice(&p.shape);
+            Tensor::zeros(shape, p.dtype, device)
+        };
+        let mut caches = Vec::with_capacity(self.num_layers);
+        let mut scales = if self.is_quantized() { Some(Vec::with_capacity(self.num_layers)) } else { None };
+        for _ in 0..self.num_layers {
+            caches.push((alloc(&planes[0])?, alloc(&planes[1])?));
+            if let Some(s) = scales.as_mut() {
+                s.push((alloc(&planes[2])?, alloc(&planes[3])?));
+            }
+        }
+        Ok(KvPlanes { caches, scales })
     }
 }
 
@@ -666,8 +915,33 @@ impl GptqLinear {
         &mut self,
         backend: &dyn super::kernels::backend::KernelBackend,
     ) -> Result<bool> {
+        self.reformat_for_marlin_impl(backend, false)
+    }
+
+    /// [`reformat_for_marlin`](Self::reformat_for_marlin), then keep the
+    /// original packed `qweight` on the host (15-07, `--weights-via-host`).
+    /// The device copy is freed BEFORE the Marlin tile is uploaded, so the
+    /// repack reuses its memory (no per-layer fragmentation growth). The
+    /// Marlin forward never reads `qweight`; the host copy keeps the shape and
+    /// the naive dequant fallback.
+    pub fn reformat_for_marlin_parked(
+        &mut self,
+        backend: &dyn super::kernels::backend::KernelBackend,
+    ) -> Result<bool> {
+        self.reformat_for_marlin_impl(backend, true)
+    }
+
+    fn reformat_for_marlin_impl(
+        &mut self,
+        backend: &dyn super::kernels::backend::KernelBackend,
+        park: bool,
+    ) -> Result<bool> {
         // Only reformat on CUDA backend
         if backend.name() != "cuda" {
+            return Ok(false);
+        }
+        // The raw copy was released after an earlier reformat (offload VRAM diet).
+        if self.raw_qweight_released() {
             return Ok(false);
         }
 
@@ -683,8 +957,12 @@ impl GptqLinear {
         }
 
         // Reformat on CPU then transfer to device
+        let device = self.qweight.device().clone();
         let qw_cpu = self.qweight.to_device(&Device::Cpu)?;
         let qw_data: Vec<u32> = qw_cpu.flatten_all()?.to_vec1()?;
+        if park {
+            self.qweight = qw_cpu;
+        }
 
         let marlin_data = reformat_gptq_to_marlin(&qw_data, in_features, out_features);
         let marlin_tensor = Tensor::from_vec(
@@ -692,16 +970,52 @@ impl GptqLinear {
             (in_features / 16, out_features / 64, 128),
             &Device::Cpu,
         )?
-        .to_device(self.qweight.device())?;
+        .to_device(&device)?;
 
         self.qweight_marlin = Some(marlin_tensor);
         Ok(true)
+    }
+
+    /// True once [`release_raw_qweight`](Self::release_raw_qweight) dropped the
+    /// raw packed weights (only the Marlin copy is left).
+    pub fn raw_qweight_released(&self) -> bool {
+        self.in_features > 0 && self.qweight.dims().first() == Some(&0)
+    }
+
+    /// Expert offload VRAM diet (14-07): drop the raw packed `qweight` once the
+    /// Marlin copy and its backend exist, because the forward then only uses
+    /// the Marlin path. CPU layers (no Marlin) keep it. Returns the device bytes
+    /// released (0 if nothing was dropped). [`dequantize`](Self::dequantize)
+    /// errors afterwards.
+    pub fn release_raw_qweight(&mut self) -> Result<usize> {
+        if self.qweight_marlin.is_none() || self.backend.is_none() || self.raw_qweight_released() {
+            return Ok(0);
+        }
+        if !self.qweight.device().is_cuda() {
+            return Ok(0);
+        }
+        let bytes = self.qweight.elem_count() * 4;
+        self.qweight = Tensor::zeros((0, self.out_features), DType::U32, &Device::Cpu)?;
+        Ok(bytes)
+    }
+
+    /// Device bytes held by this layer: raw qweight (unless released), Marlin
+    /// copy, scales, zeros and bias.
+    pub fn device_bytes(&self) -> usize {
+        let b = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
+        let raw = if self.raw_qweight_released() { 0 } else { b(&self.qweight) };
+        raw + self.qweight_marlin.as_ref().map_or(0, b) + b(&self.scales) + b(&self.qzeros) + self.bias.as_ref().map_or(0, b)
     }
 
     /// Dequantize weights to the given dtype.
     ///
     /// Returns `[out_features, in_features]` (standard linear layer layout).
     pub fn dequantize(&self, dtype: DType) -> Result<Tensor> {
+        if self.raw_qweight_released() {
+            return Err(candle_core::Error::Msg(
+                "GptqLinear::dequantize: raw qweight was released after the Marlin reformat (expert offload)".into(),
+            ));
+        }
         let dev = self.qweight.device();
 
         // Unpack qweight: [in_features / 8, out_features] → [in_features, out_features]
@@ -777,7 +1091,11 @@ impl Module for GptqLinear {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         // Marlin fast path: requires both reformatted weights AND a backend
         if let (Some(ref qw_marlin), Some(ref backend)) = (&self.qweight_marlin, &self.backend) {
+            // The Marlin kernel computes in F16 (input cast inside) and returns F16;
+            // hand the result back in the caller's activation dtype so the residual
+            // stream (FP32 for quantized models, DTYPE-04) stays uniform.
             let result = backend.marlin_gemm(xs, qw_marlin, &self.scales, &self.qzeros, self.group_size)?;
+            let result = if result.dtype() != xs.dtype() { result.to_dtype(xs.dtype())? } else { result };
             return match &self.bias {
                 Some(b) => {
                     let b = b.to_dtype(result.dtype())?;
@@ -895,6 +1213,53 @@ impl Module for AwqLinear {
     }
 }
 
+// ─── AutoAWQ packing (12-07) ──────────────────────────────────────────────
+
+/// AutoAWQ GEMM nibble order: nibble `i` of a packed int32 holds column
+/// `8 * c + AWQ_PACK_ORDER[i]` (AutoAWQ `WQLinear_GEMM.from_linear`
+/// `order_map`; transformers/vLLM unpack with the inverse `[0,4,1,5,2,6,3,7]`).
+pub(crate) const AWQ_PACK_ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+
+/// Convert AutoAWQ GEMM packing to the GPTQ layout `GptqLinear` uses.
+///
+/// AutoAWQ: `qweight [K, N/8]` and `qzeros [G, N/8]`, both packed along the
+/// output dim in `AWQ_PACK_ORDER`, true (not offset) zeros, `scales [G, N]`.
+/// GPTQ: `qweight [K/8, N]` packed along K (nibble `b` = row `8p + b`) and
+/// `qzeros [G, N/8]` packed along N in sequential order. Scales are unchanged.
+/// Runs on the host; results go back to `qweight`'s device.
+pub(crate) fn awq_to_gptq_layout(qweight: &Tensor, qzeros: &Tensor) -> Result<(Tensor, Tensor)> {
+    let (k, n8) = qweight.dims2()?;
+    let (g, zn8) = qzeros.dims2()?;
+    if k % 8 != 0 || zn8 != n8 {
+        candle_core::bail!("awq_to_gptq_layout: qweight [{k}, {n8}] / qzeros [{g}, {zn8}] are not AutoAWQ GEMM shapes");
+    }
+    let n = n8 * 8;
+    let dev = qweight.device().clone();
+    let qw: Vec<u32> = qweight.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
+    let qz: Vec<u32> = qzeros.to_device(&Device::Cpu)?.flatten_all()?.to_vec1()?;
+    let mut out_w = vec![0u32; k / 8 * n];
+    for row in 0..k {
+        let (pr, shift) = (row / 8, 4 * (row % 8) as u32);
+        for c in 0..n8 {
+            let packed = qw[row * n8 + c];
+            for (i, &o) in AWQ_PACK_ORDER.iter().enumerate() {
+                let v = (packed >> (4 * i as u32)) & 0xF;
+                out_w[pr * n + 8 * c + o] |= v << shift;
+            }
+        }
+    }
+    let mut out_z = vec![0u32; g * n8];
+    for (dst, &packed) in out_z.iter_mut().zip(&qz) {
+        for (i, &o) in AWQ_PACK_ORDER.iter().enumerate() {
+            *dst |= ((packed >> (4 * i as u32)) & 0xF) << (4 * o as u32);
+        }
+    }
+    Ok((
+        Tensor::from_vec(out_w, (k / 8, n), &Device::Cpu)?.to_device(&dev)?,
+        Tensor::from_vec(out_z, (g, n8), &Device::Cpu)?.to_device(&dev)?,
+    ))
+}
+
 // ─── Marlin tile layout reformatting ──────────────────────────────────────
 
 /// Reformat GPTQ packed INT4 weights into Marlin tile layout.
@@ -907,7 +1272,7 @@ impl Module for AwqLinear {
 ///   linear_idx = row * 64 + col
 ///   u32_idx = linear_idx / 8
 ///   bit_pos = linear_idx % 8
-fn reformat_gptq_to_marlin(qw: &[u32], k: usize, n: usize) -> Vec<u32> {
+pub(crate) fn reformat_gptq_to_marlin(qw: &[u32], k: usize, n: usize) -> Vec<u32> {
     let num_k_tiles = k / 16;
     let num_n_tiles = n / 64;
     let total_u32 = num_k_tiles * num_n_tiles * 128;
@@ -1070,7 +1435,21 @@ pub enum MaybeQuantizedLinear {
 impl Module for MaybeQuantizedLinear {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::QMatMul(qmm) => qmm.forward(xs),
+            Self::QMatMul(qmm) => match qmm {
+                // candle's quantized (GGUF) matmul kernels only accept F32
+                // activations; keep the caller's dtype on the way out.
+                candle_core::quantized::QMatMul::QTensor(_) if xs.dtype() != DType::F32 => {
+                    qmm.forward(&xs.to_dtype(DType::F32)?)?.to_dtype(xs.dtype())
+                }
+                // Dense weights kept in a different precision than the
+                // activations (e.g. FP32 lm_head per DTYPE-04 behind BF16
+                // layers): compute in the weight's dtype. The output follows
+                // the weight dtype, so an FP32 lm_head yields FP32 logits.
+                candle_core::quantized::QMatMul::Tensor(w) if w.dtype() != xs.dtype() => {
+                    qmm.forward(&xs.to_dtype(w.dtype())?)
+                }
+                _ => qmm.forward(xs),
+            },
             Self::Int8(ql) => ql.forward(xs),
             Self::Gptq(gl) => gl.forward(xs),
             Self::Awq(al) => al.forward(xs),
@@ -1092,6 +1471,38 @@ fn dequant_qmatmul(
 }
 
 impl MaybeQuantizedLinear {
+    /// Activation dtype this layer computes in natively, if it is a dense
+    /// weight (`QMatMul::Tensor`). Quantized GGUF weights compute in F32;
+    /// INT8/FP8/GPTQ/AWQ adapt to the input dtype (`None`).
+    pub fn compute_dtype(&self) -> Option<DType> {
+        match self {
+            Self::QMatMul(candle_core::quantized::QMatMul::Tensor(t)) => Some(t.dtype()),
+            Self::QMatMul(candle_core::quantized::QMatMul::QTensor(_)) => Some(DType::F32),
+            _ => None,
+        }
+    }
+
+    /// True for packed INT4 layers (GPTQ/AWQ).
+    pub fn is_packed_int4(&self) -> bool {
+        matches!(self, Self::Gptq(_) | Self::Awq(_))
+    }
+
+    /// True when the layer applies its own bias in `forward` (GPTQ/AWQ layers
+    /// load `{prefix}.bias` alongside the packed weights). Callers that add a
+    /// separately loaded bias must skip it in that case.
+    pub fn owns_bias(&self) -> bool {
+        self.owned_bias().is_some()
+    }
+
+    /// The bias a GPTQ/AWQ layer applies itself (see [`Self::owns_bias`]).
+    pub fn owned_bias(&self) -> Option<&Tensor> {
+        match self {
+            Self::Gptq(g) => g.bias.as_ref(),
+            Self::Awq(a) => a.inner.bias.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Return a reference to the dense weight tensor, if this linear is unquantized.
     ///
     /// Returns `Some(&Tensor)` for `QMatMul::Tensor` and `QMatMul::TensorF16` variants,
@@ -1846,5 +2257,167 @@ mod serving_dtype_tests {
     fn test_resolve_serving_dtype_explicit_f32() {
         let result = resolve_serving_dtype(ServingDType::F32, &Device::Cpu).unwrap();
         assert_eq!(result, candle_core::DType::F32);
+    }
+}
+
+#[cfg(test)]
+mod kv_quant_spec_tests {
+    use super::*;
+    use crate::serving::gpu_memory::kv_block_bytes;
+    use crate::serving::models::ModelConfig;
+
+    fn cfg(layers: usize, kv_heads: usize, d: usize) -> ModelConfig {
+        ModelConfig {
+            hidden_size: kv_heads * d * 3,
+            intermediate_size: 4 * kv_heads * d,
+            num_heads: kv_heads * 3,
+            num_kv_heads: kv_heads,
+            num_layers: layers,
+            head_size: d,
+            vocab_size: 1000,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            rope_dim: d,
+            max_seq_len: 2048,
+        }
+    }
+
+    fn spec(kv: KVCacheDType, c: &ModelConfig) -> KvCacheSpec {
+        KvCacheSpec::new(kv, DType::F32, c, c.num_layers, 16).unwrap()
+    }
+
+    #[test]
+    fn kv_quant_spec_bytes_none_matches_kv_block_bytes() {
+        let c = cfg(32, 5, 64); // SmolLM2-360M shape
+        for (kv, bytes) in [(KVCacheDType::F16, 2), (KVCacheDType::BF16, 2), (KVCacheDType::Auto, 4)] {
+            let s = spec(kv, &c);
+            assert_eq!(s.mode, KvQuantMode::None);
+            assert_eq!(s.bytes_per_block(), kv_block_bytes(&c, bytes, 16), "{kv}");
+        }
+    }
+
+    #[test]
+    fn kv_quant_spec_ratio_int8() {
+        for (d, min) in [(64, 1.85), (128, 1.9)] {
+            let c = cfg(32, 5, d);
+            let r = spec(KVCacheDType::F16, &c).bytes_per_block() as f64
+                / spec(KVCacheDType::Int8, &c).bytes_per_block() as f64;
+            assert!(r >= min, "D={d}: ratio {r}");
+        }
+        let c = cfg(1, 1, 64);
+        assert_eq!(spec(KVCacheDType::Int8, &c).bytes_per_block(), 16 * 136);
+    }
+
+    #[test]
+    fn kv_quant_spec_ratio_k8v4() {
+        let c = cfg(32, 5, 64);
+        let f16 = spec(KVCacheDType::F16, &c).bytes_per_block() as f64;
+        let i8 = spec(KVCacheDType::Int8, &c).bytes_per_block() as f64;
+        let k8v4 = spec(KVCacheDType::K8V4, &c).bytes_per_block() as f64;
+        assert!(f16 / k8v4 >= 2.3, "ratio {}", f16 / k8v4);
+        let r = k8v4 / i8;
+        assert!((r - 108.0 / 136.0).abs() < 1e-9, "k8v4/int8 {r}");
+        assert_eq!(spec(KVCacheDType::K8V4, &cfg(1, 1, 64)).bytes_per_block(), 16 * 108);
+    }
+
+    #[test]
+    fn kv_quant_spec_planes_shapes() {
+        let c = cfg(3, 2, 64);
+        let i8 = spec(KVCacheDType::Int8, &c).planes();
+        let got: Vec<_> = i8.iter().map(|p| (p.name, p.shape.clone(), p.dtype)).collect();
+        assert_eq!(got, vec![
+            ("k", vec![2, 4, 16, 16], DType::U8),
+            ("v", vec![2, 64, 16], DType::U8),
+            ("k_scale", vec![2, 16], DType::F32),
+            ("v_scale", vec![2, 16], DType::F32),
+        ]);
+        let k8 = spec(KVCacheDType::K8V4, &c).planes();
+        let got: Vec<_> = k8.iter().map(|p| (p.name, p.shape.clone(), p.dtype)).collect();
+        assert_eq!(got, vec![
+            ("k", vec![2, 4, 16, 16], DType::U8),
+            ("v", vec![2, 16, 32], DType::U8),
+            ("k_scale", vec![2, 16], DType::F32),
+            ("v_scale", vec![2, 16, 2], DType::F32),
+        ]);
+        let f16 = spec(KVCacheDType::F16, &c).planes();
+        assert_eq!(f16[0].shape, vec![2, 8, 16, 8]);
+        assert_eq!(f16[1].shape, vec![2, 64, 16]);
+        for kv in [KVCacheDType::F16, KVCacheDType::Int8, KVCacheDType::K8V4] {
+            let s = spec(kv, &c);
+            let blocks = 7;
+            let per_layer: usize = s.planes().iter().map(|p| p.bytes()).sum();
+            assert_eq!(per_layer * s.num_layers * blocks, s.bytes_per_block() * blocks);
+        }
+    }
+
+    #[test]
+    fn kv_quant_spec_rejects() {
+        let c = cfg(2, 2, 64);
+        let e = KvCacheSpec::new(KVCacheDType::Fp8E4M3, DType::F16, &c, 2, 16).unwrap_err();
+        assert!(e.contains("sm_89") && e.contains("--kv int8"), "{e}");
+        for d in [16, 320] {
+            let e = KvCacheSpec::new(KVCacheDType::K8V4, DType::F16, &cfg(2, 2, d), 2, 16).unwrap_err();
+            assert!(e.contains("head_size"), "{e}");
+        }
+        assert!(KvCacheSpec::new(KVCacheDType::Int8, DType::F16, &cfg(2, 2, 16), 2, 16).is_ok());
+    }
+
+    #[test]
+    fn kv_quant_hash_tags() {
+        let c = cfg(2, 2, 64);
+        assert_eq!(spec(KVCacheDType::F16, &c).hash_tag(), 0);
+        assert_eq!(spec(KVCacheDType::Auto, &c).hash_tag(), 0);
+        let i = spec(KVCacheDType::Int8, &c).hash_tag();
+        let k = spec(KVCacheDType::K8V4, &c).hash_tag();
+        assert!(i != 0 && k != 0 && i != k);
+        assert_eq!(i, 0x4b56_4938_0000_0001);
+        assert_eq!(k, 0x4b56_4b34_0000_0001);
+    }
+
+    #[test]
+    fn kv_quant_parse() {
+        assert_eq!("int8".parse::<KVCacheDType>().unwrap(), KVCacheDType::Int8);
+        assert_eq!("I8".parse::<KVCacheDType>().unwrap(), KVCacheDType::Int8);
+        assert_eq!("k8v4".parse::<KVCacheDType>().unwrap(), KVCacheDType::K8V4);
+        assert_eq!("fp8".parse::<KVCacheDType>().unwrap(), KVCacheDType::Fp8E4M3);
+        for kv in [KVCacheDType::Auto, KVCacheDType::F16, KVCacheDType::BF16, KVCacheDType::Fp8E4M3,
+                   KVCacheDType::Int8, KVCacheDType::K8V4] {
+            assert_eq!(kv.to_string().parse::<KVCacheDType>().unwrap(), kv);
+        }
+        let e = "q4".parse::<KVCacheDType>().unwrap_err();
+        assert!(e.contains("int8") && e.contains("k8v4"), "{e}");
+        assert_eq!(KVCacheDType::Int8.quant_mode(), KvQuantMode::Int8);
+        assert_eq!(KVCacheDType::K8V4.quant_mode(), KvQuantMode::K8V4);
+        assert_eq!(KVCacheDType::BF16.quant_mode(), KvQuantMode::None);
+        assert_eq!(KVCacheDType::Int8.resolve(DType::BF16), DType::U8);
+    }
+
+    #[test]
+    fn kv_quant_allocate_cpu() {
+        let c = cfg(2, 2, 64);
+        let none = spec(KVCacheDType::Auto, &c).allocate(4, &Device::Cpu).unwrap();
+        assert!(none.scales.is_none());
+        assert_eq!(none.caches.len(), 2);
+        assert_eq!(none.caches[0].0.dims(), &[4, 2, 16, 16, 4]);
+        assert_eq!(none.caches[0].1.dims(), &[4, 2, 64, 16]);
+        for kv in [KVCacheDType::Int8, KVCacheDType::K8V4] {
+            let s = spec(kv, &c);
+            let p = s.allocate(4, &Device::Cpu).unwrap();
+            let planes = s.planes();
+            let scales = p.scales.as_ref().expect("quantized mode has scales");
+            assert_eq!(p.caches.len(), 2);
+            assert_eq!(scales.len(), 2);
+            for l in 0..2 {
+                let ts = [&p.caches[l].0, &p.caches[l].1, &scales[l].0, &scales[l].1];
+                for (t, ps) in ts.iter().zip(planes.iter()) {
+                    assert_eq!(&t.dims()[1..], ps.shape.as_slice(), "{kv} {}", ps.name);
+                    assert_eq!(t.dims()[0], 4);
+                    assert_eq!(t.dtype(), ps.dtype);
+                    let sum = t.to_dtype(DType::F32).unwrap().flatten_all().unwrap()
+                        .abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
+                    assert_eq!(sum, 0.0);
+                }
+            }
+        }
     }
 }

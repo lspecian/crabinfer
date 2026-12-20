@@ -1,0 +1,535 @@
+{
+  "model": "crabinfer-stub",
+  "stream": true,
+  "input": [
+    {
+      "type": "message",
+      "id": "msg_synthetic_0001",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction te"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_synthetic_0002",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<skills_instructions>Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic ins</skills_instructions>"
+        },
+        {
+          "type": "input_text",
+          "text": "Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction text. Synthetic instruction te"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_synthetic_0003",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<environment_context>Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthetic user text. Synthe</environment_context>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_synthetic_0004",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Synthetic user text. Synthetic u"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "exec_command",
+      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic des",
+      "strict": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cmd": {
+            "type": "string",
+            "description": "Synthetic description. Sy"
+          },
+          "justification": {
+            "type": "string",
+            "description": "Synthetic description. Synthetic description. Synthetic description. S"
+          },
+          "login": {
+            "type": "boolean",
+            "description": "Synthetic description. Synthetic description."
+          },
+          "max_output_tokens": {
+            "type": "number",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic descript"
+          },
+          "prefix_rule": {
+            "type": "array",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Syn",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic descr",
+            "enum": [
+              "use_default",
+              "require_escalated"
+            ]
+          },
+          "shell": {
+            "type": "string",
+            "description": "Synthetic description. Synthetic description. Synthetic descr"
+          },
+          "tty": {
+            "type": "boolean",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Syn"
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Synthetic description. Synthetic description. Synthetic desc"
+          },
+          "yield_time_ms": {
+            "type": "number",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic desc"
+          }
+        },
+        "required": [
+          "cmd"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "function",
+      "name": "write_stdin",
+      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic d",
+      "strict": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "chars": {
+            "type": "string",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Syn"
+          },
+          "max_output_tokens": {
+            "type": "number",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic descript"
+          },
+          "session_id": {
+            "type": "number",
+            "description": "Synthetic description. Synthetic description. S"
+          },
+          "yield_time_ms": {
+            "type": "number",
+            "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic des"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "namespace",
+      "name": "message_user",
+      "description": "Synthetic description.",
+      "tools": [
+        {
+          "type": "function",
+          "name": "request_user_input",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synth",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "questions": {
+                "type": "array",
+                "description": "Synthetic description. Synthetic description. Synthetic",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "header": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic description. Synthetic"
+                    },
+                    "id": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic description. Synth"
+                    },
+                    "options": {
+                      "type": "array",
+                      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic descrip",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "description": {
+                            "type": "string",
+                            "description": "Synthetic description. Synthetic description. Synthetic de"
+                          },
+                          "label": {
+                            "type": "string",
+                            "description": "Synthetic description. Synthet"
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "description"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "question": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic descript"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "header",
+                    "question",
+                    "options"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "function",
+      "name": "view_image",
+      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic",
+      "strict": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Synthetic description. Synthetic descri"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "function",
+      "name": "list_agent_models",
+      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthet",
+      "strict": false,
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "namespace",
+      "name": "multi_agent_v1",
+      "description": "Synthetic description. Synthetic descriptio",
+      "tools": [
+        {
+          "type": "function",
+          "name": "close_agent",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description.",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic desc"
+              }
+            },
+            "required": [
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "resume_agent",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic descriptio",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Synthetic descripti"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "send_input",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Syntheti",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "interrupt": {
+                "type": "boolean",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthe"
+              },
+              "items": {
+                "type": "array",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synt",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "audio_url": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic d"
+                    },
+                    "image_url": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthe"
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic descriptio"
+                    },
+                    "path": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic de"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "Synthetic description. Syntheti"
+                    },
+                    "type": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic de"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "message": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthet"
+              },
+              "target": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic descri"
+              }
+            },
+            "required": [
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "spawn_agent",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synt",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "fork_context": {
+                "type": "boolean",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic descripti"
+              },
+              "items": {
+                "type": "array",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synt",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "audio_url": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic d"
+                    },
+                    "image_url": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthe"
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic descriptio"
+                    },
+                    "path": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic de"
+                    },
+                    "text": {
+                      "type": "string",
+                      "description": "Synthetic description. Syntheti"
+                    },
+                    "type": {
+                      "type": "string",
+                      "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic de"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "message": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Sy"
+              },
+              "model": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Syntheti"
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "wait_agent",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description.",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "targets": {
+                "type": "array",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Syntheti",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "timeout_ms": {
+                "type": "number",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synth"
+              }
+            },
+            "required": [
+              "targets"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "namespace",
+      "name": "goals",
+      "description": "Synthetic description. Synthe",
+      "tools": [
+        {
+          "type": "function",
+          "name": "create_goal",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic de",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "objective": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic des"
+              },
+              "token_budget": {
+                "type": "integer",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synt"
+              }
+            },
+            "required": [
+              "objective"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "get_goal",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthet",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "update_goal",
+          "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synt",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "description": "Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Synthetic description. Sy",
+                "enum": [
+                  "complete",
+                  "blocked",
+                  "paused"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "web_search",
+      "external_web_access": false
+    }
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "reasoning": {
+    "summary": "auto"
+  },
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "prompt_cache_key": "synthetic-prompt-cache-key",
+  "client_metadata": {
+    "originator": "synthetic",
+    "x-codex-installation-id": "synthetic",
+    "thread_id": "synthetic",
+    "session_id": "synthetic",
+    "root_turn_id": "synthetic",
+    "turn_id": "synthetic",
+    "x-codex-window-id": "synthetic",
+    "x-codex-turn-metadata": "synthetic"
+  }
+}

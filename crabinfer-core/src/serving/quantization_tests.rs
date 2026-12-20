@@ -195,6 +195,54 @@ mod tests {
         assert!(MARLIN_CALLED.load(Ordering::SeqCst), "marlin_gemm should have been called");
     }
 
+    /// Regression: the CUDA Marlin kernel returns F16 while quantized models run
+    /// an F32 residual stream; GptqLinear must hand back the input dtype.
+    #[test]
+    fn test_marlin_output_follows_input_dtype() {
+        struct F16Backend;
+        impl KernelBackend for F16Backend {
+            fn name(&self) -> &'static str { "cuda" }
+            fn marlin_gemm(&self, input: &Tensor, qw: &Tensor, _: &Tensor, _: &Tensor, _: usize) -> Result<Tensor> {
+                Tensor::ones((input.dims()[0], qw.dims()[1] * 64), DType::F16, &Device::Cpu)
+            }
+            fn paged_attention(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor, _: &crate::serving::kernels::backend::PagedAttentionConfig) -> Result<()> { Ok(()) }
+            fn reshape_and_cache(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor, _: &Tensor) -> Result<()> { Ok(()) }
+            fn copy_blocks(&self, _: &Tensor, _: &Tensor, _: &Tensor, _: usize) -> Result<()> { Ok(()) }
+            fn allocate_kv_caches(&self, _: usize, _: usize, _: usize, _: usize, _: DType, _: &Device) -> Result<(Vec<Tensor>, Vec<Tensor>)> { Ok((vec![], vec![])) }
+        }
+        let w = Tensor::randn(0f32, 0.1, (64, 128), &Device::Cpu).unwrap();
+        let b = Tensor::ones(64, DType::F16, &Device::Cpu).unwrap();
+        let mut gl = GptqLinear::from_float(&w, Some(&b), 16).unwrap();
+        gl.reformat_for_marlin(&MockCudaBackend).unwrap();
+        gl.backend = Some(Arc::new(F16Backend));
+        for dt in [DType::F32, DType::BF16, DType::F16] {
+            let x = Tensor::zeros((2, 128), dt, &Device::Cpu).unwrap();
+            let y = gl.forward(&x).unwrap();
+            assert_eq!(y.dtype(), dt, "marlin output must follow input dtype");
+            let v: Vec<f32> = y.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            assert!(v.iter().all(|&x| (x - 2.0).abs() < 1e-2), "bias applied once");
+        }
+    }
+
+    /// GPTQ/AWQ layers own `{prefix}.bias` (loaders must not add it again) and
+    /// make the model run eager.
+    #[test]
+    fn test_packed_int4_owns_bias_and_blocks_graph_capture() {
+        use crate::serving::models::{graph_capture_for_linear, GraphCapture};
+        use crate::serving::quantization::MaybeQuantizedLinear;
+        let w = Tensor::randn(0f32, 0.1, (64, 128), &Device::Cpu).unwrap();
+        let b = Tensor::zeros(64, DType::F32, &Device::Cpu).unwrap();
+        let with_bias = MaybeQuantizedLinear::Gptq(GptqLinear::from_float(&w, Some(&b), 16).unwrap());
+        let no_bias = MaybeQuantizedLinear::Gptq(GptqLinear::from_float(&w, None, 16).unwrap());
+        let dense = MaybeQuantizedLinear::QMatMul(candle_core::quantized::QMatMul::Tensor(w.clone()));
+        assert!(with_bias.owns_bias());
+        assert!(!no_bias.owns_bias());
+        assert!(!dense.owns_bias());
+        assert!(matches!(graph_capture_for_linear(Some(&no_bias)), GraphCapture::Unsupported(_)));
+        assert_eq!(graph_capture_for_linear(Some(&dense)), GraphCapture::Supported);
+        assert_eq!(graph_capture_for_linear(None), GraphCapture::Supported);
+    }
+
     /// Verify backend field is None after construction.
     #[test]
     fn test_gptq_backend_field_starts_none() {

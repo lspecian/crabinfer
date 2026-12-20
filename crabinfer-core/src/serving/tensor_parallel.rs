@@ -140,17 +140,17 @@ impl TensorParallelGroup {
         }
 
         // On CUDA: dispatch NCCL AllReduce
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "nccl")]
         {
             self.nccl_all_reduce(tensor)
         }
 
         // On non-CUDA: world_size > 1 should have been rejected at init time,
         // but handle gracefully just in case.
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(feature = "nccl"))]
         {
             Err(candle_core::Error::Msg(
-                "AllReduce requires CUDA for world_size > 1".to_string(),
+                "AllReduce requires the `nccl` feature for world_size > 1".to_string(),
             ))
         }
     }
@@ -167,21 +167,21 @@ impl TensorParallelGroup {
             return Ok(tensor.clone());
         }
 
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "nccl")]
         {
             self.nccl_all_gather(tensor)
         }
 
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(feature = "nccl"))]
         {
             Err(candle_core::Error::Msg(
-                "AllGather requires CUDA for world_size > 1".to_string(),
+                "AllGather requires the `nccl` feature for world_size > 1".to_string(),
             ))
         }
     }
 
     /// NCCL AllReduce implementation (CUDA only).
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "nccl")]
     fn nccl_all_reduce(&self, tensor: &Tensor) -> Result<Tensor> {
         use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 
@@ -236,7 +236,7 @@ impl TensorParallelGroup {
     }
 
     /// NCCL AllGather implementation (CUDA only).
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "nccl")]
     fn nccl_all_gather(&self, tensor: &Tensor) -> Result<Tensor> {
         use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 

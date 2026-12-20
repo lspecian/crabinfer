@@ -20,6 +20,7 @@ use candle_core::{Device, Result, Tensor};
 use candle_nn::Module;
 
 use super::attention::{precompute_rope, PagedAttentionLayer};
+use crate::serving::kernels::RopeStyle;
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 
@@ -64,13 +65,13 @@ impl LlamaLayer {
         let mut k = self.attn_k.forward(&x)?;
         let mut v = self.attn_v.forward(&x)?;
         if let Some(ref bias) = self.attn_q_bias {
-            q = q.broadcast_add(bias)?;
+            q = ctx.backend.bias_add(&q, &bias.to_dtype(q.dtype())?)?;
         }
         if let Some(ref bias) = self.attn_k_bias {
-            k = k.broadcast_add(bias)?;
+            k = ctx.backend.bias_add(&k, &bias.to_dtype(k.dtype())?)?;
         }
         if let Some(ref bias) = self.attn_v_bias {
-            v = v.broadcast_add(bias)?;
+            v = ctx.backend.bias_add(&v, &bias.to_dtype(v.dtype())?)?;
         }
 
         // Optional QK normalization (Qwen3): apply RMSNorm per-head to Q and K
@@ -149,6 +150,9 @@ impl LlamaModel {
             .and_then(|v| v.to_string().ok())
             .map(|s| s.to_string())
             .unwrap_or_else(|| "llama".to_string());
+        // llama.cpp permutes q/k for `llama` (interleaved RoPE) but not for
+        // NeoX-style architectures such as qwen2/qwen3/phi3.
+        let rope_style = RopeStyle::for_gguf_arch(&arch);
 
         // Helper to read u32 metadata with architecture prefix
         let get_u32 = |suffix: &str| -> Result<u32> {
@@ -296,6 +300,7 @@ impl LlamaModel {
                 head_size,
                 rope_cos.clone(),
                 rope_sin.clone(),
+                rope_style,
             );
 
             layers.push(LlamaLayer {
@@ -351,8 +356,15 @@ impl LlamaModel {
 
 impl ModelRunner for LlamaModel {
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
+        let all: Vec<usize> = (0..input_ids.dim(0)?).collect();
+        self.forward_rows(input_ids, ctx, &all)
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
         // Token embedding: [total_tokens] -> [total_tokens, hidden_size]
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.attn_q.compute_dtype());
+        let mut hidden_states = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         // Transformer layers
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -361,6 +373,8 @@ impl ModelRunner for LlamaModel {
 
         // Final norm + output projection: [total_tokens, hidden_size] -> [total_tokens, vocab_size]
         // Uses fused norm+linear when lm_head is a dense weight (eliminates intermediate tensor).
+        // Final norm + lm_head only for the rows that are sampled (per-row ops).
+        let hidden_states = super::select_rows(&hidden_states, logits_rows)?;
         self.norm.forward_linear_fused(&hidden_states, &self.lm_head, ctx.backend)
     }
 
@@ -376,6 +390,16 @@ impl ModelRunner for LlamaModel {
 
     fn embedding_table(&self) -> Option<&Tensor> {
         Some(&self.embed_table)
+    }
+
+    fn k_proj_bias(&self, kv_layer: usize) -> Option<Tensor> {
+        let l = self.layers.get(kv_layer)?;
+        // A K norm rescales channels after the bias, so the bias no longer
+        // predicts post-RoPE K magnitudes.
+        if l.attn_k_norm.is_some() {
+            return None;
+        }
+        l.attn_k_bias.clone()
     }
 
     fn clone_model(&self) -> Box<dyn ModelRunner> {

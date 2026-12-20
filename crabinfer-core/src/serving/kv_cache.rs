@@ -7,8 +7,11 @@
 //! FP8 E4M3 uses 1 byte per element (4-bit exponent, 3-bit mantissa) with per-head
 //! scaling factors, giving 2x memory savings over FP16 at minimal accuracy cost.
 
+use std::sync::Arc;
+
 use super::block::{BlockHash, BlockId};
-use super::block_pool::{BlockPool, BlockPoolConfig};
+use super::block_pool::{BlockPool, BlockPoolConfig, DemotionSink};
+use super::host_kv::BlockMeta;
 use candle_core::{DType, Device, Result, Tensor};
 
 /// Configuration for the KV cache manager.
@@ -135,6 +138,29 @@ impl KVCacheManager {
         block_hashes: &[BlockHash],
     ) -> (Vec<BlockId>, usize) {
         self.pool.find_prefix_cache_hit(block_hashes)
+    }
+
+    /// Look up prefix cache hits without updating the hit/miss counters.
+    ///
+    /// Used by the scheduler at admission; it records the outcome with
+    /// [`Self::record_prefix_lookup`] only when the sequence is admitted.
+    pub fn lookup_computed_blocks(&self, block_hashes: &[BlockHash]) -> (Vec<BlockId>, usize) {
+        self.pool.lookup_prefix_cache_hit(block_hashes)
+    }
+
+    /// Record one admission-time prefix lookup (hit if `hit_tokens > 0`).
+    pub fn record_prefix_lookup(&mut self, hit_tokens: usize) {
+        self.pool.record_prefix_lookup(hit_tokens);
+    }
+
+    /// Whether prefix caching is enabled.
+    pub fn prefix_cache_enabled(&self) -> bool {
+        self.pool.prefix_cache_enabled()
+    }
+
+    /// Total prompt tokens served from the prefix cache.
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.pool.prefix_cache_hit_tokens()
     }
 
     /// Prefix cache hit rate (0.0–1.0). Returns 0.0 if no lookups yet.
@@ -317,9 +343,71 @@ impl KVCacheManager {
         self.pool.active_block_hashes()
     }
 
-    /// Reset prefix cache (invalidate all cached blocks).
+    /// Reset prefix cache (invalidate all cached blocks). Also clears block
+    /// metadata and, through the demotion sink, the host KV tier.
     pub fn reset_prefix_cache(&mut self) {
         self.pool.reset_prefix_cache();
+    }
+
+    // ─── Host KV tier pass-throughs (Phase 16) ─────────────────────────────
+
+    /// Install (or remove) the block pool's demotion sink.
+    pub fn set_demotion_sink(&mut self, sink: Option<Box<dyn DemotionSink>>) {
+        self.pool.set_demotion_sink(sink);
+    }
+
+    /// [`Self::cache_block`] plus host-tier metadata, so the block is demoted
+    /// to the host tier when its GPU slot is reused.
+    pub fn cache_block_with_meta(
+        &mut self,
+        block_id: BlockId,
+        hash: BlockHash,
+        num_tokens: usize,
+        meta: Arc<BlockMeta>,
+    ) {
+        self.pool.set_block_tokens(block_id, num_tokens);
+        self.pool.cache_block_with_meta(block_id, hash, meta);
+    }
+
+    /// Raw allocation of `n` blocks (ref 1 each). May demote other blocks.
+    pub fn allocate_blocks(&mut self, n: usize) -> Option<Vec<BlockId>> {
+        self.pool.allocate(n)
+    }
+
+    /// Like [`Self::allocate_slots`], but `hit_blocks` (chain order) are already
+    /// owned by the caller: GPU hits were touched by the caller and freshly
+    /// restored blocks hold ref 1 from [`Self::allocate_blocks`]. Pushes them in
+    /// order, then allocates the remainder. Touches nothing. On None (no room for
+    /// the remainder) the hit blocks are already in `seq_blocks.block_ids`, so the
+    /// caller's `free(seq_blocks)` releases them.
+    pub fn allocate_slots_with_restored(
+        &mut self,
+        seq_blocks: &mut SequenceBlocks,
+        num_new_tokens: usize,
+        hit_blocks: &[BlockId],
+    ) -> Option<Vec<BlockId>> {
+        seq_blocks.block_ids.extend_from_slice(hit_blocks);
+        self.allocate_slots(seq_blocks, num_new_tokens, None)
+    }
+
+    /// Take a reference on blocks (rescue cached ones from the free queue).
+    pub fn touch(&mut self, ids: &[BlockId]) {
+        self.pool.touch(ids);
+    }
+
+    /// Drop one reference per block (in reverse order).
+    pub fn free_blocks(&mut self, ids: &[BlockId]) {
+        self.pool.free(ids);
+    }
+
+    /// Host-tier metadata of a registered block (16-11 eager host pins).
+    pub fn block_meta(&self, id: BlockId) -> Option<Arc<BlockMeta>> {
+        self.pool.block_meta(id)
+    }
+
+    /// The prefix-cache hash of a block, if any.
+    pub fn block_hash(&self, id: BlockId) -> Option<BlockHash> {
+        self.pool.get_block(id).block_hash
     }
 }
 
@@ -563,6 +651,85 @@ mod tests {
             enable_prefix_cache: true,
             dtype_bytes: 2,
         }
+    }
+
+    // ─── Host KV tier pass-throughs (16-09) ─────────────────────────────
+
+    fn meta(i: u32) -> Arc<BlockMeta> {
+        Arc::new(BlockMeta { salt_id: 0, parent: None, tokens: (0..16).map(|t| t + i).collect() })
+    }
+
+    #[test]
+    fn demotion_spec_path_allocate_slots() {
+        use super::super::block_pool::HostKvSink;
+        let rt = super::super::block_pool::test_support::cpu_host_runtime(8, 8);
+        let mut kv = KVCacheManager::new(&test_config());
+        kv.set_demotion_sink(Some(Box::new(HostKvSink(rt.clone()))));
+        // Fill all 8 blocks, register 2 of them with meta, free everything.
+        let mut a = SequenceBlocks::new();
+        kv.allocate_slots(&mut a, 128, None).unwrap();
+        let ids = a.block_ids.clone();
+        kv.cache_block_with_meta(ids[0], BlockHash(100), 16, meta(0));
+        kv.cache_block_with_meta(ids[1], BlockHash(101), 16, meta(1));
+        assert_eq!(kv.block_hash(ids[1]), Some(BlockHash(101)));
+        assert!(kv.block_meta(ids[0]).is_some());
+        kv.free(&mut a);
+        // A speculative-step style allocation (allocate_slots, no prefix blocks)
+        // pops every free block, so both hashed blocks are demoted.
+        let mut b = SequenceBlocks::new();
+        kv.allocate_slots(&mut b, 128, None).unwrap();
+        let g = rt.lock().unwrap();
+        assert!(g.tier.contains(BlockHash(100)) && g.tier.contains(BlockHash(101)));
+        assert_eq!(g.tier.stats().snapshot().demoted_blocks, 2);
+        drop(g);
+        assert!(kv.block_meta(ids[0]).is_none());
+        assert!(kv.allocate_blocks(1).is_none(), "pool exhausted");
+        kv.free(&mut b);
+        // Uninstalled sink: no more demotions.
+        kv.set_demotion_sink(None);
+        let mut c = SequenceBlocks::new();
+        kv.allocate_slots(&mut c, 16, None).unwrap();
+        kv.cache_block_with_meta(c.block_ids[0], BlockHash(200), 16, meta(2));
+        kv.free(&mut c);
+        let mut d = SequenceBlocks::new();
+        kv.allocate_slots(&mut d, 128, None).unwrap();
+        assert!(!rt.lock().unwrap().tier.contains(BlockHash(200)));
+    }
+
+    #[test]
+    fn allocate_slots_with_restored() {
+        let mut kv = KVCacheManager::new(&KVCacheConfig { num_blocks: 12, ..test_config() });
+        // g0 and g2: cached GPU blocks sitting in the free queue (ref 0).
+        let mut a = SequenceBlocks::new();
+        kv.allocate_slots(&mut a, 48, None).unwrap();
+        let (g0, g2) = (a.block_ids[0], a.block_ids[2]);
+        kv.cache_block(g0, BlockHash(1), 16);
+        kv.cache_block(g2, BlockHash(3), 16);
+        kv.free(&mut a);
+        // The caller touches the GPU hits, then allocates the restored block raw.
+        kv.touch(&[g0, g2]);
+        let r1 = kv.allocate_blocks(1).unwrap()[0];
+        assert_ne!(r1, g0);
+        assert_ne!(r1, g2);
+        assert_eq!(kv.block_ref_count(r1), 1);
+        let free_before = kv.num_free_blocks();
+        let mut seq = SequenceBlocks::new();
+        seq.num_computed_tokens = 48;
+        let new = kv.allocate_slots_with_restored(&mut seq, 40, &[g0, r1, g2]).unwrap();
+        // 48 + 40 = 88 tokens = 6 blocks; 3 hit blocks, 3 new.
+        assert_eq!(new.len(), 3);
+        assert_eq!(&seq.block_ids[..3], &[g0, r1, g2]);
+        assert_eq!(&seq.block_ids[3..], &new[..]);
+        assert_eq!(kv.block_ref_count(r1), 1, "no double ref on the restored block");
+        assert_eq!(kv.block_ref_count(g0), 1);
+        assert_eq!(kv.block_ref_count(g2), 1);
+        assert_eq!(kv.num_free_blocks(), free_before - 3);
+        kv.free(&mut seq);
+        assert_eq!(kv.num_free_blocks(), 12);
+        // free_blocks drops one reference per id.
+        let x = kv.allocate_blocks(2).unwrap();
+        kv.free_blocks(&x);
+        assert_eq!(kv.num_free_blocks(), 12);
     }
 
     #[test]

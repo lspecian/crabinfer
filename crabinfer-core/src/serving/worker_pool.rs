@@ -41,6 +41,19 @@ pub struct WorkerPool {
     routing_policy: RoutingPolicy,
     /// Token block size used when computing prefix block hashes for cache-aware routing.
     block_size: usize,
+    /// KV-mode block-hash tag shared by all workers (`EngineHandle::kv_hash_tag`).
+    kv_hash_tag: u64,
+}
+
+/// The KV-mode hash tag the workers' schedulers use. All workers share one
+/// engine config, so the tags must agree.
+fn workers_kv_hash_tag(workers: &[EngineHandle]) -> u64 {
+    let tag = workers[0].kv_hash_tag();
+    debug_assert!(
+        workers.iter().all(|w| w.kv_hash_tag() == tag),
+        "WorkerPool workers disagree on the KV-mode hash tag"
+    );
+    tag
 }
 
 impl WorkerPool {
@@ -52,11 +65,13 @@ impl WorkerPool {
     /// Panics if `workers` is empty.
     pub fn new(workers: Vec<EngineHandle>) -> Self {
         assert!(!workers.is_empty(), "WorkerPool requires at least one worker");
+        let kv_hash_tag = workers_kv_hash_tag(&workers);
         Self {
             workers,
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: super::block::DEFAULT_BLOCK_SIZE,
+            kv_hash_tag,
         }
     }
 
@@ -75,11 +90,13 @@ impl WorkerPool {
     ) -> Self {
         assert!(!workers.is_empty(), "WorkerPool requires at least one worker");
         assert!(block_size > 0, "block_size must be > 0");
+        let kv_hash_tag = workers_kv_hash_tag(&workers);
         Self {
             workers,
             next_worker: AtomicUsize::new(0),
             routing_policy: policy,
             block_size,
+            kv_hash_tag,
         }
     }
 
@@ -98,11 +115,27 @@ impl WorkerPool {
     /// disjoint hash domains and cannot match each other's cached prefix blocks.
     /// When `salt` is `None`, behavior is identical to the pre-PCCH-02 unsalted
     /// implementation for full backward compatibility.
+    ///
+    /// The workers' KV-mode tag is mixed in the same way the schedulers do, so
+    /// routing hashes equal registered hashes under quantized KV.
     fn compute_prompt_hashes(&self, prompt_tokens: &[u32], salt: Option<&str>) -> Vec<BlockHash> {
+        self.compute_prompt_hashes_lora(prompt_tokens, salt, None)
+    }
+
+    /// [`compute_prompt_hashes`](Self::compute_prompt_hashes) with the request's
+    /// LoRA adapter folded into the tag (`block::prefix_hash_tag`), as the
+    /// schedulers do.
+    fn compute_prompt_hashes_lora(
+        &self,
+        prompt_tokens: &[u32],
+        salt: Option<&str>,
+        lora: Option<&str>,
+    ) -> Vec<BlockHash> {
+        let tag = super::block::prefix_hash_tag(self.kv_hash_tag, lora);
         let mut hashes = Vec::new();
         let mut prev_hash = None;
         for chunk in prompt_tokens.chunks(self.block_size) {
-            let h = BlockHash::from_tokens_salted(chunk, prev_hash, salt);
+            let h = BlockHash::from_tokens_keyed(chunk, prev_hash, salt, tag);
             hashes.push(h);
             prev_hash = Some(h);
         }
@@ -124,8 +157,8 @@ impl WorkerPool {
     /// `salt` must match the salt used when the engine registered its blocks
     /// (i.e., the request's `sampling_params.cache_salt`). Passing `None` retains
     /// the pre-PCCH-02 unsalted routing behavior.
-    fn best_prefix_worker(&self, prompt_tokens: &[u32], salt: Option<&str>) -> usize {
-        let prompt_hashes = self.compute_prompt_hashes(prompt_tokens, salt);
+    fn best_prefix_worker(&self, prompt_tokens: &[u32], salt: Option<&str>, lora: Option<&str>) -> usize {
+        let prompt_hashes = self.compute_prompt_hashes_lora(prompt_tokens, salt, lora);
         if prompt_hashes.is_empty() {
             return self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         }
@@ -170,6 +203,7 @@ impl WorkerPool {
                     self.best_prefix_worker(
                         &prompt_tokens,
                         sampling_params.cache_salt.as_deref(),
+                        sampling_params.lora_adapter.as_deref(),
                     )
                 }
             }
@@ -224,6 +258,35 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.kv_blocks_total()).sum()
     }
 
+    /// True if any worker runs with CUDA graphs enabled.
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.workers.iter().any(|w| w.cuda_graphs_enabled())
+    }
+
+    /// Total captured CUDA graphs across workers.
+    pub fn cuda_graphs_captured(&self) -> u64 {
+        self.workers.iter().map(|w| w.cuda_graphs_captured()).sum()
+    }
+
+    /// Total decode steps served by CUDA graph replay across workers.
+    pub fn cuda_graph_replays(&self) -> u64 {
+        self.workers.iter().map(|w| w.cuda_graph_replays()).sum()
+    }
+
+    /// MoE step counters across workers: counters are summed, the
+    /// distinct-experts gauges take the max over workers.
+    pub fn moe_metrics(&self) -> super::engine_loop::MoeMetricsSnapshot {
+        self.workers
+            .iter()
+            .map(|w| w.moe_metrics())
+            .fold(Default::default(), |a, b| a.merge(b))
+    }
+
+    /// Per-worker MoE counters, in worker order.
+    pub fn worker_moe_metrics(&self) -> Vec<super::engine_loop::MoeMetricsSnapshot> {
+        self.workers.iter().map(|w| w.moe_metrics()).collect()
+    }
+
     /// Aggregate KV cache usage ratio (0.0 = empty, 1.0 = full).
     pub fn kv_cache_usage(&self) -> f64 {
         let total = self.kv_blocks_total();
@@ -234,6 +297,48 @@ impl WorkerPool {
     }
 
     /// Average prefix cache hit rate across all workers.
+    /// Prefix cache hits summed across workers.
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.workers.iter().map(|w| w.prefix_cache_hits()).sum()
+    }
+
+    /// Prefix cache misses summed across workers.
+    pub fn prefix_cache_misses(&self) -> u64 {
+        self.workers.iter().map(|w| w.prefix_cache_misses()).sum()
+    }
+
+    /// Prefix-cache hit tokens summed across workers.
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.workers.iter().map(|w| w.prefix_cache_hit_tokens()).sum()
+    }
+
+    /// Host KV tier stats merged over the workers that have a tier (16-04);
+    /// None when no worker has one.
+    pub fn host_kv_stats(&self) -> Option<super::host_kv::HostKvStatsSnapshot> {
+        self.workers.iter().filter_map(|w| w.host_kv_stats()).reduce(|mut a, b| {
+            a.merge(&b);
+            a
+        })
+    }
+
+    /// Prompt tokens computed, summed across workers.
+    pub fn prompt_tokens_computed(&self) -> u64 {
+        self.workers.iter().map(|w| w.prompt_tokens_computed()).sum()
+    }
+
+    /// Host KV tier namespace of the first worker (all workers load the same
+    /// model with the same KV spec, so they share one namespace).
+    pub fn host_kv_namespace(&self) -> Option<super::engine_loop::HostKvNamespaceInfo> {
+        self.workers[0].host_kv_namespace()
+    }
+
+    /// Speculative decoding counters summed across workers. Only worker 0
+    /// is started with a draft model (the server loads one draft), so the
+    /// other workers contribute zeros unless they are given their own sources.
+    pub fn spec_metrics(&self) -> super::draft::SpecMetricsSnapshot {
+        self.workers.iter().map(|w| w.spec_metrics()).sum()
+    }
+
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         let sum: f64 = self.workers.iter().map(|w| w.prefix_cache_hit_rate()).sum();
         sum / self.workers.len() as f64
@@ -283,7 +388,7 @@ impl WorkerPool {
     ) -> Result<(), String> {
         let vocab = super::guided::build_vocabulary(
             self.workers[0].tokenizer(),
-            self.workers[0].eos_token_id(),
+            &[self.workers[0].eos_token_id()],
         )?;
         let cache = super::guided::IndexCache::new_default(vocab);
         super::guided::create_guided_state(constraint, &cache)?;
@@ -296,6 +401,35 @@ impl WorkerPool {
             w.shutdown();
         }
     }
+
+    /// Liveness tokens of every worker engine (17-01); all report
+    /// `strong_count() == 0` once the engines have been dropped.
+    pub fn live_tokens(&self) -> Vec<std::sync::Weak<super::lifecycle::LiveToken>> {
+        self.workers.iter().map(|w| w.live_token()).collect()
+    }
+
+    /// Unload (17-01): `shutdown()`, join every engine thread within
+    /// `timeout` overall, then drop this pool's handles (joining first keeps
+    /// `timeout` in force: a last-handle drop joins too, see
+    /// `lifecycle::EngineThreadGuard`). In-flight requests end: the engine exits after its
+    /// current step and drops their senders (17-04 drains via leases first).
+    /// Returns the first error but still attempts every join; a timed-out
+    /// handle stays in its shared slot. Clones of this pool or its handles
+    /// that are still alive keep `embed_table` (a device tensor) alive.
+    pub fn shutdown_and_join(self, timeout: std::time::Duration) -> Result<(), String> {
+        self.shutdown();
+        let slots: Vec<_> = self.workers.iter().map(|w| w.join_slot()).collect();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut first_err = None;
+        for slot in slots {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Err(e) = super::lifecycle::join_slot_with_timeout(&slot, left) {
+                first_err.get_or_insert(e);
+            }
+        }
+        drop(self);
+        first_err.map_or(Ok(()), Err)
+    }
 }
 
 impl Clone for WorkerPool {
@@ -305,6 +439,7 @@ impl Clone for WorkerPool {
             next_worker: AtomicUsize::new(self.next_worker.load(Ordering::Relaxed)),
             routing_policy: self.routing_policy,
             block_size: self.block_size,
+            kv_hash_tag: self.kv_hash_tag,
         }
     }
 }
@@ -352,6 +487,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 16,
+            kv_hash_tag: 0,
         };
         let hashes = pool.compute_prompt_hashes(&[], None);
         assert!(hashes.is_empty());
@@ -365,6 +501,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 16,
+            kv_hash_tag: 0,
         };
         let tokens: Vec<u32> = (0..8).collect();
         let hashes = pool.compute_prompt_hashes(&tokens, None);
@@ -382,6 +519,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 4,
+            kv_hash_tag: 0,
         };
         let tokens: Vec<u32> = (0..12).collect();
         let hashes = pool.compute_prompt_hashes(&tokens, None);
@@ -468,6 +606,7 @@ mod tests {
             next_worker: AtomicUsize::new(0),
             routing_policy: RoutingPolicy::RoundRobin,
             block_size: 16,
+            kv_hash_tag: 0,
         };
         let tokens: Vec<u32> = (0..32).collect();
 
@@ -500,5 +639,65 @@ mod tests {
             prev = Some(h);
         }
         assert_eq!(unsalted_via_new, expected);
+    }
+
+    // --- KV-mode tag (plan 13-02) ---
+
+    #[test]
+    fn kv_tag_matches_scheduler() {
+        use crate::serving::kv_cache::KVCacheConfig;
+        use crate::serving::quantization::KV_TAG_INT8_V1;
+        use crate::serving::scheduler::{Scheduler, SchedulerConfig};
+
+        let prompt: Vec<u32> = (100u32..148).collect(); // 3 full blocks
+        for (tag, salt, lora) in [
+            (KV_TAG_INT8_V1, Some("tenant"), None),
+            (KV_TAG_INT8_V1, None, None),
+            (0, None, None),
+            (0, None, Some("adapter-x")),
+            (KV_TAG_INT8_V1, Some("tenant"), Some("adapter-x")),
+        ] {
+            let pool = WorkerPool {
+                workers: vec![],
+                next_worker: AtomicUsize::new(0),
+                routing_policy: RoutingPolicy::CacheAware,
+                block_size: 16,
+                kv_hash_tag: tag,
+            };
+            let routed = pool.compute_prompt_hashes_lora(&prompt, salt, lora);
+            if lora.is_none() {
+                assert_eq!(routed, pool.compute_prompt_hashes(&prompt, salt));
+            } else {
+                assert_ne!(routed, pool.compute_prompt_hashes(&prompt, salt));
+            }
+
+            let mut sched = Scheduler::new(SchedulerConfig {
+                max_num_batched_tokens: 256,
+                max_num_seqs: 4,
+                kv_cache: KVCacheConfig {
+                    block_size: 16,
+                    num_blocks: 16,
+                    num_kv_heads: 2,
+                    head_size: 64,
+                    num_layers: 2,
+                    enable_prefix_cache: true,
+                    dtype_bytes: 2,
+                },
+                watermark_low: 0.80,
+                watermark_high: 0.95,
+            });
+            sched.set_kv_hash_tag(tag);
+            let mut params = SamplingParams::default();
+            params.cache_salt = salt.map(str::to_string);
+            params.lora_adapter = lora.map(str::to_string);
+            let id = sched.add_request(prompt.clone(), params);
+            let out = sched.schedule();
+            let n = out.scheduled.iter().find(|s| s.seq_id == id).unwrap().num_tokens;
+            sched.update_after_step(id, n);
+            sched.register_completed_blocks(id);
+            let registered = &sched.get_sequence(id).unwrap().block_hashes;
+            assert_eq!(registered.len(), 3);
+            assert_eq!(&routed, registered, "tag {tag:#x} salt {salt:?} lora {lora:?}");
+        }
     }
 }

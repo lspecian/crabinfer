@@ -37,9 +37,218 @@ pub fn kv_cache_block_bytes(
     model_config: &ModelConfig,
     dtype_bytes: usize,
 ) -> usize {
+    kv_block_bytes(model_config, dtype_bytes, BLOCK_SIZE)
+}
+
+/// Like [`kv_cache_block_bytes`] but with an explicit `block_size` (tokens per block).
+///
+/// Data planes only (no scale planes). Callers sizing quantized KV caches
+/// (`--kv int8|k8v4`) must use `KvCacheSpec::bytes_per_block` instead.
+pub fn kv_block_bytes(model_config: &ModelConfig, dtype_bytes: usize, block_size: usize) -> usize {
     let per_block_per_layer =
-        2 * model_config.num_kv_heads * model_config.head_size * BLOCK_SIZE * dtype_bytes;
+        2 * model_config.num_kv_heads * model_config.head_size * block_size * dtype_bytes;
     per_block_per_layer * model_config.num_layers
+}
+
+/// Fixed slack added to the activation reserve for CUDA-graph pools, cuBLAS
+/// workspaces and allocator fragmentation (not visible in the activation estimate).
+pub const WORKSPACE_SLACK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Per-worker minimum KV blocks (below this the budget floor is overridden with a WARN).
+pub const MIN_BLOCKS_PER_WORKER: usize = 16;
+/// Minimum draft-model KV blocks.
+pub const MIN_DRAFT_BLOCKS: usize = 4;
+/// Per-worker KV block cap (matches `profile_gpu_memory`).
+pub const MAX_BLOCKS_PER_WORKER: usize = 65536;
+
+/// Activation reserve for `workers` engines: per-worker activation estimate
+/// plus [`WORKSPACE_SLACK_BYTES`]. Logits are sized for
+/// [`max_logits_rows`]`(max_num_batched_tokens, max_num_seqs)` rows.
+pub fn activation_reserve(
+    model_config: &ModelConfig,
+    max_num_batched_tokens: usize,
+    max_num_seqs: usize,
+    workers: usize,
+) -> usize {
+    let rows = max_logits_rows(max_num_batched_tokens, max_num_seqs);
+    estimate_activation_memory(model_config, max_num_batched_tokens, rows) * workers.max(1)
+        + WORKSPACE_SLACK_BYTES
+}
+
+/// Most logits rows one engine step materializes. Plain steps (prefill
+/// included) run lm_head only for each scheduled sequence's last row; a
+/// speculative verify step reads `sum(k_i + 1)` rows, capped at
+/// `max(max_verify_rows, num_seqs)`. Never more than the token budget.
+pub fn max_logits_rows(max_num_batched_tokens: usize, max_num_seqs: usize) -> usize {
+    let verify_rows = crate::serving::draft::SpecConfig::default().max_verify_rows;
+    max_num_seqs.max(verify_rows).min(max_num_batched_tokens).max(1)
+}
+
+/// Memory budget for KV cache, measured after weights are loaded.
+///
+/// `kv_bytes = total * fraction - used_now - activation_reserve` (saturating).
+#[derive(Debug, Clone)]
+pub struct MemoryBudget {
+    /// Total memory of the device (VRAM on CUDA, system RAM otherwise).
+    pub total: usize,
+    /// Memory already in use right now (weights etc.), measured after load.
+    pub used_now: usize,
+    /// Fraction of `total` the server may use (`--gpu-memory-utilization`).
+    pub fraction: f64,
+    /// Reserve for activations / workspaces.
+    pub activation_reserve: usize,
+    /// Pinned KV byte budget (`--kv-cache-memory-bytes`). When set,
+    /// [`kv_bytes`](Self::kv_bytes) returns it instead of the derived value.
+    pub kv_bytes_override: Option<usize>,
+}
+
+/// Result of splitting a [`MemoryBudget`] across workers (and a draft model).
+#[derive(Debug, Clone)]
+pub struct KvSplit {
+    pub blocks_per_worker: usize,
+    pub draft_blocks: Option<usize>,
+    /// Total KV byte budget that was split.
+    pub kv_bytes: usize,
+    /// True if the minimum-block floor (or an exhausted budget) forced more
+    /// memory than the budget allows; the caller must WARN.
+    pub floor_override: bool,
+}
+
+impl MemoryBudget {
+    /// Bytes available for KV cache.
+    pub fn kv_bytes(&self) -> usize {
+        if let Some(b) = self.kv_bytes_override {
+            return b;
+        }
+        let allowed = (self.total as f64 * self.fraction) as usize;
+        allowed
+            .saturating_sub(self.used_now)
+            .saturating_sub(self.activation_reserve)
+    }
+
+    /// Pin the KV byte budget (overrides the VRAM/RAM-derived value).
+    /// `None` keeps the derived budget.
+    pub fn with_kv_bytes_override(mut self, bytes: Option<usize>) -> Self {
+        self.kv_bytes_override = bytes;
+        self
+    }
+
+    /// Build a budget from the live device. On CUDA uses measured VRAM (total
+    /// and used right now); elsewhere keeps the legacy RAM heuristic
+    /// (`min(RAM/4, 8 GiB)`) expressed as a budget.
+    pub fn from_device(
+        device: &candle_core::Device,
+        fraction: f64,
+        activation_reserve: usize,
+    ) -> MemoryBudget {
+        #[cfg(feature = "cuda")]
+        if matches!(device, candle_core::Device::Cuda(_)) {
+            if let Some(info) = query_gpu_memory_info() {
+                return MemoryBudget {
+                    total: info.total_bytes,
+                    used_now: info.used_bytes,
+                    fraction,
+                    activation_reserve,
+                    kv_bytes_override: None,
+                };
+            }
+        }
+        let _ = device;
+        let ram = query_system_memory();
+        let budget = if ram > 0 {
+            (ram / 4).min(8usize * 1024 * 1024 * 1024)
+        } else {
+            2usize * 1024 * 1024 * 1024
+        };
+        MemoryBudget {
+            total: budget.max(1),
+            used_now: 0,
+            fraction: 1.0,
+            activation_reserve: 0,
+            kv_bytes_override: None,
+        }
+    }
+
+    /// Split the KV budget once across `workers` (and an optional draft share).
+    pub fn split(
+        &self,
+        bytes_per_block: usize,
+        workers: usize,
+        draft_frac: Option<f64>,
+    ) -> KvSplit {
+        let workers = workers.max(1);
+        let bpb = bytes_per_block.max(1);
+        let kv_bytes = self.kv_bytes();
+        let (target_bytes, draft_bytes) = match draft_frac {
+            Some(f) => {
+                let d = (kv_bytes as f64 * f) as usize;
+                (kv_bytes - d, Some(d))
+            }
+            None => (kv_bytes, None),
+        };
+        let raw = target_bytes / bpb / workers;
+        let mut floor_override = raw < MIN_BLOCKS_PER_WORKER;
+        let blocks_per_worker = raw.clamp(MIN_BLOCKS_PER_WORKER, MAX_BLOCKS_PER_WORKER);
+        let draft_blocks = draft_bytes.map(|d| {
+            let raw = d / bpb;
+            if raw < MIN_DRAFT_BLOCKS {
+                floor_override = true;
+            }
+            raw.max(MIN_DRAFT_BLOCKS)
+        });
+        KvSplit {
+            blocks_per_worker,
+            draft_blocks,
+            kv_bytes,
+            floor_override,
+        }
+    }
+}
+
+/// Free memory on `device` after a stream sync (CUDA only; `None` elsewhere).
+/// Queries the device's own context, so no extra context or handle is created.
+pub fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    if let candle_core::Device::Cuda(d) = device {
+        use candle_core::cuda_backend::cudarc::driver::result;
+        device.synchronize().ok()?;
+        d.cuda_stream().context().bind_to_thread().ok()?;
+        return result::mem_get_info().ok().map(|(free, _total)| free);
+    }
+    let _ = device;
+    None
+}
+
+/// KV block cap under expert offload: `max_batch` sequences of `max_model_len`
+/// tokens each, `ceil(max_model_len / block_size)` blocks per sequence (the
+/// ceil is the per-sequence slack). Under offload the KV cache is sized for
+/// the batch cap, not all remaining VRAM, so the expert cache gets the rest.
+pub fn offload_kv_blocks(max_batch: usize, max_model_len: usize, block_size: usize) -> usize {
+    max_batch.max(1) * max_model_len.max(1).div_ceil(block_size.max(1))
+}
+
+impl MemoryBudget {
+    /// [`split`](Self::split) capped at `cap_blocks` blocks per worker (expert
+    /// offload). `None` is the plain split. The cap never goes below the
+    /// per-worker floor, and a capped split reports the capped `kv_bytes`.
+    pub fn split_capped(
+        &self,
+        bytes_per_block: usize,
+        workers: usize,
+        draft_frac: Option<f64>,
+        cap_blocks: Option<usize>,
+    ) -> KvSplit {
+        let mut s = self.split(bytes_per_block, workers, draft_frac);
+        if let Some(cap) = cap_blocks {
+            let cap = cap.max(MIN_BLOCKS_PER_WORKER);
+            if s.blocks_per_worker > cap {
+                s.blocks_per_worker = cap;
+                let draft = s.draft_blocks.unwrap_or(0) * bytes_per_block.max(1);
+                s.kv_bytes = s.kv_bytes.min(cap * bytes_per_block.max(1) * workers.max(1) + draft);
+            }
+        }
+        s
+    }
 }
 
 /// Estimate model weight memory from the model configuration.
@@ -88,6 +297,7 @@ fn estimate_weights_memory(model_config: &ModelConfig, weight_dtype_bytes: usize
 fn estimate_activation_memory(
     model_config: &ModelConfig,
     max_num_batched_tokens: usize,
+    logits_rows: usize,
 ) -> usize {
     let dtype_bytes = 4; // F32 activations
 
@@ -100,8 +310,8 @@ fn estimate_activation_memory(
     // Attention QKV + output (per layer, but only one layer active at a time)
     let attn = max_num_batched_tokens * model_config.hidden_size * 4 * dtype_bytes;
 
-    // Logits output
-    let logits = max_num_batched_tokens * model_config.vocab_size * dtype_bytes;
+    // Logits output: only the sampled rows (see `max_logits_rows`), F32.
+    let logits = logits_rows.min(max_num_batched_tokens) * model_config.vocab_size * dtype_bytes;
 
     // Only one layer's activations are live at a time, plus embeddings + logits
     embed + mlp.max(attn) + logits
@@ -124,14 +334,35 @@ pub fn profile_gpu_memory(
     kv_dtype_bytes: usize,
     weight_dtype_bytes: usize,
 ) -> GpuMemoryProfile {
+    profile_gpu_memory_for_block_bytes(
+        model_config,
+        device,
+        gpu_memory_utilization,
+        max_num_batched_tokens,
+        kv_cache_block_bytes(model_config, kv_dtype_bytes),
+        weight_dtype_bytes,
+    )
+}
+
+/// Like [`profile_gpu_memory`] but with an explicit per-block byte size
+/// (`KvCacheSpec::bytes_per_block`, which includes quantized-KV scale planes).
+pub fn profile_gpu_memory_for_block_bytes(
+    model_config: &ModelConfig,
+    device: &candle_core::Device,
+    gpu_memory_utilization: f64,
+    max_num_batched_tokens: usize,
+    bytes_per_block: usize,
+    weight_dtype_bytes: usize,
+) -> GpuMemoryProfile {
     let total_memory = query_device_memory(device);
     let weights_memory = estimate_weights_memory(model_config, weight_dtype_bytes);
-    let activation_memory = estimate_activation_memory(model_config, max_num_batched_tokens);
+    // Legacy engine-side profile (no max_num_seqs here): keep the
+    // conservative full-batch logits bound.
+    let activation_memory = estimate_activation_memory(model_config, max_num_batched_tokens, max_num_batched_tokens);
 
     let usable_memory = (total_memory as f64 * gpu_memory_utilization) as usize;
     let available_for_kv_cache = usable_memory.saturating_sub(weights_memory + activation_memory);
 
-    let bytes_per_block = kv_cache_block_bytes(model_config, kv_dtype_bytes);
     let num_blocks = if bytes_per_block > 0 {
         available_for_kv_cache / bytes_per_block
     } else {
@@ -327,10 +558,44 @@ mod tests {
     #[test]
     fn test_estimate_activation_memory() {
         let config = test_model_config();
-        let mem = estimate_activation_memory(&config, 2048);
+        let mem = estimate_activation_memory(&config, 2048, 2048);
         // Should be a few hundred MB to a few GB
         assert!(mem > 100_000_000, "activation memory too low: {mem}");
         assert!(mem < 5_000_000_000, "activation memory too high: {mem}");
+    }
+
+    /// Regression: the reserve assumed `[max_num_batched_tokens, V]` F32
+    /// logits; lm_head now runs for the sampled rows only.
+    #[test]
+    fn activation_reserve_sizes_logits_for_sampled_rows() {
+        // Qwen2.5-0.5B: the 7.7K-token single-shot prefill case.
+        let qwen = ModelConfig {
+            hidden_size: 896,
+            intermediate_size: 4864,
+            num_heads: 14,
+            num_kv_heads: 2,
+            num_layers: 24,
+            head_size: 64,
+            vocab_size: 151_936,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e6,
+            rope_dim: 64,
+            max_seq_len: 32768,
+        };
+        let (mbt, seqs) = (8192usize, 64usize);
+        assert_eq!(max_logits_rows(mbt, seqs), 64);
+        assert_eq!(max_logits_rows(mbt, 4), 32, "verify rows (max_verify_rows) still fit");
+        assert_eq!(max_logits_rows(16, 64), 16, "never above the token budget");
+        let old = estimate_activation_memory(&qwen, mbt, mbt) + WORKSPACE_SLACK_BYTES;
+        let new = activation_reserve(&qwen, mbt, seqs, 1);
+        let saved = old - new;
+        assert_eq!(saved, (mbt - 64) * qwen.vocab_size * 4);
+        assert!(saved > 4_900_000_000, "saved {saved}");
+        // Workers scale the per-worker estimate, not the slack.
+        assert_eq!(activation_reserve(&qwen, mbt, seqs, 2) - new, new - WORKSPACE_SLACK_BYTES);
+        // Server defaults (2048 tokens, 64 seqs).
+        let d_old = estimate_activation_memory(&qwen, 2048, 2048) + WORKSPACE_SLACK_BYTES;
+        assert_eq!(d_old - activation_reserve(&qwen, 2048, 64, 1), (2048 - 64) * qwen.vocab_size * 4);
     }
 
     #[test]
@@ -369,5 +634,101 @@ mod tests {
         // Utilization should be between 0 and 1
         assert!(info.utilization >= 0.0 && info.utilization <= 1.0,
             "utilization out of range: {}", info.utilization);
+    }
+
+    // ─── MemoryBudget ─────────────────────────────────────────────────────
+
+    const GIB: usize = 1024 * 1024 * 1024;
+
+    fn budget(total: usize, frac: f64, used: usize, reserve: usize) -> MemoryBudget {
+        MemoryBudget { total, used_now: used, fraction: frac, activation_reserve: reserve, kv_bytes_override: None }
+    }
+
+    #[test]
+    fn budget_kv_bytes() {
+        let b = budget(6 * GIB, 0.9, GIB, GIB / 2);
+        let expected = (6.0 * GIB as f64 * 0.9) as usize - GIB - GIB / 2;
+        assert_eq!(b.kv_bytes(), expected);
+    }
+
+    #[test]
+    fn budget_kv_bytes_override() {
+        let b = budget(6 * GIB, 0.9, GIB, GIB / 2);
+        let derived = b.kv_bytes();
+        let pinned = b.clone().with_kv_bytes_override(Some(12_345_678));
+        assert_eq!(pinned.kv_bytes(), 12_345_678);
+        // The override applies even when it exceeds the derived budget.
+        let big = b.clone().with_kv_bytes_override(Some(100 * GIB));
+        assert_eq!(big.kv_bytes(), 100 * GIB);
+        assert_eq!(b.clone().with_kv_bytes_override(None).kv_bytes(), derived);
+        let s = pinned.split(1_000, 2, None);
+        assert_eq!(s.kv_bytes, 12_345_678);
+        assert_eq!(s.blocks_per_worker, 12_345_678 / 1_000 / 2);
+    }
+
+    #[test]
+    fn budget_split_workers() {
+        let b = budget(6 * GIB, 0.9, GIB, GIB / 2);
+        let bpb = 1_000_000;
+        let s = b.split(bpb, 3, None);
+        assert_eq!(s.blocks_per_worker, b.kv_bytes() / bpb / 3);
+        assert!(3 * s.blocks_per_worker * bpb <= s.kv_bytes);
+        assert!(!s.floor_override);
+    }
+
+    #[test]
+    fn budget_split_with_draft() {
+        let b = budget(6 * GIB, 0.9, GIB, GIB / 2);
+        let bpb = 1_000_000;
+        let s = b.split(bpb, 2, Some(0.15));
+        let total = 2 * s.blocks_per_worker * bpb + s.draft_blocks.unwrap() * bpb;
+        assert!(total <= s.kv_bytes, "{total} > {}", s.kv_bytes);
+    }
+
+    #[test]
+    fn budget_floor_warns() {
+        let b = budget(GIB, 0.5, 0, 0);
+        let s = b.split(100 * 1024 * 1024, 2, None); // ~2 blocks total
+        assert_eq!(s.blocks_per_worker, 16);
+        assert!(s.floor_override);
+    }
+
+    #[test]
+    fn budget_used_exceeds_fraction() {
+        let b = budget(6 * GIB, 0.5, 4 * GIB, 0);
+        assert_eq!(b.kv_bytes(), 0);
+        let s = b.split(1_000_000, 1, None);
+        assert!(s.floor_override);
+        assert_eq!(s.blocks_per_worker, 16);
+    }
+
+    #[test]
+    fn kv_block_bytes_uses_block_size() {
+        let config = test_model_config();
+        assert_eq!(kv_block_bytes(&config, 2, 32), 2 * kv_block_bytes(&config, 2, 16));
+    }
+
+    #[test]
+    fn kv_cap_pure() {
+        assert_eq!(offload_kv_blocks(4, 8192, 16), 4 * 512);
+        assert_eq!(offload_kv_blocks(1, 17, 16), 2, "partial block rounds up");
+        let b = MemoryBudget {
+            total: 6 << 30,
+            used_now: 1 << 30,
+            fraction: 0.9,
+            activation_reserve: 256 << 20,
+            kv_bytes_override: None,
+        };
+        let bpb = 98_304;
+        let plain = b.split(bpb, 1, None);
+        let cap = offload_kv_blocks(4, 1024, 16);
+        let capped = b.split_capped(bpb, 1, None, Some(cap));
+        assert_eq!(capped.blocks_per_worker, plain.blocks_per_worker.min(cap));
+        assert_eq!(capped.blocks_per_worker, 256);
+        assert!(capped.blocks_per_worker * bpb <= capped.kv_bytes);
+        // A cap above the plain split leaves it unchanged; None is the plain split.
+        let big = b.split_capped(bpb, 1, None, Some(1 << 30));
+        assert_eq!(big.blocks_per_worker, plain.blocks_per_worker);
+        assert_eq!(b.split_capped(bpb, 1, None, None).blocks_per_worker, plain.blocks_per_worker);
     }
 }

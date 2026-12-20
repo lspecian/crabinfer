@@ -1,30 +1,145 @@
 use crabinfer_core::engine::CrabInferEngine;
-use crabinfer_core::serving::worker_pool::WorkerPool;
-use crabinfer_core::ModelInfo;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Shared application state
+/// Shared application state.
+///
+/// Process-level only (17-04): the serving engine and everything that holds
+/// VRAM, pinned/host-tier memory or a Device lives in
+/// [`LoadedEngine`](crate::engine_slot::LoadedEngine) behind `slot`.
 pub struct AppState {
-    /// Legacy single-request engine (used when `serving_engine` is None).
+    /// Legacy single-request engine (used when `slot` is None).
     pub engine: Option<Arc<CrabInferEngine>>,
     /// Serializes legacy inference requests.
     pub inference_lock: Mutex<()>,
-    /// New PagedAttention serving engine (when enabled, routes prefer this).
-    /// Wraps one or more EngineHandle workers behind a WorkerPool for
-    /// round-robin request distribution.
-    pub serving_engine: Option<WorkerPool>,
-    /// Cached model info (set after engine loads)
-    pub model_info: ModelInfo,
-    /// Model identifier for API responses
-    pub model_id: String,
+    /// The serving engine slot (Some in `--serving` mode). Routes lease the
+    /// engine with `slot.acquire().await?`.
+    pub slot: Option<Arc<crate::engine_slot::EngineSlot>>,
+    /// Model facts kept across unloads (model id, tokenizer, chat arch, context).
+    pub static_meta: std::sync::RwLock<Option<StaticModelMeta>>,
     /// Server start time (unix epoch seconds)
     pub created_at: u64,
     /// Metrics counters
     pub metrics: ServerMetrics,
     /// Optional chat template override (architecture name or file path).
     pub chat_template: Option<String>,
+    /// Strip volatile agent billing header lines from system prompts.
+    pub normalize_agent_headers: bool,
+    /// Per-request generation timeout (`--request-timeout-secs`); `None` =
+    /// no timeout.
+    pub request_timeout: Option<std::time::Duration>,
+    /// This server's host RAM accountant (16-05). The expert arena and every
+    /// worker's host KV tier reserve from it; `/metrics` renders its snapshot.
+    /// `HostRamAccountant::global()` is only the process default.
+    pub host_ram: Arc<crabinfer_core::serving::host_ram::HostRamAccountant>,
+    /// Memoized system-prefix tokenization for the HKV-04 pin hint (16-06).
+    pub system_prefix: crate::system_prefix::SystemPrefixCache,
+}
+
+impl AppState {
+    fn meta<R>(&self, f: impl FnOnce(&StaticModelMeta) -> R) -> Option<R> {
+        self.static_meta.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+    }
+
+    /// Model id for API responses (same in every slot state).
+    pub fn model_id(&self) -> String {
+        self.meta(|m| m.model_id.clone()).unwrap_or_default()
+    }
+
+    /// Model chat template architecture (before the `--chat-template` override).
+    pub fn chat_arch(&self) -> String {
+        self.meta(|m| m.chat_template_arch.clone()).unwrap_or_else(|| "llama".to_string())
+    }
+
+    /// Host-only tokenizer (serving mode).
+    pub fn tokenizer(&self) -> Option<Arc<crabinfer_core::serving::tokenizer_cache::CachedTokenizer>> {
+        self.meta(|m| m.tokenizer.clone()).flatten()
+    }
+
+    /// Effective context window (0 when unknown): the loaded engine's when
+    /// loaded (it reflects --auto-fit, 17-07), else the static metadata.
+    pub fn max_model_len(&self) -> usize {
+        if let Some(n) = self.slot.as_ref().and_then(|s| s.peek(|e| e.max_model_len)) {
+            return n;
+        }
+        self.meta(|m| m.max_model_len).unwrap_or(0)
+    }
+
+    /// Save the expert profile (OFFL-05) of the loaded engine. `Ok(None)`
+    /// when unloaded, without offload or without a profile path.
+    pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        match self.slot.as_ref().and_then(|s| s.peek(|e| e.save_expert_profile())) {
+            Some(r) => r,
+            None => Ok(None),
+        }
+    }
+}
+
+/// Model facts that stay valid across unloads (17-04): set on the first load
+/// (or, under `--lazy`, from metadata at startup) and kept while unloaded.
+#[derive(Clone)]
+pub struct StaticModelMeta {
+    pub model_id: String,
+    /// Host-only tokenizer (None in legacy mode).
+    pub tokenizer: Option<Arc<crabinfer_core::serving::tokenizer_cache::CachedTokenizer>>,
+    /// Chat template architecture (model metadata; `--chat-template` overrides it).
+    pub chat_template_arch: String,
+    pub max_model_len: usize,
+}
+
+/// Host KV tier sizing decided at startup (16-05), exposed via /metrics.
+#[derive(Debug, Clone, Default)]
+pub struct HostKvReport {
+    /// Total tier budget across workers (0 = tier off).
+    pub budget_bytes: u64,
+    /// Budget per worker (`budget_bytes / workers`, rounded down to the 64 MiB chunk).
+    pub per_worker_bytes: u64,
+    /// Where the size came from: host-kv-cache-mib, swap-space, auto-default, default-off.
+    pub source: String,
+    /// Pinned host chunks (CUDA).
+    pub pinned: bool,
+    /// `host_ram.available()` when the tier was sized (after the model and arena load).
+    pub available_at_sizing: u64,
+}
+
+/// Expert offload facts captured at load (Phase 14). The store is shared with
+/// the model, so its counters are live.
+pub struct OffloadState {
+    pub store: Arc<crabinfer_core::serving::expert_offload::ExpertStore>,
+    /// Effective worker count (always 1 under offload).
+    pub workers: usize,
+    /// Effective max concurrent sequences (max_num_seqs after the --offload-max-batch cap).
+    pub max_batch: usize,
+    /// Effective context window (--max-model-len, or the offload default).
+    pub max_model_len: usize,
+    /// Bytes the VRAM budget allowed the expert cache before the per-layer
+    /// cap (OFFL-03; `crabinfer_expert_cache_budget_bytes`).
+    pub cache_budget_bytes: u64,
+    /// Free-VRAM floor kept after the fill (256 MiB + --vram-reserve-mib).
+    pub vram_floor: u64,
+    /// The startup budget table (logged at INFO).
+    pub budget_table: String,
+    /// Expert profile file (OFFL-05); None when the checkpoint could not be fingerprinted.
+    pub profile_path: Option<std::path::PathBuf>,
+    /// A matching profile was loaded at startup (`crabinfer_expert_profile_loaded`).
+    pub profile_loaded: bool,
+    /// Profile files rejected at startup (mismatch / corrupt).
+    pub profile_rejected: u64,
+}
+
+/// KV memory budget computed at startup, exposed via /metrics.
+#[derive(Debug, Clone)]
+pub struct KvBudgetReport {
+    pub budget_bytes: u64,
+    pub bytes_per_block: u64,
+    pub blocks_per_worker: u64,
+    pub workers: u64,
+    /// Resolved KV mode label (fp16, bf16, f32, int8, k8v4).
+    pub kv_mode: String,
+    /// GPU free-memory drop around the model load, before the draft model and
+    /// the KV pool (weights only; 0 off CUDA).
+    pub weights_vram_bytes: u64,
 }
 
 // ─── Histogram ────────────────────────────────────────────────────────────
@@ -121,6 +236,8 @@ pub struct ServerMetrics {
     pub prompt_tokens: AtomicU64,
     /// Currently running requests.
     pub requests_running: AtomicU64,
+    /// Requests whose system prompt was rewritten by prompt normalization.
+    pub prompt_normalized_total: AtomicU64,
 
     /// End-to-end request latency (seconds).
     pub request_latency: Histogram,
@@ -129,14 +246,9 @@ pub struct ServerMetrics {
     /// Inter-token latency (seconds).
     pub itl: Histogram,
 
-    /// Guided decoding index cache hits (absolute, updated each request).
-    pub guided_cache_hits: AtomicU64,
-    /// Guided decoding index cache misses (absolute, updated each request).
-    pub guided_cache_misses: AtomicU64,
-    /// Guided decoding index cache evictions (absolute, updated each request).
-    pub guided_cache_evictions: AtomicU64,
-    /// Guided decoding index cache current size (absolute, updated each request).
-    pub guided_cache_size: AtomicU64,
+    /// Runs once on the first request (expert offload re-checks free VRAM).
+    first_request_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    first_request_seen: std::sync::atomic::AtomicBool,
 }
 
 impl ServerMetrics {
@@ -148,28 +260,26 @@ impl ServerMetrics {
             tokens_generated: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             requests_running: AtomicU64::new(0),
+            prompt_normalized_total: AtomicU64::new(0),
             request_latency: Histogram::new(LATENCY_BUCKETS),
             ttft: Histogram::new(LATENCY_BUCKETS),
             itl: Histogram::new(ITL_BUCKETS),
-            guided_cache_hits: AtomicU64::new(0),
-            guided_cache_misses: AtomicU64::new(0),
-            guided_cache_evictions: AtomicU64::new(0),
-            guided_cache_size: AtomicU64::new(0),
+            first_request_hook: std::sync::Mutex::new(None),
+            first_request_seen: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Update guided decoding cache statistics from a snapshot.
-    ///
-    /// Uses `store` (not `fetch_add`) because the snapshot values are already
-    /// absolute counters from IndexCache.
-    pub fn update_guided_cache_stats(&self, hits: u64, misses: u64, evictions: u64, size: u64) {
-        self.guided_cache_hits.store(hits, Ordering::Relaxed);
-        self.guided_cache_misses.store(misses, Ordering::Relaxed);
-        self.guided_cache_evictions.store(evictions, Ordering::Relaxed);
-        self.guided_cache_size.store(size, Ordering::Relaxed);
+    /// Register a hook run once, on the first request.
+    pub fn set_first_request_hook(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.first_request_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     pub fn inc_request(&self) {
+        if !self.first_request_seen.swap(true, Ordering::AcqRel) {
+            if let Some(f) = self.first_request_hook.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                f();
+            }
+        }
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.requests_running.fetch_add(1, Ordering::Relaxed);
     }

@@ -15,7 +15,12 @@ pub mod bert;
 pub mod deepseek;
 pub mod llama;
 pub mod mistral;
+pub mod moe;
+pub mod mtp;
+pub(crate) mod moe_fused;
+pub(crate) mod moe_w4a16;
 pub mod phi3;
+pub mod qwen_moe;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
@@ -55,6 +60,20 @@ pub struct ForwardContext<'a> {
     pub is_all_decode: bool,
     /// Kernel backend for dispatching paged attention operations.
     pub backend: &'a dyn KernelBackend,
+    /// Some when the KV cache is quantized (`--kv int8`): the mode and the
+    /// per-layer `(k_scale, v_scale)` planes. Models never read it;
+    /// `PagedAttentionLayer` does. Always None for draft-model forwards
+    /// (the draft KV stays in the float serving dtype).
+    pub kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>,
+}
+
+impl<'a> ForwardContext<'a> {
+    /// Same context with `kv_quant` replaced (the engine sets it for the
+    /// target model; `BatchInput::forward_context` builds float contexts).
+    pub fn with_kv_quant(mut self, kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>) -> Self {
+        self.kv_quant = kv_quant;
+        self
+    }
 }
 
 // ─── Model config ─────────────────────────────────────────────────────────
@@ -86,7 +105,39 @@ pub struct ModelConfig {
 ///
 /// The trait requires `Send + Sync` because the engine loop may hold
 /// the model across await points.
+/// Whether a model's decode forward can be captured into a CUDA graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphCapture {
+    /// Forward is fully device-side and capture-safe.
+    Supported,
+    /// Forward needs host sync (or similar); the engine must run eager.
+    Unsupported(&'static str),
+}
+
+/// Capture verdict for dense-architecture models whose projections may be
+/// GPTQ/AWQ packed INT4.
+///
+/// The naive dequant path unpacks weights on the host every forward (device ->
+/// host copy, illegal while capturing), and capturing the Marlin path left the
+/// context in `CUDA_ERROR_INVALID_VALUE` on the 3060, so quantized safetensors
+/// models run eager.
+pub(crate) fn graph_capture_for_linear(first_proj: Option<&MaybeQuantizedLinear>) -> GraphCapture {
+    if first_proj.is_some_and(|p| p.is_packed_int4()) {
+        GraphCapture::Unsupported(
+            "GPTQ/AWQ layers are not capture-safe (host-side dequant; Marlin capture unvalidated)",
+        )
+    } else {
+        GraphCapture::Supported
+    }
+}
+
 pub trait ModelRunner: Send + Sync {
+    /// Declares whether CUDA graph capture is safe for this model.
+    /// Default: [`GraphCapture::Supported`].
+    fn graph_capture(&self) -> GraphCapture {
+        GraphCapture::Supported
+    }
+
     /// Batched forward pass with paged KV cache.
     ///
     /// # Arguments
@@ -127,7 +178,143 @@ pub trait ModelRunner: Send + Sync {
     fn head_size(&self) -> usize;
     fn num_heads(&self) -> usize;
     fn config(&self) -> &ModelConfig;
+
+    /// MoE statistics accumulated since the last call (one D2H per step).
+    /// Default: `None` (dense models).
+    fn take_moe_step_stats(&self) -> Option<moe::MoeStepStats> {
+        None
+    }
+
+    /// Executor kind of each MoE layer, in layer order. Default: empty.
+    fn moe_executor_kinds(&self) -> Vec<moe::ExecutorKind> {
+        Vec::new()
+    }
+
+    /// The expert-offload store of an offloaded MoE model (Phase 14). Clones
+    /// share the same `Arc`. Default: `None`.
+    fn expert_store(&self) -> Option<std::sync::Arc<crate::serving::expert_offload::ExpertStore>> {
+        None
+    }
+
+    /// Forward that also returns the residual stream BEFORE the final norm
+    /// (`[T, H]`), which MTP heads consume. Logits are identical to
+    /// [`ModelRunner::forward`]. Default: no hidden state.
+    fn forward_with_hidden(
+        &self,
+        input_ids: &Tensor,
+        ctx: &ForwardContext,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        Ok((self.forward(input_ids, ctx)?, None))
+    }
+
+    /// Forward that computes logits only for `logits_rows` (ascending indices
+    /// into the flat `[total_tokens]` batch). Returns `[logits_rows.len(), V]`,
+    /// row-for-row identical to selecting those rows from
+    /// [`ModelRunner::forward`].
+    ///
+    /// Prefill samples one row per sequence, so restricting the final norm +
+    /// lm_head to the sampled rows avoids a `[total_tokens, V]` F32 logits
+    /// tensor. The default runs the full forward and selects (correct, no
+    /// saving); models override it to select before the final norm.
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
+        select_rows(&self.forward(input_ids, ctx)?, logits_rows)
+    }
+
+    /// [`ModelRunner::forward_with_hidden`] with logits only for
+    /// `logits_rows`; the hidden state stays `[total_tokens, H]` (MTP needs
+    /// every row).
+    fn forward_with_hidden_rows(
+        &self,
+        input_ids: &Tensor,
+        ctx: &ForwardContext,
+        logits_rows: &[usize],
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let (logits, hidden) = self.forward_with_hidden(input_ids, ctx)?;
+        Ok((select_rows(&logits, logits_rows)?, hidden))
+    }
+
+    /// Number of multi-token-prediction (nextn) layers the model carries.
+    fn num_mtp_layers(&self) -> usize {
+        0
+    }
+
+    /// Number of KV cache layers the engine must allocate (target layers plus
+    /// any MTP layers, which write KV at `num_layers() + mtp_idx`).
+    fn num_kv_layers(&self) -> usize {
+        self.num_layers()
+    }
+
+    /// Whether this runner can serve a quantized KV cache (`--kv int8|k8v4`).
+    ///
+    /// Return false if this runner does not read K/V through PagedAttentionLayer
+    /// (e.g. DeepSeek MLA). Every new ModelRunner must decide this explicitly.
+    fn supports_quantized_kv(&self) -> bool {
+        true
+    }
+
+    /// The additive `k_proj` bias of KV layer `kv_layer`, `[num_kv_heads *
+    /// head_size]` in output-channel order, when K is exactly `x W_k^T + b`
+    /// before RoPE (no QK norm or other per-channel rescale in between).
+    ///
+    /// Used only to derive the static K smoothing factors of a quantized KV
+    /// cache (`serving::kv_smooth`, 13-06b). Default: `None` (no smoothing).
+    fn k_proj_bias(&self, _kv_layer: usize) -> Option<Tensor> {
+        None
+    }
+
+    /// One MTP layer step.
+    ///
+    /// - `hidden`: `[R, H]` previous-stage hidden (the target's pre-norm hidden
+    ///   for `mtp_idx == 0`, the previous MTP output when chaining).
+    /// - `next_ids`: `[R]` the token that FOLLOWS each row's position.
+    /// - `ctx`: the rows' positions/slots (same as the target's for those positions).
+    ///
+    /// Writes KV at cache layer `num_layers() + mtp_idx` and computes lm_head only
+    /// for `logits_rows` (indices into R). Returns
+    /// `(logits [len(logits_rows), V], out_hidden [R, H])`.
+    fn mtp_forward(
+        &self,
+        _hidden: &Tensor,
+        _next_ids: &Tensor,
+        _ctx: &ForwardContext,
+        _mtp_idx: usize,
+        _logits_rows: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        Err(candle_core::Error::Msg("model has no MTP layers".into()))
+    }
 }
+
+/// Rows `rows` (ascending) of `x` along dim 0. Returns `x` itself when `rows`
+/// is every row (pure decode: no copy), else a fresh tensor (index_select).
+///
+/// Never a `narrow` view: the CUDA fused RMSNorm / norm+linear kernels take
+/// the raw storage and ignore the layout start offset, so a view of the last
+/// row would be normalized as row 0.
+pub fn select_rows(x: &Tensor, rows: &[usize]) -> Result<Tensor> {
+    let all = rows.len() == x.dim(0)? && rows.iter().enumerate().all(|(i, &r)| i == r);
+    if all {
+        return Ok(x.clone());
+    }
+    let idx: Vec<u32> = rows.iter().map(|&r| r as u32).collect();
+    x.index_select(&Tensor::new(idx.as_slice(), x.device())?, 0)
+}
+
+/// The last row of each `query_start_loc` segment: the rows a plain engine
+/// step samples (one per scheduled sequence).
+pub fn last_token_rows(query_start_loc: &[usize]) -> Vec<usize> {
+    query_start_loc.windows(2).map(|w| w[1].max(w[0] + 1) - 1).collect()
+}
+
+/// `select_rows(x, rows)` when `rows` is set, else `x`.
+pub(crate) fn maybe_select_rows(x: Tensor, rows: Option<&[usize]>) -> Result<Tensor> {
+    match rows {
+        Some(r) => select_rows(&x, r),
+        None => Ok(x),
+    }
+}
+
+#[cfg(test)]
+mod logits_rows_tests;
 
 // ─── Architecture registry ───────────────────────────────────────────────
 
@@ -219,6 +406,34 @@ pub fn supported_architectures() -> Vec<&'static str> {
 
 // ─── Shared building blocks ───────────────────────────────────────────────
 
+/// Look up token embeddings and cast them to the model's activation dtype.
+///
+/// Embedding tables are kept in FP32 (DTYPE-04) while projection weights
+/// follow the serving dtype (BF16/F16 on CUDA). The residual stream has to
+/// run in the projections' dtype, so this is the one place the hidden state
+/// changes dtype on the way in; the FP32 lm_head casts back on the way out
+/// (see `MaybeQuantizedLinear::forward`).
+pub(crate) fn embed_tokens(
+    table: &Tensor,
+    input_ids: &Tensor,
+    act_dtype: Option<candle_core::DType>,
+    backend: &dyn KernelBackend,
+) -> Result<Tensor> {
+    // Host-resident table (`--embeddings-on-host`, 15-07): copy the ids to the
+    // host, gather there, upload `[n_tokens, H]`; the act-dtype cast runs on
+    // the device after the upload.
+    let h = if table.device().is_cpu() && !input_ids.device().is_cpu() {
+        let ids = input_ids.to_device(&candle_core::Device::Cpu)?;
+        table.index_select(&ids, 0)?.to_device(input_ids.device())?
+    } else {
+        backend.embedding(table, input_ids)?
+    };
+    match act_dtype {
+        Some(dt) if dt != h.dtype() => h.to_dtype(dt),
+        _ => Ok(h),
+    }
+}
+
 /// RMS Layer Normalization.
 ///
 /// Dequantizes the GGUF weight at construction time and applies
@@ -240,6 +455,11 @@ impl RmsNorm {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if self.weight.dtype() != x.dtype() {
+            // Norm weights are kept in FP32 (DTYPE-04); candle's rms_norm
+            // wants matching dtypes.
+            return candle_nn::ops::rms_norm(x, &self.weight.to_dtype(x.dtype())?, self.eps);
+        }
         candle_nn::ops::rms_norm(x, &self.weight, self.eps)
     }
 
@@ -263,11 +483,14 @@ impl RmsNorm {
         // Only use fused path for dense (non-quantized) linear layers
         // because the fused kernel expects a dense weight matrix.
         match linear.weight_tensor() {
-            Some(weight) => {
+            // The fused kernel needs the weight in the activation dtype; a
+            // mismatched (e.g. FP32 lm_head behind BF16 layers) weight would be
+            // re-cast on every call, so take the unfused path instead.
+            Some(weight) if weight.dtype() == x.dtype() => {
                 backend.fused_layernorm_linear(x, &self.weight, self.eps, weight)
             }
-            None => {
-                // Quantized or GGUF linear: use unfused path
+            _ => {
+                // Quantized/GGUF or dtype-mismatched linear: unfused path
                 let normed = backend.fused_rmsnorm(x, &self.weight, self.eps)?;
                 linear.forward(&normed)
             }

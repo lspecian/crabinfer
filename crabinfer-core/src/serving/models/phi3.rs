@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use candle_core::{Device, Result, Tensor};
 use candle_nn::Module;
-use crate::serving::kernels::KernelBackend;
+use crate::serving::kernels::{KernelBackend, RopeStyle};
 
 use super::attention::{precompute_rope, PagedAttentionLayer};
 use super::{ForwardContext, ModelConfig, ModelRunner, RmsNorm, SwiGluMlp};
@@ -400,6 +400,7 @@ impl SafetensorsPhi3Model {
                 head_size,
                 rope_cos.clone(),
                 rope_sin.clone(),
+                RopeStyle::Neox,
             );
 
             layers.push(Phi3Layer {
@@ -435,14 +436,27 @@ impl SafetensorsPhi3Model {
 }
 
 impl ModelRunner for SafetensorsPhi3Model {
+    fn graph_capture(&self) -> super::GraphCapture {
+        super::graph_capture_for_linear(self.layers.first().map(|l| &l.qkv_proj))
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
-        let mut hidden_states = self.embed_table.index_select(input_ids, 0)?;
+        let all: Vec<usize> = (0..input_ids.dim(0)?).collect();
+        self.forward_rows(input_ids, ctx, &all)
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
+        // Residual stream runs in the projections' dtype (FP32 embeddings, DTYPE-04).
+        let act_dtype = self.layers.first().and_then(|l| l.qkv_proj.compute_dtype());
+        let mut hidden_states = super::embed_tokens(&self.embed_table, input_ids, act_dtype, ctx.backend)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             hidden_states = layer.forward(&hidden_states, ctx, layer_idx)?;
         }
 
         // Final norm + output projection: fused on CUDA, sequential on CPU/Metal.
+        // Final norm + lm_head only for the rows that are sampled (per-row ops).
+        let hidden_states = super::select_rows(&hidden_states, logits_rows)?;
         self.norm.forward_linear_fused(&hidden_states, &self.lm_head, ctx.backend)
     }
 
@@ -790,7 +804,7 @@ mod tests {
 
         let rope_cos = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
         let rope_sin = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
-        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin);
+        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin, RopeStyle::Neox);
 
         let ffn_norm_w = candle_core::Tensor::ones(256usize, candle_core::DType::F32, dev).unwrap();
         let ffn_norm = RmsNorm { weight: ffn_norm_w, eps: 1e-5 };
@@ -845,7 +859,7 @@ mod tests {
 
         let rope_cos = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
         let rope_sin = candle_core::Tensor::zeros((64, 64), candle_core::DType::F32, dev).unwrap();
-        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin);
+        let attention = PagedAttentionLayer::with_rope(4, 4, 64, rope_cos, rope_sin, RopeStyle::Neox);
 
         let ffn_norm_w = candle_core::Tensor::ones(256usize, candle_core::DType::F32, dev).unwrap();
         let ffn_norm = RmsNorm { weight: ffn_norm_w, eps: 1e-5 };

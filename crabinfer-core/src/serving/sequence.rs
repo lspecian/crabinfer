@@ -40,6 +40,9 @@ pub enum FinishReason {
     Cancelled,
     /// Preempted by the scheduler due to memory pressure.
     Preempted,
+    /// The engine failed to run the forward pass for this sequence (e.g. a
+    /// CUDA/kernel error). The accompanying token is a sentinel, not output.
+    Error,
 }
 
 /// Sampling parameters for token generation.
@@ -101,6 +104,14 @@ pub struct SamplingParams {
     /// found and no active beam could possibly beat the worst finished beam.
     /// Default: false. Only used when `best_of > 1`.
     pub early_stopping: bool,
+    /// Internal hint: number of leading prompt tokens that form the shared system
+    /// prefix (server-computed). Not part of any public API body. None = no auto-pin
+    /// for this request.
+    ///
+    /// Set only by the server's system-prefix detection (16-06). It is deliberately
+    /// not a request API field (FEATURES.md decision: no `strata_prefix`-style
+    /// field). The scheduler uses it only when a host KV tier is installed (HKV-04).
+    pub pin_prefix_tokens: Option<usize>,
 }
 
 impl Default for SamplingParams {
@@ -121,6 +132,7 @@ impl Default for SamplingParams {
             best_of: None,
             length_penalty: 1.0,
             early_stopping: false,
+            pin_prefix_tokens: None,
         }
     }
 }
@@ -399,6 +411,11 @@ mod tests {
         assert!(params.best_of.is_none());
         assert_eq!(params.length_penalty, 1.0);
         assert!(!params.early_stopping);
+    }
+
+    #[test]
+    fn sampling_params_default_pin_prefix_none() {
+        assert_eq!(SamplingParams::default().pin_prefix_tokens, None);
     }
 
     #[test]

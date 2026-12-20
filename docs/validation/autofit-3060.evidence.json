@@ -1,0 +1,57 @@
+{
+  "commit": "4e93c95a6d594252e8793035bb4a59f48e3178a8",
+  "tree_clean": true,
+  "models": [
+    {
+      "id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "row": {
+        "weights": "native",
+        "kv": "auto",
+        "max_model_len": 32768,
+        "offload": "none",
+        "vram_need": 1986408192,
+        "ram_need": 0,
+        "fits": true,
+        "headroom_vram": 3474156185,
+        "headroom_ram": 25276866560,
+        "notes": [
+          "context grid clipped to max_position 32768 (dropped [65536, 131072])"
+        ]
+      },
+      "predicted": 1986408192,
+      "measured": 1954545664,
+      "tolerance": 314572800,
+      "chat_ok": true,
+      "oom": false,
+      "pass": true,
+      "reason": "",
+      "server_chosen": "weights native, KV auto, ctx 32768, offload none, VRAM 1.8 GiB, RAM -"
+    },
+    {
+      "id": "Qwen/Qwen2.5-1.5B-Instruct",
+      "row": {
+        "weights": "native",
+        "kv": "auto",
+        "max_model_len": 32768,
+        "offload": "none",
+        "vram_need": 4694993920,
+        "ram_need": 0,
+        "fits": true,
+        "headroom_vram": 765570457,
+        "headroom_ram": 25085145088,
+        "notes": [
+          "context grid clipped to max_position 32768 (dropped [65536, 131072])"
+        ]
+      },
+      "predicted": 4694993920,
+      "measured": 4638900224,
+      "tolerance": 695835033.6,
+      "chat_ok": true,
+      "oom": false,
+      "pass": true,
+      "reason": "",
+      "server_chosen": "weights native, KV auto, ctx 32768, offload none, VRAM 4.4 GiB, RAM -"
+    }
+  ],
+  "verdict": "PASS"
+}

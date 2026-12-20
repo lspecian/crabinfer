@@ -1,4 +1,5 @@
 use crate::chat_template::apply_chat_template;
+use crate::engine_slot::{EngineLease, EngineSlot, LeasedStream, SseBody};
 use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::openai::*;
@@ -6,28 +7,43 @@ use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::Json;
-use crabinfer_core::serving::guided::GuidedConstraint;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use super::generation::{self, extract_guided_constraint, parse_tool_calls_from_output, prepare_messages};
+use super::timeout::{openai_stream_error, Deadline, TimedOut};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
 
 /// Hard cap on max_tokens to prevent runaway generation.
 const MAX_TOKENS_CAP: usize = 16384;
 
-/// Per-request timeout for token generation (seconds).
-const REQUEST_TIMEOUT_SECS: u64 = 120;
-
 /// GET /v1/models
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
 ) -> Json<ModelsResponse> {
+    use crate::engine_slot::SlotPhase;
+    // Serving mode: the same entry in every slot state (17-11).
+    let (status, loaded, max_model_len) = match state.slot.as_ref() {
+        Some(slot) => {
+            let phase = slot.phase();
+            let status = match phase {
+                SlotPhase::Ready | SlotPhase::Draining => "loaded",
+                SlotPhase::Loading => "loading",
+                SlotPhase::Unloaded | SlotPhase::Unloading => "unloaded",
+            };
+            (Some(status.to_string()), Some(phase == SlotPhase::Ready), Some(state.max_model_len()))
+        }
+        None => (None, None, None),
+    };
     Json(ModelsResponse {
         object: "list".to_string(),
         data: vec![ModelObject {
-            id: state.model_id.clone(),
+            id: state.model_id(),
             object: "model".to_string(),
             created: state.created_at,
             owned_by: "crabinfer".to_string(),
+            status,
+            loaded,
+            max_model_len,
         }],
     })
 }
@@ -44,8 +60,9 @@ pub async fn chat_completions(
     }
 
     // ── Serving engine path (continuous batching) ──
-    if let Some(ref engine) = state.serving_engine {
-        return serving_chat_completions(&state, engine, &req).await;
+    if let Some(slot) = state.slot.as_ref() {
+        let lease = acquire_lease(&state, slot).await?;
+        return serving_chat_completions(&state, &lease.pool, &req).await;
     }
 
     // ── Legacy engine path ──
@@ -95,7 +112,7 @@ pub async fn chat_completions(
         id: format!("chatcmpl-{}", now),
         object: "chat.completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![Choice {
             index: 0,
             message: ChoiceMessage {
@@ -124,16 +141,14 @@ async fn serving_chat_completions(
 ) -> Result<axum::response::Response, ServerError> {
     use crabinfer_core::serving::sequence::SamplingParams;
 
-    let architecture = resolve_architecture(&state);
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
-    let prompt = apply_chat_template(&architecture, &messages);
+    let built = generation::build_prompt(state, engine, &messages)?;
+    let prompt = &built.text;
     tracing::debug!("Chat prompt ({} chars): {:?}", prompt.len(), &prompt[..prompt.len().min(200)]);
-
-    let prompt_tokens = engine
-        .encode(&prompt)
-        .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+    let prompt_tokens = built.tokens;
     let prompt_token_count = prompt_tokens.len() as u32;
     tracing::debug!("Encoded {} tokens", prompt_token_count);
+    let pin_prefix_tokens = built.pin_prefix_tokens;
 
     let max_tokens = (req.max_tokens.unwrap_or(256) as usize).min(MAX_TOKENS_CAP);
     let temperature = req.temperature.unwrap_or(0.7);
@@ -145,84 +160,66 @@ async fn serving_chat_completions(
     let priority = req.priority.unwrap_or(0);
     let guided_constraint = extract_guided_constraint(&req.response_format);
 
-    // Parse optional LoRA adapter from model field (e.g., "llama:my-adapter")
-    let (_base_model, lora_adapter) = crabinfer_core::serving::lora::parse_model_adapter(&req.model);
-    let lora_adapter = lora_adapter.map(|s| s.to_string());
-
     let params = SamplingParams {
-        temperature,
-        top_p,
-        max_tokens,
         logprobs: want_logprobs,
         top_logprobs: top_logprobs_n,
         priority,
-        guided_constraint,
-        lora_adapter,
         cache_salt: req.cache_salt.clone(),
-        ..SamplingParams::default()
+        ..generation::sampling_params(temperature, top_p, max_tokens, guided_constraint, &req.model, pin_prefix_tokens)
     };
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
-        match e {
-            EngineError::Overloaded => ServerError::too_many_requests("server is overloaded, try again later"),
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
-    })?;
+    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
 
     // Collect all generated tokens with timeout
-    let mut generated_ids: Vec<u32> = Vec::new();
     let mut token_logprobs: Vec<TokenLogprobInfo> = Vec::new();
-    let mut finish_reason_str = "stop".to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+    let deadline = Deadline::start(state.request_timeout);
     let mut ttft_recorded = false;
 
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(tok)) => {
-                // Record time to first token
-                if !ttft_recorded {
-                    state.metrics.ttft.observe(request_start.elapsed().as_secs_f64());
-                    ttft_recorded = true;
-                }
-                if want_logprobs {
-                    let token_text = engine.decode(&[tok.token_id]).unwrap_or_default();
-                    let top = tok.top_logprobs.as_ref().map(|entries| {
-                        entries
-                            .iter()
-                            .map(|e| TopLogprobEntry {
-                                token: engine.decode(&[e.token_id]).unwrap_or_default(),
-                                logprob: e.logprob,
-                            })
-                            .collect()
-                    });
-                    token_logprobs.push(TokenLogprobInfo {
-                        token: token_text,
-                        logprob: tok.logprob.unwrap_or(0.0),
-                        top_logprobs: top,
-                    });
-                }
-                generated_ids.push(tok.token_id);
-                if let Some(reason) = tok.finish_reason {
-                    finish_reason_str = finish_reason_to_openai(reason).to_string();
-                    break;
-                }
-            }
-            Ok(None) => break, // Channel closed
-            Err(_) => {
-                // Timeout — drop rx to signal cancellation to engine
-                finish_reason_str = "length".to_string();
-                tracing::warn!(
-                    "Request timed out after {}s ({} tokens generated)",
-                    REQUEST_TIMEOUT_SECS,
-                    generated_ids.len(),
-                );
-                break;
-            }
+    let collected = generation::collect(&mut rx, &deadline, |tok| {
+        // Record time to first token
+        if !ttft_recorded {
+            state.metrics.ttft.observe(request_start.elapsed().as_secs_f64());
+            ttft_recorded = true;
         }
-    }
+        if want_logprobs {
+            let token_text = engine.decode(&[tok.token_id]).unwrap_or_default();
+            let top = tok.top_logprobs.as_ref().map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| TopLogprobEntry {
+                        token: engine.decode(&[e.token_id]).unwrap_or_default(),
+                        logprob: e.logprob,
+                    })
+                    .collect()
+            });
+            token_logprobs.push(TokenLogprobInfo {
+                token: token_text,
+                logprob: tok.logprob.unwrap_or(0.0),
+                top_logprobs: top,
+            });
+        }
+    })
+    .await;
+    let collected = match collected {
+        Ok(c) => c,
+        Err(generation::CollectError::Engine) => {
+            state.metrics.inc_error();
+            state.metrics.dec_running();
+            return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+        }
+        Err(generation::CollectError::TimedOut { generated }) => {
+            // Dropping rx cancels the sequence on the engine's next step.
+            drop(rx);
+            return Err(timed_out(state, deadline, prompt_token_count, generated));
+        }
+    };
+    let finish_reason_str = collected
+        .finish
+        .map(|r| finish_reason_to_openai(r).to_string())
+        .unwrap_or_else(|| "stop".to_string());
+    let generated_ids = collected.ids;
 
     let completion_text = engine.decode(&generated_ids).unwrap_or_default();
     let completion_tokens = generated_ids.len() as u32;
@@ -268,7 +265,7 @@ async fn serving_chat_completions(
         id: format!("chatcmpl-{}", now),
         object: "chat.completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![Choice {
             index: 0,
             message: ChoiceMessage {
@@ -294,12 +291,13 @@ async fn chat_completions_stream(
     state: Arc<AppState>,
     req: ChatCompletionRequest,
 ) -> Result<
-    Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
     // ── Serving engine path ──
-    if let Some(ref engine) = state.serving_engine {
-        return serving_chat_completions_stream(state.clone(), engine.clone(), req).await;
+    if let Some(slot) = state.slot.as_ref() {
+        let lease = acquire_lease(&state, slot).await?;
+        return serving_chat_completions_stream(state.clone(), lease, req).await;
     }
 
     // ── Legacy engine path ──
@@ -311,7 +309,7 @@ async fn chat_completions_stream(
     let architecture = resolve_architecture(&state);
     let prompt = apply_chat_template(&architecture, &req.messages);
     let max_tokens = req.max_tokens.unwrap_or(256);
-    let model_id = state.model_id.clone();
+    let model_id = state.model_id();
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -427,29 +425,28 @@ async fn chat_completions_stream(
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(rx), None)).keep_alive(KeepAlive::default()))
 }
 
 /// Streaming chat completions via the serving engine.
 async fn serving_chat_completions_stream(
     state: Arc<AppState>,
-    engine: crabinfer_core::serving::worker_pool::WorkerPool,
+    lease: EngineLease,
     req: ChatCompletionRequest,
 ) -> Result<
-    Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
     use crabinfer_core::serving::sequence::SamplingParams;
 
-    let architecture = resolve_architecture(&state);
+    let engine = &lease.pool;
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
-    let prompt = apply_chat_template(&architecture, &messages);
-    let model_id = state.model_id.clone();
+    let built = generation::build_prompt(&state, engine, &messages)?;
+    let model_id = state.model_id();
 
-    let prompt_tokens = engine
-        .encode(&prompt)
-        .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+    let prompt_tokens = built.tokens;
     let prompt_token_count = prompt_tokens.len() as u32;
+    let pin_prefix_tokens = built.pin_prefix_tokens;
 
     let max_tokens = (req.max_tokens.unwrap_or(256) as usize).min(MAX_TOKENS_CAP);
     let temperature = req.temperature.unwrap_or(0.7);
@@ -465,32 +462,17 @@ async fn serving_chat_completions_stream(
     let priority = req.priority.unwrap_or(0);
     let guided_constraint = extract_guided_constraint(&req.response_format);
 
-    // Parse optional LoRA adapter from model field (e.g., "llama:my-adapter")
-    let (_base_model, lora_adapter) = crabinfer_core::serving::lora::parse_model_adapter(&req.model);
-    let lora_adapter = lora_adapter.map(|s| s.to_string());
-
     let params = SamplingParams {
-        temperature,
-        top_p,
-        max_tokens,
         logprobs: want_logprobs,
         top_logprobs: top_logprobs_n,
         priority,
-        guided_constraint,
-        lora_adapter,
         cache_salt: req.cache_salt.clone(),
-        ..SamplingParams::default()
+        ..generation::sampling_params(temperature, top_p, max_tokens, guided_constraint, &req.model, pin_prefix_tokens)
     };
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
-        match e {
-            EngineError::Overloaded => ServerError::too_many_requests("server is overloaded, try again later"),
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
-    })?;
+    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -498,6 +480,8 @@ async fn serving_chat_completions_stream(
         .as_secs();
     let chunk_id = format!("chatcmpl-{}", now);
 
+    // The task keeps only the receiver and the tokenizer; the lease lives in the SSE body.
+    let detok = lease.detokenizer();
     let (tx, sse_rx) = tokio::sync::mpsc::channel(32);
 
     tokio::spawn(async move {
@@ -524,13 +508,14 @@ async fn serving_chat_completions_stream(
         }
 
         // Stream tokens with timeout
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+        let deadline = Deadline::start(state.request_timeout);
+        let mut timed_out = false;
         let mut finish_reason_str = None;
         let mut completion_tokens: u32 = 0;
         let mut ttft_recorded = false;
         let mut last_token_time = request_start;
         loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
+            match deadline.recv(&mut rx).await {
                 Ok(Some(tok)) => {
                     let now_inst = Instant::now();
                     completion_tokens += 1;
@@ -544,7 +529,13 @@ async fn serving_chat_completions_stream(
                         state.metrics.itl.observe(now_inst.duration_since(last_token_time).as_secs_f64());
                     }
                     last_token_time = now_inst;
-                    let text = engine.decode(&[tok.token_id]).unwrap_or_default();
+                    // An engine error carries a sentinel token, not output.
+                    let text = if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                        tracing::error!("streaming request failed: model forward pass error");
+                        String::new()
+                    } else {
+                        detok.decode(&[tok.token_id]).unwrap_or_default()
+                    };
                     let is_done = tok.finish_reason.is_some();
                     if let Some(reason) = tok.finish_reason {
                         finish_reason_str = Some(finish_reason_to_openai(reason).to_string());
@@ -556,7 +547,7 @@ async fn serving_chat_completions_stream(
                             entries
                                 .iter()
                                 .map(|e| TopLogprobEntry {
-                                    token: engine.decode(&[e.token_id]).unwrap_or_default(),
+                                    token: detok.decode(&[e.token_id]).unwrap_or_default(),
                                     logprob: e.logprob,
                                 })
                                 .collect()
@@ -602,12 +593,25 @@ async fn serving_chat_completions_stream(
                     }
                 }
                 Ok(None) => break, // Channel closed
-                Err(_) => {
-                    tracing::warn!("Streaming request timed out after {REQUEST_TIMEOUT_SECS}s");
-                    finish_reason_str = Some("length".to_string());
+                Err(TimedOut) => {
+                    timed_out = true;
                     break;
                 }
             }
+        }
+        // Cancel the engine-side sequence now (timeout or client gone).
+        drop(rx);
+
+        if timed_out {
+            tracing::warn!(
+                "Streaming request timed out after {:?} ({completion_tokens} tokens generated)",
+                deadline.timeout()
+            );
+            state.metrics.inc_error();
+            state.metrics.dec_running();
+            let _ = tx.send(Ok(openai_stream_error(deadline.timeout(), prompt_token_count, completion_tokens))).await;
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+            return;
         }
 
         // Update metrics
@@ -662,7 +666,7 @@ async fn serving_chat_completions_stream(
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
-    Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(sse_rx), Some(lease))).keep_alive(KeepAlive::default()))
 }
 
 /// POST /v1/completions
@@ -681,17 +685,19 @@ pub async fn completions(
 
     state.metrics.inc_request();
 
-    let engine = state.serving_engine.as_ref().ok_or_else(|| {
+    let Some(slot) = state.slot.as_ref() else {
         state.metrics.inc_error();
         state.metrics.dec_running();
-        ServerError::service_unavailable("Serving engine required for /v1/completions (start server with --serving)")
-    })?;
+        return Err(ServerError::service_unavailable("Serving engine required for /v1/completions (start server with --serving)"));
+    };
 
     if req.prompt.is_empty() {
         state.metrics.dec_running();
         return Err(ServerError::bad_request("prompt must not be empty"));
     }
 
+    let lease = acquire_lease(&state, slot).await?;
+    let engine = &lease.pool;
     let prompt_tokens = engine.encode(&req.prompt).map_err(|e| {
         state.metrics.inc_error();
         state.metrics.dec_running();
@@ -719,27 +725,28 @@ pub async fn completions(
     let request_start = Instant::now();
 
     let mut rx = engine.submit(prompt_tokens, params).map_err(|e| {
-        use crabinfer_core::serving::engine_loop::EngineError;
         state.metrics.inc_error();
         state.metrics.dec_running();
-        match e {
-            EngineError::Overloaded => ServerError::too_many_requests("server is overloaded, try again later"),
-            _ => ServerError::internal(format!("engine error: {e}")),
-        }
+        ServerError::from_engine(e)
     })?;
 
     // Collect generated tokens with timeout (mirrors chat path, simpler — no logprobs/tools)
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut finish_reason_str = "stop".to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+    let deadline = Deadline::start(state.request_timeout);
     let mut ttft_recorded = false;
 
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        match deadline.recv(&mut rx).await {
             Ok(Some(tok)) => {
                 if !ttft_recorded {
                     state.metrics.ttft.observe(request_start.elapsed().as_secs_f64());
                     ttft_recorded = true;
+                }
+                if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
+                    state.metrics.inc_error();
+                    state.metrics.dec_running();
+                    return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
                 }
                 generated_ids.push(tok.token_id);
                 if let Some(reason) = tok.finish_reason {
@@ -748,9 +755,9 @@ pub async fn completions(
                 }
             }
             Ok(None) => break,
-            Err(_) => {
-                finish_reason_str = "length".to_string();
-                break;
+            Err(TimedOut) => {
+                drop(rx);
+                return Err(timed_out(&state, deadline, prompt_token_count, generated_ids.len()));
             }
         }
     }
@@ -769,7 +776,7 @@ pub async fn completions(
         id: format!("cmpl-{}", now),
         object: "text_completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![CompletionChoice {
             text: completion_text,
             index: 0,
@@ -786,6 +793,18 @@ pub async fn completions(
     Ok(Json(response).into_response())
 }
 
+/// Account for and build the HTTP 504 of a non-streaming request whose
+/// deadline passed (the caller has dropped the engine receiver).
+pub(crate) fn timed_out(state: &AppState, deadline: Deadline, prompt_tokens: u32, completion_tokens: usize) -> ServerError {
+    tracing::warn!(
+        "Request timed out after {:?} ({completion_tokens} tokens generated)",
+        deadline.timeout()
+    );
+    state.metrics.inc_error();
+    state.metrics.dec_running();
+    ServerError::request_timeout(deadline.timeout(), prompt_tokens, completion_tokens as u32)
+}
+
 /// Map FinishReason to OpenAI finish_reason string.
 pub fn finish_reason_to_openai(reason: crabinfer_core::serving::sequence::FinishReason) -> &'static str {
     use crabinfer_core::serving::sequence::FinishReason;
@@ -796,229 +815,31 @@ pub fn finish_reason_to_openai(reason: crabinfer_core::serving::sequence::Finish
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Cancelled => "stop",
         FinishReason::Preempted => "stop",
+        FinishReason::Error => "error",
     }
 }
 
 /// Resolve the chat template architecture string.
 /// Uses the override from `--chat-template` if set, otherwise falls back to the model's architecture.
 pub fn resolve_architecture(state: &AppState) -> String {
-    state
-        .chat_template
-        .as_deref()
-        .unwrap_or(&state.model_info.architecture)
-        .to_string()
+    state.chat_template.clone().unwrap_or_else(|| state.chat_arch())
+}
+
+/// Lease the serving engine for a request already counted by `inc_request`
+/// (undoes the running count on failure: 503 while unloaded without
+/// auto-load, load failure, load timeout).
+pub(crate) async fn acquire_lease(state: &AppState, slot: &EngineSlot) -> Result<EngineLease, ServerError> {
+    slot.acquire().await.map_err(|e| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+        e
+    })
 }
 
 /// Approximate token count from messages (text.len() / 4)
 fn estimate_tokens(messages: &[crate::types::common::ChatMessage]) -> u32 {
     let total_chars: usize = messages.iter().map(|m| m.content_str().len() + m.role.len()).sum();
     (total_chars / 4).max(1) as u32
-}
-
-// ---------------------------------------------------------------------------
-// Message preparation (tool & response_format injection)
-// ---------------------------------------------------------------------------
-
-/// Prepare messages for template application.
-///
-/// - Injects tool definitions as a system message if tools are provided
-/// - Injects response_format constraints as a system message
-/// - Converts `tool` role messages into user messages
-/// - Converts assistant tool_calls into visible `<tool_call>` text
-fn prepare_messages(
-    messages: &[crate::types::common::ChatMessage],
-    tools: &Option<Vec<ToolDefinition>>,
-    tool_choice: &Option<ToolChoice>,
-    response_format: &Option<ResponseFormat>,
-) -> Vec<crate::types::common::ChatMessage> {
-    use crate::types::common::ChatMessage;
-
-    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 2);
-
-    // Inject tools system message if tools are provided
-    if let Some(ref tools) = tools {
-        if !tools.is_empty() {
-            let tools_prompt = build_tools_system_prompt(tools, tool_choice);
-            out.push(ChatMessage {
-                role: "system".to_string(),
-                content: Some(tools_prompt.into()),
-                tool_call_id: None,
-                tool_calls: None,
-                name: None,
-            });
-        }
-    }
-
-    // Inject response_format constraint
-    if let Some(ref fmt) = response_format {
-        if let Some(prompt) = build_response_format_prompt(fmt) {
-            out.push(ChatMessage {
-                role: "system".to_string(),
-                content: Some(prompt.into()),
-                tool_call_id: None,
-                tool_calls: None,
-                name: None,
-            });
-        }
-    }
-
-    // Convert messages, handling special roles
-    for msg in messages {
-        match msg.role.as_str() {
-            "tool" => {
-                // Convert tool result into a user-visible message
-                let tool_name = msg.name.as_deref().unwrap_or("tool");
-                let tool_id = msg.tool_call_id.as_deref().unwrap_or("unknown");
-                let result_text = msg.content_str();
-                out.push(ChatMessage {
-                    role: "user".to_string(),
-                    content: Some(format!(
-                        "[Tool result for {tool_name} (call_id: {tool_id})]:\n{result_text}"
-                    ).into()),
-                    tool_call_id: None,
-                    tool_calls: None,
-                    name: None,
-                });
-            }
-            "assistant" if msg.tool_calls.is_some() => {
-                // Convert assistant tool_calls into visible text
-                let mut content = msg.content_str().to_string();
-                if let Some(ref calls) = msg.tool_calls {
-                    for call in calls {
-                        content.push_str(&format!(
-                            "\n<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
-                            call.function.name, call.function.arguments
-                        ));
-                    }
-                }
-                out.push(ChatMessage {
-                    role: "assistant".to_string(),
-                    content: Some(content.into()),
-                    tool_call_id: None,
-                    tool_calls: None,
-                    name: None,
-                });
-            }
-            _ => {
-                out.push(msg.clone());
-            }
-        }
-    }
-
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Tool call parsing
-// ---------------------------------------------------------------------------
-
-/// Build a system prompt snippet describing available tools.
-///
-/// This is injected into the prompt when `tools` are provided, so the model
-/// knows the function signatures and can produce structured tool calls.
-fn build_tools_system_prompt(tools: &[ToolDefinition], tool_choice: &Option<ToolChoice>) -> String {
-    let mut prompt = String::from(
-        "You have access to the following tools. To call a tool, respond with a JSON object \
-         wrapped in <tool_call> tags. You may call multiple tools.\n\n\
-         Format:\n\
-         <tool_call>\n\
-         {\"name\": \"function_name\", \"arguments\": {\"arg1\": \"value1\"}}\n\
-         </tool_call>\n\n\
-         Available tools:\n",
-    );
-
-    for tool in tools {
-        if tool.type_field != "function" {
-            continue;
-        }
-        prompt.push_str(&format!("\n### {}\n", tool.function.name));
-        if let Some(ref desc) = tool.function.description {
-            prompt.push_str(&format!("{}\n", desc));
-        }
-        if let Some(ref params) = tool.function.parameters {
-            prompt.push_str(&format!(
-                "Parameters: {}\n",
-                serde_json::to_string(params).unwrap_or_default()
-            ));
-        }
-    }
-
-    // Add guidance based on tool_choice
-    match tool_choice {
-        Some(ToolChoice::String(s)) if s == "required" => {
-            prompt.push_str("\nYou MUST call at least one tool in your response.\n");
-        }
-        Some(ToolChoice::String(s)) if s == "none" => {
-            prompt.push_str("\nDo NOT call any tools. Respond with text only.\n");
-        }
-        Some(ToolChoice::Specific(spec)) => {
-            prompt.push_str(&format!(
-                "\nYou MUST call the tool named \"{}\".\n",
-                spec.function.name
-            ));
-        }
-        _ => {} // "auto" or None — model decides
-    }
-
-    prompt
-}
-
-// ---------------------------------------------------------------------------
-// Response format (JSON mode / structured output)
-// ---------------------------------------------------------------------------
-
-/// Extract a guided decoding constraint from the request's response_format.
-///
-/// Returns `Some(GuidedConstraint)` for `json_schema` type (token-level DFA masking).
-/// Returns `None` for `json_object` (prompt-only), `text`, or missing format.
-/// The prompt-based injection (`build_response_format_prompt`) still runs alongside
-/// the token-level constraint for belt-and-suspenders reliability.
-fn extract_guided_constraint(response_format: &Option<ResponseFormat>) -> Option<GuidedConstraint> {
-    let fmt = response_format.as_ref()?;
-    match fmt.type_field.as_str() {
-        "json_schema" => {
-            let spec = fmt.json_schema.as_ref()?;
-            let schema = spec.schema.as_ref()?;
-            Some(GuidedConstraint::JsonSchema(schema.clone()))
-        }
-        _ => None, // "text", "json_object", unknown -- no token-level constraint
-    }
-}
-
-/// Build a system prompt for response_format constraints.
-///
-/// Returns `None` for "text" (no constraint) or unrecognized types.
-fn build_response_format_prompt(fmt: &ResponseFormat) -> Option<String> {
-    match fmt.type_field.as_str() {
-        "json_object" => Some(
-            "You must respond with valid JSON only. Do not include any text outside the JSON object. \
-             Do not wrap the response in markdown code blocks. Output a single JSON object."
-                .to_string(),
-        ),
-        "json_schema" => {
-            let spec = fmt.json_schema.as_ref()?;
-            let mut prompt = format!(
-                "You must respond with valid JSON that conforms to the \"{}\" schema.\n\
-                 Do not include any text outside the JSON object. \
-                 Do not wrap the response in markdown code blocks.\n",
-                spec.name
-            );
-            if let Some(ref desc) = spec.description {
-                prompt.push_str(&format!("Description: {desc}\n"));
-            }
-            if let Some(ref schema) = spec.schema {
-                prompt.push_str(&format!(
-                    "JSON Schema:\n{}\n",
-                    serde_json::to_string_pretty(schema).unwrap_or_default()
-                ));
-            }
-            if spec.strict == Some(true) {
-                prompt.push_str("Your response MUST strictly match every field, type, and constraint in the schema.\n");
-            }
-            Some(prompt)
-        }
-        _ => None, // "text" or unknown — no constraint
-    }
 }
 
 /// Attempt to extract valid JSON from model output.
@@ -1116,74 +937,12 @@ fn maybe_clean_json(text: &str, is_json_mode: bool) -> String {
     }
 }
 
-/// Try to parse tool calls from model output text.
-///
-/// Looks for `<tool_call>...</tool_call>` blocks containing JSON with
-/// `name` and `arguments` fields. Returns `None` if no tool calls found.
-fn parse_tool_calls_from_output(text: &str) -> Option<Vec<ToolCall>> {
-    let mut calls = Vec::new();
-    let mut search_from = 0;
-
-    loop {
-        let start_tag = "<tool_call>";
-        let end_tag = "</tool_call>";
-
-        let start = match text[search_from..].find(start_tag) {
-            Some(pos) => search_from + pos + start_tag.len(),
-            None => break,
-        };
-        let end = match text[start..].find(end_tag) {
-            Some(pos) => start + pos,
-            None => break,
-        };
-        search_from = end + end_tag.len();
-
-        let json_str = text[start..end].trim();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
-            let name = parsed
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let arguments = parsed
-                .get("arguments")
-                .map(|v| {
-                    if v.is_string() {
-                        v.as_str().unwrap_or("{}").to_string()
-                    } else {
-                        serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
-                    }
-                })
-                .unwrap_or_else(|| "{}".to_string());
-
-            calls.push(ToolCall {
-                id: format!("call_{}", generate_tool_call_id()),
-                type_field: "function".to_string(),
-                function: FunctionCall { name, arguments },
-            });
-        }
-    }
-
-    if calls.is_empty() {
-        None
-    } else {
-        Some(calls)
-    }
-}
-
-/// Generate a short random ID for tool calls.
-fn generate_tool_call_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    format!("{:08x}", nanos)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::generation::{build_response_format_prompt, build_tools_system_prompt, generate_tool_call_id};
+    use crabinfer_core::serving::guided::GuidedConstraint;
 
     #[test]
     fn test_parse_tool_calls_single() {
@@ -1326,7 +1085,7 @@ mod tests {
     #[test]
     fn test_tool_call_id_format() {
         let id = generate_tool_call_id();
-        assert_eq!(id.len(), 8);
+        assert_eq!(id.len(), 19);
         // Should be valid hex
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }

@@ -1,0 +1,12 @@
+{"kind": "story", "prompt": "Write a short story about a lighthouse keeper who discovers that the light has started blinking in Morse code on its own."}
+{"kind": "story", "prompt": "Tell a bedtime story about a small robot that learns to grow tomatoes on a space station. Keep it gentle and end on a hopeful note."}
+{"kind": "story", "prompt": "Write the opening scene of a mystery novel set in a mountain village during the first snowfall of winter."}
+{"kind": "story", "prompt": "Describe a day in the life of a street musician in a busy harbor city, told from the point of view of their old guitar."}
+{"kind": "code", "prompt": "Write a Python function that merges overlapping intervals in a list of (start, end) tuples and explain its time complexity."}
+{"kind": "code", "prompt": "Implement a thread-safe LRU cache in Rust with get and put methods, and include a short usage example."}
+{"kind": "code", "prompt": "Explain what this SQL does and suggest an index to speed it up: SELECT customer_id, SUM(total) FROM orders WHERE created_at > '2024-01-01' GROUP BY customer_id ORDER BY 2 DESC LIMIT 10;"}
+{"kind": "code", "prompt": "Write a bash script that finds the ten largest files under a directory, prints their sizes in human-readable form, and skips hidden folders."}
+{"kind": "doc_qa", "prompt": "Document: The Rhine flows about 1,230 kilometres from the Swiss Alps to the North Sea, passing through Switzerland, Liechtenstein, Austria, Germany, France and the Netherlands. Question: Which countries does the Rhine pass through, and where does it end?"}
+{"kind": "doc_qa", "prompt": "Document: Photosynthesis converts light energy into chemical energy; in plants it takes place mainly in the chloroplasts of leaf cells and releases oxygen as a by-product. Question: Where does photosynthesis happen in plants, and what gas does it release?"}
+{"kind": "doc_qa", "prompt": "Document: The library is open from 9am to 8pm on weekdays and from 10am to 4pm on Saturdays; it is closed on Sundays and public holidays, and books can be borrowed for three weeks. Question: Can I return a book on a Sunday afternoon, and how long can I keep it?"}
+{"kind": "doc_qa", "prompt": "Document: A mixture-of-experts layer sends each token to a few expert networks chosen by a learned router, so only a fraction of the parameters are used per token. Question: Summarize in two sentences why mixture-of-experts models can be cheaper to run than dense models of the same size."}

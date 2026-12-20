@@ -22,6 +22,8 @@ import { registerIpcHandlers } from './ipc-handlers'
 import { getAgentBridge } from './agent-bridge'
 
 let mainWindow: BrowserWindow | null = null
+// Set by the tray Quit item so the window's close handler lets the app exit.
+let isQuitting = false
 let tray: Tray | null = null
 
 function createWindow(): void {
@@ -52,7 +54,7 @@ function createWindow(): void {
 
   // Hide instead of close — persistent background app
   mainWindow.on('close', (e) => {
-    if (!app.isQuitting) {
+    if (!isQuitting) {
       e.preventDefault()
       mainWindow?.hide()
     }
@@ -72,8 +74,10 @@ function createWindow(): void {
 function toggleWindow(): void {
   if (!mainWindow) {
     createWindow()
-    mainWindow?.show()
-    mainWindow?.focus()
+    // createWindow() assigns mainWindow; TypeScript's narrowing above can't see that.
+    const win = mainWindow as BrowserWindow | null
+    win?.show()
+    win?.focus()
     return
   }
 
@@ -166,7 +170,7 @@ export function updateTrayMenu(): void {
       label: 'Quit',
       accelerator: 'CommandOrControl+Q',
       click: () => {
-        app.isQuitting = true
+        isQuitting = true
         app.quit()
       },
     },
@@ -221,10 +225,3 @@ app.on('activate', () => {
   toggleWindow()
 })
 
-// Extend app type for isQuitting flag
-declare module 'electron' {
-  interface App {
-    isQuitting: boolean
-  }
-}
-app.isQuitting = false

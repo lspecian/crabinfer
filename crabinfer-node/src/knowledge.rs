@@ -23,22 +23,28 @@ pub struct KnowledgeBase {
     inner: crabinfer_core::knowledge::KnowledgeBase,
 }
 
+// Feature-gated methods live in their own impl block: a `#[cfg]` on a method
+// inside a `#[napi] impl` is invisible to the impl-level macro, which still
+// registers `__napi__<method>` after cfg has removed the method.
+#[cfg(feature = "providers")]
+#[napi]
+impl KnowledgeBase {
+    /// Create a knowledge base with OpenAI embeddings.
+    #[napi(factory)]
+    pub fn with_openai(api_key: String) -> Self {
+        let embedder = Box::new(crabinfer_core::embedding::OpenAIEmbedder::new(&api_key));
+        Self {
+            inner: crabinfer_core::knowledge::KnowledgeBase::new(embedder),
+        }
+    }
+}
+
 #[napi]
 impl KnowledgeBase {
     /// Create a knowledge base with TF-IDF embeddings (offline, no API key needed).
     #[napi(constructor)]
     pub fn new() -> Self {
         let embedder = Box::new(crabinfer_core::embedding::TfIdfEmbedder::default());
-        Self {
-            inner: crabinfer_core::knowledge::KnowledgeBase::new(embedder),
-        }
-    }
-
-    /// Create a knowledge base with OpenAI embeddings.
-    #[cfg(feature = "providers")]
-    #[napi(factory)]
-    pub fn with_openai(api_key: String) -> Self {
-        let embedder = Box::new(crabinfer_core::embedding::OpenAIEmbedder::new(&api_key));
         Self {
             inner: crabinfer_core::knowledge::KnowledgeBase::new(embedder),
         }

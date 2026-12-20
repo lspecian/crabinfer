@@ -12,13 +12,20 @@ pub fn run(
     serving: bool,
     draft_model: Option<String>,
     num_draft_tokens: Option<u32>,
+    spec: Option<String>,
+    mtp_depth: Option<usize>,
     enforce_eager: bool,
+    weights_via_host: bool,
+    embeddings_on_host: bool,
+    half_lm_head: bool,
     gpu_memory_utilization: Option<f64>,
     max_num_seqs: Option<usize>,
     max_num_batched_tokens: Option<usize>,
     disable_prefix_cache: bool,
     quantization: Option<&str>,
     kv_cache_dtype: Option<&str>,
+    kv: Option<&str>,
+    kv_cache_memory_bytes: Option<u64>,
     max_model_len: Option<usize>,
     chat_template: Option<String>,
     swap_space: Option<f64>,
@@ -29,6 +36,11 @@ pub fn run(
     block_size: Option<usize>,
     tensor_parallel_size: Option<usize>,
     pipeline_parallel_stages: Option<usize>,
+    // [17-10 lifecycle]
+    lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
+    host_kv: config::HostKvArgs,
+    // [17-07 autofit]
+    autofit: crabinfer_server::autofit::AutofitArgs,
 ) {
     // 1. Load TOML config
     let toml_cfg = match config::load_config(config_path.map(Path::new)) {
@@ -45,7 +57,14 @@ pub fn run(
     // 3. Apply env var overrides
     config::apply_env_overrides(&mut server_config);
 
-    // 4. Apply CLI overrides
+    // 4. Apply CLI overrides (--kv is an alias of --kv-cache-dtype)
+    let kv_cache_dtype = match config::resolve_kv_flags(kv, kv_cache_dtype) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
     let overrides = CliOverrides {
         model: model.map(|s| s.to_string()),
         host: host.map(|s| s.to_string()),
@@ -56,13 +75,19 @@ pub fn run(
         serving: if serving { Some(true) } else { None },
         draft_model,
         num_draft_tokens,
+        spec,
+        mtp_depth,
         enforce_eager: if enforce_eager { Some(true) } else { None },
+        weights_via_host: if weights_via_host { Some(true) } else { None },
+        embeddings_on_host: if embeddings_on_host { Some(true) } else { None },
+        half_lm_head: if half_lm_head { Some(true) } else { None },
         gpu_memory_utilization,
         max_num_seqs,
         max_num_batched_tokens,
         disable_prefix_cache: if disable_prefix_cache { Some(true) } else { None },
         quantization: quantization.map(|s| s.to_string()),
-        kv_cache_dtype: kv_cache_dtype.map(|s| s.to_string()),
+        kv_cache_dtype,
+        kv_cache_memory_bytes,
         dtype: None,
         max_model_len,
         chat_template,
@@ -75,8 +100,27 @@ pub fn run(
         routing_policy: None,
         tensor_parallel_size,
         pipeline_parallel_stages,
+        normalize_agent_headers: None,
+        // [17-10 lifecycle]
+        lazy: lifecycle.lazy_override(),
+        idle_unload_secs: lifecycle.idle_unload,
+        load_timeout_secs: lifecycle.load_timeout,
+        auto_load: lifecycle.auto_load_override(),
+
+        ..Default::default()
     };
+    let mut overrides = overrides;
+    host_kv.apply(&mut overrides);
+    // [17-07 autofit]
+    autofit.apply(&mut overrides);
+
     config::apply_cli_overrides(&mut server_config, &overrides);
+
+    // host KV tier (16-05): fail fast on conflicting --swap-space / --host-kv-cache-mib.
+    if let Err(e) = crabinfer_server::validate_host_kv_flags(&server_config) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
 
     // Validate
     if server_config.model_path.is_empty() {
@@ -86,6 +130,11 @@ pub fn run(
 
     if server_config.draft_model_path.is_some() && !server_config.serving {
         eprintln!("Error: --draft-model requires --serving flag");
+        std::process::exit(1);
+    }
+
+    if let Err(e) = server_config.resolve_spec_mode() {
+        eprintln!("Error: --spec: {e}");
         std::process::exit(1);
     }
 
@@ -132,6 +181,9 @@ pub fn run(
         std::process::exit(1);
     });
 
+    // global() is the process default; per-AppState accounting uses
+    // AppState.host_ram. Set it from the flags here (never in build_state).
+    crabinfer_server::apply_host_ram_flags_to_global(&server_config);
     if let Err(e) = rt.block_on(crabinfer_server::run_server(server_config)) {
         eprintln!("Server error: {e}");
         std::process::exit(1);

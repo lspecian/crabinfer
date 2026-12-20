@@ -26,10 +26,14 @@ use super::arena::{TensorArena, TensorBufferPool};
 use super::guided::{self, GuidedState, IndexCache};
 use super::kernels::{KernelBackend, BLOCK_SIZE};
 use super::kv_cache::KVCacheConfig;
-use super::models::{ForwardContext, ModelRunner};
+use super::models::{ForwardContext, GraphCapture, ModelRunner};
 use super::scheduler::{Scheduler, SchedulerConfig, SchedulerOutput};
 use super::sequence::{FinishReason, SamplingParams, SeqId};
-use super::speculative::{self, SpeculativeState};
+use super::draft::{
+    self as spec_draft, DraftCx, DraftKind, DraftSource, ObservedSeq, RowsMeta, SpecConfig, SpecMetrics,
+    SpecMetricsSnapshot, SpecMode, SpecRuntime, StepObservation,
+};
+use super::speculative::SpeculativeState;
 use super::tokenizer_cache::CachedTokenizer;
 
 // ─── Public types ────────────────────────────────────────────────────────
@@ -120,6 +124,11 @@ pub struct ServingEngineConfig {
     /// Number of pipeline parallel stages. Default: 1 (disabled).
     /// When > 1, model layers are partitioned across stages for pipeline parallelism.
     pub pipeline_parallel_stages: usize,
+    /// Model-level stop ids besides the primary `eos_token_id` (e.g. Qwen2.5
+    /// `<|endoftext|>` next to `<|im_end|>`). Each ends a sequence like EOS.
+    pub extra_eos_token_ids: Vec<u32>,
+    /// Host KV tier (16-04). `None` (default): no tier. Needs `enable_prefix_cache`.
+    pub host_kv: Option<HostKvEngineConfig>,
 }
 
 impl Default for ServingEngineConfig {
@@ -144,8 +153,212 @@ impl Default for ServingEngineConfig {
             lora_modules: Vec::new(),
             tensor_parallel_size: 1,
             pipeline_parallel_stages: 1,
+            extra_eos_token_ids: Vec::new(),
+            host_kv: None,
         }
     }
+}
+
+// ── host KV tier (16-04) ──
+
+/// Host KV tier settings for one engine (HKV-01/02/03/05). The server (16-05)
+/// builds this; `ServingEngineConfig::host_kv = None` means no tier.
+///
+/// One tier per engine: with `--workers N` every worker gets its own tier, so
+/// `budget_bytes` is the per-engine share (the server divides the total by N).
+/// The tier is owned by the engine and dropped with it, so a model unload
+/// (Phase 17, 17-04) drops it too: a later model can never be served blocks
+/// from the previous one. A future design that keeps a tier across a model
+/// swap MUST recompute and compare the namespace before serving any entry;
+/// the simplest correct rule is "drop the tier on unload".
+#[derive(Debug, Clone)]
+pub struct HostKvEngineConfig {
+    /// Upper bound of the tier's host memory for this engine.
+    pub budget_bytes: u64,
+    /// Shared host-RAM accountant (floor/cap); the expert arena uses the same one.
+    pub accountant: Arc<super::host_ram::HostRamAccountant>,
+    /// Model identity for the namespace. Empty: a fallback hash of the
+    /// `ModelConfig` Debug text plus the KV layer counts.
+    pub model_fingerprint: Vec<u8>,
+    /// Pin chunks (mmap + cuMemHostRegister) on CUDA. Ignored on CPU.
+    pub want_pinned: bool,
+    /// Chunk size of the tier's host allocations.
+    pub chunk_bytes: u64,
+    /// When a host hit is restored instead of recomputed.
+    pub restore: super::host_kv::RestorePolicy,
+    /// Auto-pinned system prefix (HKV-04). Read once when the tier is installed.
+    pub pin: super::host_kv::PinConfig,
+    /// How often the engine checks the RAM floor and shrinks the tier.
+    pub pressure_check: std::time::Duration,
+}
+
+impl HostKvEngineConfig {
+    /// Defaults: 64 MiB chunks, pinned, min 2 restore blocks, 1 s pressure check.
+    pub fn new(budget_bytes: u64, accountant: Arc<super::host_ram::HostRamAccountant>) -> Self {
+        Self {
+            budget_bytes,
+            accountant,
+            model_fingerprint: Vec::new(),
+            want_pinned: true,
+            chunk_bytes: super::host_kv::DEFAULT_CHUNK_BYTES,
+            restore: super::host_kv::RestorePolicy::default(),
+            pin: super::host_kv::PinConfig::default(),
+            pressure_check: std::time::Duration::from_secs(1),
+        }
+    }
+}
+
+/// Host tier namespace for `/metrics` labels: `hex` of the [`super::host_kv::TierNamespace`],
+/// the KV mode (`KvQuantMode` Display) and the KV data dtype (Debug).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKvNamespaceInfo {
+    pub hex: String,
+    pub kv_mode: String,
+    pub data_dtype: String,
+}
+
+/// Engine-side host tier state: the runtime (shared with the scheduler's
+/// demotion sink), the accountant and the pressure-tick clock.
+struct EngineHostKv {
+    rt: super::host_kv::SharedHostKv,
+    accountant: Arc<super::host_ram::HostRamAccountant>,
+    pressure_check: std::time::Duration,
+    chunk_bytes: u64,
+    last_check: std::time::Instant,
+}
+
+/// Rope part of the namespace key: base, rotary dims, the model's native
+/// context (scaled window for rope_scaling models) and the `--max-model-len`
+/// override. `ModelConfig` has no other rope fields.
+fn host_kv_rope_key(native: &super::models::ModelConfig, max_model_len: Option<usize>) -> String {
+    format!(
+        "theta={:?}|dim={}|native_len={}|max_model_len={:?}",
+        native.rope_theta, native.rope_dim, native.max_seq_len, max_model_len
+    )
+}
+
+/// Fallback model fingerprint when the server supplies none.
+fn host_kv_fallback_fingerprint(native: &super::models::ModelConfig, num_kv_layers: usize, num_mtp: usize) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{native:?}|kv_layers={num_kv_layers}|mtp={num_mtp}").as_bytes());
+    h.finalize().to_vec()
+}
+
+/// Build the host tier and its copier over the allocated KV planes. `None`
+/// (with one warning) when the device or the layout cannot be tiered; never
+/// an error, so an odd layout cannot take the server down.
+#[allow(clippy::too_many_arguments)]
+fn build_host_kv(
+    hk: &HostKvEngineConfig,
+    kv_caches: &[(Tensor, Tensor)],
+    kv_scales: Option<&[(Tensor, Tensor)]>,
+    num_blocks: usize,
+    kv_spec: &super::quantization::KvCacheSpec,
+    serving_dtype: DType,
+    quant_method: &str,
+    rope_key: &str,
+    fingerprint: &[u8],
+    device: &Device,
+) -> Option<(super::host_kv::HostKvRuntime, HostKvNamespaceInfo)> {
+    use super::host_kv::{copier::KvBlockCopier, HostKvConfig, HostKvRuntime, HostKvTier, NamespaceInputs};
+    let layout = match super::host_kv::copier::plane_bytes_from_tensors(kv_caches, kv_scales, num_blocks, kv_spec) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("host KV tier disabled: KV layout not tierable: {e}");
+            return None;
+        }
+    };
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut restore = hk.restore.clone();
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut want_pinned = false;
+    let copier: Box<dyn KvBlockCopier> = match device {
+        Device::Cpu => match super::host_kv::cpu_copier::CpuCopier::new(kv_caches, kv_scales, num_blocks, kv_spec) {
+            Ok(c) => Box::new(c),
+            Err(e) => {
+                tracing::warn!("host KV tier disabled: CPU copier: {e}");
+                return None;
+            }
+        },
+        #[cfg(feature = "cuda")]
+        Device::Cuda(_) => {
+            match super::host_kv::cuda_copier::CudaCopier::new(kv_caches, kv_scales, num_blocks, kv_spec, device) {
+                Ok(c) => {
+                    match c.probe_h2d_bandwidth(64 << 20) {
+                        Ok(bw) => {
+                            tracing::info!("host KV tier: H2D probe {:.2} GB/s", bw / 1e9);
+                            restore.h2d_bytes_per_sec = Some(bw);
+                        }
+                        Err(e) => tracing::warn!("host KV tier: H2D probe failed: {e}"),
+                    }
+                    want_pinned = hk.want_pinned;
+                    Box::new(c)
+                }
+                Err(e) => {
+                    tracing::warn!("host KV tier disabled: CUDA copier: {e}");
+                    return None;
+                }
+            }
+        }
+        other => {
+            tracing::warn!("host KV tier disabled on {other:?}: KV already in host memory");
+            return None;
+        }
+    };
+    let ns = super::host_kv::namespace(&NamespaceInputs {
+        model_fingerprint: fingerprint,
+        spec: kv_spec,
+        serving_dtype,
+        quant_method,
+        rope_key,
+    });
+    let info = HostKvNamespaceInfo {
+        hex: ns.hex(),
+        kv_mode: kv_spec.mode.to_string(),
+        data_dtype: format!("{:?}", kv_spec.data_dtype),
+    };
+    tracing::info!(
+        "host KV tier: namespace {} (kv {}, {}), budget {:.1} MiB, slot {} B ({} layers x {} planes), chunks {:.1} MiB {}",
+        info.hex,
+        info.kv_mode,
+        info.data_dtype,
+        hk.budget_bytes as f64 / (1 << 20) as f64,
+        layout.slot_bytes,
+        layout.num_layers,
+        layout.planes_per_layer,
+        hk.chunk_bytes as f64 / (1 << 20) as f64,
+        if want_pinned { "pinned" } else if device.is_cuda() { "pageable" } else { "heap" },
+    );
+    let tier = HostKvTier::new(
+        ns,
+        layout,
+        HostKvConfig {
+            budget_bytes: hk.budget_bytes,
+            chunk_bytes: hk.chunk_bytes,
+            want_pinned,
+            max_pinned_fraction: hk.pin.host_max_fraction,
+        },
+        hk.accountant.clone(),
+        device,
+    );
+    let mut rt = HostKvRuntime::new(tier, copier);
+    rt.restore = restore;
+    rt.pin = hk.pin.clone();
+    Some((rt, info))
+}
+
+/// Refuse a `--max-model-len` longer than the model's native context
+/// (`native` = `ModelConfig::max_seq_len`, the RoPE table length).
+pub(crate) fn check_max_model_len(requested: usize, native: usize) -> CandleResult<()> {
+    if requested > native {
+        candle_core::bail!(
+            "--max-model-len {requested} exceeds the model's maximum context length of {native} \
+             tokens (max_position_embeddings / GGUF context_length, including any rope_scaling): \
+             RoPE tables only cover {native} positions. Use --max-model-len {native} or less."
+        );
+    }
+    Ok(())
 }
 
 /// Errors from the serving engine.
@@ -155,6 +368,12 @@ pub enum EngineError {
     Shutdown,
     /// Too many concurrent requests (queue full).
     Overloaded,
+    /// The prompt does not fit the context window (`prompt_tokens >= max_model_len`).
+    /// Servers map this to HTTP 400.
+    PromptTooLong {
+        prompt_tokens: usize,
+        max_model_len: usize,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -162,6 +381,11 @@ impl std::fmt::Display for EngineError {
         match self {
             EngineError::Shutdown => write!(f, "engine has shut down"),
             EngineError::Overloaded => write!(f, "server is overloaded, try again later"),
+            EngineError::PromptTooLong { prompt_tokens, max_model_len } => write!(
+                f,
+                "This model's maximum context length is {max_model_len} tokens. However, your \
+                 request has {prompt_tokens} input tokens. Please reduce the length of the input."
+            ),
         }
     }
 }
@@ -186,12 +410,27 @@ pub struct EngineHandle {
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Maximum concurrent requests before rejecting with 429.
     max_in_flight: usize,
+    /// Context window (prompt + generated tokens): `--max-model-len`, else
+    /// the model's `max_seq_len`. `submit` rejects prompts that do not fit.
+    max_model_len: usize,
     /// KV cache blocks currently in use (updated by engine loop).
     kv_blocks_used: Arc<std::sync::atomic::AtomicUsize>,
     /// Total KV cache blocks allocated.
     kv_blocks_total: Arc<std::sync::atomic::AtomicUsize>,
     /// Prefix cache hit rate × 10000 (for atomic storage as integer).
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    /// Admissions that reused prefix-cached blocks (scheduler total).
+    prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    /// Admissions that reused nothing (scheduler total).
+    prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
+    /// Prompt tokens served from the prefix cache (scheduler total).
+    prefix_cache_hit_tokens: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether CUDA graphs are enabled for this engine (model capability and flags).
+    cuda_graphs_enabled: bool,
+    /// Number of captured CUDA graphs (published by the engine thread).
+    cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of decode steps served by CUDA graph replay.
+    cuda_graph_replays: Arc<std::sync::atomic::AtomicU64>,
     /// Number of sequences waiting in the scheduler queue.
     num_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Snapshot of active block content hashes, updated by the engine loop
@@ -216,6 +455,154 @@ pub struct EngineHandle {
     /// The `Arc<Mutex<...>>` allows sharing the model reference across cloned handles
     /// while serializing access (encoder inference is stateful).
     embedding_model: Option<Arc<Mutex<Box<dyn ModelRunner>>>>,
+    /// Speculative decoding counters (updated by the engine loop).
+    spec_metrics: Arc<SpecMetrics>,
+    /// MoE step counters (updated by the engine loop, 12-06).
+    moe_metrics: Arc<MoeMetrics>,
+    /// KV-mode block-hash tag the scheduler uses (`KvCacheSpec::hash_tag`).
+    kv_hash_tag: u64,
+    /// KV cache layout (None for embedding-only handles).
+    kv_cache_spec: Option<Arc<super::quantization::KvCacheSpec>>,
+    /// Host KV tier stats (16-04); None without a tier.
+    host_kv_stats: Option<Arc<super::host_kv::HostKvStats>>,
+    /// Host KV tier namespace labels (16-04); None without a tier.
+    host_kv_ns: Option<HostKvNamespaceInfo>,
+    /// Scheduler prompt tokens computed (published every step).
+    prompt_tokens_computed: Arc<std::sync::atomic::AtomicU64>,
+    /// Engine liveness (17-01): dead once `ServingEngineInner` dropped.
+    live: std::sync::Weak<super::lifecycle::LiveToken>,
+    /// Engine thread handle (17-01), shared by clones; None without a thread.
+    join_slot: super::lifecycle::JoinSlot,
+    /// Shared by clones; the last clone's drop stops and joins the engine
+    /// thread ([`super::lifecycle::EngineThreadGuard`]).
+    _thread_guard: Arc<super::lifecycle::EngineThreadGuard>,
+}
+
+/// Speculative decoding setup for [`EngineHandle::start_with_spec`].
+pub struct SpecSetup {
+    pub config: SpecConfig,
+    /// Separate draft model (the `Model` source), if any.
+    pub draft: Option<SpeculativeState>,
+}
+
+/// MoE step counters shared between the engine thread and its handles
+/// (12-06, MOE-06/MOE-07). Counters are monotonic; `distinct_experts_milli`
+/// and `distinct_experts_max` are gauges for the last MoE step.
+#[derive(Debug, Default)]
+pub struct MoeMetrics {
+    /// Engine steps whose target forward ran at least one MoE layer.
+    pub steps_total: std::sync::atomic::AtomicU64,
+    /// Last step's mean distinct experts per MoE layer, x1000.
+    pub distinct_experts_milli: std::sync::atomic::AtomicU64,
+    /// Last step's max distinct experts over MoE layers.
+    pub distinct_experts_max: std::sync::atomic::AtomicU64,
+    /// Sequences failed because of non-finite MoE output or logits.
+    pub nonfinite_total: std::sync::atomic::AtomicU64,
+    /// `RoutePlan::host()` syncs (0 for fully device-side executors).
+    pub host_syncs_total: std::sync::atomic::AtomicU64,
+    /// MoE layer calls per executor, indexed like `ExecutorKind::ALL`.
+    pub executor_calls: [std::sync::atomic::AtomicU64; 5],
+}
+
+/// Plain-value copy of [`MoeMetrics`] (summed/maxed across workers by
+/// `WorkerPool::moe_metrics`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoeMetricsSnapshot {
+    pub steps_total: u64,
+    pub distinct_experts_milli: u64,
+    pub distinct_experts_max: u64,
+    pub nonfinite_total: u64,
+    pub host_syncs_total: u64,
+    pub executor_calls: [u64; 5],
+}
+
+impl MoeMetrics {
+    pub fn snapshot(&self) -> MoeMetricsSnapshot {
+        let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        MoeMetricsSnapshot {
+            steps_total: ld(&self.steps_total),
+            distinct_experts_milli: ld(&self.distinct_experts_milli),
+            distinct_experts_max: ld(&self.distinct_experts_max),
+            nonfinite_total: ld(&self.nonfinite_total),
+            host_syncs_total: ld(&self.host_syncs_total),
+            executor_calls: std::array::from_fn(|i| ld(&self.executor_calls[i])),
+        }
+    }
+
+    /// Fold one step's stats into the shared counters.
+    fn record_step(&self, st: &super::models::moe::MoeStepStats) {
+        self.steps_total.fetch_add(1, Ordering::Relaxed);
+        if st.moe_layers > 0 {
+            self.distinct_experts_milli.store(
+                st.distinct_experts_sum * 1000 / st.moe_layers as u64,
+                Ordering::Relaxed,
+            );
+            self.distinct_experts_max
+                .store(st.distinct_experts_max as u64, Ordering::Relaxed);
+        }
+        self.host_syncs_total.fetch_add(st.host_syncs, Ordering::Relaxed);
+        for &(kind, n) in &st.executor_calls {
+            self.executor_calls[moe_kind_index(kind)].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+impl MoeMetricsSnapshot {
+    /// Calls served by `kind`.
+    pub fn executor_calls_for(&self, kind: super::models::moe::ExecutorKind) -> u64 {
+        self.executor_calls[moe_kind_index(kind)]
+    }
+
+    /// Last step's mean distinct experts per MoE layer.
+    pub fn distinct_experts_per_step(&self) -> f64 {
+        self.distinct_experts_milli as f64 / 1000.0
+    }
+
+    /// Combine two workers: counters add, gauges take the max.
+    pub fn merge(self, o: MoeMetricsSnapshot) -> MoeMetricsSnapshot {
+        MoeMetricsSnapshot {
+            steps_total: self.steps_total + o.steps_total,
+            distinct_experts_milli: self.distinct_experts_milli.max(o.distinct_experts_milli),
+            distinct_experts_max: self.distinct_experts_max.max(o.distinct_experts_max),
+            nonfinite_total: self.nonfinite_total + o.nonfinite_total,
+            host_syncs_total: self.host_syncs_total + o.host_syncs_total,
+            executor_calls: std::array::from_fn(|i| self.executor_calls[i] + o.executor_calls[i]),
+        }
+    }
+}
+
+/// Position of `kind` in `ExecutorKind::ALL` (the metrics index).
+pub fn moe_kind_index(kind: super::models::moe::ExecutorKind) -> usize {
+    super::models::moe::ExecutorKind::ALL
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(0)
+}
+
+/// Which sequence owns each flattened token row of a target forward
+/// (maps `MoeStepStats::nonfinite_tokens` to sequences).
+enum RowOwners<'a> {
+    /// One sequence per `query_start_loc` segment (plain steps).
+    Segments(&'a [SeqId]),
+    /// Per-row positions and KV slots (speculative verify rows): the owner
+    /// is the live sequence whose block for `position` holds `slot`.
+    Slots { positions: &'a [u32], slots: &'a [u32] },
+}
+
+/// Single source of truth for whether CUDA graphs run: `--enforce-eager` or a
+/// model that declares [`GraphCapture::Unsupported`] force eager execution.
+/// Returns `(enabled, reason_if_disabled)`.
+pub(crate) fn resolve_graph_enabled(
+    enforce_eager: bool,
+    cap: GraphCapture,
+) -> (bool, Option<String>) {
+    if enforce_eager {
+        return (false, Some("--enforce-eager".to_string()));
+    }
+    match cap {
+        GraphCapture::Supported => (true, None),
+        GraphCapture::Unsupported(reason) => (false, Some(reason.to_string())),
+    }
 }
 
 impl Clone for EngineHandle {
@@ -227,9 +614,16 @@ impl Clone for EngineHandle {
             shutdown: self.shutdown.clone(),
             in_flight: self.in_flight.clone(),
             max_in_flight: self.max_in_flight,
+            max_model_len: self.max_model_len,
             kv_blocks_used: self.kv_blocks_used.clone(),
             kv_blocks_total: self.kv_blocks_total.clone(),
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
+            prefix_cache_hits: self.prefix_cache_hits.clone(),
+            prefix_cache_misses: self.prefix_cache_misses.clone(),
+            prefix_cache_hit_tokens: self.prefix_cache_hit_tokens.clone(),
+            cuda_graphs_enabled: self.cuda_graphs_enabled,
+            cuda_graphs_captured: self.cuda_graphs_captured.clone(),
+            cuda_graph_replays: self.cuda_graph_replays.clone(),
             num_waiting: self.num_waiting.clone(),
             block_hash_snapshot: self.block_hash_snapshot.clone(),
             embed_table: self.embed_table.clone(),
@@ -238,6 +632,16 @@ impl Clone for EngineHandle {
             guided_cache_evictions: self.guided_cache_evictions.clone(),
             guided_cache_size: self.guided_cache_size.clone(),
             embedding_model: self.embedding_model.clone(),
+            spec_metrics: self.spec_metrics.clone(),
+            moe_metrics: self.moe_metrics.clone(),
+            kv_hash_tag: self.kv_hash_tag,
+            kv_cache_spec: self.kv_cache_spec.clone(),
+            host_kv_stats: self.host_kv_stats.clone(),
+            host_kv_ns: self.host_kv_ns.clone(),
+            prompt_tokens_computed: self.prompt_tokens_computed.clone(),
+            live: self.live.clone(),
+            join_slot: self.join_slot.clone(),
+            _thread_guard: self._thread_guard.clone(),
         }
     }
 }
@@ -258,6 +662,8 @@ impl EngineHandle {
     }
 
     /// Start the serving engine with speculative decoding (draft model).
+    /// Thin wrapper over [`start_with_spec`](Self::start_with_spec) with
+    /// `SpecMode::Fixed(Model)` and k = `num_draft_tokens`.
     pub fn start_with_draft(
         model: Box<dyn ModelRunner>,
         tokenizer: Tokenizer,
@@ -266,14 +672,36 @@ impl EngineHandle {
         config: ServingEngineConfig,
         speculative: SpeculativeState,
     ) -> CandleResult<Self> {
-        Self::start_inner(
+        let spec_config = SpecConfig {
+            mode: SpecMode::Fixed(DraftKind::Model),
+            num_draft_tokens: speculative.config.num_draft_tokens.max(1),
+            ..SpecConfig::default()
+        };
+        Self::start_with_spec(
             model,
             tokenizer,
             eos_token_id,
             device,
             config,
-            Some(speculative),
+            SpecSetup { config: spec_config, draft: Some(speculative) },
         )
+    }
+
+    /// Start the serving engine with a speculative drafting setup.
+    pub fn start_with_spec(
+        model: Box<dyn ModelRunner>,
+        tokenizer: Tokenizer,
+        eos_token_id: u32,
+        device: Device,
+        config: ServingEngineConfig,
+        spec: SpecSetup,
+    ) -> CandleResult<Self> {
+        Self::start_inner(model, tokenizer, eos_token_id, device, config, Some(spec))
+    }
+
+    /// Speculative decoding counters for this engine.
+    pub fn spec_metrics(&self) -> SpecMetricsSnapshot {
+        self.spec_metrics.snapshot()
     }
 
     fn start_inner(
@@ -282,16 +710,41 @@ impl EngineHandle {
         eos_token_id: u32,
         device: Device,
         config: ServingEngineConfig,
-        speculative: Option<SpeculativeState>,
+        spec: Option<SpecSetup>,
     ) -> CandleResult<Self> {
+        let (mut engine, handle) = Self::build_engine(model, tokenizer, eos_token_id, device, config, spec)?;
+        let jh = std::thread::Builder::new()
+            .name("crabinfer-engine".into())
+            .spawn(move || engine.run())
+            .map_err(|e| {
+                candle_core::Error::Msg(format!("failed to spawn engine thread: {e}"))
+            })?;
+        *handle.join_slot.lock().unwrap() = Some(jh);
+        Ok(handle)
+    }
+
+    /// Build the engine state and its handle without starting the thread
+    /// (tests drive the returned engine with `step_once`).
+    pub(crate) fn build_engine(
+        model: Box<dyn ModelRunner>,
+        tokenizer: Tokenizer,
+        eos_token_id: u32,
+        device: Device,
+        config: ServingEngineConfig,
+        spec: Option<SpecSetup>,
+    ) -> CandleResult<(ServingEngineInner, Self)> {
         // Extract the embedding table before the model is moved into the
         // engine thread. Tensor clone is O(1) via Arc<Storage>.
         let embed_table = model.embedding_table().cloned();
 
         let mut model_config = model.config().clone();
 
-        // Apply max_model_len override if specified
+        // Apply max_model_len override if specified. Every runner precomputes
+        // RoPE tables for exactly `max_seq_len` positions (max_position_embeddings
+        // / GGUF context_length; the scaled window for rope_scaling models), so
+        // a longer window would index past the tables: refuse it.
         if let Some(max_len) = config.max_model_len {
+            check_max_model_len(max_len, model_config.max_seq_len)?;
             tracing::info!(
                 "Overriding model max_seq_len: {} → {}",
                 model_config.max_seq_len,
@@ -315,22 +768,33 @@ impl EngineHandle {
             );
         }
 
-        // KV cache dtype: resolve from config (Auto → serving dtype, or user-specified F16/BF16/FP8).
-        let kv_dtype = config.kv_cache_dtype.resolve(serving_dtype);
+        // KV cache layout: one KvCacheSpec drives allocation, the block budget
+        // and the block-hash tag. Layers = target layers plus any MTP layers
+        // (written at `num_layers + mtp_idx`), so the extra layer gets the same
+        // planes (including quantized-KV scale planes).
+        let num_kv_layers = model.num_kv_layers();
+        let kv_spec = super::quantization::KvCacheSpec::new(
+            config.kv_cache_dtype,
+            serving_dtype,
+            &model_config,
+            num_kv_layers,
+            config.block_size,
+        )
+        .map_err(candle_core::Error::Msg)?;
+        check_kv_quant_supported(&kv_spec, model.as_ref(), &device).map_err(candle_core::Error::Msg)?;
+        let kv_dtype = kv_spec.data_dtype;
         let kv_dtype_bytes = kv_dtype.size_in_bytes();
-        let is_fp8_kv = config.kv_cache_dtype == super::quantization::KVCacheDType::Fp8E4M3;
-        if kv_dtype != DType::F32 {
-            if is_fp8_kv {
-                tracing::info!(
-                    "KV cache dtype: FP8 E4M3 (1 byte/element + per-head scales, 25% of F32 memory)",
-                );
-            } else {
-                tracing::info!(
-                    "KV cache dtype: {:?} ({kv_dtype_bytes} bytes/element, {:.0}% of F32)",
-                    kv_dtype,
-                    kv_dtype_bytes as f64 / 4.0 * 100.0,
-                );
-            }
+        let bytes_per_block = kv_spec.bytes_per_block();
+        {
+            let f16_bytes = super::quantization::KvCacheSpec { mode: super::quantization::KvQuantMode::None, data_dtype: DType::F16, ..kv_spec.clone() }
+                .bytes_per_block();
+            tracing::info!(
+                "KV cache: mode {}, data dtype {:?}, {} bytes/block ({:.2}x vs fp16)",
+                kv_spec.mode,
+                kv_dtype,
+                bytes_per_block,
+                f16_bytes as f64 / bytes_per_block.max(1) as f64,
+            );
         }
 
         // Determine number of KV cache blocks
@@ -341,12 +805,13 @@ impl EngineHandle {
             }
             None => {
                 // Auto-calculate based on available memory
-                let profile = super::gpu_memory::profile_gpu_memory(
-                    &model_config,
+                let kv_model_config = super::models::ModelConfig { num_layers: kv_spec.num_layers, ..model_config.clone() };
+                let profile = super::gpu_memory::profile_gpu_memory_for_block_bytes(
+                    &kv_model_config,
                     &device,
                     config.gpu_memory_utilization,
                     config.max_num_batched_tokens,
-                    kv_dtype_bytes,
+                    bytes_per_block,
                     weight_dtype_bytes,
                 );
                 tracing::info!(
@@ -361,22 +826,45 @@ impl EngineHandle {
             }
         };
 
-        // Allocate KV cache tensors
-        let kv_caches = allocate_kv_caches(
-            model_config.num_layers,
-            num_blocks,
-            model_config.num_kv_heads,
-            model_config.head_size,
-            config.block_size,
-            kv_dtype,
+        // Allocate KV cache tensors (data planes + scale planes for quantized modes)
+        let super::quantization::KvPlanes { caches: kv_caches, scales: kv_scales } =
+            kv_spec.allocate(num_blocks, &device)?;
+        // Static per-channel K smoothing planes (13-06b), uploaded once next
+        // to the scale planes; fixed pointers for CUDA graphs.
+        let smooth_cfg = super::kv_smooth::KSmoothConfig::from_env();
+        let calib_tokens = if smooth_cfg.needs_calibration(kv_spec.mode) {
+            tokenizer
+                .encode(super::kv_smooth::CALIB_TEXT, false)
+                .map(|e| e.get_ids().to_vec())
+                .map_err(|e| tracing::warn!("kv_smooth: tokenizing the warmup text failed: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let (kv_k_smooth, smooth_stats) = super::kv_smooth::build_k_smooth(
+            model.as_ref(),
+            kv_spec.mode,
+            num_kv_layers,
             &device,
+            &smooth_cfg,
+            calib_tokens.as_deref(),
         )?;
+        if kv_spec.mode != super::quantization::KvQuantMode::None {
+            tracing::info!(
+                "KV K smoothing: {}/{} layers (source {:?}, alpha {}, max factor {:.1})",
+                smooth_stats.layers,
+                smooth_stats.num_kv_layers,
+                smooth_stats.source,
+                smooth_stats.alpha,
+                smooth_stats.max_factor,
+            );
+        }
 
         tracing::info!(
             "Allocated {} KV cache blocks ({} tokens capacity, {} layers)",
             num_blocks,
             num_blocks * config.block_size,
-            model_config.num_layers,
+            num_kv_layers,
         );
 
         // Create scheduler
@@ -385,7 +873,7 @@ impl EngineHandle {
             num_blocks,
             num_kv_heads: model_config.num_kv_heads,
             head_size: model_config.head_size,
-            num_layers: model_config.num_layers,
+            num_layers: num_kv_layers,
             enable_prefix_cache: config.enable_prefix_cache,
             dtype_bytes: kv_dtype_bytes,
         };
@@ -396,7 +884,58 @@ impl EngineHandle {
             watermark_low: config.watermark_low,
             watermark_high: config.watermark_high,
         };
-        let scheduler = Scheduler::new(scheduler_config);
+        let mut scheduler = Scheduler::new(scheduler_config);
+        let kv_hash_tag = kv_spec.hash_tag();
+        scheduler.set_kv_hash_tag(kv_hash_tag);
+
+        // ── host KV tier (16-04) ──
+        // Built after the model load and KV allocation (a shared-accountant
+        // arena refusal is a hard load error, so the tier must not reserve
+        // first; its chunks are lazy anyway), installed before any admission
+        // so every registered block carries demotion metadata. The draft
+        // model's KV is not tiered: draft catch-up after a restore is the
+        // 11-05 path.
+        let mut host_kv: Option<EngineHostKv> = None;
+        let mut host_kv_ns: Option<HostKvNamespaceInfo> = None;
+        if let Some(hk) = &config.host_kv {
+            if !config.enable_prefix_cache {
+                tracing::warn!("host KV tier disabled: needs the prefix cache");
+            } else {
+                let native = model.config();
+                let fingerprint = if hk.model_fingerprint.is_empty() {
+                    host_kv_fallback_fingerprint(native, num_kv_layers, model.num_mtp_layers())
+                } else {
+                    hk.model_fingerprint.clone()
+                };
+                if let Some((rt, info)) = build_host_kv(
+                    hk,
+                    &kv_caches,
+                    kv_scales.as_deref(),
+                    num_blocks,
+                    &kv_spec,
+                    serving_dtype,
+                    &format!("{:?}", config.quantization),
+                    &host_kv_rope_key(native, config.max_model_len),
+                    &fingerprint,
+                    &device,
+                ) {
+                    let rt = rt.into_shared();
+                    scheduler.set_host_tier(Some(rt.clone()));
+                    host_kv = Some(EngineHostKv {
+                        rt,
+                        accountant: hk.accountant.clone(),
+                        pressure_check: hk.pressure_check,
+                        chunk_bytes: hk.chunk_bytes,
+                        last_check: std::time::Instant::now(),
+                    });
+                    host_kv_ns = Some(info);
+                }
+            }
+        }
+        let host_kv_stats = host_kv
+            .as_ref()
+            .map(|h| h.rt.lock().unwrap_or_else(|e| e.into_inner()).tier.stats());
+        let prompt_tokens_computed = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         // Create channels, shutdown signal, and shared metrics counters
         let (request_tx, request_rx) = std::sync::mpsc::channel();
@@ -404,23 +943,75 @@ impl EngineHandle {
         let kv_blocks_used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let kv_blocks_total = Arc::new(std::sync::atomic::AtomicUsize::new(num_blocks));
         let prefix_cache_hit_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prefix_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prefix_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let prefix_cache_hit_tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cuda_graphs_captured = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cuda_graph_replays = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let num_waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let block_hash_snapshot: Arc<Mutex<Vec<BlockHash>>> = Arc::new(Mutex::new(Vec::new()));
         let guided_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guided_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guided_cache_evictions = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let guided_cache_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let moe_metrics = Arc::new(MoeMetrics::default());
 
-        if speculative.is_some() {
-            tracing::info!("Speculative decoding enabled");
-        }
+        // Speculative drafting runtime (draft model -> ModelDraft source).
+        let spec_metrics = Arc::new(SpecMetrics::new());
+        let spec_runtime = spec.map(|s| {
+            let mut cfg = s.config;
+            cfg.max_num_batched_tokens = config.max_num_batched_tokens;
+            let mut sources: Vec<Box<dyn DraftSource>> = s
+                .draft
+                .into_iter()
+                .map(|d| Box::new(spec_draft::model_draft::ModelDraft::new(d)) as Box<dyn DraftSource>)
+                .collect();
+            // N-gram source: selected explicitly or available to Auto.
+            if matches!(cfg.mode, SpecMode::Fixed(DraftKind::Ngram) | SpecMode::Auto) {
+                sources.push(Box::new(spec_draft::ngram::NgramDraft::new(cfg.ngram.clone())));
+            }
+            // MTP source: present whenever the model has MTP layers and
+            // speculation is on, whatever source is selected, so its catch-up
+            // runs over every target-computed position.
+            let n_mtp = model.num_mtp_layers();
+            if cfg.mode != SpecMode::Off && n_mtp > 0 {
+                cfg.mtp_depth = cfg.mtp_depth.clamp(1, 3 * n_mtp);
+                sources.push(Box::new(spec_draft::mtp::MtpDraft::new(cfg.mtp_depth, &spec_metrics)));
+            }
+            tracing::info!("Speculative drafting: mode {:?}, k={}", cfg.mode, cfg.num_draft_tokens);
+            SpecRuntime::new(cfg, sources, spec_metrics.clone())
+        });
 
         // Detect kernel backend (CUDA > Metal > CPU), sharing the model's device context
         let backend = super::kernels::detect_backend(Some(&device));
+        check_kv_quant_backend(&kv_spec, backend.as_ref()).map_err(candle_core::Error::Msg)?;
 
         // Initialize CUDA graph cache
+        #[allow(unused_mut)]
+        let (mut graphs_enabled, mut graph_reason) =
+            resolve_graph_enabled(config.enforce_eager, model.graph_capture());
+        // Refuse up front (and run eager) on devices that cannot be captured,
+        // instead of failing every capture attempt.
+        #[cfg(feature = "cuda")]
+        if graphs_enabled {
+            if let Some(reason) = super::cuda_graphs::capture_blocker(&device) {
+                graphs_enabled = false;
+                graph_reason = Some(reason.to_string());
+            }
+        }
+        if !graphs_enabled {
+            if let Some(reason) = &graph_reason {
+                if config.enforce_eager {
+                    tracing::info!("CUDA graphs: disabled ({reason})");
+                } else {
+                    tracing::info!(
+                        "CUDA graphs: disabled (runs eager): {reason}"
+                    );
+                }
+            }
+        }
         let graph_config = super::cuda_graphs::CudaGraphConfig {
-            enabled: !config.enforce_eager,
+            enabled: graphs_enabled,
             max_capture_batch_size: config.max_cuda_graph_batch_size,
             max_seq_len_for_capture: 4096,
             warmup_batch_sizes: Vec::new(),
@@ -435,9 +1026,34 @@ impl EngineHandle {
             kv_dtype,
         );
         // Pre-allocate graph buffers (actual capture happens in warmup or lazily)
-        if let Err(e) = cuda_graph_cache.prepare_warmup() {
-            tracing::warn!("CUDA graph buffer allocation failed: {e}");
+        if graphs_enabled {
+            if let Err(e) = cuda_graph_cache.prepare_warmup() {
+                tracing::warn!("CUDA graph buffer allocation failed: {e}");
+            }
         }
+
+        // 15-06: one scratch KV block for the padding rows of graph-replayed
+        // verify forwards (`reshape_and_cache` has no slot < 0 skip). Held by
+        // the engine in a private SequenceBlocks, never handed to a sequence
+        // and never freed, so the usable pool is `num_blocks - 1` (the block
+        // shows up as used in kv_blocks_used).
+        let spec_on = spec_runtime.as_ref().is_some_and(|rt| rt.config().mode != SpecMode::Off);
+        let graph_scratch = if graphs_enabled && spec_on && device.is_cuda() {
+            let mut blocks = super::kv_cache::SequenceBlocks::new();
+            match scheduler.kv_cache_mut().allocate_slots(&mut blocks, config.block_size, None) {
+                Some(ids) if ids.len() == 1 => {
+                    let id = ids[0] as u32;
+                    tracing::info!("Speculative verify: scratch KV block {id} reserved for graph padding rows");
+                    Some((blocks, id))
+                }
+                _ => {
+                    tracing::warn!("Speculative verify: no scratch KV block; verify runs eager");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // Initialize arena and buffer pool for zero-allocation batch building.
         // Arena capacity: 5 arrays of u32 (input_ids, positions, slot_mapping,
@@ -457,11 +1073,19 @@ impl EngineHandle {
         ];
         let buffer_pool = TensorBufferPool::new(&pool_specs, &device)?;
 
-        // Build vocabulary for guided decoding (graceful degradation on failure)
-        let index_cache = match guided::build_vocabulary(&tokenizer, eos_token_id) {
+        let mut eos_token_ids = vec![eos_token_id];
+        for &id in &config.extra_eos_token_ids {
+            if !eos_token_ids.contains(&id) {
+                eos_token_ids.push(id);
+            }
+        }
+
+        // Build vocabulary for guided decoding (graceful degradation on failure).
+        // Every model stop id is EOS to the guided FSM.
+        let index_cache = match guided::build_vocabulary(&tokenizer, &eos_token_ids) {
             Ok(vocab) => {
                 tracing::info!("Guided decoding vocabulary built ({} tokens)", vocab.len());
-                Some(IndexCache::new_default(vocab))
+                Some(IndexCache::new_default(vocab).with_extra_eos_token_ids(&eos_token_ids))
             }
             Err(e) => {
                 tracing::warn!("Guided decoding unavailable: vocabulary build failed: {e}");
@@ -469,21 +1093,42 @@ impl EngineHandle {
             }
         };
 
-        // Spawn engine loop in a dedicated thread
-        let mut engine = ServingEngineInner {
+        let live = super::lifecycle::LiveToken::new();
+        let engine = ServingEngineInner {
             scheduler,
             model,
             kv_caches,
+            kv_scales,
+            kv_k_smooth,
+            kv_quant_mode: kv_spec.mode,
             device,
             eos_token_id,
+            eos_token_ids,
             token_senders: HashMap::new(),
             request_rx,
             shutdown: shutdown.clone(),
-            speculative,
+            spec_runtime,
+            last_forward: (0, 0),
+            capture_hidden: false,
+            last_hidden: None,
+            hidden_graph_logged: false,
+            graph_scratch,
+            verify_graph_logged: false,
+            verify_rows_logged: false,
+            verify_graph_replays: 0,
+            capture_forwards: 0,
+            last_verify_graph_size: 0,
+            verify_padded_replays: 0,
+            spec_timing: spec_on,
             backend,
             kv_blocks_used: kv_blocks_used.clone(),
             num_waiting: num_waiting.clone(),
             prefix_cache_hit_rate_bps: prefix_cache_hit_rate_bps.clone(),
+            prefix_cache_hits: prefix_cache_hits.clone(),
+            prefix_cache_misses: prefix_cache_misses.clone(),
+            prefix_cache_hit_tokens: prefix_cache_hit_tokens.clone(),
+            cuda_graphs_captured: cuda_graphs_captured.clone(),
+            cuda_graph_replays: cuda_graph_replays.clone(),
             cuda_graph_cache,
             arena,
             buffer_pool,
@@ -494,25 +1139,32 @@ impl EngineHandle {
             guided_cache_misses: guided_cache_misses.clone(),
             guided_cache_evictions: guided_cache_evictions.clone(),
             guided_cache_size: guided_cache_size.clone(),
+            moe_metrics: moe_metrics.clone(),
+            poisoned: std::collections::HashSet::new(),
+            host_kv,
+            prompt_tokens_computed: prompt_tokens_computed.clone(),
+            _live: live.clone(),
         };
 
-        std::thread::Builder::new()
-            .name("crabinfer-engine".into())
-            .spawn(move || engine.run())
-            .map_err(|e| {
-                candle_core::Error::Msg(format!("failed to spawn engine thread: {e}"))
-            })?;
-
-        Ok(Self {
+        let join_slot: super::lifecycle::JoinSlot = Arc::new(Mutex::new(None));
+        let thread_guard = super::lifecycle::EngineThreadGuard::new(shutdown.clone(), join_slot.clone());
+        let handle = Self {
             request_tx,
             tokenizer: Arc::new(CachedTokenizer::new(tokenizer, 2048)),
             eos_token_id,
             shutdown,
             in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_in_flight: config.max_num_seqs,
+            max_model_len: model_config.max_seq_len,
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_rate_bps,
+            prefix_cache_hits,
+            prefix_cache_misses,
+            prefix_cache_hit_tokens,
+            cuda_graphs_enabled: graphs_enabled,
+            cuda_graphs_captured,
+            cuda_graph_replays,
             num_waiting,
             block_hash_snapshot,
             embed_table,
@@ -521,7 +1173,18 @@ impl EngineHandle {
             guided_cache_evictions,
             guided_cache_size,
             embedding_model: None,
-        })
+            spec_metrics,
+            moe_metrics,
+            kv_hash_tag,
+            kv_cache_spec: Some(Arc::new(kv_spec)),
+            host_kv_stats,
+            host_kv_ns,
+            prompt_tokens_computed,
+            live: Arc::downgrade(&live),
+            join_slot,
+            _thread_guard: thread_guard,
+        };
+        Ok((engine, handle))
     }
 
     /// Create a lightweight handle for an encoder-only embedding model.
@@ -553,9 +1216,16 @@ impl EngineHandle {
             shutdown: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_in_flight: 0,
+            max_model_len: usize::MAX,
             kv_blocks_used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             kv_blocks_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefix_cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefix_cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefix_cache_hit_tokens: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cuda_graphs_enabled: false,
+            cuda_graphs_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cuda_graph_replays: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             num_waiting: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             block_hash_snapshot: Arc::new(Mutex::new(Vec::new())),
             embed_table: None,
@@ -564,6 +1234,20 @@ impl EngineHandle {
             guided_cache_evictions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             guided_cache_size: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             embedding_model: Some(Arc::new(Mutex::new(model))),
+            spec_metrics: Arc::new(SpecMetrics::new()),
+            moe_metrics: Arc::new(MoeMetrics::default()),
+            kv_hash_tag: 0,
+            kv_cache_spec: None,
+            host_kv_stats: None,
+            host_kv_ns: None,
+            prompt_tokens_computed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            live: std::sync::Weak::new(),
+            join_slot: Arc::new(Mutex::new(None)),
+            // No engine thread: the guard has nothing to join.
+            _thread_guard: super::lifecycle::EngineThreadGuard::new(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Mutex::new(None)),
+            ),
         }
     }
 
@@ -572,11 +1256,24 @@ impl EngineHandle {
     /// Returns a receiver that yields generated tokens. When the receiver
     /// is dropped (e.g., client disconnects), the engine automatically
     /// cancels the request on the next scheduling step.
+    ///
+    /// Fails with [`EngineError::PromptTooLong`] when the prompt leaves no
+    /// room in the context window (`len >= max_model_len`, as vLLM), and
+    /// clamps `max_tokens` so prompt + output never exceeds `max_model_len`.
     pub fn submit(
         &self,
         prompt_tokens: Vec<u32>,
-        sampling_params: SamplingParams,
+        mut sampling_params: SamplingParams,
     ) -> Result<tokio::sync::mpsc::Receiver<GeneratedToken>, EngineError> {
+        if prompt_tokens.len() >= self.max_model_len {
+            return Err(EngineError::PromptTooLong {
+                prompt_tokens: prompt_tokens.len(),
+                max_model_len: self.max_model_len,
+            });
+        }
+        sampling_params.max_tokens =
+            sampling_params.max_tokens.min(self.max_model_len - prompt_tokens.len());
+
         // Check queue depth — reject early if overloaded
         let current = self.in_flight.load(Ordering::Relaxed);
         if current >= self.max_in_flight {
@@ -596,6 +1293,11 @@ impl EngineHandle {
             .send(request)
             .map_err(|_| EngineError::Shutdown)?;
         Ok(rx)
+    }
+
+    /// Context window enforced by [`submit`](Self::submit).
+    pub fn max_model_len(&self) -> usize {
+        self.max_model_len
     }
 
     /// Number of in-flight requests (for metrics/health checks).
@@ -659,8 +1361,64 @@ impl EngineHandle {
     }
 
     /// Prefix cache hit rate (0.0–1.0).
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.cuda_graphs_enabled
+    }
+
+    /// Number of CUDA graphs captured so far.
+    pub fn cuda_graphs_captured(&self) -> u64 {
+        self.cuda_graphs_captured.load(Ordering::Relaxed)
+    }
+
+    /// Number of decode steps served by CUDA graph replay so far.
+    pub fn cuda_graph_replays(&self) -> u64 {
+        self.cuda_graph_replays.load(Ordering::Relaxed)
+    }
+
+    /// KV-mode block-hash tag (0 for float KV caches). `WorkerPool` mixes it
+    /// into routing hashes so they equal the scheduler's registered hashes.
+    pub fn kv_hash_tag(&self) -> u64 {
+        self.kv_hash_tag
+    }
+
+    /// KV cache layout (mode, planes, bytes per block). `None` for
+    /// embedding-only handles, which have no KV cache.
+    pub fn kv_cache_spec(&self) -> Option<&super::quantization::KvCacheSpec> {
+        self.kv_cache_spec.as_deref()
+    }
+
+    /// MoE step counters (all zero for dense models).
+    pub fn moe_metrics(&self) -> MoeMetricsSnapshot {
+        self.moe_metrics.snapshot()
+    }
+
+    /// Engine steps that ran MoE layers.
+    pub fn moe_steps_total(&self) -> u64 {
+        self.moe_metrics.steps_total.load(Ordering::Relaxed)
+    }
+
+    /// Sequences failed for non-finite MoE output or logits.
+    pub fn moe_nonfinite_total(&self) -> u64 {
+        self.moe_metrics.nonfinite_total.load(Ordering::Relaxed)
+    }
+
     pub fn prefix_cache_hit_rate(&self) -> f64 {
         self.prefix_cache_hit_rate_bps.load(Ordering::Relaxed) as f64 / 10000.0
+    }
+
+    /// Admissions that reused prefix-cached KV blocks (monotonic).
+    pub fn prefix_cache_hits(&self) -> u64 {
+        self.prefix_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Admissions that reused no cached blocks (monotonic).
+    pub fn prefix_cache_misses(&self) -> u64 {
+        self.prefix_cache_misses.load(Ordering::Relaxed)
+    }
+
+    /// Prompt tokens served from the prefix cache instead of prefill (monotonic).
+    pub fn prefix_cache_hit_tokens(&self) -> u64 {
+        self.prefix_cache_hit_tokens.load(Ordering::Relaxed)
     }
 
     /// Number of sequences waiting in the scheduler queue.
@@ -688,9 +1446,42 @@ impl EngineHandle {
         self.block_hash_snapshot.lock().unwrap().clone()
     }
 
+    /// Host KV tier counters and gauges (16-04); None without a tier.
+    pub fn host_kv_stats(&self) -> Option<super::host_kv::HostKvStatsSnapshot> {
+        self.host_kv_stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Whether this engine runs a host KV tier.
+    pub fn host_kv_enabled(&self) -> bool {
+        self.host_kv_stats.is_some()
+    }
+
+    /// Host KV tier namespace labels (hex, KV mode, data dtype); None without a tier.
+    pub fn host_kv_namespace(&self) -> Option<HostKvNamespaceInfo> {
+        self.host_kv_ns.clone()
+    }
+
+    /// Prompt tokens actually prefilled (prefix-cache and host-tier hits
+    /// excluded; monotonic). The HKV-01 proxy: a host restore lowers it.
+    pub fn prompt_tokens_computed(&self) -> u64 {
+        self.prompt_tokens_computed.load(Ordering::Relaxed)
+    }
+
     /// Signal the engine loop to shut down gracefully.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Engine thread join slot, shared by all clones (17-01). `None` inside
+    /// when no thread was spawned (`build_engine`, embedding-only) or after a join.
+    pub fn join_slot(&self) -> super::lifecycle::JoinSlot {
+        self.join_slot.clone()
+    }
+
+    /// Weak ref to the engine's live token: `strong_count() == 0` once the
+    /// `ServingEngineInner` (model, KV caches, backend) has been dropped.
+    pub fn live_token(&self) -> std::sync::Weak<super::lifecycle::LiveToken> {
+        self.live.clone()
     }
 
     /// Compute embeddings for the given texts.
@@ -750,7 +1541,13 @@ impl EngineHandle {
     /// can fall back to `embed_hash_fallback`.
     fn embed_with_encoder(model: &dyn ModelRunner, token_ids: &[u32]) -> Option<Vec<f32>> {
         let ids_tensor = Tensor::new(token_ids, &candle_core::Device::Cpu).ok()?;
-        let output = model.embed(&ids_tensor).ok()?;
+        let output = match model.embed(&ids_tensor) {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!("encoder embed() failed, falling back to hash embedding: {e}");
+                return None;
+            }
+        };
         // output is [hidden_size] — convert to f32 Vec
         let vec: Vec<f32> = output.to_dtype(DType::F32).ok()?.to_vec1().ok()?;
         // L2 normalize (encoder may already normalize, but do it defensively)
@@ -849,30 +1646,33 @@ struct EngineRequest {
 }
 
 /// Batched input tensors for a single forward pass.
-struct BatchInput {
+pub(crate) struct BatchInput {
     /// Token IDs for all sequences concatenated. `[total_tokens]` u32.
-    input_ids: Tensor,
+    pub(crate) input_ids: Tensor,
     /// Per-token positions. `[total_tokens]` u32.
-    positions: Tensor,
+    pub(crate) positions: Tensor,
     /// Slot mapping for KV cache writes. `[total_tokens]` u32.
-    slot_mapping: Tensor,
+    pub(crate) slot_mapping: Tensor,
     /// Block table. `[num_seqs, max_blocks_per_seq]` u32.
-    block_table: Tensor,
+    pub(crate) block_table: Tensor,
     /// Context length per sequence. `[num_seqs]` u32.
-    context_lens: Tensor,
+    pub(crate) context_lens: Tensor,
     /// CSR offsets into the flat token tensor. Length = num_seqs + 1.
-    query_start_loc: Vec<usize>,
+    pub(crate) query_start_loc: Vec<usize>,
     /// Total context length per sequence.
-    seq_lens: Vec<usize>,
+    pub(crate) seq_lens: Vec<usize>,
     /// Maximum context length across all sequences.
-    max_context_len: usize,
+    pub(crate) max_context_len: usize,
     /// Whether all sequences are in decode mode (1 token each).
-    is_all_decode: bool,
+    pub(crate) is_all_decode: bool,
 }
 
 impl BatchInput {
     /// Create a `ForwardContext` referencing this batch's tensors.
-    fn forward_context<'a>(
+    ///
+    /// The single ForwardContext construction point for batch data (Phase 15
+    /// builds every target/draft context through `RowsMeta::upload` + this).
+    pub(crate) fn forward_context<'a>(
         &'a self,
         kv_caches: &'a [(Tensor, Tensor)],
         backend: &'a dyn KernelBackend,
@@ -888,11 +1688,42 @@ impl BatchInput {
             max_context_len: self.max_context_len,
             is_all_decode: self.is_all_decode,
             backend,
+            kv_quant: None,
         }
     }
 }
 
 // ─── Engine loop ─────────────────────────────────────────────────────────
+
+/// Result of one run-loop iteration.
+enum StepControl {
+    /// Scheduled and ran work.
+    Worked,
+    /// Nothing to run this iteration.
+    Idle,
+    /// The request channel closed.
+    Exit,
+}
+
+/// A token sampled from one row of logits with full sampling semantics.
+pub(crate) struct Sampled {
+    pub(crate) token: u32,
+    pub(crate) logprob: Option<f32>,
+    pub(crate) top_logprobs: Option<Vec<TokenLogprob>>,
+}
+
+/// Stop-token suppression rule for guided decoding: while a guided state is
+/// active the DFA controls when generation ends, so a stop token (that is not
+/// EOS) must not end the sequence mid-output. Used by `commit_token` for both
+/// plain sampling and speculative verify.
+pub(crate) fn guided_stop_suppressed(
+    guided: Option<&GuidedState>,
+    token: u32,
+    eos: u32,
+    params: &SamplingParams,
+) -> bool {
+    guided.is_some() && token != eos && params.stop_token_ids.contains(&token)
+}
 
 /// Per-request tracking: sender channel + optional in-flight counter.
 struct RequestState {
@@ -909,20 +1740,66 @@ impl Drop for RequestState {
     }
 }
 
-struct ServingEngineInner {
+pub(crate) struct ServingEngineInner {
     scheduler: Scheduler,
     model: Box<dyn ModelRunner>,
     kv_caches: Vec<(Tensor, Tensor)>,
+    /// Per-layer `(k_scale, v_scale)` for quantized KV (None for float KV).
+    /// Passed into every target-model ForwardContext (`target_kv_quant`).
+    kv_scales: Option<Vec<(Tensor, Tensor)>>,
+    /// Per-layer static K smoothing planes (13-06b; empty = none). Built once
+    /// at startup by `kv_smooth::build_k_smooth`.
+    kv_k_smooth: Vec<Option<Tensor>>,
+    /// KV quantization mode of `kv_caches` (None for float KV).
+    kv_quant_mode: super::quantization::KvQuantMode,
     device: Device,
     eos_token_id: u32,
+    /// All model stop ids: `eos_token_id` first, then `extra_eos_token_ids`.
+    eos_token_ids: Vec<u32>,
     /// Per-sequence request state (sender + in-flight counter).
     token_senders: HashMap<SeqId, RequestState>,
     /// Receives new requests from HTTP handlers.
     request_rx: std::sync::mpsc::Receiver<EngineRequest>,
     /// Shutdown signal.
     shutdown: Arc<AtomicBool>,
-    /// Speculative decoding state (if draft model is loaded).
-    speculative: Option<SpeculativeState>,
+    /// Speculative drafting runtime (sources, policy). `None` = never speculate.
+    pub(crate) spec_runtime: Option<SpecRuntime>,
+    /// (wall nanos incl. host sync, rows) of the last plain-step target forward.
+    last_forward: (u64, usize),
+    /// Set by `run_step_observed` when a draft source needs the target hidden
+    /// state: `run_step` then runs eager `forward_with_hidden`.
+    capture_hidden: bool,
+    /// Pre-final-norm hidden of the last eager plain step (when captured).
+    last_hidden: Option<Tensor>,
+    /// One-time log for "graph replay skipped: hidden state needed".
+    hidden_graph_logged: bool,
+    /// Reserved scratch KV block (blocks, block id) for the padding rows of
+    /// graph-replayed verify forwards. `Some` only with graphs + spec on.
+    #[allow(dead_code)]
+    graph_scratch: Option<(super::kv_cache::SequenceBlocks, u32)>,
+    /// One-time logs for verify graph fallbacks (MTP eager, rows too large).
+    #[allow(dead_code)]
+    verify_graph_logged: bool,
+    #[allow(dead_code)]
+    verify_rows_logged: bool,
+    /// Verify forwards served by graph replay (also in cuda_graph_replays).
+    #[allow(dead_code)]
+    verify_graph_replays: u64,
+    /// Model forwards recorded (not run) by graph captures (tests: the
+    /// one-forward-per-step accounting with graphs on).
+    #[allow(dead_code)]
+    capture_forwards: u64,
+    /// Graph size the last graph-replayed verify used (R, or padded).
+    #[allow(dead_code)]
+    last_verify_graph_size: usize,
+    /// Verify replays that ran a larger graph with scratch padding rows.
+    #[allow(dead_code)]
+    verify_padded_replays: u64,
+    /// Speculation is on: time target forwards with a device sync so the
+    /// selector's decode/verify costs are wall times, not launch times.
+    /// (The runtime is taken out of `spec_runtime` while a step runs, so
+    /// `spec_runtime.is_some()` cannot be used for this.)
+    spec_timing: bool,
     /// Kernel backend for paged attention dispatch (Metal/CUDA/CPU).
     backend: Box<dyn KernelBackend>,
     /// Shared counter for KV cache blocks in use (read by EngineHandle).
@@ -931,6 +1808,15 @@ struct ServingEngineInner {
     num_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Prefix cache hit rate in basis points (read by EngineHandle).
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    /// Prefix cache hit/miss/hit-token totals (read by EngineHandle).
+    prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
+    prefix_cache_hit_tokens: Arc<std::sync::atomic::AtomicU64>,
+    /// Captured CUDA graph count (read by EngineHandle).
+    cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
+    /// Decode steps served by graph replay (read by EngineHandle).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    cuda_graph_replays: Arc<std::sync::atomic::AtomicU64>,
     /// CUDA graph cache for decode step acceleration.
     cuda_graph_cache: super::cuda_graphs::CudaGraphCache,
     /// Bump-pointer arena for CPU-side scratch memory during batch building.
@@ -949,6 +1835,78 @@ struct ServingEngineInner {
     guided_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     guided_cache_evictions: Arc<std::sync::atomic::AtomicU64>,
     guided_cache_size: Arc<std::sync::atomic::AtomicU64>,
+    /// MoE step counters (shared with EngineHandle, 12-06).
+    moe_metrics: Arc<MoeMetrics>,
+    /// Sequences whose rows went non-finite in the current step's target
+    /// forward (filled by `forward_target`, consumed by sampling and by
+    /// `register_completed_blocks_guarded`).
+    poisoned: std::collections::HashSet<SeqId>,
+    /// Host KV tier (16-04): one tier per engine (per worker). With
+    /// `--workers N` each worker owns a tier sized budget/N; chosen over one
+    /// pool-wide tier so there are no cross-worker stream invariants, at the
+    /// cost of no cross-worker host reuse. The draft model's KV is not tiered.
+    /// Owned by the engine and cleared in `Drop` (Phase 17: unload drops it).
+    host_kv: Option<EngineHostKv>,
+    /// Scheduler's prompt tokens computed (read by EngineHandle).
+    prompt_tokens_computed: Arc<std::sync::atomic::AtomicU64>,
+    /// Counts this engine in `lifecycle::engines_live()` (17-01).
+    _live: Arc<super::lifecycle::LiveToken>,
+}
+
+// ── host KV tier (16-04) ──
+impl ServingEngineInner {
+    /// Once per `pressure_check`: when the shared accountant reports free RAM
+    /// below the floor, shrink the tier by at least the deficit (plus one
+    /// chunk of slack). The copier's serving-stream sync runs before any chunk
+    /// is freed. The runtime lock is held only around tier/copier calls.
+    fn host_kv_pressure_tick(&mut self) {
+        let Some(h) = &mut self.host_kv else { return };
+        if h.last_check.elapsed() < h.pressure_check {
+            return;
+        }
+        h.last_check = std::time::Instant::now();
+        let Some(deficit) = h.accountant.under_floor() else { return };
+        let mut g = h.rt.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = &mut *g;
+        let cap = rt.tier.capacity_bytes();
+        if cap == 0 {
+            return;
+        }
+        let target = cap.saturating_sub(deficit.saturating_add(h.chunk_bytes));
+        let copier = &rt.copier;
+        let freed = rt.tier.shrink_to(target, &|| copier.sync());
+        if freed > 0 {
+            tracing::warn!(
+                "host KV tier: free RAM {:.1} MiB under the floor; shrank {:.1} MiB -> {:.1} MiB",
+                deficit as f64 / (1 << 20) as f64,
+                cap as f64 / (1 << 20) as f64,
+                rt.tier.capacity_bytes() as f64 / (1 << 20) as f64,
+            );
+        }
+    }
+
+    /// Host tier runtime (tests).
+    #[cfg(test)]
+    pub(crate) fn host_kv_runtime(&self) -> Option<super::host_kv::SharedHostKv> {
+        self.host_kv.as_ref().map(|h| h.rt.clone())
+    }
+}
+
+impl Drop for ServingEngineInner {
+    /// Clear the host tier (sync, unregister pinned chunks, release the
+    /// accountant) while the KV tensors and the device are still alive, and
+    /// detach it from the scheduler's demotion sink (Pitfall 9).
+    fn drop(&mut self) {
+        if let Some(h) = self.host_kv.take() {
+            {
+                let mut g = h.rt.lock().unwrap_or_else(|e| e.into_inner());
+                let rt = &mut *g;
+                let copier = &rt.copier;
+                rt.tier.clear(&|| copier.sync());
+            }
+            self.scheduler.set_host_tier(None);
+        }
+    }
 }
 
 impl ServingEngineInner {
@@ -959,113 +1917,439 @@ impl ServingEngineInner {
         // Warmup: capture CUDA graphs for common decode batch sizes
         #[cfg(feature = "cuda")]
         self.warmup_cuda_graphs();
+        #[cfg(feature = "cuda")]
+        self.publish_graph_count();
 
         loop {
             if self.shutdown.load(Ordering::Acquire) {
                 tracing::info!("Engine loop: shutdown signal received");
                 break;
             }
-
-            // 1. Drain new requests from the channel
-            self.drain_requests();
-
-            // 2. Check for cancelled sequences (client disconnected)
-            self.check_cancellations();
-
-            // 3. If no work, block-wait briefly for new requests
-            if !self.scheduler.has_work() {
-                match self
-                    .request_rx
-                    .recv_timeout(std::time::Duration::from_millis(10))
-                {
-                    Ok(req) => self.add_request(req),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        tracing::info!("Engine loop: request channel closed");
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // 4. Run one scheduling step
-            let output = self.scheduler.schedule();
-
-            // Update KV cache usage metrics
-            let total = self.scheduler.num_total_blocks();
-            let free = self.scheduler.num_free_blocks();
-            self.kv_blocks_used.store(total - free, Ordering::Relaxed);
-            self.num_waiting.store(self.scheduler.num_waiting(), Ordering::Relaxed);
-
-            // Update prefix cache hit rate metric
-            let hit_rate_bps = (self.scheduler.prefix_cache_hit_rate() * 10000.0) as u64;
-            self.prefix_cache_hit_rate_bps.store(hit_rate_bps, Ordering::Relaxed);
-
-            // Update block hash snapshot for cache-aware routing
-            let active_hashes = self.scheduler.active_block_hashes();
-            *self.block_hash_snapshot.lock().unwrap() = active_hashes;
-
-            if output.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-
-            // 5. Clean up finished sequences
-            self.handle_finished(&output);
-
-            // 6. Build batch, run forward, sample, distribute
-            //    If speculative decoding is enabled and all sequences are in
-            //    decode mode, use the speculative path for better latency.
-            let is_all_decode = output
-                .scheduled
-                .iter()
-                .all(|s| !s.is_first_schedule);
-            // Disable speculative decoding when any sequence has a guided
-            // constraint -- draft tokens would be generated without constraints,
-            // causing near-100% rejection rate.
-            let has_guided = output
-                .scheduled
-                .iter()
-                .any(|s| self.guided_states.contains_key(&s.seq_id));
-            let use_speculative = is_all_decode && self.speculative.is_some() && !has_guided;
-
-            let step_result = if use_speculative {
-                self.run_speculative_step(&output)
-            } else {
-                let result = self.run_step(&output);
-                // After normal step, sync draft model for newly prefilled sequences
-                if result.is_ok() {
-                    if let Err(e) = self.run_draft_prefill_for_new_sequences(&output) {
-                        tracing::warn!("Draft prefill sync failed: {e}");
-                    }
-                }
-                result
-            };
-
-            if let Err(e) = step_result {
-                tracing::error!("Forward pass failed: {e}");
-                // Cancel all sequences in this batch and notify clients
-                for sched in &output.scheduled {
-                    self.scheduler
-                        .finish_sequence(sched.seq_id, FinishReason::Cancelled);
-                    if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
-                        let _ = rs.sender.try_send(GeneratedToken {
-                            token_id: 0,
-                            finish_reason: Some(FinishReason::Cancelled),
-                            logprob: None,
-                            top_logprobs: None,
-                        });
-                        // rs is dropped here → decrements in_flight counter
-                    }
-                    self.guided_states.remove(&sched.seq_id);
-                    if let Some(spec) = &mut self.speculative {
-                        spec.remove_sequence(sched.seq_id);
-                    }
-                }
+            if let StepControl::Exit = self.step(true) {
+                break;
             }
         }
 
         tracing::info!("Serving engine loop exited");
+    }
+
+    /// One run-loop iteration. `blocking` waits briefly for requests when
+    /// idle (the engine thread); tests pass `false`.
+    fn step(&mut self, blocking: bool) -> StepControl {
+        // Host KV RAM floor (16-04), rate-limited; also runs when idle.
+        self.host_kv_pressure_tick();
+
+        // 1. Drain new requests from the channel
+        self.drain_requests();
+
+        // 2. Check for cancelled sequences (client disconnected)
+        self.check_cancellations();
+
+        // 3. If no work, block-wait briefly for new requests
+        if !self.scheduler.has_work() {
+            if !blocking {
+                return StepControl::Idle;
+            }
+            match self
+                .request_rx
+                .recv_timeout(std::time::Duration::from_millis(10))
+            {
+                Ok(req) => self.add_request(req),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    tracing::info!("Engine loop: request channel closed");
+                    return StepControl::Exit;
+                }
+            }
+            return StepControl::Idle;
+        }
+
+        // 4. Run one scheduling step
+        let output = self.scheduler.schedule();
+
+        // Update KV cache usage metrics
+        let total = self.scheduler.num_total_blocks();
+        let free = self.scheduler.num_free_blocks();
+        self.kv_blocks_used.store(total - free, Ordering::Relaxed);
+        self.num_waiting.store(self.scheduler.num_waiting(), Ordering::Relaxed);
+
+        // Update prefix cache hit rate metric
+        let hit_rate_bps = (self.scheduler.prefix_cache_hit_rate() * 10000.0) as u64;
+        self.prefix_cache_hit_rate_bps.store(hit_rate_bps, Ordering::Relaxed);
+        self.prefix_cache_hits
+            .store(self.scheduler.prefix_cache_hits(), Ordering::Relaxed);
+        self.prefix_cache_misses
+            .store(self.scheduler.prefix_cache_misses(), Ordering::Relaxed);
+        self.prefix_cache_hit_tokens
+            .store(self.scheduler.prefix_cache_hit_tokens(), Ordering::Relaxed);
+        self.prompt_tokens_computed
+            .store(self.scheduler.prompt_tokens_computed(), Ordering::Relaxed);
+
+        // Update block hash snapshot for cache-aware routing
+        let active_hashes = self.scheduler.active_block_hashes();
+        *self.block_hash_snapshot.lock().unwrap() = active_hashes;
+
+        // Preempted sequences lose their KV; reset every draft source.
+        if let Some(rt) = &mut self.spec_runtime {
+            for &seq_id in &output.preempted {
+                rt.on_remove(seq_id);
+            }
+        }
+
+        // 5. Clean up finished sequences (also when nothing else is
+        // scheduled: the last sequence's cleanup used to be skipped).
+        self.handle_finished(&output);
+
+        if output.is_empty() {
+            if blocking {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return StepControl::Idle;
+        }
+
+        // 6. Build batch, run forward, sample, distribute.
+        // Pure decode: one token per sequence and none still in prefill
+        // (a chunked prefill continuation is not first-schedule). Guided,
+        // sampled and logprob requests are gated per sequence inside the
+        // spec runtime (k = 0), not for the whole batch.
+        let is_all_decode = output.scheduled.iter().all(|s| {
+            !s.is_first_schedule
+                && s.num_tokens == 1
+                && self
+                    .scheduler
+                    .get_sequence(s.seq_id)
+                    .is_some_and(|seq| !seq.is_prefill())
+        });
+        let spec_active = self.spec_active();
+
+        let step_result = if spec_active && is_all_decode {
+            let mut rt = self.spec_runtime.take().expect("spec runtime");
+            let r = match rt.step(self, &output) {
+                Ok(spec_draft::StepOutcome::Verified) => Ok(()),
+                Ok(spec_draft::StepOutcome::NoDrafts) => self.run_step_observed(&output, &mut rt),
+                Err(e) => Err(e),
+            };
+            self.spec_runtime = Some(rt);
+            r
+        } else if spec_active {
+            let mut rt = self.spec_runtime.take().expect("spec runtime");
+            let r = self.run_step_observed(&output, &mut rt);
+            self.spec_runtime = Some(rt);
+            r
+        } else {
+            self.run_step(&output)
+        };
+
+        if let Err(e) = step_result {
+            tracing::error!(
+                "Forward pass failed: {e} — failing {} sequence(s) in this batch",
+                output.scheduled.len()
+            );
+            // Fail all sequences in this batch and notify clients with an
+            // explicit error (not a normal stop) so the API layer can
+            // surface it instead of returning an empty completion.
+            for sched in &output.scheduled {
+                self.scheduler
+                    .finish_sequence(sched.seq_id, FinishReason::Cancelled);
+                if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
+                    let _ = rs.sender.try_send(GeneratedToken {
+                        token_id: 0,
+                        finish_reason: Some(FinishReason::Error),
+                        logprob: None,
+                        top_logprobs: None,
+                    });
+                    // rs is dropped here → decrements in_flight counter
+                }
+                self.guided_states.remove(&sched.seq_id);
+                if let Some(rt) = &mut self.spec_runtime {
+                    rt.on_remove(sched.seq_id);
+                }
+            }
+        }
+        // Expert offload (14-08, OFFL-06): adaptive swaps between steps only.
+        if let Some(store) = self.model.expert_store() {
+            store.end_step();
+        }
+        StepControl::Worked
+    }
+
+    /// Speculation runs only with a runtime whose mode is not `Off`.
+    fn spec_active(&self) -> bool {
+        self.spec_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.config().mode != SpecMode::Off)
+    }
+
+    /// Plain step (`run_step`, graphs preserved) followed by
+    /// `SpecRuntime::observe` so draft sources see every target forward.
+    fn run_step_observed(&mut self, output: &SchedulerOutput, rt: &mut SpecRuntime) -> CandleResult<()> {
+        // Host metadata and pre-step lengths, captured before the step.
+        let mut meta = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+        let mut pre: Vec<(SeqId, usize, usize, std::ops::Range<usize>)> = Vec::new();
+        {
+            let kv = self.scheduler.kv_cache();
+            for sched in &output.scheduled {
+                let Some(seq) = self.scheduler.get_sequence(sched.seq_id) else { continue };
+                let start = seq.num_computed_tokens();
+                let toks = seq.get_input_tokens_owned(sched.num_tokens);
+                let slots: Vec<u32> = (start..start + sched.num_tokens)
+                    .map(|p| kv.compute_slot(&seq.blocks, p).map_or(0, |x| x as u32))
+                    .collect();
+                let r0 = meta.num_rows();
+                meta.push_chunk(&toks, start, &slots, kv.block_table(&seq.blocks));
+                pre.push((sched.seq_id, start, seq.output_tokens.len(), r0..meta.num_rows()));
+            }
+        }
+        meta.is_all_decode = output.scheduled.iter().all(|s| s.num_tokens == 1);
+        self.last_forward = (0, 0);
+        self.capture_hidden = rt.needs_hidden();
+        self.last_hidden = None;
+        let r = self.run_step(output);
+        self.capture_hidden = false;
+        let hidden = self.last_hidden.take();
+        r?;
+        let committed: Vec<ObservedSeq> = pre
+            .into_iter()
+            .map(|(seq_id, first_pos, out_len, row_range)| ObservedSeq {
+                seq_id,
+                first_pos,
+                row_range,
+                next_tokens: self
+                    .scheduler
+                    .get_sequence(seq_id)
+                    .map(|s| s.output_tokens.get(out_len..).unwrap_or(&[]).to_vec())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let (forward_nanos, rows) = self.last_forward;
+        let obs = StepObservation {
+            is_verify: false,
+            batch: &meta,
+            committed: &committed,
+            target_hidden: hidden.as_ref(),
+            forward_nanos,
+            rows,
+        };
+        rt.observe(self, &obs);
+        Ok(())
+    }
+
+    /// Wall time of a target forward including the host sync (only when a
+    /// spec runtime consumes it, so plain serving pays nothing).
+    fn note_forward(&mut self, t0: std::time::Instant, rows: usize) -> CandleResult<()> {
+        if self.spec_timing {
+            self.device.synchronize()?;
+        }
+        self.last_forward = (t0.elapsed().as_nanos() as u64, rows);
+        Ok(())
+    }
+
+    /// Sample one row of logits for `seq_id` with the request's full
+    /// sampling semantics (guided mask, temperature/top-p/top-k, logprobs).
+    /// `None` if the sequence vanished.
+    /// Takes the host F32 row (`row_to_host`); callers check it with
+    /// `row_is_finite` first (12-06 backstop).
+    fn sample_vec(&self, seq_id: SeqId, mut logits_vec: Vec<f32>) -> CandleResult<Option<Sampled>> {
+
+        // Get sampling params — skip sequence if it disappeared (e.g. cancelled)
+        let params = match self.scheduler.get_sequence(seq_id) {
+            Some(seq) => seq.sampling_params.clone(),
+            None => {
+                tracing::warn!("Sequence {} vanished before sampling", seq_id);
+                return Ok(None);
+            }
+        };
+
+        // Apply guided decoding mask if active for this sequence
+        if let Some(guided) = self.guided_states.get(&seq_id) {
+            if let Some(allowed) = guided.allowed_tokens() {
+                if !allowed.is_empty() {
+                    guided::apply_guided_mask(&mut logits_vec, &allowed);
+                }
+            }
+        }
+
+        let token = sample_token(&logits_vec, &params);
+
+        // Logprobs are computed from post-mask logits, reflecting the actual
+        // sampling distribution after guided decoding constraints are applied.
+        // This means masked (disallowed) tokens appear as NEG_INFINITY in logprobs.
+        let (logprob, top_logprobs) = if params.logprobs {
+            let lp = log_softmax(&logits_vec);
+            let sampled_lp = lp[token as usize];
+            let top = if params.top_logprobs > 0 {
+                Some(top_n_logprobs(&lp, params.top_logprobs))
+            } else {
+                None
+            };
+            (Some(sampled_lp), top)
+        } else {
+            (None, None)
+        };
+        Ok(Some(Sampled { token, logprob, top_logprobs }))
+    }
+
+    /// Commit one token to a sequence: advance the guided FSM, append, check
+    /// stop/EOS/max_tokens, send the `GeneratedToken`, and finish the
+    /// sequence if needed. Shared by `sample_and_distribute` and the spec
+    /// verify path. Returns true when the sequence finished (or vanished).
+    pub(crate) fn commit_token(
+        &mut self,
+        seq_id: SeqId,
+        token_id: u32,
+        logprob: Option<f32>,
+        top_logprobs: Option<Vec<TokenLogprob>>,
+    ) -> bool {
+        // Advance guided state and check for forced completion
+        let guided_complete = if let Some(guided) = self.guided_states.get_mut(&seq_id) {
+            guided.advance(token_id);
+            // Force stop when DFA is in a final state with no more valid transitions
+            guided.is_complete() && !guided.has_valid_continuations()
+        } else {
+            false
+        };
+
+        let is_eos = self.eos_token_ids.contains(&token_id);
+        let guided = self.guided_states.get(&seq_id);
+        let seq = match self.scheduler.get_sequence_mut(seq_id) {
+            Some(s) => s,
+            None => return true,
+        };
+        seq.append_token(token_id);
+
+        let should_stop = is_eos
+            || (seq.should_stop(token_id)
+                && !guided_stop_suppressed(guided, token_id, self.eos_token_id, &seq.sampling_params));
+        let reached_max = seq.reached_max_tokens();
+
+        let finish_reason = if should_stop {
+            Some(if is_eos {
+                FinishReason::EndOfSequence
+            } else {
+                FinishReason::Stop
+            })
+        } else if guided_complete {
+            // Guided decoding reached a terminal state -- force stop
+            Some(FinishReason::Stop)
+        } else if reached_max {
+            Some(FinishReason::MaxTokens)
+        } else {
+            None
+        };
+
+        if finish_reason.is_some() {
+            // Before the final token reaches the client (its /metrics scrape follows).
+            self.finish_offload_request(seq_id, true);
+        }
+        if let Some(rs) = self.token_senders.get(&seq_id) {
+            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
+            if rs.sender.try_send(token).is_err() {
+                // Client disconnected — check_cancellations will handle cleanup
+            }
+        }
+
+        if let Some(reason) = finish_reason {
+            self.scheduler.finish_sequence(seq_id, reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The guided FSM of a sequence (tests: 15-04 FSM invariant).
+    #[cfg(test)]
+    pub(crate) fn guided_state_for_test(&self, seq_id: SeqId) -> Option<&GuidedState> {
+        self.guided_states.get(&seq_id)
+    }
+
+    /// The paged KV cache layers (tests).
+    #[cfg(test)]
+    pub(crate) fn kv_caches_for_test(&self) -> &[(Tensor, Tensor)] {
+        &self.kv_caches
+    }
+
+    /// Verify forwards served by graph replay (tests, 15-06).
+    #[cfg(test)]
+    pub(crate) fn verify_graph_replays_for_test(&self) -> u64 {
+        self.verify_graph_replays
+    }
+
+    /// Target forwards per the one-forward-per-step rule, from a count of
+    /// model `forward` calls: graph replays run the target without calling
+    /// `forward`, and captures call it without running it (tests, 15-06).
+    #[cfg(test)]
+    pub(crate) fn target_forwards_for_test(&self, model_forward_calls: usize) -> usize {
+        model_forward_calls + self.cuda_graph_replays.load(Ordering::Relaxed) as usize
+            - self.capture_forwards as usize
+    }
+
+    /// Graph size of the last graph-replayed verify (tests).
+    #[cfg(test)]
+    pub(crate) fn last_verify_graph_size_for_test(&self) -> usize {
+        self.last_verify_graph_size
+    }
+
+    /// Verify replays that used scratch padding rows (tests).
+    #[cfg(test)]
+    pub(crate) fn verify_padded_replays_for_test(&self) -> u64 {
+        self.verify_padded_replays
+    }
+
+    /// Make graph sizes in `sizes` uncapturable (capture attempts used up),
+    /// so verify must pad up to a captured size (tests).
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn block_graph_sizes_for_test(&mut self, sizes: &[usize]) {
+        for &n in sizes {
+            if !self.cuda_graph_cache.has_graph(n) {
+                let b = self.cuda_graph_cache.allocate_buffers(n).unwrap();
+                self.cuda_graph_cache.insert_graph(n, b);
+            }
+            if let Some(g) = self.cuda_graph_cache.get_mut(n) {
+                g.graph_exec = None;
+                g.capture_failures = super::cuda_graphs::MAX_CAPTURE_ATTEMPTS;
+            }
+        }
+    }
+
+    /// The reserved scratch block id for verify padding rows (tests).
+    #[cfg(test)]
+    pub(crate) fn graph_scratch_block_for_test(&self) -> Option<u32> {
+        self.graph_scratch.as_ref().map(|(_, id)| *id)
+    }
+
+    /// Run the CUDA graph warmup the run loop does at start (tests drive
+    /// the engine with `step_once`, which skips it).
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn warmup_graphs_for_test(&mut self) {
+        self.warmup_cuda_graphs();
+        self.publish_graph_count();
+    }
+
+    /// One run-loop iteration for tests (never blocks). True if it did work.
+    #[cfg(test)]
+    pub(crate) fn step_once(&mut self) -> bool {
+        matches!(self.step(false), StepControl::Worked)
+    }
+
+    /// Engine + spec invariants for every live decoding sequence:
+    /// `num_computed == all_tokens.len() - 1`, blocks cover `num_computed`,
+    /// plus each draft source's `debug_check`.
+    #[cfg(test)]
+    pub(crate) fn spec_invariants(&self) -> Result<(), String> {
+        let block_size = self.scheduler.block_size();
+        let mut ids: Vec<SeqId> = self.token_senders.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(seq) = self.scheduler.get_sequence(id) else { continue };
+            if !seq.is_running() || seq.is_prefill() {
+                continue;
+            }
+            spec_draft::seq_invariant(seq, block_size)?;
+            if let Some(rt) = &self.spec_runtime {
+                rt.debug_check(seq)?;
+            }
+        }
+        Ok(())
     }
 
     /// Drain all pending requests from the channel.
@@ -1116,9 +2400,9 @@ impl ServingEngineInner {
             }
         }
 
-        // Track sequence in speculative state if enabled
-        if let Some(spec) = &mut self.speculative {
-            spec.add_sequence(seq_id);
+        // Best-effort admission hook for draft sources (they also init lazily).
+        if let (Some(rt), Some(seq)) = (&mut self.spec_runtime, self.scheduler.get_sequence(seq_id)) {
+            rt.on_admit(seq);
         }
 
         tracing::debug!("Sequence {seq_id} added to scheduler");
@@ -1136,23 +2420,29 @@ impl ServingEngineInner {
         for seq_id in cancelled {
             tracing::debug!("Sequence {seq_id} cancelled (client disconnected)");
             self.scheduler.cancel_request(seq_id);
+            self.finish_offload_request(seq_id, false);
             self.token_senders.remove(&seq_id);
             self.guided_states.remove(&seq_id);
+            if let Some(rt) = &mut self.spec_runtime {
+                rt.on_remove(seq_id);
+            }
         }
     }
 
     /// Remove finished sequences from the scheduler and clean up senders.
     fn handle_finished(&mut self, output: &SchedulerOutput) {
         for &seq_id in &output.finished {
+            // Error/abort finishes that did not pass commit_token (no-op otherwise).
+            self.finish_offload_request(seq_id, true);
             self.token_senders.remove(&seq_id);
             self.scheduler.remove_finished(seq_id);
 
             // Clean up guided decoding state
             self.guided_states.remove(&seq_id);
 
-            // Clean up draft blocks if speculative decoding is active
-            if let Some(spec) = &mut self.speculative {
-                spec.remove_sequence(seq_id);
+            // Reset draft-source state for this sequence
+            if let Some(rt) = &mut self.spec_runtime {
+                rt.on_remove(seq_id);
             }
 
             tracing::debug!("Sequence {seq_id} cleaned up");
@@ -1172,12 +2462,26 @@ impl ServingEngineInner {
         let batch_size = output.scheduled.len();
 
         // Try CUDA graph replay for pure decode steps
+        // Graph output is logits only (no hidden state): run eager when a
+        // draft source needs the hidden (MTP; Pitfall 9).
+        if self.capture_hidden && !self.hidden_graph_logged && self.cuda_graph_cache.is_enabled() {
+            self.hidden_graph_logged = true;
+            tracing::debug!("CUDA graph replay skipped: MTP drafting needs the target hidden state (eager)");
+        }
         #[cfg(feature = "cuda")]
-        if is_pure_decode && self.cuda_graph_cache.is_enabled() {
-            if let Some(_graph) = self.cuda_graph_cache.find_graph(batch_size) {
+        if is_pure_decode && self.cuda_graph_cache.is_enabled() && !self.capture_hidden {
+            // Exact batch size only (see CudaGraphCache::copy_inputs).
+            let captured = self
+                .cuda_graph_cache
+                .get(batch_size)
+                .map_or(false, |g| g.graph_exec.is_some());
+            if captured {
                 // Graph exists — try replay path
                 match self.run_step_with_graph(output) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        self.cuda_graph_replays.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
                     Err(e) => {
                         tracing::debug!(
                             "CUDA graph replay failed for batch_size={}, falling back to eager: {e}",
@@ -1190,20 +2494,30 @@ impl ServingEngineInner {
 
         // Eager execution (standard path)
         let batch = self.build_batch(output)?;
-        let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
-        let logits = self.model.forward(&batch.input_ids, &ctx)?;
+        let owners = self.batch_owners(output);
+        let t_fwd = std::time::Instant::now();
+        // forward_target runs forward_with_hidden when capture_hidden is set
+        // (hidden stored in last_hidden).
+        let logits = self.forward_target(&batch, RowOwners::Segments(&owners))?;
+        self.note_forward(t_fwd, batch.query_start_loc.last().copied().unwrap_or(0))?;
 
         // On CUDA, try capturing a graph for this batch size if we don't have one
         #[cfg(feature = "cuda")]
         if is_pure_decode
+            && !self.capture_hidden
             && self.cuda_graph_cache.is_enabled()
-            && !self.cuda_graph_cache.has_graph(batch_size)
             && batch_size <= self.cuda_graph_cache.config().max_capture_batch_size
+            && self.cuda_graph_cache.get(batch_size).map_or(true, |g| {
+                g.graph_exec.is_none()
+                    && g.capture_failures < super::cuda_graphs::MAX_CAPTURE_ATTEMPTS
+            })
         {
             tracing::debug!("CUDA graph: lazy capture for batch_size={batch_size}");
             if let Err(e) = self.capture_graph_for_batch_size(batch_size) {
                 tracing::debug!("Lazy graph capture failed for batch_size={batch_size}: {e}");
+                self.note_capture_failure(batch_size);
             }
+            self.publish_graph_count();
         }
 
         self.sample_and_distribute(output, &logits)
@@ -1226,10 +2540,18 @@ impl ServingEngineInner {
             &ctx.positions,
             &ctx.slot_mapping,
             &ctx.context_lens,
+            &ctx.block_table,
         )?;
 
         // Replay the graph
-        let logits = self.cuda_graph_cache.replay(batch_size)?;
+        let t_fwd = std::time::Instant::now();
+        let logits = self.cuda_graph_cache.replay(batch_size)?.clone();
+        self.note_forward(t_fwd, batch_size)?;
+        // Graph replay bypasses `forward_target`; drain stats the same way
+        // (None for dense models, and MoE models never capture).
+        self.poisoned.clear();
+        let owners = self.batch_owners(output);
+        self.absorb_moe_stats(&batch.query_start_loc, RowOwners::Segments(&owners));
 
         // Extract the portion of logits we need (graph may be padded)
         let logits = if logits.dim(0)? > batch_size {
@@ -1241,6 +2563,103 @@ impl ServingEngineInner {
         self.sample_and_distribute(output, &logits)
     }
 
+    /// Verify forward through a captured decode graph (15-06).
+    ///
+    /// The R expanded verify rows are independent decode rows, so a decode
+    /// graph runs them: the exact-size graph when captured, else the
+    /// smallest captured size >= R with the extra rows pointed at the
+    /// reserved scratch KV block (`verify::pad_rows`). Logits rows `[0..R)`
+    /// are the verify logits.
+    ///
+    /// `Ok(None)` = run eager: no scratch block, R above the largest capture
+    /// size (explicit fallback, logged once at debug), a block table wider
+    /// than the graph buffer, or the exact size not captured yet (then it is
+    /// lazily captured here first, as `run_step` does, and the caller's
+    /// eager forward runs this step).
+    #[cfg(feature = "cuda")]
+    fn verify_with_graph(&mut self, meta: &RowsMeta) -> CandleResult<Option<Tensor>> {
+        let Some(scratch) = self.graph_scratch.as_ref().map(|(_, id)| *id) else { return Ok(None) };
+        let rows = meta.num_rows();
+        let max = self.cuda_graph_cache.config().max_capture_batch_size;
+        if rows == 0 || rows > max {
+            if !self.verify_rows_logged {
+                self.verify_rows_logged = true;
+                tracing::debug!("verify: {rows} rows exceed the largest graph capture size ({max}); eager");
+            }
+            return Ok(None);
+        }
+        let captured = |c: &super::cuda_graphs::CudaGraphCache, n: usize| c.get(n).is_some_and(|g| g.graph_exec.is_some());
+        let can_retry = |c: &super::cuda_graphs::CudaGraphCache, n: usize| {
+            c.get(n).map_or(true, |g| g.graph_exec.is_none() && g.capture_failures < super::cuda_graphs::MAX_CAPTURE_ATTEMPTS)
+        };
+        // Prefer the exact-size graph: padding pays for the extra rows (on
+        // the 3060 a GGUF Q8 verify of R = 5 padded to 8 costs more than
+        // eager R = 5). Like run_step, capture the exact size lazily (this
+        // step then runs eager); pad to the smallest captured size >= R only
+        // while the exact size cannot be captured.
+        if !captured(&self.cuda_graph_cache, rows) && can_retry(&self.cuda_graph_cache, rows) {
+            tracing::debug!("CUDA graph: lazy capture for batch_size={rows} (verify)");
+            if let Err(e) = self.capture_graph_for_batch_size(rows) {
+                tracing::debug!("Lazy graph capture failed for batch_size={rows}: {e}");
+                self.note_capture_failure(rows);
+            }
+            self.publish_graph_count();
+            return Ok(None);
+        }
+        let sizes: Vec<usize> = (rows..=max).filter(|&n| captured(&self.cuda_graph_cache, n)).collect();
+        let Some(size) = spec_draft::verify::graph_size_for_rows(rows, &sizes) else { return Ok(None) };
+        self.last_verify_graph_size = size;
+        let padded = spec_draft::verify::pad_rows(meta, size, scratch, self.scheduler.block_size());
+        let batch = padded.upload(&self.device)?;
+        let ctx = batch.forward_context(&self.kv_caches, self.backend.as_ref());
+        if let Err(e) = self.cuda_graph_cache.copy_inputs(
+            size,
+            &batch.input_ids,
+            &ctx.positions,
+            &ctx.slot_mapping,
+            &ctx.context_lens,
+            &ctx.block_table,
+        ) {
+            tracing::debug!("verify graph inputs rejected for batch_size={size}, eager: {e}");
+            return Ok(None);
+        }
+        let logits = match self.cuda_graph_cache.replay(size) {
+            Ok(l) => l.clone(),
+            Err(e) => {
+                tracing::debug!("verify graph replay failed for batch_size={size}, eager: {e}");
+                return Ok(None);
+            }
+        };
+        // Same bookkeeping as forward_target (dense models: no MoE stats).
+        self.poisoned.clear();
+        self.absorb_moe_stats(
+            &batch.query_start_loc,
+            RowOwners::Slots { positions: &meta.positions, slots: &meta.slots },
+        );
+        self.cuda_graph_replays.fetch_add(1, Ordering::Relaxed);
+        self.verify_graph_replays += 1;
+        if size > rows {
+            self.verify_padded_replays += 1;
+        }
+        Ok(Some(logits.narrow(0, 0, rows)?))
+    }
+
+    /// Record a failed capture: the bucket becomes non-capturable and its
+    /// batches run eager from now on.
+    #[cfg(feature = "cuda")]
+    fn note_capture_failure(&mut self, batch_size: usize) {
+        if let Some(g) = self.cuda_graph_cache.get_mut(batch_size) {
+            g.capture_failures = super::cuda_graphs::MAX_CAPTURE_ATTEMPTS;
+        }
+    }
+
+    /// Publish the captured-graph count for /metrics.
+    #[cfg(feature = "cuda")]
+    fn publish_graph_count(&self) {
+        self.cuda_graphs_captured
+            .store(self.cuda_graph_cache.num_captured() as u64, Ordering::Relaxed);
+    }
+
     /// Warmup: capture CUDA graphs for common decode batch sizes.
     ///
     /// Runs dummy decode forward passes under CUDA stream capture to record
@@ -1249,7 +2668,7 @@ impl ServingEngineInner {
     #[cfg(feature = "cuda")]
     fn warmup_cuda_graphs(&mut self) {
         if !self.cuda_graph_cache.is_enabled() {
-            tracing::info!("CUDA graphs disabled (--enforce-eager), skipping warmup");
+            tracing::debug!("CUDA graphs disabled (enforce-eager or model capability), skipping warmup");
             return;
         }
 
@@ -1286,6 +2705,7 @@ impl ServingEngineInner {
                 }
                 Err(e) => {
                     tracing::warn!("CUDA graph capture failed for batch_size={bs}: {e}");
+                    self.note_capture_failure(bs);
                 }
             }
         }
@@ -1322,9 +2742,12 @@ impl ServingEngineInner {
             max_context_len: 1,
             is_all_decode: true,
             backend: self.backend.as_ref(),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
+        // Dummy forward: discard its MoE stats so they never reach a real step.
+        let _ = self.model.take_moe_step_stats();
 
         // Synchronize to ensure all lazy init is complete
         if let Device::Cuda(dev) = &self.device {
@@ -1356,17 +2779,21 @@ impl ServingEngineInner {
             self.cuda_graph_cache.insert_graph(batch_size, buffers);
         }
 
-        // Build dummy decode inputs (I64 for index_select, I32 for metadata).
-        // Direct GPU creation — candle fork now has const_set_i32 kernel (Plan 01).
-        let metadata_dtype = self.cuda_graph_cache.config().metadata_dtype;
-        let input_ids = Tensor::zeros((batch_size,), DType::I64, &self.device)?;
-        let positions = Tensor::zeros((batch_size,), DType::I64, &self.device)?;
-        let slot_mapping = Tensor::zeros((batch_size,), metadata_dtype, &self.device)?;
-        let max_blocks = self.kv_caches.first()
-            .map(|(k, _)| k.dims()[0])  // num_blocks dimension
-            .unwrap_or(1);
-        let block_table = Tensor::zeros((batch_size, max_blocks.min(256)), metadata_dtype, &self.device)?;
-        let context_lens = Tensor::ones((batch_size,), metadata_dtype, &self.device)?;
+        // The graph must read its inputs from the cache's fixed buffers: the
+        // captured kernels bake in these device addresses, and replay refreshes
+        // them via `copy_inputs`. (Capturing against temporaries would replay
+        // against freed memory.) Tensor clones share storage.
+        let (input_ids, positions, slot_mapping, block_table, context_lens) = {
+            let b = &self.cuda_graph_cache.get(batch_size).unwrap().buffers;
+            (
+                b.input_ids.clone(),
+                b.positions.clone(),
+                b.slot_mapping.clone(),
+                b.block_tables.clone(),
+                b.context_lens.clone(),
+            )
+        };
+        // Buffer contents don't matter here: kernels are recorded, not run.
 
         let query_start_loc: Vec<usize> = (0..=batch_size).collect();
         let seq_lens: Vec<usize> = vec![1; batch_size];
@@ -1397,30 +2824,41 @@ impl ServingEngineInner {
             max_context_len: 1,
             is_all_decode: true,
             backend: self.backend.as_ref(),
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
+        self.capture_forwards += 1;
+        // Captured (not executed) forward: discard any MoE stats it recorded.
+        let _ = self.model.take_moe_step_stats();
 
-        // End capture — end_capture takes &Arc<CudaStream>
-        let cuda_graph = stream
-            .end_capture(
-                candle_core::cuda_backend::cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            )
-            .map_err(|e| candle_core::Error::Msg(format!("end_capture: {e}")))?;
+        // End capture (always, even if the forward failed, so the stream
+        // leaves capture mode) and validate/instantiate the graph.
+        let graph = super::cuda_graphs::CudaGraphExecHandle::end_capture(&stream);
 
-        match (forward_result, cuda_graph) {
-            (Ok(output_logits), Some(graph)) => {
+        match (forward_result, graph) {
+            (Ok(output_logits), Ok(graph)) => {
+                tracing::debug!(
+                    "CUDA graph for batch_size={batch_size}: {} nodes",
+                    graph.num_nodes()
+                );
                 let entry = self.cuda_graph_cache.get_mut(batch_size).unwrap();
                 entry.buffers.output_logits = output_logits;
-                entry.graph_exec = Some(super::cuda_graphs::CudaGraphExecHandle::new(graph));
+                entry.graph_exec = Some(graph);
                 Ok(())
             }
-            (Err(e), _) => {
+            (Err(e), graph) => {
                 tracing::warn!("Forward pass failed during graph capture: {e}");
+                drop(graph);
+                super::cuda_graphs::reset_after_failed_capture(&stream);
                 Err(e)
             }
-            (Ok(_), None) => {
-                candle_core::bail!("CUDA graph capture returned null graph for batch_size={}", batch_size);
+            (Ok(output), Err(e)) => {
+                // The output was allocated inside the failed capture: free it,
+                // then drain the error its free defers (else the next forward fails).
+                drop(output);
+                super::cuda_graphs::reset_after_failed_capture(&stream);
+                Err(e)
             }
         }
     }
@@ -1553,73 +2991,222 @@ impl ServingEngineInner {
         })
     }
 
+    // ─── 12-06: target forward wrapper + MOE-06 gate ─────────────────────
+    //
+    // Every target-model forward goes through `forward_target` (the plain
+    // step and the speculative verify, `spec_target_forward`), and every
+    // prefix-cache publication goes through `register_completed_blocks_guarded`.
+    // Sampling paths add the host logits backstop (`row_is_finite`).
+
+    /// Sequence id per `query_start_loc` segment of `build_batch(output)`
+    /// (same skip rule as `build_batch`).
+    fn batch_owners(&self, output: &SchedulerOutput) -> Vec<SeqId> {
+        output
+            .scheduled
+            .iter()
+            .filter(|s| self.scheduler.get_sequence(s.seq_id).is_some())
+            .map(|s| s.seq_id)
+            .collect()
+    }
+
+    /// Run the target model, then drain its MoE step stats once (one D2H):
+    /// update the MoE counters and mark the owners of non-finite rows in
+    /// `self.poisoned` for this step.
+    fn forward_target(&mut self, batch: &BatchInput, owners: RowOwners<'_>) -> CandleResult<Tensor> {
+        self.poisoned.clear();
+        // Plain steps sample only each segment's last row: lm_head runs for
+        // those rows alone ([num_seqs, V], not [total_tokens, V]). Verify rows
+        // (Slots) are all read, so they keep the full logits.
+        let rows = match owners {
+            RowOwners::Segments(_) => Some(super::models::last_token_rows(&batch.query_start_loc)),
+            RowOwners::Slots { .. } => None,
+        };
+        let result = {
+            let ctx = batch
+                .forward_context(&self.kv_caches, self.backend.as_ref())
+                .with_kv_quant(target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth));
+            match (self.capture_hidden, rows.as_deref()) {
+                // MTP: pre-final-norm hidden (every row) for the draft catch-up.
+                (true, r) => {
+                    let out = match r {
+                        Some(r) => self.model.forward_with_hidden_rows(&batch.input_ids, &ctx, r),
+                        None => self.model.forward_with_hidden(&batch.input_ids, &ctx),
+                    };
+                    out.map(|(logits, hidden)| {
+                        self.last_hidden = hidden;
+                        logits
+                    })
+                }
+                (false, Some(r)) => self.model.forward_rows(&batch.input_ids, &ctx, r),
+                (false, None) => self.model.forward(&batch.input_ids, &ctx),
+            }
+        };
+        match result {
+            Ok(logits) => {
+                self.absorb_moe_stats(&batch.query_start_loc, owners);
+                Ok(logits)
+            }
+            Err(e) => {
+                // Do not let a failed step's partial stats leak into the next.
+                let _ = self.model.take_moe_step_stats();
+                Err(e)
+            }
+        }
+    }
+
+    /// Drain `take_moe_step_stats` and fold it into the counters and the
+    /// poisoned set.
+    fn absorb_moe_stats(&mut self, query_start_loc: &[usize], owners: RowOwners<'_>) {
+        self.absorb_offload_stats(query_start_loc, &owners);
+        let Some(st) = self.model.take_moe_step_stats() else { return };
+        self.moe_metrics.record_step(&st);
+        for &t in &st.nonfinite_tokens {
+            match self.row_owner(t as usize, query_start_loc, &owners) {
+                Some(id) => {
+                    self.poisoned.insert(id);
+                }
+                None => tracing::warn!("non-finite MoE row {t} has no owning sequence"),
+            }
+        }
+    }
+
+    /// Expert offload (14-06, OFFL-08): attribute the step's per-token expert
+    /// hits to their sequences (read once per step, next to the MoE stats).
+    fn absorb_offload_stats(&mut self, query_start_loc: &[usize], owners: &RowOwners<'_>) {
+        let Some(store) = self.model.expert_store() else { return };
+        let Some(st) = store.take_step() else { return };
+        match owners {
+            RowOwners::Segments(ids) => {
+                for (id, (h, t)) in ids.iter().zip(st.per_seq(query_start_loc)) {
+                    store.record_request(*id, h, t);
+                }
+            }
+            RowOwners::Slots { .. } => {
+                for (row, (&h, &t)) in st.per_token_hits.iter().zip(&st.per_token_total).enumerate() {
+                    if let Some(id) = self.row_owner(row, query_start_loc, owners) {
+                        store.record_request(id, h as u64, t as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Expert offload: a request finished (`observe` its hit rate) or went away.
+    fn finish_offload_request(&self, seq_id: SeqId, observe: bool) {
+        if let Some(store) = self.model.expert_store() {
+            store.finish_request(seq_id, observe);
+        }
+    }
+
+    /// Owner of flattened row `t`.
+    fn row_owner(&self, t: usize, query_start_loc: &[usize], owners: &RowOwners<'_>) -> Option<SeqId> {
+        match owners {
+            RowOwners::Segments(ids) => {
+                let seg = query_start_loc.windows(2).position(|w| w[0] <= t && t < w[1])?;
+                ids.get(seg).copied()
+            }
+            RowOwners::Slots { positions, slots } => {
+                let (pos, slot) = (*positions.get(t)? as usize, *slots.get(t)? as usize);
+                let kv = self.scheduler.kv_cache();
+                self.token_senders.keys().copied().find(|&id| {
+                    self.scheduler
+                        .get_sequence(id)
+                        .is_some_and(|seq| kv.compute_slot(&seq.blocks, pos) == Some(slot))
+                })
+            }
+        }
+    }
+
+    /// The single prefix-cache publication point: refuses (returns false)
+    /// for sequences poisoned in this step. Phase 15's speculative
+    /// `apply_verify` reaches it through `spec_register_blocks`.
+    fn register_completed_blocks_guarded(&mut self, seq_id: SeqId) -> bool {
+        if self.poisoned.contains(&seq_id) {
+            return false;
+        }
+        self.scheduler.register_completed_blocks(seq_id);
+        true
+    }
+
+    /// Fail a sequence whose output went non-finite: finish it with
+    /// `FinishReason::Error`, send the error to the client (same contract
+    /// as a failed forward) and count it once. Idempotent.
+    fn fail_poisoned(&mut self, seq_id: SeqId, reason: &str) {
+        self.poisoned.insert(seq_id);
+        let live = self.scheduler.get_sequence(seq_id).is_some_and(|s| !s.is_finished());
+        if !live {
+            return;
+        }
+        tracing::warn!("Sequence {seq_id} failed: {reason}; its KV blocks are not cached");
+        self.moe_metrics.nonfinite_total.fetch_add(1, Ordering::Relaxed);
+        self.scheduler.finish_sequence(seq_id, FinishReason::Error);
+        if let Some(rs) = self.token_senders.remove(&seq_id) {
+            let _ = rs.sender.try_send(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+            });
+        }
+        self.guided_states.remove(&seq_id);
+        if let Some(rt) = &mut self.spec_runtime {
+            rt.on_remove(seq_id);
+        }
+    }
+
     /// Sample a token for each sequence and send results to clients.
     fn sample_and_distribute(
         &mut self,
         output: &SchedulerOutput,
         logits: &Tensor,
     ) -> CandleResult<()> {
-        // logits: [total_tokens, vocab_size]
+        // logits: [total_tokens, V] (graph replay) or one row per scheduled
+        // sequence ([num_seqs, V], forward_target's last-row lm_head).
+        let total_tokens: usize = output.scheduled.iter().map(|s| s.num_tokens).sum();
+        let per_seq_rows = logits.dim(0)? != total_tokens;
         let mut offset = 0;
 
-        for sched in &output.scheduled {
+        for (seg, sched) in output.scheduled.iter().enumerate() {
             let seq_end = offset + sched.num_tokens;
+            let sample_row = if per_seq_rows { seg } else { seq_end - 1 };
 
-            // Extract logits for the last token of this sequence
-            let last_logits = logits.narrow(0, seq_end - 1, 1)?.squeeze(0)?;
-            // Ensure F32 for sampling (model might return F16 on Metal)
-            let last_logits = if last_logits.dtype() != DType::F32 {
-                last_logits.to_dtype(DType::F32)?
-            } else {
-                last_logits
-            };
-            let mut logits_vec: Vec<f32> = last_logits.to_vec1()?;
-
-            // Get sampling params — skip sequence if it disappeared (e.g. cancelled)
-            let params = match self.scheduler.get_sequence(sched.seq_id) {
-                Some(seq) => seq.sampling_params.clone(),
-                None => {
-                    tracing::warn!("Sequence {} vanished before sampling", sched.seq_id);
-                    offset = seq_end;
-                    continue;
-                }
-            };
-
-            // Apply guided decoding mask if active for this sequence
-            if let Some(guided) = self.guided_states.get(&sched.seq_id) {
-                if let Some(allowed) = guided.allowed_tokens() {
-                    if !allowed.is_empty() {
-                        guided::apply_guided_mask(&mut logits_vec, &allowed);
-                    }
-                }
+            // MOE-06: rows of this sequence went non-finite in the forward.
+            // Fail it loudly; never sample, advance or register its blocks.
+            if self.poisoned.contains(&sched.seq_id) {
+                self.fail_poisoned(sched.seq_id, "non-finite MoE output");
+                offset = seq_end;
+                continue;
             }
 
-            // Sample token
-            let token_id = sample_token(&logits_vec, &params);
+            // Non-final chunk of a chunked prefill (or a prefix-hit suffix that
+            // exceeds the budget): advance KV accounting and register completed
+            // blocks, but do not sample, append or send a token yet.
+            let mid_prefill = self
+                .scheduler
+                .get_sequence(sched.seq_id)
+                .is_some_and(|seq| seq.num_computed_tokens() + sched.num_tokens < seq.num_tokens());
+            if mid_prefill {
+                self.scheduler.update_after_step(sched.seq_id, sched.num_tokens);
+                self.register_completed_blocks_guarded(sched.seq_id);
+                offset = seq_end;
+                continue;
+            }
 
-            // Compute logprobs if requested.
-            // Logprobs are computed from post-mask logits, reflecting the actual
-            // sampling distribution after guided decoding constraints are applied.
-            // This means masked (disallowed) tokens appear as NEG_INFINITY in logprobs.
-            let (sampled_logprob, top_logprobs_vec) = if params.logprobs {
-                let lp = log_softmax(&logits_vec);
-                let sampled_lp = lp[token_id as usize];
-                let top = if params.top_logprobs > 0 {
-                    Some(top_n_logprobs(&lp, params.top_logprobs))
-                } else {
-                    None
-                };
-                (Some(sampled_lp), top)
-            } else {
-                (None, None)
+            // Extract logits for the last token of this sequence and sample
+            // with the request's full semantics (guided mask, logprobs).
+            let last_logits = logits.narrow(0, sample_row, 1)?.squeeze(0)?;
+            let row = row_to_host(&last_logits)?;
+            // Host backstop: the row is on the host for sampling anyway.
+            if !row_is_finite(&row) {
+                self.fail_poisoned(sched.seq_id, "non-finite logits");
+                offset = seq_end;
+                continue;
+            }
+            let Some(sampled) = self.sample_vec(sched.seq_id, row)? else {
+                offset = seq_end;
+                continue;
             };
-
-            // Log sampled token at debug level
-            tracing::debug!(
-                "Sampled token_id={} (step {})",
-                token_id,
-                sched.num_tokens,
-            );
+            tracing::debug!("Sampled token_id={} (step {})", sampled.token, sched.num_tokens);
 
             // Update computed token count in the scheduler
             self.scheduler
@@ -1628,69 +3215,10 @@ impl ServingEngineInner {
             // PCCH-01: register newly-completed prefill blocks so cache_salt isolation takes effect.
             // Safe to call on every step — the method's internal `block_end > num_computed` guard
             // skips partial blocks, and the decode-phase early return prevents per-token scans.
-            self.scheduler.register_completed_blocks(sched.seq_id);
+            self.register_completed_blocks_guarded(sched.seq_id);
 
-            // Advance guided state after sampling and check for forced completion
-            let guided_complete = if let Some(guided) = self.guided_states.get_mut(&sched.seq_id) {
-                guided.advance(token_id);
-                // Force stop when DFA is in a final state with no more valid transitions
-                guided.is_complete() && !guided.has_valid_continuations()
-            } else {
-                false
-            };
-
-            // Append token and check stop conditions
-            let is_eos = token_id == self.eos_token_id;
-            let seq = match self.scheduler.get_sequence_mut(sched.seq_id) {
-                Some(s) => s,
-                None => {
-                    offset = seq_end;
-                    continue;
-                }
-            };
-
-            seq.append_token(token_id);
-
-            // Suppress stop_token_ids check when guided decoding is active.
-            // The DFA controls when generation ends; allowing stop tokens to
-            // fire mid-sequence would prematurely terminate valid guided output
-            // (e.g., a stop token that happens to be in the DFA's allowed set).
-            let has_guided = self.guided_states.contains_key(&sched.seq_id);
-            let should_stop = is_eos || (!has_guided && seq.should_stop(token_id));
-            let reached_max = seq.reached_max_tokens();
-
-            let finish_reason = if should_stop {
-                Some(if is_eos {
-                    FinishReason::EndOfSequence
-                } else {
-                    FinishReason::Stop
-                })
-            } else if guided_complete {
-                // Guided decoding reached a terminal state -- force stop
-                Some(FinishReason::Stop)
-            } else if reached_max {
-                Some(FinishReason::MaxTokens)
-            } else {
-                None
-            };
-
-            // Send token to client
-            if let Some(rs) = self.token_senders.get(&sched.seq_id) {
-                let token = GeneratedToken {
-                    token_id,
-                    finish_reason,
-                    logprob: sampled_logprob,
-                    top_logprobs: top_logprobs_vec,
-                };
-                if rs.sender.try_send(token).is_err() {
-                    // Client disconnected — check_cancellations will handle cleanup
-                }
-            }
-
-            // Mark sequence as finished if needed
-            if let Some(reason) = finish_reason {
-                self.scheduler.finish_sequence(sched.seq_id, reason);
-            }
+            // Advance guided state, append, stop checks, send, finish.
+            self.commit_token(sched.seq_id, sampled.token, sampled.logprob, sampled.top_logprobs);
 
             offset = seq_end;
         }
@@ -1698,602 +3226,112 @@ impl ServingEngineInner {
         Ok(())
     }
 
-    // ─── Speculative decoding ────────────────────────────────────────────
+}
 
-    /// Run draft model prefill for newly prefilled sequences.
-    ///
-    /// After the target model processes a sequence's prompt (first schedule),
-    /// the draft model also needs to process the same prompt so its KV cache
-    /// is in sync for subsequent speculative decode steps.
-    fn run_draft_prefill_for_new_sequences(
-        &mut self,
-        output: &SchedulerOutput,
-    ) -> CandleResult<()> {
-        let spec = match &mut self.speculative {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+// ─── Speculative drafting hooks ──────────────────────────────────────────
 
-        for sched in &output.scheduled {
-            if !sched.is_first_schedule {
-                continue;
-            }
-
-            let seq = match self.scheduler.get_sequence(sched.seq_id) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            // Get the prompt tokens that were just prefilled
-            let prompt_tokens: Vec<u32> = seq.prompt_tokens.clone();
-            let num_tokens = sched.num_tokens;
-
-            // Allocate draft KV blocks for this sequence
-            let draft_blocks = match spec.draft_blocks.get_mut(&sched.seq_id) {
-                Some(b) => b,
-                None => {
-                    tracing::warn!("Draft blocks not found for seq {}", sched.seq_id);
-                    continue;
-                }
-            };
-
-            let alloc_result = spec.draft_kv_manager.allocate_slots(
-                draft_blocks,
-                num_tokens,
-                None,
-            );
-            if alloc_result.is_none() {
-                tracing::warn!(
-                    "Failed to allocate draft KV blocks for seq {}",
-                    sched.seq_id
-                );
-                continue;
-            }
-
-            // Build draft batch input for prefill
-            let start_pos = draft_blocks.num_computed_tokens;
-            let input_tokens: Vec<u32> = prompt_tokens[start_pos..start_pos + num_tokens].to_vec();
-            let positions: Vec<u32> = (start_pos..start_pos + num_tokens)
-                .map(|p| p as u32)
-                .collect();
-            let slots = spec.draft_kv_manager.compute_slot_mapping(
-                draft_blocks,
-                start_pos,
-                num_tokens,
-            );
-            let slots_u32: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
-            let table = spec.draft_kv_manager.block_table(draft_blocks);
-            let ctx_len = (start_pos + num_tokens) as u32;
-
-            let input_ids = Tensor::new(input_tokens.as_slice(), &self.device)?;
-            let positions_t = Tensor::new(positions.as_slice(), &self.device)?;
-            let slot_mapping = Tensor::new(slots_u32.as_slice(), &self.device)?;
-            let context_lens = Tensor::new(&[ctx_len], &self.device)?;
-            let max_blocks = table.len().max(1);
-            let block_table = Tensor::new(table.as_slice(), &self.device)?
-                .reshape((1, max_blocks))?;
-
-            let ctx = ForwardContext {
-                positions: &positions_t,
-                block_table: &block_table,
-                slot_mapping: &slot_mapping,
-                context_lens: &context_lens,
-                query_start_loc: &[0, num_tokens],
-                seq_lens: &[start_pos + num_tokens],
-                kv_caches: &spec.draft_kv_caches,
-                max_context_len: start_pos + num_tokens,
-                is_all_decode: false,
-                backend: self.backend.as_ref(),
-            };
-
-            // Run draft model forward (logits discarded, only KV cache matters)
-            let _logits = spec.draft_model.forward(&input_ids, &ctx)?;
-
-            // Update draft computed tokens to match target
-            draft_blocks.num_computed_tokens = start_pos + num_tokens;
-
-            tracing::debug!(
-                "Draft prefill sync complete for seq {} ({} tokens)",
-                sched.seq_id,
-                num_tokens
-            );
-        }
-
-        Ok(())
+impl spec_draft::SpecEngineCx for ServingEngineInner {
+    fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
     }
 
-    /// Run one speculative decoding step for all-decode sequences.
-    ///
-    /// 1. Draft phase: K autoregressive steps with the draft model
-    /// 2. Verify phase: single target model forward with K tokens per sequence
-    /// 3. Accept/reject per sequence with token distribution
-    fn run_speculative_step(&mut self, output: &SchedulerOutput) -> CandleResult<()> {
-        let num_seqs = output.scheduled.len();
-        if num_seqs == 0 {
-            return Ok(());
+    fn scheduler_mut(&mut self) -> &mut Scheduler {
+        &mut self.scheduler
+    }
+
+    fn draft_cx(&self, max_num_batched_tokens: usize) -> DraftCx<'_> {
+        DraftCx {
+            device: &self.device,
+            backend: self.backend.as_ref(),
+            target: self.model.as_ref(),
+            kv_caches: &self.kv_caches,
+            kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            scheduler: &self.scheduler,
+            max_num_batched_tokens,
         }
+    }
 
-        let k = self.speculative.as_ref().unwrap().current_k;
+    fn is_guided(&self, seq_id: SeqId) -> bool {
+        self.guided_states.contains_key(&seq_id)
+    }
 
-        // ── Draft phase: K autoregressive steps ──────────────────────────
-
-        // Collect the continuation token per sequence (the unprocessed decode token)
-        let mut current_tokens: Vec<u32> = Vec::with_capacity(num_seqs);
-        let mut continuation_tokens: Vec<u32> = Vec::with_capacity(num_seqs);
-        for sched in &output.scheduled {
-            let seq = self
-                .scheduler
-                .get_sequence(sched.seq_id)
-                .ok_or_else(|| candle_core::Error::Msg(
-                    format!("sequence {} vanished before speculative step", sched.seq_id)
-                ))?;
-            let last_token = seq
-                .get_input_tokens_owned(1)
-                .into_iter()
-                .next()
-                .unwrap_or(0);
-            current_tokens.push(last_token);
-            continuation_tokens.push(last_token);
-        }
-
-        let mut draft_tokens_per_seq: Vec<Vec<u32>> = vec![Vec::with_capacity(k); num_seqs];
-        let mut draft_probs_per_seq: Vec<Vec<Vec<f32>>> =
-            vec![Vec::with_capacity(k); num_seqs];
-
-        let spec = self.speculative.as_mut().unwrap();
-
-        for step in 0..k {
-            // Allocate draft KV slots for 1 new token per sequence
-            for sched in &output.scheduled {
-                let draft_blocks = match spec.draft_blocks.get_mut(&sched.seq_id) {
-                    Some(b) => b,
-                    None => {
-                        tracing::warn!("Draft blocks missing for seq {} at step {step}", sched.seq_id);
-                        return self.run_step(output);
-                    }
-                };
-                if spec
-                    .draft_kv_manager
-                    .allocate_slots(draft_blocks, 1, None)
-                    .is_none()
-                {
-                    tracing::warn!(
-                        "Draft KV allocation failed for seq {} at step {}",
-                        sched.seq_id,
-                        step
-                    );
-                    // Fall back to normal decode for this entire step
-                    // Reset draft state and use normal path
-                    for sched2 in &output.scheduled {
-                        let target_computed = self
-                            .scheduler
-                            .get_sequence(sched2.seq_id)
-                            .map_or(0, |s| s.num_computed_tokens());
-                        spec.sync_after_verify(sched2.seq_id, target_computed);
-                    }
-                    return self.run_step(output);
+    // 12-06 forward wrapper: MoE stats + poisoned rows (owners by KV slot).
+    // With `want_hidden` the same single forward is `forward_with_hidden`.
+    fn spec_target_forward(&mut self, meta: &RowsMeta, want_hidden: bool) -> CandleResult<(Tensor, Option<Tensor>)> {
+        // 15-06: replay a padded decode graph when the forward needs logits
+        // only. MTP (want_hidden) stays eager: graph output has no hidden.
+        #[cfg(feature = "cuda")]
+        if self.cuda_graph_cache.is_enabled() {
+            if want_hidden {
+                if !self.verify_graph_logged {
+                    self.verify_graph_logged = true;
+                    tracing::info!("MTP verify runs eager (graph output has no hidden state)");
                 }
-            }
-
-            // Build draft batch: 1 token per sequence
-            let mut all_input_ids: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_positions: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_slot_mapping: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut query_start_loc: Vec<usize> = vec![0];
-            let mut seq_lens_vec: Vec<usize> = Vec::with_capacity(num_seqs);
-            let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
-            let mut context_lens_vec: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut max_context_len: usize = 0;
-
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let draft_blocks = match spec.draft_blocks.get(&sched.seq_id) {
-                    Some(b) => b,
-                    None => continue,
-                };
-
-                let pos = draft_blocks.num_computed_tokens;
-                let ctx_len = pos + 1;
-
-                all_input_ids.push(current_tokens[i]);
-                all_positions.push(pos as u32);
-
-                let slot = spec
-                    .draft_kv_manager
-                    .compute_slot(draft_blocks, pos)
-                    .ok_or_else(|| candle_core::Error::Msg(
-                        format!("draft KV slot missing for seq {} pos {pos}", sched.seq_id)
-                    ))?;
-                all_slot_mapping.push(slot as u32);
-
-                let table = spec.draft_kv_manager.block_table(draft_blocks);
-                block_tables.push(table);
-
-                context_lens_vec.push(ctx_len as u32);
-                seq_lens_vec.push(ctx_len);
-                query_start_loc.push(query_start_loc.last().unwrap() + 1);
-                max_context_len = max_context_len.max(ctx_len);
-            }
-
-            // Pad block tables
-            let max_blocks = block_tables.iter().map(|t| t.len()).max().unwrap_or(1);
-            let mut flat_block_table: Vec<u32> =
-                Vec::with_capacity(num_seqs * max_blocks);
-            for table in &block_tables {
-                flat_block_table.extend_from_slice(table);
-                flat_block_table
-                    .resize(flat_block_table.len() + max_blocks - table.len(), 0);
-            }
-
-            let input_ids = Tensor::new(all_input_ids.as_slice(), &self.device)?;
-            let positions = Tensor::new(all_positions.as_slice(), &self.device)?;
-            let slot_mapping = Tensor::new(all_slot_mapping.as_slice(), &self.device)?;
-            let context_lens = Tensor::new(context_lens_vec.as_slice(), &self.device)?;
-            let block_table =
-                Tensor::new(flat_block_table.as_slice(), &self.device)?
-                    .reshape((num_seqs, max_blocks))?;
-
-            let ctx = ForwardContext {
-                positions: &positions,
-                block_table: &block_table,
-                slot_mapping: &slot_mapping,
-                context_lens: &context_lens,
-                query_start_loc: &query_start_loc,
-                seq_lens: &seq_lens_vec,
-                kv_caches: &spec.draft_kv_caches,
-                max_context_len,
-                is_all_decode: true,
-                backend: self.backend.as_ref(),
-            };
-
-            // Draft forward pass
-            let draft_logits = spec.draft_model.forward(&input_ids, &ctx)?;
-
-            // Sample draft tokens and record probabilities
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let logits_i = draft_logits.narrow(0, i, 1)?.squeeze(0)?;
-                let logits_i = if logits_i.dtype() != DType::F32 {
-                    logits_i.to_dtype(DType::F32)?
-                } else {
-                    logits_i
-                };
-                let logits_vec: Vec<f32> = logits_i.to_vec1()?;
-
-                let params = match self.scheduler.get_sequence(sched.seq_id) {
-                    Some(seq) => seq.sampling_params.clone(),
-                    None => SamplingParams::default(),
-                };
-
-                // Apply temperature scaling and compute probabilities
-                let probs = if params.temperature < 1e-7 {
-                    // Greedy: put all mass on the argmax
-                    let token = argmax(&logits_vec);
-                    let mut p = vec![0.0f32; logits_vec.len()];
-                    p[token as usize] = 1.0;
-                    current_tokens[i] = token;
-                    draft_tokens_per_seq[i].push(token);
-                    p
-                } else {
-                    let inv_temp = 1.0 / params.temperature;
-                    let scaled: Vec<f32> =
-                        logits_vec.iter().map(|&l| l * inv_temp).collect();
-                    let probs = speculative::softmax_probs(&scaled);
-                    let token = sample_token(&logits_vec, &params);
-                    current_tokens[i] = token;
-                    draft_tokens_per_seq[i].push(token);
-                    probs
-                };
-
-                draft_probs_per_seq[i].push(probs);
-
-                // Update draft num_computed_tokens
-                if let Some(draft_blocks) = spec.draft_blocks.get_mut(&sched.seq_id) {
-                    draft_blocks.num_computed_tokens += 1;
-                }
+            } else if let Some(logits) = self.verify_with_graph(meta)? {
+                return Ok((logits, None));
             }
         }
+        let batch = meta.upload(&self.device)?;
+        self.capture_hidden = want_hidden;
+        self.last_hidden = None;
+        let r = self.forward_target(
+            &batch,
+            RowOwners::Slots { positions: &meta.positions, slots: &meta.slots },
+        );
+        self.capture_hidden = false;
+        let hidden = self.last_hidden.take();
+        Ok((r?, hidden))
+    }
 
-        // ── Verify phase: sequential single-token decode steps ──────────
-        //
-        // Run K+1 sequential forward passes through the target model, one
-        // token per sequence per step.  Each step is a standard batch-1
-        // decode (identical GEMM to baseline), which guarantees the same
-        // floating-point results as non-speculative decode.
-        //
-        // verify tokens: [T0, D0, D1, ..., D_{K-1}] where T0 is continuation
-        // logits from step j → used to verify token j+1:
-        //   step 0 processes T0   → logits verify D0
-        //   step j processes D_{j-1} → logits verify D_j
-        //   step K processes D_{K-1} → logits for bonus token
+    // 12-06: the guarded registration (refuses poisoned sequences).
+    fn spec_register_blocks(&mut self, seq_id: SeqId) {
+        self.register_completed_blocks_guarded(seq_id);
+    }
 
-        let verify_len = k + 1; // K draft + 1 continuation token
-
-        // Build per-sequence verify token lists: [T0, D0, D1, ..., D_{K-1}]
-        let mut verify_tokens_per_seq: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
-        for (i, _sched) in output.scheduled.iter().enumerate() {
-            let mut tokens = Vec::with_capacity(verify_len);
-            tokens.push(continuation_tokens[i]);
-            tokens.extend_from_slice(&draft_tokens_per_seq[i]);
-            verify_tokens_per_seq.push(tokens);
+    // Poisoned (MoE flag or non-finite row): fail the sequence; `None`
+    // makes apply_verify skip it.
+    fn sample_row(&mut self, seq_id: SeqId, row: &Tensor) -> CandleResult<Option<Sampled>> {
+        if self.poisoned.contains(&seq_id) {
+            self.fail_poisoned(seq_id, "non-finite MoE output");
+            return Ok(None);
         }
-
-        // Collect target logit probabilities: target_probs_all[seq_idx][step]
-        let mut target_probs_all: Vec<Vec<Vec<f32>>> =
-            vec![Vec::with_capacity(verify_len); num_seqs];
-
-        // K+1 sequential verify steps (each is a standard 1-token decode)
-        for step in 0..verify_len {
-            // Allocate 1 target KV slot per sequence for this step
-            for sched in &output.scheduled {
-                if self
-                    .scheduler
-                    .allocate_kv_slots(sched.seq_id, 1)
-                    .is_none()
-                {
-                    tracing::warn!(
-                        "Target KV alloc failed for speculative verify seq {} step {}",
-                        sched.seq_id,
-                        step,
-                    );
-                    return self.run_step(output);
-                }
-            }
-
-            // Build a standard decode batch: 1 token per sequence
-            let mut all_input_ids: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_positions: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut all_slot_mapping: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut query_start_loc: Vec<usize> = vec![0];
-            let mut seq_lens_vec: Vec<usize> = Vec::with_capacity(num_seqs);
-            let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
-            let mut context_lens_vec: Vec<u32> = Vec::with_capacity(num_seqs);
-            let mut max_context_len: usize = 0;
-
-            let target_kv_cache = self.scheduler.kv_cache();
-
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let seq = self
-                    .scheduler
-                    .get_sequence(sched.seq_id)
-                    .ok_or_else(|| candle_core::Error::Msg(
-                        format!("sequence {} vanished during verify step {step}", sched.seq_id)
-                    ))?;
-
-                let pos = seq.num_computed_tokens();
-                let ctx_len = pos + 1;
-
-                all_input_ids.push(verify_tokens_per_seq[i][step]);
-                all_positions.push(pos as u32);
-
-                let slot = target_kv_cache
-                    .compute_slot(&seq.blocks, pos)
-                    .ok_or_else(|| candle_core::Error::Msg(
-                        format!("KV slot missing for seq {} pos {pos}", sched.seq_id)
-                    ))?;
-                all_slot_mapping.push(slot as u32);
-
-                block_tables.push(target_kv_cache.block_table(&seq.blocks));
-                context_lens_vec.push(ctx_len as u32);
-                seq_lens_vec.push(ctx_len);
-                query_start_loc.push(query_start_loc.last().unwrap() + 1);
-                max_context_len = max_context_len.max(ctx_len);
-            }
-
-            // Pad block tables
-            let max_blocks = block_tables.iter().map(|t| t.len()).max().unwrap_or(1);
-            let mut flat_block_table: Vec<u32> =
-                Vec::with_capacity(num_seqs * max_blocks);
-            for table in &block_tables {
-                flat_block_table.extend_from_slice(table);
-                flat_block_table
-                    .resize(flat_block_table.len() + max_blocks - table.len(), 0);
-            }
-
-            let input_ids = Tensor::new(all_input_ids.as_slice(), &self.device)?;
-            let positions = Tensor::new(all_positions.as_slice(), &self.device)?;
-            let slot_mapping = Tensor::new(all_slot_mapping.as_slice(), &self.device)?;
-            let context_lens = Tensor::new(context_lens_vec.as_slice(), &self.device)?;
-            let block_table =
-                Tensor::new(flat_block_table.as_slice(), &self.device)?
-                    .reshape((num_seqs, max_blocks))?;
-
-            let ctx = ForwardContext {
-                positions: &positions,
-                block_table: &block_table,
-                slot_mapping: &slot_mapping,
-                context_lens: &context_lens,
-                query_start_loc: &query_start_loc,
-                seq_lens: &seq_lens_vec,
-                kv_caches: &self.kv_caches,
-                max_context_len,
-                is_all_decode: true,
-                backend: self.backend.as_ref(),
-            };
-
-            // Single-token decode forward pass (batch=num_seqs, 1 token each)
-            let logits = self.model.forward(&input_ids, &ctx)?;
-
-            // Extract logits → probs for each sequence
-            for (i, sched) in output.scheduled.iter().enumerate() {
-                let logits_i = logits.narrow(0, i, 1)?.squeeze(0)?;
-                let logits_i = if logits_i.dtype() != DType::F32 {
-                    logits_i.to_dtype(DType::F32)?
-                } else {
-                    logits_i
-                };
-                let logits_vec: Vec<f32> = logits_i.to_vec1()?;
-
-                let params = match self.scheduler.get_sequence(sched.seq_id) {
-                    Some(seq) => seq.sampling_params.clone(),
-                    None => SamplingParams::default(),
-                };
-
-                let probs = if params.temperature < 1e-7 {
-                    let mut p = vec![0.0f32; logits_vec.len()];
-                    p[argmax(&logits_vec) as usize] = 1.0;
-                    p
-                } else {
-                    let inv_temp = 1.0 / params.temperature;
-                    let scaled: Vec<f32> =
-                        logits_vec.iter().map(|&l| l * inv_temp).collect();
-                    speculative::softmax_probs(&scaled)
-                };
-
-                target_probs_all[i].push(probs);
-            }
-
-            // Advance num_computed_tokens by 1 for all sequences
-            for sched in &output.scheduled {
-                self.scheduler.update_after_step(sched.seq_id, 1);
-            }
+        let row = row_to_host(row)?;
+        if !row_is_finite(&row) {
+            self.fail_poisoned(seq_id, "non-finite logits");
+            return Ok(None);
         }
+        ServingEngineInner::sample_vec(self, seq_id, row)
+    }
 
-        // ── Accept/reject per sequence ───────────────────────────────────
-        //
-        // target_probs_all[i] has K+1 entries:
-        //   [0] = probs from processing T0 → verify D0
-        //   [j] = probs from processing D_{j-1} → verify D_j
-        //   [K] = probs from processing D_{K-1} → bonus token
-
-        let spec = self.speculative.as_mut().unwrap();
-        let mut total_accepted_this_step: u64 = 0;
-
-        for (i, sched) in output.scheduled.iter().enumerate() {
-            // First K entries verify draft tokens, last entry is bonus
-            let target_probs_for_verify = &target_probs_all[i][..k];
-            let bonus_probs = &target_probs_all[i][k];
-
-            // Run accept/reject
-            let result = speculative::accept_reject(
-                target_probs_for_verify,
-                &draft_probs_per_seq[i],
-                &draft_tokens_per_seq[i],
-                Some(bonus_probs),
-            );
-
-            total_accepted_this_step += result.num_accepted as u64;
-            let num_new_tokens = result.num_accepted + 1; // accepted + final
-
-            // The verify phase already updated num_computed_tokens by K+1.
-            // We need to roll back to the correct count: only num_new_tokens
-            // were actually accepted past the continuation token position.
-            // The continuation token (T0) was computed (1 step), plus
-            // num_accepted draft tokens + 1 final token = num_new_tokens.
-            // But verify ran K+1 steps total. Roll back excess:
-            let excess = verify_len - num_new_tokens;
-            if excess > 0 {
-                if let Some(seq) = self.scheduler.get_sequence_mut(sched.seq_id) {
-                    seq.blocks.num_computed_tokens -= excess;
-                }
-            }
-
-            // Sync draft state
-            let target_computed = self
-                .scheduler
-                .get_sequence(sched.seq_id)
-                .map_or(0, |s| s.num_computed_tokens());
-            spec.sync_after_verify(sched.seq_id, target_computed);
-
-            // Send all accepted tokens + final token to client
-            let seq = match self.scheduler.get_sequence_mut(sched.seq_id) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let mut should_finish = false;
-            let mut finish_reason = None;
-
-            // Append and send accepted tokens
-            for &token_id in &result.accepted_tokens {
-                seq.append_token(token_id);
-
-                let is_eos = token_id == self.eos_token_id;
-                let is_stop = seq.should_stop(token_id);
-                let is_max = seq.reached_max_tokens();
-
-                let fr = if is_eos {
-                    Some(FinishReason::EndOfSequence)
-                } else if is_stop {
-                    Some(FinishReason::Stop)
-                } else if is_max {
-                    Some(FinishReason::MaxTokens)
-                } else {
-                    None
-                };
-
-                if let Some(rs) = self.token_senders.get(&sched.seq_id) {
-                    let _ = rs.sender.try_send(GeneratedToken {
-                        token_id,
-                        finish_reason: fr,
-                        logprob: None, // TODO: logprobs for speculative tokens
-                        top_logprobs: None,
-                    });
-                }
-
-                if fr.is_some() {
-                    should_finish = true;
-                    finish_reason = fr;
-                    break;
-                }
-            }
-
-            // Append and send the final token (bonus or resampled)
-            if !should_finish {
-                let token_id = result.final_token;
-                seq.append_token(token_id);
-
-                let is_eos = token_id == self.eos_token_id;
-                let is_stop = seq.should_stop(token_id);
-                let is_max = seq.reached_max_tokens();
-
-                let fr = if is_eos {
-                    Some(FinishReason::EndOfSequence)
-                } else if is_stop {
-                    Some(FinishReason::Stop)
-                } else if is_max {
-                    Some(FinishReason::MaxTokens)
-                } else {
-                    None
-                };
-
-                if let Some(rs) = self.token_senders.get(&sched.seq_id) {
-                    let _ = rs.sender.try_send(GeneratedToken {
-                        token_id,
-                        finish_reason: fr,
-                        logprob: None, // TODO: logprobs for speculative tokens
-                        top_logprobs: None,
-                    });
-                }
-
-                if fr.is_some() {
-                    should_finish = true;
-                    finish_reason = fr;
-                }
-            }
-
-            if should_finish {
-                if let Some(reason) = finish_reason {
-                    self.scheduler.finish_sequence(sched.seq_id, reason);
-                }
-            }
-
-            tracing::debug!(
-                "Speculative: seq {} accepted {}/{} tokens + final",
-                sched.seq_id,
-                result.num_accepted,
-                k
-            );
+    // Accepted drafts of a poisoned sequence are never committed: fail it
+    // and report "finished" so apply_verify stops committing.
+    fn commit_token(
+        &mut self,
+        seq_id: SeqId,
+        token: u32,
+        logprob: Option<f32>,
+        top_logprobs: Option<Vec<TokenLogprob>>,
+    ) -> bool {
+        if self.poisoned.contains(&seq_id) {
+            self.fail_poisoned(seq_id, "non-finite MoE output");
+            return true;
         }
-
-        // Update adaptive K
-        spec.total_accepted += total_accepted_this_step;
-        spec.total_drafted += (num_seqs * k) as u64;
-        spec.update_adaptive_k();
-
-        Ok(())
+        ServingEngineInner::commit_token(self, seq_id, token, logprob, top_logprobs)
     }
 }
 
 // ─── Token sampling ──────────────────────────────────────────────────────
+
+/// One logits row as host F32 (the model might return F16/BF16).
+fn row_to_host(row: &Tensor) -> CandleResult<Vec<f32>> {
+    let row = if row.dtype() != DType::F32 { row.to_dtype(DType::F32)? } else { row.clone() };
+    row.to_vec1()
+}
+
+/// MOE-06 host backstop: a NaN/inf anywhere in the sampled row.
+fn row_is_finite(row: &[f32]) -> bool {
+    row.iter().all(|x| x.is_finite())
+}
 
 /// Sample a token from logits using the given sampling parameters.
 fn sample_token(logits: &[f32], params: &SamplingParams) -> u32 {
@@ -2463,13 +3501,69 @@ fn top_n_logprobs(log_probs: &[f32], n: usize) -> Vec<TokenLogprob> {
 
 // ─── KV cache allocation ─────────────────────────────────────────────────
 
+/// Refuse quantized KV (`--kv int8|k8v4`) for every unsupported combination,
+/// with an error naming the reason. Float KV always passes.
+pub(crate) fn check_kv_quant_supported(
+    spec: &super::quantization::KvCacheSpec,
+    model: &dyn ModelRunner,
+    device: &Device,
+) -> std::result::Result<(), String> {
+    if !spec.is_quantized() {
+        return Ok(());
+    }
+    let mode = spec.mode;
+    if !(device.is_cpu() || device.is_cuda()) {
+        let name = if device.is_metal() { "metal" } else { "this device" };
+        return Err(format!(
+            "quantized KV (--kv int8|k8v4) is only implemented for CUDA and CPU; {name} is not supported"
+        ));
+    }
+    if !model.supports_quantized_kv() {
+        let c = model.config();
+        return Err(format!(
+            "--kv {mode} is not supported for this model architecture ({} layers, {} kv heads, \
+             head_size {}): this model does not route through PagedAttentionLayer quant dispatch \
+             (e.g. DeepSeek MLA, encoder-only BERT); use --kv auto",
+            c.num_layers, c.num_kv_heads, c.head_size,
+        ));
+    }
+    let _ = mode;
+    Ok(())
+}
+
+/// Refuse a quantized KV mode the kernel backend does not implement.
+pub(crate) fn check_kv_quant_backend(
+    spec: &super::quantization::KvCacheSpec,
+    backend: &dyn KernelBackend,
+) -> std::result::Result<(), String> {
+    if spec.is_quantized() && !backend.supports_kv_quant(spec.mode) {
+        return Err(format!(
+            "quantized KV mode {} is not supported by the {} backend",
+            spec.mode,
+            backend.name()
+        ));
+    }
+    Ok(())
+}
+
+/// The `kv_quant` of a target-model (or MTP, which shares the target KV)
+/// ForwardContext: Some iff the cache is quantized. Never used for a draft
+/// model, whose KV stays in the float serving dtype.
+fn target_kv_quant<'a>(
+    mode: super::quantization::KvQuantMode,
+    scales: &'a Option<Vec<(Tensor, Tensor)>>,
+    k_smooth: &'a [Option<Tensor>],
+) -> Option<super::quantization::KvQuantView<'a>> {
+    scales.as_deref().map(|s| super::quantization::KvQuantView { mode, scales: s, k_smooth })
+}
+
 /// Allocate per-layer KV cache tensor pairs.
 ///
 /// K cache layout: `[num_blocks, num_kv_heads, head_size/x, block_size, x]`
 /// V cache layout: `[num_blocks, num_kv_heads, head_size, block_size]`
 ///
 /// where `x = 16 / dtype_size` is the vectorization factor.
-fn allocate_kv_caches(
+pub(crate) fn allocate_kv_caches(
     num_layers: usize,
     num_blocks: usize,
     num_kv_heads: usize,
@@ -2754,11 +3848,13 @@ mod tests {
     /// Mock model that returns fixed logits (always predicts token 42).
     struct MockModel {
         config: ModelConfig,
+        graph_unsupported: bool,
     }
 
     impl MockModel {
         fn new() -> Self {
             Self {
+                graph_unsupported: false,
                 config: ModelConfig {
                     hidden_size: 64,
                     intermediate_size: 256,
@@ -2792,7 +3888,16 @@ mod tests {
         fn clone_model(&self) -> Box<dyn ModelRunner> {
             Box::new(MockModel {
                 config: self.config.clone(),
+                graph_unsupported: self.graph_unsupported,
             })
+        }
+
+        fn graph_capture(&self) -> GraphCapture {
+            if self.graph_unsupported {
+                GraphCapture::Unsupported("mock host sync")
+            } else {
+                GraphCapture::Supported
+            }
         }
 
         fn num_layers(&self) -> usize {
@@ -2874,6 +3979,57 @@ mod tests {
         handle.shutdown();
     }
 
+    #[test]
+    fn graph_gate() {
+        let (on, r) = resolve_graph_enabled(true, GraphCapture::Supported);
+        assert!(!on);
+        assert!(r.unwrap().contains("--enforce-eager"));
+        let (on, r) = resolve_graph_enabled(false, GraphCapture::Unsupported("x"));
+        assert!(!on);
+        assert!(r.unwrap().contains("x"));
+        assert_eq!(resolve_graph_enabled(false, GraphCapture::Supported), (true, None));
+        assert_eq!(MockModel::new().graph_capture(), GraphCapture::Supported);
+    }
+
+    #[test]
+    fn graph_gate_engine() {
+        let tokenizer = Tokenizer::from_bytes(MINIMAL_TOKENIZER_JSON.as_bytes()).unwrap();
+        let mut model = MockModel::new();
+        model.graph_unsupported = true;
+        let handle = EngineHandle::start(
+            Box::new(model),
+            tokenizer,
+            0,
+            Device::Cpu,
+            ServingEngineConfig {
+                max_num_seqs: 4,
+                max_num_batched_tokens: 128,
+                num_kv_cache_blocks: Some(8),
+                enable_prefix_cache: false,
+                enforce_eager: false,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        let mut rx = handle
+            .submit(
+                vec![1, 2, 3],
+                SamplingParams { temperature: 0.0, max_tokens: 5, ..SamplingParams::default() },
+            )
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            while let Some(tok) = rx.recv().await {
+                if tok.finish_reason.is_some() {
+                    break;
+                }
+            }
+        });
+        assert!(!handle.cuda_graphs_enabled());
+        assert_eq!(handle.cuda_graphs_captured(), 0);
+        handle.shutdown();
+    }
+
     /// Minimal valid tokenizer JSON for testing.
     const MINIMAL_TOKENIZER_JSON: &str = r#"{
         "version": "1.0",
@@ -2922,6 +4078,7 @@ mod tests {
             &device,
             8, // draft KV blocks
             spec_config,
+            DType::F32,
         )
         .unwrap();
 
@@ -3068,6 +4225,7 @@ mod tests {
             &device,
             8,
             spec_config,
+            DType::F32,
         )
         .unwrap();
 
@@ -3163,5 +4321,341 @@ mod tests {
         // DTYPE-02: ServingEngineConfig::default().serving_dtype == ServingDType::Auto
         use crate::serving::quantization::ServingDType;
         assert_eq!(ServingEngineConfig::default().serving_dtype, ServingDType::Auto);
+    }
+}
+
+#[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_moe_tests.rs"]
+mod moe_guard_tests;
+
+#[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_host_kv_tests.rs"]
+mod host_kv_tests;
+
+// ─── Quantized-KV plumbing tests (plan 13-02) ───────────────────────────
+
+#[cfg(test)]
+mod kv_quant_engine_tests {
+    use super::*;
+    use crate::serving::models::ModelConfig;
+    use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvQuantMode, QuantizationMethod};
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use crate::serving::testing::{tiny_llama, tiny_moe, tiny_qwen_moe};
+
+    const TOKENIZER_JSON: &str = r#"{
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": {"a": 0, "b": 1}, "unk_token": "a"}
+    }"#;
+
+    /// Shape-only mock runner: optional extra (MTP) KV layer, capability flag.
+    struct ShapeModel {
+        config: ModelConfig,
+        extra_kv_layers: usize,
+        quant_ok: bool,
+    }
+
+    impl ShapeModel {
+        fn new(head_size: usize, extra_kv_layers: usize, quant_ok: bool) -> Self {
+            Self {
+                config: ModelConfig {
+                    hidden_size: 4 * head_size,
+                    intermediate_size: 128,
+                    num_heads: 4,
+                    num_kv_heads: 2,
+                    num_layers: 2,
+                    head_size,
+                    vocab_size: 100,
+                    rms_norm_eps: 1e-5,
+                    rope_theta: 10000.0,
+                    rope_dim: head_size,
+                    max_seq_len: 128,
+                },
+                extra_kv_layers,
+                quant_ok,
+            }
+        }
+    }
+
+    impl ModelRunner for ShapeModel {
+        fn forward(&self, input_ids: &Tensor, _ctx: &ForwardContext) -> CandleResult<Tensor> {
+            Tensor::zeros((input_ids.dims()[0], self.config.vocab_size), DType::F32, input_ids.device())
+        }
+        fn clone_model(&self) -> Box<dyn ModelRunner> {
+            Box::new(Self { config: self.config.clone(), ..*self })
+        }
+        fn num_layers(&self) -> usize {
+            self.config.num_layers
+        }
+        fn num_kv_layers(&self) -> usize {
+            self.config.num_layers + self.extra_kv_layers
+        }
+        fn supports_quantized_kv(&self) -> bool {
+            self.quant_ok
+        }
+        fn num_kv_heads(&self) -> usize {
+            self.config.num_kv_heads
+        }
+        fn head_size(&self) -> usize {
+            self.config.head_size
+        }
+        fn num_heads(&self) -> usize {
+            self.config.num_heads
+        }
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+    }
+
+    fn cfg(kv: KVCacheDType) -> ServingEngineConfig {
+        ServingEngineConfig {
+            max_num_seqs: 4,
+            max_num_batched_tokens: 128,
+            num_kv_cache_blocks: Some(8),
+            enable_prefix_cache: true,
+            enforce_eager: true,
+            kv_cache_dtype: kv,
+            ..ServingEngineConfig::default()
+        }
+    }
+
+    fn build(model: Box<dyn ModelRunner>, kv: KVCacheDType) -> std::result::Result<(ServingEngineInner, EngineHandle), String> {
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        EngineHandle::build_engine(model, tok, 0, Device::Cpu, cfg(kv), None).map_err(|e| e.to_string())
+    }
+
+    fn tiny_llama_model(dir: &std::path::Path) -> Box<dyn ModelRunner> {
+        tiny_llama::write_tiny_llama(dir).unwrap();
+        load_model_from_safetensors(dir, &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap()
+    }
+
+    /// 13-06b: a model with a K bias gets one calibrated smoothing plane per
+    /// layer at int8 startup (default source Calib: they differ from the
+    /// bias-derived planes); float KV gets none.
+    #[test]
+    fn kv_quant_engine_k_bias_gets_calib_planes() {
+        let d = tempfile::tempdir().unwrap();
+        tiny_llama::write_tiny_llama_k_bias(d.path()).unwrap();
+        let load = || load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap();
+        let (eng, _h) = build(load(), KVCacheDType::Int8).unwrap();
+        assert_eq!(eng.kv_k_smooth.len(), tiny_llama::NUM_LAYERS);
+        let m = load();
+        let (bias_planes, _) = crate::serving::kv_smooth::build_k_smooth(
+            m.as_ref(),
+            KvQuantMode::Int8,
+            tiny_llama::NUM_LAYERS,
+            &Device::Cpu,
+            &crate::serving::kv_smooth::KSmoothConfig::bias(),
+            None,
+        )
+        .unwrap();
+        let host = |t: &Option<Tensor>| -> Vec<f32> { t.as_ref().unwrap().flatten_all().unwrap().to_vec1().unwrap() };
+        for (a, b) in eng.kv_k_smooth.iter().zip(&bias_planes) {
+            let (a, b) = (host(a), host(b));
+            assert!(a.iter().all(|&s| s >= 1.0));
+            assert_ne!(a, b, "engine planes must come from the warmup calibration");
+        }
+        let (eng_f, _h2) = build(load(), KVCacheDType::Auto).unwrap();
+        assert!(eng_f.kv_k_smooth.is_empty());
+    }
+
+    #[test]
+    fn kv_quant_engine_refuses_fp8() {
+        let d = tempfile::tempdir().unwrap();
+        let e = build(tiny_llama_model(d.path()), KVCacheDType::Fp8E4M3).err().unwrap();
+        assert!(e.contains("sm_89") && e.contains("--kv int8"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_engine_refuses_deepseek_mla() {
+        let d = tempfile::tempdir().unwrap();
+        tiny_moe::write_tiny_moe(d.path()).unwrap();
+        let m = load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap();
+        assert!(!m.supports_quantized_kv());
+        let e = build(m, KVCacheDType::Int8).err().unwrap();
+        assert!(e.contains("does not route through PagedAttentionLayer quant dispatch"), "{e}");
+        assert!(e.contains("--kv int8"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_qwen_moe_keeps_default_capability() {
+        let d = tempfile::tempdir().unwrap();
+        tiny_qwen_moe::write_tiny_qwen_moe(d.path(), &tiny_qwen_moe::qwen2_moe_params()).unwrap();
+        let m = load_model_from_safetensors(d.path(), &Device::Cpu, QuantizationMethod::None, DType::F32).unwrap();
+        assert!(m.supports_quantized_kv());
+    }
+
+    #[test]
+    fn kv_quant_engine_refuses_k8v4_head16() {
+        let d = tempfile::tempdir().unwrap();
+        let e = build(tiny_llama_model(d.path()), KVCacheDType::K8V4).err().unwrap();
+        assert!(e.contains("head_size"), "{e}");
+    }
+
+    #[test]
+    fn kv_quant_engine_int8_starts_cpu() {
+        // 13-06 replaced the temporary "plan 13-06" gate: int8 starts on CPU
+        // with U8 data planes, F32 scale planes and the int8 hash tag.
+        let d = tempfile::tempdir().unwrap();
+        let (eng, handle) = build(tiny_llama_model(d.path()), KVCacheDType::Int8).unwrap();
+        assert_eq!(eng.kv_quant_mode, KvQuantMode::Int8);
+        assert_eq!(eng.kv_caches[0].0.dtype(), DType::U8);
+        let scales = eng.kv_scales.as_ref().expect("int8 has scale planes");
+        assert_eq!(scales.len(), eng.kv_caches.len());
+        assert_eq!(scales[0].0.dtype(), DType::F32);
+        assert_ne!(handle.kv_hash_tag(), 0);
+        let q = target_kv_quant(eng.kv_quant_mode, &eng.kv_scales, &eng.kv_k_smooth).unwrap();
+        assert_eq!(q.mode, KvQuantMode::Int8);
+        // tiny_llama has no k_proj bias: no smoothing planes at all.
+        assert!(eng.kv_k_smooth.is_empty());
+        assert!(target_kv_quant(KvQuantMode::None, &None, &[]).is_none());
+    }
+
+    #[test]
+    fn kv_quant_backend_gate() {
+        use crate::serving::kernels::CpuBackend;
+        let c = ShapeModel::new(64, 0, true).config.clone();
+        let int8 = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, &c, 2, 16).unwrap();
+        let k8v4 = KvCacheSpec::new(KVCacheDType::K8V4, DType::F32, &c, 2, 16).unwrap();
+        let none = KvCacheSpec::new(KVCacheDType::Auto, DType::F32, &c, 2, 16).unwrap();
+        let cpu = CpuBackend::new();
+        assert!(check_kv_quant_backend(&int8, &cpu).is_ok());
+        assert!(check_kv_quant_backend(&none, &cpu).is_ok());
+        // 13-08: the CPU backend implements k8v4.
+        assert!(check_kv_quant_backend(&k8v4, &cpu).is_ok());
+    }
+
+    #[test]
+    fn kv_quant_engine_float_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, handle) = build(tiny_llama_model(d.path()), KVCacheDType::Auto).unwrap();
+        assert_eq!(handle.kv_hash_tag(), 0);
+        assert_eq!(eng.scheduler.kv_hash_tag(), 0);
+        assert!(eng.kv_scales.is_none());
+        let spec = handle.kv_cache_spec().unwrap();
+        assert_eq!(spec.mode, KvQuantMode::None);
+        assert_eq!(eng.kv_caches.len(), tiny_llama::NUM_LAYERS);
+        // Same shapes as allocate_kv_caches.
+        let legacy = allocate_kv_caches(
+            tiny_llama::NUM_LAYERS, 8, tiny_llama::NUM_KV_HEADS, tiny_llama::HEAD_SIZE, 16, DType::F32, &Device::Cpu,
+        )
+        .unwrap();
+        for (a, b) in eng.kv_caches.iter().zip(legacy.iter()) {
+            assert_eq!(a.0.dims(), b.0.dims());
+            assert_eq!(a.1.dims(), b.1.dims());
+            assert_eq!(a.0.dtype(), b.0.dtype());
+        }
+        let clone = handle.clone();
+        assert_eq!(clone.kv_cache_spec().unwrap().bytes_per_block(), spec.bytes_per_block());
+    }
+
+    /// Greedy tokens and finish reasons of one request (max 3 tokens) on the
+    /// zero-logit ShapeModel, with primary eos `eos` and model-level extras.
+    fn run_eos(eos: u32, extra: Vec<u32>) -> Vec<(u32, Option<FinishReason>)> {
+        run_eos_with(eos, extra, SamplingParams { temperature: 0.0, max_tokens: 3, ..SamplingParams::default() })
+    }
+
+    fn run_eos_with(eos: u32, extra: Vec<u32>, params: SamplingParams) -> Vec<(u32, Option<FinishReason>)> {
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let c = ServingEngineConfig { extra_eos_token_ids: extra, ..cfg(KVCacheDType::Auto) };
+        let (mut eng, handle) =
+            EngineHandle::build_engine(Box::new(ShapeModel::new(16, 0, true)), tok, eos, Device::Cpu, c, None).unwrap();
+        let mut rx = handle.submit(vec![1, 2, 3], params).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..16 {
+            eng.step_once();
+            while let Ok(t) = rx.try_recv() {
+                out.push((t.token_id, t.finish_reason));
+            }
+            if out.last().is_some_and(|t| t.1.is_some()) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Every model-level stop id (not only the primary eos) ends a sequence
+    /// with EndOfSequence (Qwen2.5 lists [<|im_end|>, <|endoftext|>]).
+    #[test]
+    fn extra_eos_token_ids_stop_generation() {
+        let plain = run_eos(1000, vec![]);
+        assert_eq!(plain.len(), 3, "{plain:?}");
+        assert_eq!(plain[2].1, Some(FinishReason::MaxTokens));
+        let t = plain[0].0;
+        assert_ne!(t, 1000);
+        assert_eq!(run_eos(1000, vec![t]), vec![(t, Some(FinishReason::EndOfSequence))]);
+        assert_eq!(run_eos(t, vec![1000]), vec![(t, Some(FinishReason::EndOfSequence))]);
+    }
+
+    /// Guided decoding treats every model stop id like EOS: an extra stop id
+    /// whose text the grammar would accept is masked until the DFA is final,
+    /// then allowed (and ends the sequence). Zero logits: greedy takes the
+    /// highest allowed id, so before the fix "b" (= extra stop 1) ended the
+    /// sequence after one token, mid-grammar.
+    #[test]
+    fn guided_treats_extra_eos_token_ids_as_eos() {
+        use crate::serving::guided::GuidedConstraint;
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 8,
+            guided_constraint: Some(GuidedConstraint::Regex("[ab]{2}".to_string())),
+            ..SamplingParams::default()
+        };
+        let out = run_eos_with(1000, vec![1], params);
+        assert_eq!(out, vec![(0, None), (0, None), (1, Some(FinishReason::EndOfSequence))]);
+    }
+
+    #[test]
+    fn kv_quant_check_device_and_capability() {
+        let c = ShapeModel::new(64, 0, true).config.clone();
+        let spec = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, &c, 2, 16).unwrap();
+        let none = KvCacheSpec::new(KVCacheDType::Auto, DType::F32, &c, 2, 16).unwrap();
+        let no = ShapeModel::new(64, 0, false);
+        assert!(check_kv_quant_supported(&none, &no, &Device::Cpu).is_ok());
+        let e = check_kv_quant_supported(&spec, &no, &Device::Cpu).unwrap_err();
+        assert!(e.contains("PagedAttentionLayer"), "{e}");
+        assert!(check_kv_quant_supported(&spec, &ShapeModel::new(64, 0, true), &Device::Cpu).is_ok());
+    }
+
+    #[test]
+    fn kv_quant_spec_allocation_int8_and_mtp_layer() {
+        // Allocation path the engine uses (spec from model.num_kv_layers()).
+        for extra in [0usize, 1] {
+            let m = ShapeModel::new(64, extra, true);
+            let l = m.num_kv_layers();
+            let spec = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, m.config(), l, 16).unwrap();
+            let p = spec.allocate(3, &Device::Cpu).unwrap();
+            let scales = p.scales.expect("int8 has scale planes");
+            assert_eq!(p.caches.len(), 2 + extra);
+            assert_eq!(scales.len(), 2 + extra);
+            assert_eq!(scales[0].0.dims(), &[3, 2, 16]);
+            assert_eq!(scales[0].1.dims(), &[3, 2, 16]);
+            assert_eq!(p.caches[0].0.dims(), &[3, 2, 4, 16, 16]);
+            assert_eq!(p.caches[0].0.dtype(), DType::U8);
+            let base = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, m.config(), 2, 16).unwrap();
+            assert_eq!(spec.bytes_per_block() * 2, base.bytes_per_block() * l);
+        }
+        // The float engine path also counts the MTP layer.
+        let (eng, _h) = build(Box::new(ShapeModel::new(64, 1, true)), KVCacheDType::Auto).unwrap();
+        assert_eq!(eng.kv_caches.len(), 3);
+        assert_eq!(_h.kv_cache_spec().unwrap().num_layers, 3);
+    }
+
+    #[test]
+    fn kv_quant_draft_kv_stays_float() {
+        // The draft KV is allocated in the float serving dtype, never from the
+        // target's (quantized) KvCacheSpec.
+        use crate::serving::speculative::{SpeculativeConfig, SpeculativeState};
+        let target = KvCacheSpec::new(KVCacheDType::Int8, DType::F32, ShapeModel::new(64, 0, true).config(), 2, 16).unwrap();
+        assert_eq!(target.data_dtype, DType::U8);
+        let draft = SpeculativeState::new(
+            Box::new(ShapeModel::new(64, 0, true)), &Device::Cpu, 4, SpeculativeConfig::default(), DType::F32,
+        )
+        .unwrap();
+        assert!(draft.draft_kv_caches.iter().all(|(k, v)| k.dtype() == DType::F32 && v.dtype() == DType::F32));
+        assert!(SpeculativeState::new(
+            Box::new(ShapeModel::new(64, 0, true)), &Device::Cpu, 4, SpeculativeConfig::default(), target.data_dtype,
+        )
+        .is_err());
     }
 }

@@ -17,10 +17,7 @@ let stopRequested = false
 
 /** Get or create the download manager */
 export function getDownloadManager() {
-  if (!downloadManager) {
-    downloadManager = new crabinfer.ModelDownloadManager()
-  }
-  return downloadManager
+  return downloadManager ?? (downloadManager = new crabinfer.ModelDownloadManager())
 }
 
 /** Detect device capabilities */
@@ -66,7 +63,7 @@ export async function loadModel(modelPath: string): Promise<void> {
   // Use Metal only for architectures known to work correctly on GPU
   const useMetal = device.hasMetalGpu && METAL_SAFE_ARCHS.has(arch)
 
-  engine = new crabinfer.CrabInferEngine({
+  const loaded = new crabinfer.CrabInferEngine({
     modelPath,
     maxTokens: 2048,
     temperature: 0.7,
@@ -76,11 +73,12 @@ export async function loadModel(modelPath: string): Promise<void> {
     memoryLimitBytes: device.availableMemoryBytes,
     metallibPath: '',
   })
-  await engine.loadModel(modelPath)
+  engine = loaded
+  await loaded.loadModel(modelPath)
 
   // Cache the architecture for chat template formatting
   try {
-    const info = engine.modelInfo()
+    const info = loaded.modelInfo()
     modelArchitecture = info.architecture || ''
     console.log(`Model loaded: ${info.architecture}, ${info.parameterCount} params, backend: ${useMetal ? 'Metal' : 'CPU'}`)
   } catch {

@@ -162,6 +162,7 @@ The workaround pattern: **create/manipulate I32 tensors on CPU, then transfer to
 ## Known Limitations
 
 1. **CUDA Graph Capture**: Fails with `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`. Root cause likely involves host-device synchronization or dynamic allocation during the captured region. This is the single largest performance gap vs vLLM.
+   - *Update (v1.1, phase 11):* root-caused and fixed. `cuStreamBeginCapture` itself failed because the server created its device with `Device::new_cuda`, which runs on the legacy NULL stream (not capturable). Behind that were three more blockers: cudarc's per-buffer event tracking (waits on pre-capture events → `CUDA_ERROR_STREAM_CAPTURE_ISOLATION`), the graph being captured against temporary input tensors and replayed without copying block tables, and candle's `index_select` uploading layout metadata from a freed host `Vec` (captured as a host→device memcpy node). The server now uses `cuda_graphs::new_capturable_cuda_device`, the embedding lookup uses a dedicated gather kernel, and graphs containing host→device copies are rejected (eager fallback). On an RTX 3060 Laptop, SmolLM2-360M Q8_0 captures 6/6 warmup graphs with greedy output identical to `--enforce-eager` (169 vs 146 tok/s single-stream).
 
 2. **GPTQ Dequantization**: Entirely CPU-based. Each forward pass pulls packed I32 weights from GPU to CPU, unpacks INT4 nibbles, casts to F32, performs dequantization math, then returns the result for matmul. Needs a fused Marlin CUDA kernel.
 
