@@ -1,4 +1,5 @@
 use crate::chat_template::apply_chat_template;
+use crate::engine_slot::{EngineLease, EngineSlot, LeasedStream, SseBody};
 use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::openai::*;
@@ -19,13 +20,30 @@ const MAX_TOKENS_CAP: usize = 16384;
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
 ) -> Json<ModelsResponse> {
+    use crate::engine_slot::SlotPhase;
+    // Serving mode: the same entry in every slot state (17-11).
+    let (status, loaded, max_model_len) = match state.slot.as_ref() {
+        Some(slot) => {
+            let phase = slot.phase();
+            let status = match phase {
+                SlotPhase::Ready | SlotPhase::Draining => "loaded",
+                SlotPhase::Loading => "loading",
+                SlotPhase::Unloaded | SlotPhase::Unloading => "unloaded",
+            };
+            (Some(status.to_string()), Some(phase == SlotPhase::Ready), Some(state.max_model_len()))
+        }
+        None => (None, None, None),
+    };
     Json(ModelsResponse {
         object: "list".to_string(),
         data: vec![ModelObject {
-            id: state.model_id.clone(),
+            id: state.model_id(),
             object: "model".to_string(),
             created: state.created_at,
             owned_by: "crabinfer".to_string(),
+            status,
+            loaded,
+            max_model_len,
         }],
     })
 }
@@ -42,8 +60,9 @@ pub async fn chat_completions(
     }
 
     // ── Serving engine path (continuous batching) ──
-    if let Some(ref engine) = state.serving_engine {
-        return serving_chat_completions(&state, engine, &req).await;
+    if let Some(slot) = state.slot.as_ref() {
+        let lease = acquire_lease(&state, slot).await?;
+        return serving_chat_completions(&state, &lease.pool, &req).await;
     }
 
     // ── Legacy engine path ──
@@ -93,7 +112,7 @@ pub async fn chat_completions(
         id: format!("chatcmpl-{}", now),
         object: "chat.completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![Choice {
             index: 0,
             message: ChoiceMessage {
@@ -264,7 +283,7 @@ async fn serving_chat_completions(
         id: format!("chatcmpl-{}", now),
         object: "chat.completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![Choice {
             index: 0,
             message: ChoiceMessage {
@@ -290,12 +309,13 @@ async fn chat_completions_stream(
     state: Arc<AppState>,
     req: ChatCompletionRequest,
 ) -> Result<
-    Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
     // ── Serving engine path ──
-    if let Some(ref engine) = state.serving_engine {
-        return serving_chat_completions_stream(state.clone(), engine.clone(), req).await;
+    if let Some(slot) = state.slot.as_ref() {
+        let lease = acquire_lease(&state, slot).await?;
+        return serving_chat_completions_stream(state.clone(), lease, req).await;
     }
 
     // ── Legacy engine path ──
@@ -307,7 +327,7 @@ async fn chat_completions_stream(
     let architecture = resolve_architecture(&state);
     let prompt = apply_chat_template(&architecture, &req.messages);
     let max_tokens = req.max_tokens.unwrap_or(256);
-    let model_id = state.model_id.clone();
+    let model_id = state.model_id();
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -423,24 +443,25 @@ async fn chat_completions_stream(
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(rx), None)).keep_alive(KeepAlive::default()))
 }
 
 /// Streaming chat completions via the serving engine.
 async fn serving_chat_completions_stream(
     state: Arc<AppState>,
-    engine: crabinfer_core::serving::worker_pool::WorkerPool,
+    lease: EngineLease,
     req: ChatCompletionRequest,
 ) -> Result<
-    Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, std::convert::Infallible>>>>,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
     use crabinfer_core::serving::sequence::SamplingParams;
 
+    let engine = &lease.pool;
     let architecture = resolve_architecture(&state);
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
     let prompt = apply_chat_template(&architecture, &messages);
-    let model_id = state.model_id.clone();
+    let model_id = state.model_id();
 
     let prompt_tokens = engine
         .encode(&prompt)
@@ -492,6 +513,8 @@ async fn serving_chat_completions_stream(
         .as_secs();
     let chunk_id = format!("chatcmpl-{}", now);
 
+    // The task keeps only the receiver and the tokenizer; the lease lives in the SSE body.
+    let detok = lease.detokenizer();
     let (tx, sse_rx) = tokio::sync::mpsc::channel(32);
 
     tokio::spawn(async move {
@@ -544,7 +567,7 @@ async fn serving_chat_completions_stream(
                         tracing::error!("streaming request failed: model forward pass error");
                         String::new()
                     } else {
-                        engine.decode(&[tok.token_id]).unwrap_or_default()
+                        detok.decode(&[tok.token_id]).unwrap_or_default()
                     };
                     let is_done = tok.finish_reason.is_some();
                     if let Some(reason) = tok.finish_reason {
@@ -557,7 +580,7 @@ async fn serving_chat_completions_stream(
                             entries
                                 .iter()
                                 .map(|e| TopLogprobEntry {
-                                    token: engine.decode(&[e.token_id]).unwrap_or_default(),
+                                    token: detok.decode(&[e.token_id]).unwrap_or_default(),
                                     logprob: e.logprob,
                                 })
                                 .collect()
@@ -676,7 +699,7 @@ async fn serving_chat_completions_stream(
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
-    Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(sse_rx), Some(lease))).keep_alive(KeepAlive::default()))
 }
 
 /// POST /v1/completions
@@ -695,17 +718,19 @@ pub async fn completions(
 
     state.metrics.inc_request();
 
-    let engine = state.serving_engine.as_ref().ok_or_else(|| {
+    let Some(slot) = state.slot.as_ref() else {
         state.metrics.inc_error();
         state.metrics.dec_running();
-        ServerError::service_unavailable("Serving engine required for /v1/completions (start server with --serving)")
-    })?;
+        return Err(ServerError::service_unavailable("Serving engine required for /v1/completions (start server with --serving)"));
+    };
 
     if req.prompt.is_empty() {
         state.metrics.dec_running();
         return Err(ServerError::bad_request("prompt must not be empty"));
     }
 
+    let lease = acquire_lease(&state, slot).await?;
+    let engine = &lease.pool;
     let prompt_tokens = engine.encode(&req.prompt).map_err(|e| {
         state.metrics.inc_error();
         state.metrics.dec_running();
@@ -784,7 +809,7 @@ pub async fn completions(
         id: format!("cmpl-{}", now),
         object: "text_completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![CompletionChoice {
             text: completion_text,
             index: 0,
@@ -830,11 +855,18 @@ pub fn finish_reason_to_openai(reason: crabinfer_core::serving::sequence::Finish
 /// Resolve the chat template architecture string.
 /// Uses the override from `--chat-template` if set, otherwise falls back to the model's architecture.
 pub fn resolve_architecture(state: &AppState) -> String {
-    state
-        .chat_template
-        .as_deref()
-        .unwrap_or(&state.model_info.architecture)
-        .to_string()
+    state.chat_template.clone().unwrap_or_else(|| state.chat_arch())
+}
+
+/// Lease the serving engine for a request already counted by `inc_request`
+/// (undoes the running count on failure: 503 while unloaded without
+/// auto-load, load failure, load timeout).
+pub(crate) async fn acquire_lease(state: &AppState, slot: &EngineSlot) -> Result<EngineLease, ServerError> {
+    slot.acquire().await.map_err(|e| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+        e
+    })
 }
 
 /// Approximate token count from messages (text.len() / 4)

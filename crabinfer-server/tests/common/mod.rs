@@ -123,3 +123,62 @@ pub async fn complete_greedy(state: &Arc<AppState>, prompt: &str, max_tokens: u3
         .unwrap_or_else(|| panic!("no completion text: {body}"))
         .to_string()
 }
+
+// ── ops lifecycle helpers (17-11) ──
+
+/// POST a streaming chat request and read its first SSE data frame. Returns
+/// the status and the still-open body: holding the body holds the request's
+/// engine lease; dropping it ends the request.
+pub async fn start_held_stream(state: &Arc<AppState>, body: Value) -> (StatusCode, Body) {
+    use axum::body::HttpBody;
+    let app = routes::create_router(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let mut body = resp.into_body();
+    loop {
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("stream ended before the first data frame")
+            .expect("body error");
+        if frame.data_ref().is_some_and(|d| !d.is_empty()) {
+            break;
+        }
+    }
+    (status, body)
+}
+
+/// POST to an admin path (`/load`, `/unload?wait=..`) with an optional
+/// Origin and Content-Type (no body). Returns the status and JSON body.
+pub async fn post_admin(
+    state: &Arc<AppState>,
+    path: &str,
+    origin: Option<&str>,
+    content_type: Option<&str>,
+) -> (StatusCode, Value) {
+    let app = routes::create_router(state.clone());
+    let mut b = Request::builder().method("POST").uri(path);
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    if let Some(c) = content_type {
+        b = b.header("content-type", c);
+    }
+    let resp = app.oneshot(b.body(Body::from("{}")).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 24).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    (status, v)
+}
+
+/// GET a path and parse JSON.
+pub async fn get_json(state: &Arc<AppState>, path: &str) -> (StatusCode, Value) {
+    let (s, t) = get_text(state, path).await;
+    (s, serde_json::from_str(&t).unwrap_or_else(|_| json!({ "raw": t })))
+}

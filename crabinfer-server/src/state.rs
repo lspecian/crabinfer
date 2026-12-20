@@ -1,36 +1,31 @@
 use crabinfer_core::engine::CrabInferEngine;
-use crabinfer_core::serving::worker_pool::WorkerPool;
-use crabinfer_core::ModelInfo;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Shared application state
+/// Shared application state.
+///
+/// Process-level only (17-04): the serving engine and everything that holds
+/// VRAM, pinned/host-tier memory or a Device lives in
+/// [`LoadedEngine`](crate::engine_slot::LoadedEngine) behind `slot`.
 pub struct AppState {
-    /// Legacy single-request engine (used when `serving_engine` is None).
+    /// Legacy single-request engine (used when `slot` is None).
     pub engine: Option<Arc<CrabInferEngine>>,
     /// Serializes legacy inference requests.
     pub inference_lock: Mutex<()>,
-    /// New PagedAttention serving engine (when enabled, routes prefer this).
-    /// Wraps one or more EngineHandle workers behind a WorkerPool for
-    /// round-robin request distribution.
-    pub serving_engine: Option<WorkerPool>,
-    /// Cached model info (set after engine loads)
-    pub model_info: ModelInfo,
-    /// Model identifier for API responses
-    pub model_id: String,
+    /// The serving engine slot (Some in `--serving` mode). Routes lease the
+    /// engine with `slot.acquire().await?`.
+    pub slot: Option<Arc<crate::engine_slot::EngineSlot>>,
+    /// Model facts kept across unloads (model id, tokenizer, chat arch, context).
+    pub static_meta: std::sync::RwLock<Option<StaticModelMeta>>,
     /// Server start time (unix epoch seconds)
     pub created_at: u64,
     /// Metrics counters
     pub metrics: ServerMetrics,
     /// Optional chat template override (architecture name or file path).
     pub chat_template: Option<String>,
-    /// KV budget computed at startup (serving engine only).
-    pub kv_budget: Option<KvBudgetReport>,
     /// Strip volatile agent billing header lines from system prompts.
     pub normalize_agent_headers: bool,
-    /// Expert offload state (`--expert-offload`), exposed via /metrics.
-    pub offload: Option<OffloadState>,
     /// Per-request generation timeout (`--request-timeout-secs`); `None` =
     /// no timeout.
     pub request_timeout: Option<std::time::Duration>,
@@ -38,10 +33,55 @@ pub struct AppState {
     /// worker's host KV tier reserve from it; `/metrics` renders its snapshot.
     /// `HostRamAccountant::global()` is only the process default.
     pub host_ram: Arc<crabinfer_core::serving::host_ram::HostRamAccountant>,
-    /// Host KV tier sizing at startup (serving engine only).
-    pub host_kv: Option<HostKvReport>,
     /// Memoized system-prefix tokenization for the HKV-04 pin hint (16-06).
     pub system_prefix: crate::system_prefix::SystemPrefixCache,
+}
+
+impl AppState {
+    fn meta<R>(&self, f: impl FnOnce(&StaticModelMeta) -> R) -> Option<R> {
+        self.static_meta.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+    }
+
+    /// Model id for API responses (same in every slot state).
+    pub fn model_id(&self) -> String {
+        self.meta(|m| m.model_id.clone()).unwrap_or_default()
+    }
+
+    /// Model chat template architecture (before the `--chat-template` override).
+    pub fn chat_arch(&self) -> String {
+        self.meta(|m| m.chat_template_arch.clone()).unwrap_or_else(|| "llama".to_string())
+    }
+
+    /// Host-only tokenizer (serving mode).
+    pub fn tokenizer(&self) -> Option<Arc<crabinfer_core::serving::tokenizer_cache::CachedTokenizer>> {
+        self.meta(|m| m.tokenizer.clone()).flatten()
+    }
+
+    /// Effective context window (0 when unknown).
+    pub fn max_model_len(&self) -> usize {
+        self.meta(|m| m.max_model_len).unwrap_or(0)
+    }
+
+    /// Save the expert profile (OFFL-05) of the loaded engine. `Ok(None)`
+    /// when unloaded, without offload or without a profile path.
+    pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        match self.slot.as_ref().and_then(|s| s.peek(|e| e.save_expert_profile())) {
+            Some(r) => r,
+            None => Ok(None),
+        }
+    }
+}
+
+/// Model facts that stay valid across unloads (17-04): set on the first load
+/// (or, under `--lazy`, from metadata at startup) and kept while unloaded.
+#[derive(Clone)]
+pub struct StaticModelMeta {
+    pub model_id: String,
+    /// Host-only tokenizer (None in legacy mode).
+    pub tokenizer: Option<Arc<crabinfer_core::serving::tokenizer_cache::CachedTokenizer>>,
+    /// Chat template architecture (model metadata; `--chat-template` overrides it).
+    pub chat_template_arch: String,
+    pub max_model_len: usize,
 }
 
 /// Host KV tier sizing decided at startup (16-05), exposed via /metrics.
@@ -57,17 +97,6 @@ pub struct HostKvReport {
     pub pinned: bool,
     /// `host_ram.available()` when the tier was sized (after the model and arena load).
     pub available_at_sizing: u64,
-}
-
-impl AppState {
-    /// Save the expert profile (OFFL-05) to its path. `Ok(None)` without
-    /// offload or without a profile path.
-    pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
-        let Some(o) = self.offload.as_ref() else { return Ok(None) };
-        let Some(p) = o.profile_path.as_ref() else { return Ok(None) };
-        o.store.save_profile(p)?;
-        Ok(Some(p.clone()))
-    }
 }
 
 /// Expert offload facts captured at load (Phase 14). The store is shared with

@@ -74,7 +74,7 @@ async fn offl01_drop_returns_pinned() {
     let arena0 = HostRamAccountant::global().reserved(HostRamConsumer::ExpertArena);
     let st = state(&offload_config(dir.path(), |_| {}));
     chat(&st, PROMPT, 2).await;
-    let report = st.offload.as_ref().expect("offload state").store.report();
+    let report = st.slot.as_ref().unwrap().current_for_test().expect("loaded").offload.as_ref().expect("offload state").store.report();
     // 16-05: the arena reserves from this server's accountant (AppState.host_ram),
     // not the process-global one.
     let acct = st.host_ram.clone();
@@ -197,7 +197,7 @@ async fn offl09_single_worker_cap() {
         c.workers = 2;
         c.max_num_seqs = 16;
     }));
-    assert_eq!(st.serving_engine.as_ref().unwrap().num_workers(), 1);
+    assert_eq!(st.slot.as_ref().unwrap().current_for_test().expect("loaded").pool.num_workers(), 1);
     let t = metrics_text(&st).await;
     assert_eq!(metric(&t, "crabinfer_offload_workers"), 1.0, "{t}");
     assert_eq!(metric(&t, "crabinfer_offload_max_batch"), 4.0, "{t}");
@@ -231,7 +231,7 @@ async fn offload_off_no_metrics_and_refusals() {
     let _g = serial();
     let (dir, _info) = fixture(OffloadFixture::Default);
     let st = state(&offload_config(dir.path(), |c| c.expert_offload = false));
-    assert!(st.offload.is_none());
+    assert!(st.slot.as_ref().unwrap().current_for_test().expect("loaded").offload.is_none());
     chat(&st, PROMPT, 2).await;
     let t = metrics_text(&st).await;
     assert!(!t.contains("crabinfer_expert_"), "offload series without --expert-offload:\n{t}");

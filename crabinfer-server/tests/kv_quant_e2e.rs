@@ -148,7 +148,7 @@ async fn budget_override_sets_blocks_auto() {
 
     let dir = tempfile::tempdir().unwrap();
     let state = dense_state(dir.path(), "auto", Some(pinned)).expect("build_state");
-    let report = state.kv_budget.clone().expect("kv budget report");
+    let report = state.slot.as_ref().unwrap().current_for_test().expect("loaded").kv_budget.clone().expect("kv budget report");
     assert_eq!(report.kv_mode, "f32");
     assert_eq!(report.bytes_per_block, bpb as u64);
     assert_eq!(report.budget_bytes, pinned);
@@ -234,7 +234,7 @@ fn int8_bpb() -> u64 {
 async fn int8_serves_and_reports_mode() {
     let dir = tempfile::tempdir().unwrap();
     let state = dense_state(dir.path(), "int8", None).expect("int8 build_state");
-    let report = state.kv_budget.clone().expect("kv budget report");
+    let report = state.slot.as_ref().unwrap().current_for_test().expect("loaded").kv_budget.clone().expect("kv budget report");
     assert_eq!(report.kv_mode, "int8");
     assert_eq!(report.bytes_per_block, int8_bpb());
 
@@ -270,7 +270,7 @@ async fn int8_block_ratio_at_equal_budget() {
         .unwrap()
         .bytes_per_block() as u64;
     let pinned = 100 * f16_bpb;
-    let blocks = |state: &Arc<AppState>| state.kv_budget.clone().expect("report").blocks_per_worker;
+    let blocks = |state: &Arc<AppState>| state.slot.as_ref().unwrap().current_for_test().expect("loaded").kv_budget.clone().expect("report").blocks_per_worker;
 
     let d1 = tempfile::tempdir().unwrap();
     let fp16 = dense_state(d1.path(), "fp16", Some(pinned)).expect("fp16 build_state");
@@ -361,7 +361,7 @@ fn head64_bpb(kv: KVCacheDType) -> u64 {
 async fn k8v4_serves_and_reports_mode() {
     let dir = tempfile::tempdir().unwrap();
     let state = head64_state(dir.path(), "k8v4", None).expect("k8v4 build_state");
-    let report = state.kv_budget.clone().expect("kv budget report");
+    let report = state.slot.as_ref().unwrap().current_for_test().expect("loaded").kv_budget.clone().expect("kv budget report");
     assert_eq!(report.kv_mode, "k8v4");
     let bpb = head64_bpb(KVCacheDType::K8V4);
     assert_eq!(report.bytes_per_block, bpb);
@@ -396,7 +396,7 @@ async fn k8v4_block_ratio_at_equal_budget() {
     let mc = head64_config();
     let f16_bpb = head64_bpb(KVCacheDType::F16);
     let pinned = 100 * f16_bpb;
-    let blocks = |state: &Arc<AppState>| state.kv_budget.clone().expect("report").blocks_per_worker;
+    let blocks = |state: &Arc<AppState>| state.slot.as_ref().unwrap().current_for_test().expect("loaded").kv_budget.clone().expect("report").blocks_per_worker;
 
     let d1 = tempfile::tempdir().unwrap();
     let fp16 = head64_state(d1.path(), "fp16", Some(pinned)).expect("fp16 build_state");

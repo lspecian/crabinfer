@@ -67,12 +67,12 @@ pub async fn tokenize(
 ) -> Result<Json<TokenizeResponse>, ServerError> {
     let text = resolve_input_text(&state, req.prompt, req.messages)?;
 
-    let engine = state
-        .serving_engine
-        .as_ref()
+    // The resident host tokenizer: works while the engine is unloaded.
+    let tokenizer = state
+        .tokenizer()
         .ok_or_else(|| ServerError::service_unavailable("Serving engine not available"))?;
 
-    let tokens = engine.encode(&text).map_err(|e| {
+    let tokens = tokenizer.encode(&text).map_err(|e| {
         ServerError::internal(format!("Tokenization failed: {e}"))
     })?;
 
@@ -93,12 +93,11 @@ pub async fn detokenize(
         }));
     }
 
-    let engine = state
-        .serving_engine
-        .as_ref()
+    let tokenizer = state
+        .tokenizer()
         .ok_or_else(|| ServerError::service_unavailable("Serving engine not available"))?;
 
-    let text = engine.decode(&req.tokens).map_err(|e| {
+    let text = tokenizer.decode(&req.tokens, true).map_err(|e| {
         ServerError::internal(format!("Detokenization failed: {e}"))
     })?;
 
@@ -122,11 +121,8 @@ fn resolve_input_text(
                 return Err(ServerError::bad_request("messages must not be empty"));
             }
             // Determine architecture for chat template
-            let architecture = state
-                .chat_template
-                .as_deref()
-                .unwrap_or(&state.model_info.architecture);
-            Ok(apply_chat_template(architecture, &msgs))
+            let architecture = super::openai::resolve_architecture(state);
+            Ok(apply_chat_template(&architecture, &msgs))
         }
         (Some(_), Some(_)) => {
             Err(ServerError::bad_request(

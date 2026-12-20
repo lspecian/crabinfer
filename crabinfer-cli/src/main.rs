@@ -21,6 +21,8 @@ struct Cli {
 enum Commands {
     /// Show device capabilities and recommended models
     Info,
+    // [17-07 plan]
+
 
     /// One-shot inference
     Run {
@@ -295,11 +297,16 @@ enum Commands {
         /// Number of pipeline parallel stages (default: 1 = disabled)
         #[arg(long)]
         pipeline_parallel_stages: Option<usize>,
+        // [17-10 lifecycle]
 
         // host KV tier (16-05)
         #[command(flatten)]
         host_kv: crabinfer_server::config::HostKvArgs,
+        // [17-07 autofit]
+
     },
+    // [17-08 connect]
+
 }
 
 #[derive(Subcommand)]
@@ -409,6 +416,8 @@ fn main() {
 
     match cli.command {
         Commands::Info => cmd_info::run(),
+        // [17-07 plan]
+
         Commands::Run {
             model,
             prompt,
@@ -514,7 +523,11 @@ fn main() {
             block_size,
             tensor_parallel_size,
             pipeline_parallel_stages,
+            // [17-10 lifecycle]
+
             host_kv,
+            // [17-07 autofit]
+
         } => cmd_serve::run(
             config.as_deref(),
             model.as_deref(),
@@ -550,7 +563,13 @@ fn main() {
             block_size,
             tensor_parallel_size,
             pipeline_parallel_stages,
+            // [17-10 lifecycle]
+
             host_kv,
+            // [17-07 autofit]
+
         ),
+        // [17-08 connect]
+
     }
 }

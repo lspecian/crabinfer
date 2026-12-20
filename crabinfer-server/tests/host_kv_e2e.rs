@@ -242,7 +242,7 @@ async fn hkv01_swap_space_alias() {
     });
     let t = scrape(&st).await;
     assert_eq!(metric(&t, "crabinfer_host_kv_budget_bytes") as u64, 8 * MIB, "{t}");
-    assert_eq!(st.host_kv.as_ref().unwrap().source, "swap-space");
+    assert_eq!(st.slot.as_ref().unwrap().current_for_test().expect("loaded").host_kv.clone().unwrap().source, "swap-space");
     let (cold, warm, d, _) = scenario(&st, None, None).await;
     assert!(d.restored > 0.0, "--swap-space tier restored nothing: {d:?}");
     assert_eq!(warm, cold);
@@ -512,7 +512,7 @@ async fn cuda_hkv01_pinned_bytes() {
     let (cold, warm, d, t) = scenario(&st, None, None).await;
     let pinned = metric(&t, "crabinfer_pinned_host_bytes");
     println!("cuda_hkv01: baseline={baseline} gauge before={base_gauge} after={pinned} restored={}", d.restored);
-    assert!(st.host_kv.as_ref().unwrap().pinned);
+    assert!(st.slot.as_ref().unwrap().current_for_test().expect("loaded").host_kv.clone().unwrap().pinned);
     assert!(pinned > base_gauge, "{t}");
     assert!(d.restored > 0.0, "{d:?}");
     assert_eq!(warm, cold);
@@ -542,7 +542,8 @@ fn chat_msgs(system: &str, user: &str) -> Vec<crabinfer_server::types::common::C
 fn route_hint(state: &Arc<AppState>, system: &str, user: &str) -> usize {
     let arch = crabinfer_server::routes::openai::resolve_architecture(state);
     let msgs = chat_msgs(system, user);
-    let pool = state.serving_engine.as_ref().unwrap();
+    let lease = state.slot.as_ref().unwrap().current_for_test().expect("loaded");
+    let pool = &lease.pool;
     let prompt = crabinfer_server::chat_template::apply_chat_template(&arch, &msgs);
     let toks = pool.encode(&prompt).unwrap();
     state

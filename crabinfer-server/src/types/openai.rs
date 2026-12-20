@@ -461,4 +461,12 @@ pub struct ModelObject {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
+    /// Serving mode (17-11): "loaded" | "unloaded" | "loading" (draining/unloading report "loaded"/"unloaded" as they are mid-transition).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded: Option<bool>,
+    /// Context window (vLLM model card field); the same in every state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_model_len: Option<usize>,
 }

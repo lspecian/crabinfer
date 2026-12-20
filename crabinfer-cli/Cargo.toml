@@ -35,3 +35,8 @@ rustyline = "14"
 
 # Hidden password input for API keys
 rpassword = "7"
+# [17-08 connect]
+
+[dev-dependencies]
+# [17-08 connect]
+

@@ -12,11 +12,13 @@ pub struct ServerError {
     pub error_type: &'static str,
     /// Extra fields merged into the `error` object (e.g. token counts).
     pub details: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `Retry-After` header value in seconds (17-04: load timeout 503).
+    pub retry_after: Option<u64>,
 }
 
 impl ServerError {
     fn with_status(status: StatusCode, msg: impl Into<String>) -> Self {
-        Self { status, message: msg.into(), error_type: "server_error", details: None }
+        Self { status, message: msg.into(), error_type: "server_error", details: None, retry_after: None }
     }
 
     /// HTTP 504: generation exceeded the server's request timeout
@@ -31,6 +33,7 @@ impl ServerError {
             message: timeout_message(timeout, completion_tokens),
             error_type: "timeout",
             details: Some(details),
+            retry_after: None,
         }
     }
 
@@ -48,6 +51,27 @@ impl ServerError {
 
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self::with_status(StatusCode::TOO_MANY_REQUESTS, msg)
+    }
+
+    /// HTTP 409 with `error.type = "conflict"` (e.g. `/unload` while requests are active).
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self { error_type: "conflict", ..Self::with_status(StatusCode::CONFLICT, msg) }
+    }
+
+    /// HTTP 403 with `error.type = "forbidden"` (admin guard: foreign Origin).
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self { error_type: "forbidden", ..Self::with_status(StatusCode::FORBIDDEN, msg) }
+    }
+
+    /// HTTP 415 (admin guard: Content-Type must be application/json).
+    pub fn unsupported_media_type(msg: impl Into<String>) -> Self {
+        Self { error_type: "unsupported_media_type", ..Self::with_status(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg) }
+    }
+
+    /// HTTP 503 with a `Retry-After: <secs>` header (e.g. the model load
+    /// exceeded `load_timeout`; the load keeps running in the background).
+    pub fn service_unavailable_retry(msg: impl Into<String>, secs: u64) -> Self {
+        Self { retry_after: Some(secs), ..Self::with_status(StatusCode::SERVICE_UNAVAILABLE, msg) }
     }
 }
 
@@ -87,7 +111,11 @@ impl IntoResponse for ServerError {
             error.extend(d);
         }
         let body = json!({ "error": error });
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        resp
     }
 }
 

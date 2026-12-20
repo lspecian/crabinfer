@@ -97,8 +97,12 @@ pub struct CrabInferConfig {
     pub host_kv_min_restore_blocks: Option<usize>,
     /// Upper bound on the auto-pinned system-prompt prefix (default 32768).
     pub pin_prefix_max_tokens: Option<usize>,
+    // [17-10 lifecycle]
+
     /// Auto-pin a shared system-prompt prefix (default true).
     pub auto_pin_prefix: Option<bool>,
+    // [17-07 autofit]
+
 }
 
 /// CLI override values. Each `Some` value means the user explicitly passed
@@ -184,8 +188,12 @@ pub struct CliOverrides {
     pub host_ram_limit_mib: Option<u64>,
     /// `--pin-prefix-max-tokens N`.
     pub pin_prefix_max_tokens: Option<usize>,
+    // [17-10 lifecycle]
+
     /// `--no-auto-pin-prefix` (Some(false) when passed).
     pub auto_pin_prefix: Option<bool>,
+    // [17-07 autofit]
+
 }
 
 impl CrabInferConfig {
@@ -253,7 +261,11 @@ impl CrabInferConfig {
         merge!(host_ram_floor_mib);
         merge!(host_ram_limit_mib);
         merge!(pin_prefix_max_tokens);
+        // [17-10 lifecycle]
+
         merge!(auto_pin_prefix);
+        // [17-07 autofit]
+
     }
 
     /// Convert to a concrete [`ServerConfig`] filling in defaults for any
@@ -318,7 +330,12 @@ impl CrabInferConfig {
             host_kv_min_restore_blocks: self.host_kv_min_restore_blocks.unwrap_or(2),
             pin_prefix_max_tokens: self.pin_prefix_max_tokens.unwrap_or(crate::DEFAULT_PIN_PREFIX_MAX_TOKENS),
             auto_pin_prefix: self.auto_pin_prefix.unwrap_or(true),
+            // [17-10 lifecycle]
+
             host_ram_simulated_available_mib: None,
+            hf_repo_id: None,
+            // [17-07 autofit]
+
         }
     }
 }
@@ -519,12 +536,16 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
             _ => tracing::warn!("ignoring invalid CRABINFER_SPEC_DWELL={v:?} (expected an integer)"),
         }
     }
+    // [17-10 lifecycle]
+
     if let Ok(v) = env::var("CRABINFER_MTP_DEPTH") {
         match v.trim().parse::<usize>() {
             Ok(d) if d >= 1 => config.mtp_depth = d,
             _ => tracing::warn!("ignoring invalid CRABINFER_MTP_DEPTH={v:?} (expected an integer >= 1)"),
         }
     }
+    // [17-07 autofit]
+
 }
 
 /// Merge `--kv` with `--kv-cache-dtype` (or the matching env vars).
@@ -718,9 +739,13 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     if let Some(v) = overrides.pin_prefix_max_tokens {
         config.pin_prefix_max_tokens = v;
     }
+    // [17-10 lifecycle]
+
     if let Some(v) = overrides.auto_pin_prefix {
         config.auto_pin_prefix = v;
     }
+    // [17-07 autofit]
+
 }
 
 // ─── host KV tier (16-05) ─────────────────────────────────────────────────

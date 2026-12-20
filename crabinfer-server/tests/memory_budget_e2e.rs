@@ -63,7 +63,7 @@ fn metric(text: &str, name: &str) -> Option<f64> {
 async fn kv_budget_shared_across_two_workers() {
     let dir = tempfile::tempdir().unwrap();
     let state = fixture_state(dir.path(), 2, true);
-    let report = state.kv_budget.clone().expect("kv budget report");
+    let report = state.slot.as_ref().unwrap().current_for_test().expect("loaded").kv_budget.clone().expect("kv budget report");
     assert_eq!(report.workers, 2);
 
     let (status, body) = post_json(
