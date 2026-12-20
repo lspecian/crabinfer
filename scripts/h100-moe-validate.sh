@@ -48,8 +48,12 @@ done
 
 log() { echo "[h100-moe] $*" >&2; }
 
-UV_RUN=(uv run --index-url https://pypi.org/simple --extra-index-url "$TORCH_INDEX"
-        --with "torch==2.16.0" --with "transformers==5.27.1"
+# TORCH_VERSION / UV_PYTHON: torch 2.16.0 wheels are cu132-only (driver >= 580); on a
+# driver-570 box use TORCH_VERSION=2.11.0+cu128 UV_PYTHON=3.12 (transformers 5.27.1 needs py>=3.11)
+TORCH_VERSION="${TORCH_VERSION:-2.16.0}"
+UV_RUN=(uv run ${UV_PYTHON:+--python "$UV_PYTHON"} --index-url https://pypi.org/simple --extra-index-url "$TORCH_INDEX"
+        --index-strategy unsafe-best-match
+        --with "torch==$TORCH_VERSION" --with "transformers==5.27.1"
         --with "safetensors==0.8.0" --with "tokenizers==0.23.3" python -I)
 
 if [[ "$DRY" == 1 ]]; then
