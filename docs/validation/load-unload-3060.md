@@ -56,7 +56,30 @@ chat, then the idle unload). Raw samples are in `load-unload-3060.evidence.json`
 is written by the script.
 
 <!-- verdict:begin -->
-(not run yet)
+
+Written by `scripts/verify_load_unload.py` at 2026-12-20T01:05:30.555803+00:00.
+
+- commit: `d866fd9e1267df198d47c7bca938494de9227c78` (tree_clean: true)
+- model: `Qwen/Qwen2.5-0.5B-Instruct`; gate: A (`context_inactive`)
+- B0: memory.used 18 MiB, MemAvailable 28357 MiB; pinned after start 0 B; R1 (RssAnon, cycle 1) 320 MiB; RssAnon slope (cycles 2..N) 0.06 MiB/cycle; MemAvailable tol 256 MiB (cycles vs cycle 1; after exit vs B0: 28159 MiB)
+- lazy start: {"pid": 3608032, "ctx_active": 0.0, "listed_in_compute_apps": false, "proc_vram_mib": null, "model_loads_total": 0.0, "pinned_bytes": 0, "rss_anon_mib": 105.43359375}
+
+| cycle | load s | teardown s | PID VRAM loaded MiB | PID VRAM after MiB | memory.used MiB | ctx | pinned B | RssAnon MiB | MemAvailable MiB | gate_ok |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2.50 | 0.270 | 4832 | absent | 50 | false | 0 | 320 | 27943 | true |
+| 2 | 1.08 | 0.255 | 4854 | absent | 50 | false | 0 | 320 | 27777 | true |
+| 3 | 1.08 | 0.268 | 4864 | absent | 50 | false | 0 | 320 | 27833 | true |
+| 4 | 1.08 | 0.250 | 4864 | absent | 50 | false | 0 | 321 | 27779 | true |
+| 5 | 1.10 | 0.252 | 4860 | absent | 50 | false | 0 | 321 | 27852 | true |
+| 6 | 1.08 | 0.256 | 4854 | absent | 50 | false | 0 | 321 | 27853 | true |
+| 7 | 1.09 | 0.254 | 4854 | absent | 50 | false | 0 | 321 | 27834 | true |
+| 8 | 1.08 | 0.265 | 4860 | absent | 50 | false | 0 | 321 | 27744 | true |
+| 9 | 1.08 | 0.264 | 4860 | absent | 50 | false | 0 | 321 | 27708 | true |
+| 10 | 1.08 | 0.263 | 4854 | absent | 50 | false | 0 | 321 | 27728 | true |
+| idle (3.4 s) | - | - | 4904 | absent | 50 | false | 0 | 321 | 27926 | - |
+
+VERDICT: PASS (gate A)
+
 <!-- verdict:end -->
 
 ## Notes
