@@ -161,6 +161,7 @@ fn run_cycle(dir: &std::path::Path, cycle: usize, graphs: bool) -> Cycle {
     c
 }
 
+// covers: OPS-02
 #[test]
 fn cuda_lifecycle_probe() {
     // 1. cuda_probe_creates_no_context: the probe itself never retains a context.

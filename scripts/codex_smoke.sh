@@ -23,7 +23,19 @@
 #   scripts/codex_smoke.sh --capture            # stub capture -> redacted fixtures
 #   scripts/codex_smoke.sh --server <url> [--model <id>] [--turns N] [--expect-tool]
 #        [--allow-model-limited] [--doc <md>] [--evidence-out <json>]       # 17-06
-#   scripts/codex_smoke.sh --from-connect                                  # 17-09
+#   scripts/codex_smoke.sh --from-connect --server <url> [--model <id>] [--crabinfer-bin <path>]
+#        [--expect-tool] [--doc <md>] [--evidence-out <json>]               # 17-09
+#
+# --from-connect: the Codex config is NOT written by this script. A fresh root
+# T=$(mktemp -d /var/tmp/crabinfer-17-09.XXXXXX) gets HOME, CLAUDE_CONFIG_DIR,
+# CODEX_HOME, XDG_CONFIG_HOME and CRABINFER_CONNECT_WRITE_ROOT inside it, and
+# `crabinfer connect codex --url <url> --write` runs under `env -i`. Every path
+# connect reports must be under T (else the run stops). The script then adds
+# only privacy keys (update check, analytics, feedback, otel off) around the
+# connect-written provider table, and runs the pinned Codex with
+# `--strict-config --profile crabinfer` (the connect-written profile). The same
+# turn and tool checks as --server apply; the verdict line is
+# `CODEX_SMOKE(from-connect): PASS|FAIL (<reason>)`.
 #
 # --server: <url> must be http://127.0.0.1:<port>. Runs up to 2 `codex exec`
 # turns in $T/work (which holds hello.txt): "list the files in this
@@ -63,7 +75,7 @@ cleanup() {
   if [[ -n "$STUB_PID" ]]; then kill "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; fi
   if [[ -n "$T" && -d "$T" ]]; then
     case "$T" in
-      /var/tmp/crabinfer-codex-run.*) rm -rf -- "$T" ;;
+      /var/tmp/crabinfer-codex-run.*|/var/tmp/crabinfer-17-09.*) rm -rf -- "$T" ;;
       *) log "refusing to delete unexpected T=$T" ;;
     esac
   fi
@@ -173,8 +185,8 @@ EOF
 # against `codex exec --help` (0.179.0).
 run_codex() {
   local prompt="$1" last="${2:-}"
-  local extra=()
-  if [[ -n "$last" ]]; then extra=(-o "$last"); fi
+  local extra=(${CODEX_EXTRA_ARGS[@]+"${CODEX_EXTRA_ARGS[@]}"})
+  if [[ -n "$last" ]]; then extra+=(-o "$last"); fi
   HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" XDG_CONFIG_HOME="$ISO_XDG" CLAUDE_CONFIG_DIR="$ISO_CLAUDE" \
     guard_isolated
   ( cd "$T/work" && timeout 300 env -i \
@@ -237,10 +249,11 @@ write_verdict() {
 import json, sys
 fields = json.load(open(sys.argv[1]))
 doc, ev = sys.argv[2], sys.argv[3]
+label = "CODEX_SMOKE(from-connect)" if fields.get("mode") == "from-connect" else "CODEX_SMOKE"
 if fields["verdict"] == "PASS":
-    line = "CODEX_SMOKE: PASS"
+    line = label + ": PASS"
 else:
-    line = "CODEX_SMOKE: FAIL (%s)" % (fields.get("reason") or "unknown")
+    line = label + ": FAIL (%s)" % (fields.get("reason") or "unknown")
 if doc:
     text = open(doc).read()
     b, e = "<!-- verdict:begin -->", "<!-- verdict:end -->"
@@ -257,6 +270,11 @@ if doc:
         % (fields["tool_round_trip"], fields["tool_calls_delta"], fields["tool_outputs_delta"]),
         "| responses requests | +%s |" % fields["responses_requests_delta"],
     ]
+    if fields.get("mode") == "from-connect":
+        rows.append("| config source | `crabinfer connect codex --write` (%s); Codex run with `--strict-config --profile crabinfer` |"
+                    % ", ".join("`%s`" % f for f in fields.get("connect_files", [])))
+        rows.append("| added by the smoke script | privacy keys only: %s |" % ", ".join("`%s`" % k for k in fields.get("privacy_keys", [])))
+        rows.append("| provider table | %s |" % fields.get("provider_check", ""))
     for t in fields["turns"]:
         rows.append("| turn %d | `%s`: exit %d, %.1f s, final message %d chars |"
                     % (t["turn"], t["prompt"], t["exit_code"], t["latency_s"], t["final_message_chars"]))
@@ -321,7 +339,13 @@ mode_server() {
   make_isolated_env "$port" "$MODEL" "$ctx"
   mv "$pre/models.json" "$pre/m0.txt" "$T/capture/"
   rmdir "$pre"
+  run_turns_and_verdict "$base" "$ctx" ""
+}
 
+# run_turns_and_verdict <base url> <ctx> <extra fields json file or "">: needs
+# T (with work/, capture/m0.txt), ISO_* and MODEL. Prints the verdict line.
+run_turns_and_verdict() {
+  local base="$1" ctx="$2" extra_fields="$3"
   local prompts=("list the files in this directory" "what is in hello.txt?")
   local warn_file="$T/capture/warnings.txt" turns_json="[" i rc t0 t1 chars
   : > "$warn_file"
@@ -366,11 +390,136 @@ mode_server() {
   version="$(env -i PATH="$(launch_path)" HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" TERM=dumb "$(codex_bin)" --version 2>/dev/null || true)"
   build_fields "$T/capture/fields.json" "$turns_json" "$commit" "$tree_clean" "$version" "$CODEX_LAUNCH" "$MODEL" "$ctx" \
     "$d_calls" "$d_outs" "$d_req" "$EXPECT_TOOL" "$ALLOW_MODEL_LIMITED" "$warn_file"
+  if [[ -n "$extra_fields" ]]; then merge_fields "$T/capture/fields.json" "$extra_fields"; fi
   if [[ -s "$warn_file" ]]; then log "codex warnings:"; sed 's/^/  /' "$warn_file" >&2; fi
   local line
   line="$(write_verdict "$T/capture/fields.json" "$DOC" "$EVIDENCE")"
   echo "$line"
-  [[ "$line" == "CODEX_SMOKE: PASS" ]]
+  [[ "$line" == *": PASS" ]]
+}
+
+# merge_fields <fields.json> <extra.json>: extra keys win; a FAIL in extra wins.
+merge_fields() {
+  python3 -I -c '
+import json, sys
+f = json.load(open(sys.argv[1])); x = json.load(open(sys.argv[2]))
+reason = x.pop("fail_reason", None)
+f.update(x)
+if reason and f["verdict"] == "PASS":
+    f["verdict"], f["reason"] = "FAIL", reason
+json.dump(f, open(sys.argv[1], "w"), indent=2)
+' "$1" "$2"
+}
+
+# ─── --from-connect (17-09) ─────────────────────────────────────────────────
+
+# The from-connect root must be a fresh dir under /tmp or /var/tmp, never the
+# real home or anything below it.
+from_connect_root_ok() {
+  local p; p="$(realpath -m -- "$1")"
+  path_is_isolated "$p" || return 1
+  [[ "$p" == /tmp/* || "$p" == /var/tmp/* ]] || return 1
+  return 0
+}
+
+# real_home_stamp: size+mtime of the client config files connect could touch
+# (stat only; contents are never read).
+real_home_stamp() {
+  local f
+  for f in "$REAL_HOME/.claude/settings.json" "$REAL_HOME/.claude/crabinfer.settings.json" \
+           "$REAL_HOME/.codex/config.toml" "$REAL_HOME/.codex/crabinfer.config.toml" \
+           "$REAL_HOME/.config/opencode/opencode.json" "$REAL_HOME/.config/opencode/opencode.jsonc"; do
+    stat -c '%n %s %Y' -- "$f" 2>/dev/null || echo "$f absent"
+  done
+}
+
+mode_from_connect() {
+  [[ "$SERVER_URL" =~ ^http://127\.0\.0\.1:([0-9]+)/?$ ]] || die "--server must be http://127.0.0.1:<port> (got $SERVER_URL)"
+  local port="${BASH_REMATCH[1]}"
+  local base="http://127.0.0.1:$port"
+  if [[ -z "$CRABINFER_BIN" ]]; then
+    for CRABINFER_BIN in "$REPO_DIR/target/release/crabinfer" "$REPO_DIR/target/debug/crabinfer"; do
+      [[ -x "$CRABINFER_BIN" ]] && break
+    done
+  fi
+  [[ -x "$CRABINFER_BIN" ]] || die "crabinfer binary not found (use --crabinfer-bin)"
+  ensure_codex
+  T="$(mktemp -d /var/tmp/crabinfer-17-09.XXXXXX)"
+  from_connect_root_ok "$T" || die "from-connect root $T is not isolated"
+  mkdir -p "$T/home" "$T/work" "$T/capture"
+  echo "hello from the codex smoke test" > "$T/work/hello.txt"
+  ISO_HOME="$T/home"; ISO_CODEX_HOME="$T/.codex"; ISO_XDG="$T/.config"; ISO_CLAUDE="$T/.claude"
+  HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" XDG_CONFIG_HOME="$ISO_XDG" CLAUDE_CONFIG_DIR="$ISO_CLAUDE" \
+    guard_isolated
+  fetch "$base/v1/models" "$T/capture/models.json" || die "server not reachable at $base"
+  local served_id ctx
+  served_id="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["data"][0]["id"])' "$T/capture/models.json")"
+  ctx="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["data"][0].get("max_model_len") or "")' "$T/capture/models.json")"
+  [[ -n "$MODEL" ]] || MODEL="$served_id"
+  local stamp0; stamp0="$(real_home_stamp)"
+
+  local model_arg=()
+  [[ "$MODEL" == "$served_id" ]] || model_arg=(--model "$MODEL")
+  log "crabinfer connect codex --url $base --write (root $T)"
+  local rc=0
+  env -i PATH=/usr/bin:/bin HOME="$ISO_HOME" CLAUDE_CONFIG_DIR="$ISO_CLAUDE" CODEX_HOME="$ISO_CODEX_HOME" \
+    XDG_CONFIG_HOME="$ISO_XDG" CRABINFER_CONNECT_WRITE_ROOT="$T" \
+    "$CRABINFER_BIN" connect codex --url "$base" ${model_arg[@]+"${model_arg[@]}"} --write \
+    > "$T/capture/connect.out" 2> "$T/capture/connect.err" || rc=$?
+  sed "s#$T#<T>#g" "$T/capture/connect.out" >&2
+  [[ "$rc" == 0 ]] || { sed "s#$T#<T>#g" "$T/capture/connect.err" >&2; die "crabinfer connect exited $rc"; }
+  # Every path connect reports must be under T.
+  local p
+  while read -r p; do
+    [[ -n "$p" ]] || continue
+    [[ "$(realpath -m -- "$p")" == "$T"/* ]] || die "connect reported a path outside the root: $p"
+  done < <(grep -oE '(wrote|unchanged|backup): /[^ ]+' "$T/capture/connect.out" | sed -E 's/^[a-z]+: //')
+  [[ "$(real_home_stamp)" == "$stamp0" ]] || die "a real-home client config changed during connect"
+  local cfg="$ISO_CODEX_HOME/config.toml" prof="$ISO_CODEX_HOME/crabinfer.config.toml"
+  [[ -s "$cfg" && -s "$prof" ]] || die "connect did not write config.toml and crabinfer.config.toml"
+  # Files outside .codex must not exist (connect codex writes only there).
+  if find "$T" -type f ! -path "$T/.codex/*" ! -path "$T/work/*" ! -path "$T/capture/*" | grep -q .; then
+    die "connect wrote files outside \$CODEX_HOME: $(find "$T" -type f ! -path "$T/.codex/*" ! -path "$T/work/*" ! -path "$T/capture/*" | sed "s#$T#<T>#g" | tr '\n' ' ')"
+  fi
+  # Parse both files, check the provider/profile fields, then add privacy keys.
+  python3 -I - "$cfg" "$prof" "$port" "$MODEL" "$ctx" "$T/capture/extra.json" <<'PY'
+import hashlib, json, sys, tomllib
+cfg, prof, port, model, ctx, out = sys.argv[1:]
+c_text, p_text = open(cfg).read(), open(prof).read()
+c, p = tomllib.loads(c_text), tomllib.loads(p_text)
+cr = c["model_providers"]["crabinfer"]
+problems = []
+if cr.get("base_url") != "http://127.0.0.1:%s/v1" % port: problems.append("base_url %r" % cr.get("base_url"))
+if cr.get("wire_api") != "responses": problems.append("wire_api %r" % cr.get("wire_api"))
+if p.get("model_provider") != "crabinfer": problems.append("profile model_provider %r" % p.get("model_provider"))
+if p.get("model") != model: problems.append("profile model %r" % p.get("model"))
+if ctx and p.get("model_context_window") != int(ctx): problems.append("profile model_context_window %r" % p.get("model_context_window"))
+if "model_provider" in c or "model" in c: problems.append("config.toml has a top-level default (no --set-default given)")
+for k in ("analytics", "feedback", "otel", "check_for_update_on_startup"):
+    if k in c: problems.append("connect wrote %s unexpectedly" % k)
+digest = hashlib.sha256(c_text.encode()).hexdigest()[:16]
+# Privacy keys: top-level key first (before any table), tables appended.
+new = ("check_for_update_on_startup = false\n" + c_text.rstrip("\n")
+       + '\n\n[analytics]\nenabled = false\n\n[feedback]\nenabled = false\n\n[otel]\nexporter = "none"\n')
+again = tomllib.loads(new)
+assert again["model_providers"]["crabinfer"] == cr, "privacy keys changed the provider table"
+open(cfg, "w").write(new)
+extra = {
+    "mode": "from-connect",
+    "connect_files": ["$CODEX_HOME/config.toml", "$CODEX_HOME/crabinfer.config.toml"],
+    "connect_config_sha256_16": digest,
+    "profile": {k: p.get(k) for k in ("model", "model_provider", "model_context_window")},
+    "privacy_keys": ["check_for_update_on_startup = false", "analytics.enabled = false",
+                     "feedback.enabled = false", 'otel.exporter = "none"'],
+    "provider_check": "base_url, wire_api, profile model/provider/context: %s" % ("ok" if not problems else "; ".join(problems)),
+}
+if problems:
+    extra["fail_reason"] = "connect config: " + "; ".join(problems)
+json.dump(extra, open(out, "w"))
+PY
+  CODEX_EXTRA_ARGS=(--profile crabinfer)
+  fetch "$base/metrics" "$T/capture/m0.txt"
+  run_turns_and_verdict "$base" "$ctx" "$T/capture/extra.json"
 }
 
 self_test_writer() {
@@ -402,6 +551,24 @@ self_test_writer() {
   [[ "$(metric_value "$d/m.txt" crabinfer_responses_tool_outputs_total)" == 0 ]] || die "self-test: missing metric"
   if ( SERVER_URL=http://10.0.0.1:8080; mode_server ) >/dev/null 2>&1; then die "self-test: non-loopback server accepted"; fi
   if ( SERVER_URL=http://localhost:8080; mode_server ) >/dev/null 2>&1; then die "self-test: non-numeric host accepted"; fi
+  # The verdict block is replaced idempotently (same fields -> same doc).
+  build_fields "$d/f.json" "[$(cat "$d/turn.json")]" abc true "codex-cli 0.179.0" node18 m 4096 1 1 2 1 0 "$d/warn.txt"
+  printf '{"mode":"from-connect","connect_files":["c"],"privacy_keys":["k"],"provider_check":"ok"}' > "$d/x.json"
+  merge_fields "$d/f.json" "$d/x.json"
+  [[ "$(write_verdict "$d/f.json" "$d/doc.md" "$d/ev.json")" == "CODEX_SMOKE(from-connect): PASS" ]] || die "self-test: from-connect line"
+  cp "$d/doc.md" "$d/doc1.md"
+  write_verdict "$d/f.json" "$d/doc.md" "" >/dev/null
+  cmp -s "$d/doc.md" "$d/doc1.md" || die "self-test: verdict block not idempotent"
+  [[ "$(grep -c '^CODEX_SMOKE' "$d/doc.md")" == 1 ]] && grep -qx '# head' "$d/doc.md" || die "self-test: from-connect doc"
+  printf '{"fail_reason":"connect config: x"}' > "$d/x.json"
+  merge_fields "$d/f.json" "$d/x.json"
+  [[ "$(write_verdict "$d/f.json" "" "")" == "CODEX_SMOKE(from-connect): FAIL (connect config: x)" ]] || die "self-test: from-connect fail"
+  # from-connect root guard: never the real home or below it, only /tmp or /var/tmp.
+  if from_connect_root_ok "$REAL_HOME"; then die "self-test: from-connect root accepted the real home"; fi
+  if from_connect_root_ok "$REAL_HOME/tmp/crabinfer-17-09.x"; then die "self-test: from-connect root accepted a dir under the real home"; fi
+  if from_connect_root_ok "/opt/crabinfer-17-09.x"; then die "self-test: from-connect root accepted a dir outside /tmp"; fi
+  from_connect_root_ok /var/tmp/crabinfer-17-09.x && from_connect_root_ok /tmp/crabinfer-17-09.x || die "self-test: from-connect root refused /tmp"
+  if ( SERVER_URL=http://10.0.0.1:8080; mode_from_connect ) >/dev/null 2>&1; then die "self-test: from-connect non-loopback accepted"; fi
   rm -rf -- "$d"
   log "verdict writer: PASS"
 }
@@ -451,21 +618,24 @@ mode_self_test() {
   echo "codex_smoke self-test: PASS"
 }
 
+CODEX_EXTRA_ARGS=(); CRABINFER_BIN=""
 MODE=""; SERVER_URL=""; MODEL=""; EXPECT_TOOL=0; SHOW_FINAL=0; ALLOW_MODEL_LIMITED=0; TURNS=2; DOC=""; EVIDENCE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --self-test) MODE=self-test ;;
     --capture) MODE=capture ;;
-    --server) MODE=server; SERVER_URL="${2:-}"; shift ;;
-    --from-connect) MODE=from-connect ;;
+    --server) [[ "$MODE" == from-connect ]] || MODE=server; SERVER_URL="${2:-}"; shift ;;
+    --from-connect) MODE=from-connect ;;  # may come before or after --server
+    --url) SERVER_URL="${2:-}"; shift ;;
     --model) MODEL="${2:-}"; shift ;;
+    --crabinfer-bin) CRABINFER_BIN="${2:-}"; shift ;;
     --expect-tool) EXPECT_TOOL=1 ;;
     --allow-model-limited) ALLOW_MODEL_LIMITED=1 ;;
     --show-final) SHOW_FINAL=1 ;;   # debug: final messages to stderr (never to --doc)
     --turns) TURNS="${2:-}"; shift ;;
     --doc) DOC="${2:-}"; shift ;;
     --evidence-out) EVIDENCE="${2:-}"; shift ;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
@@ -475,6 +645,6 @@ case "$MODE" in
   self-test) mode_self_test ;;
   capture) mode_capture ;;
   server) mode_server ;;
-  from-connect) echo "--from-connect is implemented in 17-09"; exit 3 ;;
+  from-connect) mode_from_connect ;;
   *) die "pick a mode: --self-test | --capture | --server <url> | --from-connect" ;;
 esac

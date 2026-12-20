@@ -53,6 +53,7 @@ async fn six_completions(cfg: &crabinfer_server::ServerConfig) -> (f64, f64, Vec
 
 /// OFFL-06: adapt off never swaps; adapt on swaps hot experts in between
 /// steps and the hit rate of the later completions rises.
+// covers: OFFL-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl06_adapt_e2e() {
     let _g = serial();
@@ -84,6 +85,7 @@ async fn offl06_adapt_e2e() {
 
 /// OFFL-07: prefetch on issues and uses ring prefetches; off leaves both
 /// counters at 0. CUDA: the extra PCIe bytes cover every issued expert.
+// covers: OFFL-07
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl07_prefetch_e2e() {
     let _g = serial();
@@ -128,6 +130,7 @@ async fn offl07_prefetch_e2e() {
 
 /// No adapt/prefetch flags: both gauges and counters read 0; the flags are
 /// refused without --expert-offload.
+// covers: OFFL-06, OFFL-07
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn defaults_off() {
     let _g = serial();

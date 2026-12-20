@@ -65,6 +65,7 @@ async fn normalized_total(state: &Arc<AppState>) -> f64 {
         .expect("counter line missing")
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_array_system_ok() {
     let dir = tempfile::tempdir().unwrap();
@@ -75,6 +76,7 @@ async fn messages_array_system_ok() {
     assert!(v["content"][0]["text"].is_string(), "no text: {body}");
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_tool_blocks_ok() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,6 +98,7 @@ async fn messages_tool_blocks_ok() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normalized_counter_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,6 +111,7 @@ async fn normalized_counter_on() {
     assert_eq!(normalized_total(&state).await, 2.0);
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normalized_counter_off() {
     let dir = tempfile::tempdir().unwrap();
@@ -117,6 +121,7 @@ async fn normalized_counter_off() {
     assert_eq!(normalized_total(&state).await, 0.0);
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streaming_path_normalizes_too() {
     let dir = tempfile::tempdir().unwrap();

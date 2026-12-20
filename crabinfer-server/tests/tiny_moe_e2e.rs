@@ -58,6 +58,7 @@ fn metric(text: &str, name: &str) -> Option<f64> {
         .and_then(|v| v.parse().ok())
 }
 
+// covers: FOUND-03, MOE-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tiny_moe_chat_completion_and_metrics() {
     let dir = tempfile::tempdir().unwrap();

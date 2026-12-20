@@ -1,0 +1,56 @@
+{
+  "codex_launch": "node18",
+  "codex_version": "codex-cli 0.179.0",
+  "codex_warnings": [
+    "Command denied by sandbox",
+    "It seems there was an error running the command. Let me try again. I'll first check if I have the necessary permissions to list files in the directory. If I can't list the files, I'll explain that the",
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.",
+    "warning: Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces.",
+    "warning: Model metadata for `Qwen/Qwen2.5-1.5B-Instruct` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."
+  ],
+  "commit": "6d5188130e3c5d329a060eb5362d4c4a2eab4421",
+  "connect_config_sha256_16": "f2ecbabfab47b9ed",
+  "connect_files": [
+    "$CODEX_HOME/config.toml",
+    "$CODEX_HOME/crabinfer.config.toml"
+  ],
+  "expect_tool": true,
+  "max_model_len": 32768,
+  "mode": "from-connect",
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "privacy_keys": [
+    "check_for_update_on_startup = false",
+    "analytics.enabled = false",
+    "feedback.enabled = false",
+    "otel.exporter = \"none\""
+  ],
+  "profile": {
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "model_context_window": 32768,
+    "model_provider": "crabinfer"
+  },
+  "provider_check": "base_url, wire_api, profile model/provider/context: ok",
+  "reason": null,
+  "responses_requests_delta": 3,
+  "tool_calls_delta": 1,
+  "tool_outputs_delta": 1,
+  "tool_round_trip": "yes",
+  "tree_clean": true,
+  "turns": [
+    {
+      "exit_code": 0,
+      "final_message_chars": 291,
+      "latency_s": 23.27,
+      "prompt": "list the files in this directory",
+      "turn": 1
+    },
+    {
+      "exit_code": 0,
+      "final_message_chars": 224,
+      "latency_s": 11.77,
+      "prompt": "what is in hello.txt?",
+      "turn": 2
+    }
+  ],
+  "verdict": "PASS"
+}

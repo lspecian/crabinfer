@@ -14,6 +14,7 @@ const PROMPT: &str = "hello offload";
 
 /// OFFL-01: experts served from the host arena; on CUDA the arena is pinned
 /// and counted in the process pinned gauge.
+// covers: OFFL-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl01_serves_from_arena() {
     let _g = serial();
@@ -49,6 +50,7 @@ async fn offl01_serves_from_arena() {
 }
 
 /// OFFL-01: `--expert-pin-gib 0` keeps the arena pageable and still serves.
+// covers: OFFL-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl01_pageable_fallback() {
     let _g = serial();
@@ -64,6 +66,7 @@ async fn offl01_pageable_fallback() {
 
 /// OFFL-01: dropping the AppState (and its engine) returns the pinned arena
 /// bytes and the host-RAM arena reservation.
+// covers: OFFL-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl01_drop_returns_pinned() {
     use crabinfer_core::serving::host_ram::{HostRamAccountant, HostRamConsumer};
@@ -143,6 +146,7 @@ async fn offl04_child() {
 
 /// OFFL-04: `--n-cpu-moe 2` drops two layers' slots (cache bytes and, on CUDA,
 /// startup VRAM) and turns their assignments into CPU misses.
+// covers: OFFL-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl04_n_cpu_moe() {
     let _g = serial();
@@ -189,6 +193,7 @@ async fn offl04_n_cpu_moe() {
 
 /// OFFL-09: --workers 2 and --max-num-seqs 16 are forced to 1 worker and the
 /// default batch cap 4; two concurrent requests both complete.
+// covers: OFFL-09
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offl09_single_worker_cap() {
     let _g = serial();
@@ -209,6 +214,7 @@ async fn offl09_single_worker_cap() {
 
 /// OFFL-09: an unset --max-model-len defaults to 8192 under offload; an
 /// explicit value is kept.
+// covers: OFFL-09
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl09_max_model_len_default() {
     let _g = serial();
@@ -226,6 +232,7 @@ async fn offl09_max_model_len_default() {
 
 /// Without --expert-offload the same checkpoint serves on Phase 12's path and
 /// /metrics has no offload series; GGUF and non-serving modes are refused.
+// covers: OFFL-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offload_off_no_metrics_and_refusals() {
     let _g = serial();

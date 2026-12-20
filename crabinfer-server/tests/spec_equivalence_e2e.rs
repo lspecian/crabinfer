@@ -36,6 +36,7 @@ async fn metrics(state: &Arc<AppState>) -> String {
     text
 }
 
+// covers: DRAFT-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn greedy_equivalence_http() {
     let dir = tempfile::tempdir().unwrap();
@@ -91,6 +92,7 @@ async fn chat_content(state: &Arc<AppState>, body: Value) -> String {
     v["choices"][0]["message"]["content"].as_str().unwrap_or_else(|| panic!("no content: {v}")).to_string()
 }
 
+// covers: DRAFT-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guided_json_equivalence_http() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +113,7 @@ async fn guided_json_equivalence_http() {
     assert!(verify > 0.0, "guided request was not speculated\n{text}");
 }
 
+// covers: DRAFT-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ngram_equivalence_http() {
     let dir = tempfile::tempdir().unwrap();

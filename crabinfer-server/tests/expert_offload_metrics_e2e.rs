@@ -28,6 +28,7 @@ fn read_all(t: &str) -> Vec<f64> {
 
 /// OFFL-08: counters and the per-request histogram move with generation, and
 /// hits + misses equals computed tokens x MoE layers x top_k.
+// covers: OFFL-08
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl08_metrics_move() {
     let _g = serial();
@@ -77,6 +78,7 @@ async fn offl08_metrics_move() {
 
 /// OFFL-02: misses run on the CPU while hits run on the GPU; deterministic
 /// across two fresh servers.
+// covers: OFFL-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl02_cpu_concurrent() {
     let _g = serial();
@@ -118,6 +120,7 @@ async fn offl02_cpu_concurrent() {
 
 /// `--dump-routing`: one JSONL record per (step, MoE layer, phase) with top-k
 /// ids; refused without `--expert-offload`.
+// covers: OFFL-08
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dump_routing_jsonl_http() {
     let _g = serial();
