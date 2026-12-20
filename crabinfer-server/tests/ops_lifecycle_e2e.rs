@@ -375,6 +375,33 @@ async fn teardown_returns_host_reservations() {
     assert_eq!(metric_sum(&metrics(&st).await, "crabinfer_host_ram_reserved_bytes"), 0.0);
 }
 
+// covers: OPS-04
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_running_count_returns_to_zero() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let st = fixture_state(dir.path(), |_| {});
+    let body = |stream: bool| {
+        json!({"model": "x", "max_tokens": 4, "stream": stream,
+               "messages": [{"role": "user", "content": "hello"}]})
+    };
+    let (s, v) = post_json(&st, "/v1/messages", body(false)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = post_json(&st, "/v1/messages", body(true)).await;
+    assert_eq!(s, StatusCode::OK);
+    // The streaming producer task ends right after the body is read.
+    let t0 = Instant::now();
+    loop {
+        let t = metrics(&st).await;
+        if metric(&t, "crabinfer_requests_running") == 0.0 {
+            assert_eq!(metric(&t, "crabinfer_active_requests"), 0.0);
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "requests_running stuck after /v1/messages\n{t}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// CUDA build: unload a CUDA engine through the HTTP path and check Gate A
 /// (primary context inactive, no engine alive, pinned back to the start).
 // covers: OPS-02
