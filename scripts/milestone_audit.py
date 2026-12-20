@@ -599,8 +599,24 @@ def gpu_lock_busy(lock):
     return r.returncode == 75
 
 
+def gate_env():
+    """Child env: CRABINFER_EXPECT_GATE from the 17-01-SUMMARY `GATE:` line when unset
+    (ops_lifecycle_cuda reads it)."""
+    env = dict(os.environ)
+    if not env.get("CRABINFER_EXPECT_GATE"):
+        p = PLANNING + "/phases/17-ops-ux/17-01-SUMMARY.md"
+        try:
+            m = re.search(r"^GATE: (A|B)\b", open(p, encoding="utf-8").read(), re.M)
+        except OSError:
+            m = None
+        if m:
+            env["CRABINFER_EXPECT_GATE"] = m.group(1)
+    return env
+
+
 def run_tests(repo, tests, cuda_enabled, lock, log=print):
     """Runs each unique test once; returns {key: {status, cmd, tail}}."""
+    env = gate_env()
     results, uniq = {}, {}
     for t in tests:
         uniq.setdefault(test_key(t), t)
@@ -619,7 +635,7 @@ def run_tests(repo, tests, cuda_enabled, lock, log=print):
         if t["cuda"]:
             cmd = ["flock", "-w", str(LOCK_WAIT_S), lock] + cmd
         log("[audit] build: %s" % " ".join(cmd))
-        r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S)
+        r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S, env=env)
         if r.returncode != 0:
             log("[audit] build failed (tests of this crate will fail):\n" + "\n".join(r.stderr.splitlines()[-20:]))
     for idx, t in enumerate(order, 1):
@@ -631,7 +647,7 @@ def run_tests(repo, tests, cuda_enabled, lock, log=print):
         t0 = time.time()
         timeout = TEST_TIMEOUT_S + (LOCK_WAIT_S if t["cuda"] else 0)
         try:
-            r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=timeout, env=env)
             out, rc, to = r.stdout + "\n" + r.stderr, r.returncode, False
         except subprocess.TimeoutExpired as e:
             out = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
