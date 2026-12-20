@@ -368,28 +368,31 @@ pub fn offload_kept_free(reserve: u64, activations: u64) -> u64 {
     vram_floor(reserve) + activations + MARGIN
 }
 
-/// Non-expert weight bytes the offload loader keeps resident in VRAM (the
-/// 14-07 VRAM diet, `VramDiet`), from the stored bytes: the embedding table
-/// stays on the host unless the lm_head is tied to it (then the lm_head needs
-/// its own device copy of the same size). The raw GPTQ qweights are replaced
-/// by their Marlin copy (same 4-bit data), so they count once.
-pub fn offload_resident_non_expert(non_expert_bytes: u64, embed_bytes: u64, host_embed: bool, tied_embeddings: bool) -> u64 {
+/// Non-expert weight bytes an offload start keeps committed on the device
+/// (the 14-07 VRAM diet, `VramDiet`), from the stored bytes:
+/// - the embedding table stays on the host unless the lm_head is tied to it
+///   (then the lm_head needs its own device copy of the same size);
+/// - on CUDA the raw GPTQ qweights stay counted: `release_raw_gptq` drops
+///   them after the Marlin repack, but the bytes go back to the CUDA memory
+///   pool, not to the device (the loader's measured "Marlin VRAM delta" is 0
+///   on the RTX 3060). Later allocations reuse part of that pool memory, so
+///   the process can end up below this figure (an upper bound, never above).
+pub fn offload_resident_non_expert(
+    non_expert_bytes: u64,
+    embed_bytes: u64,
+    host_embed: bool,
+    tied_embeddings: bool,
+    raw_gptq_qweight: u64,
+    cuda: bool,
+) -> u64 {
+    let mut b = non_expert_bytes;
     if host_embed && !tied_embeddings {
-        non_expert_bytes.saturating_sub(embed_bytes)
-    } else {
-        non_expert_bytes
+        b = b.saturating_sub(embed_bytes);
     }
-}
-
-/// Load-time peak of the non-expert weights: the resident set plus the raw
-/// GPTQ qweights, which exist next to their Marlin copy until
-/// `release_raw_gptq` (CUDA only).
-pub fn offload_load_peak_non_expert(resident: u64, raw_gptq_qweight: u64, cuda: bool) -> u64 {
     if cuda {
-        resident + raw_gptq_qweight
-    } else {
-        resident
+        b += raw_gptq_qweight;
     }
+    b
 }
 
 /// VRAM of the transient prefill ring (CUDA) the store allocates while a cached

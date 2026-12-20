@@ -889,7 +889,7 @@ mod tests {
         let meta = crate::serving::planner::ModelMeta::read(d.path()).unwrap();
         assert_eq!(meta.embed_bytes, dh.embed_host_bytes, "planner embed bytes = loader's host table");
         assert_eq!(
-            crate::serving::expert_offload::budget::offload_resident_non_expert(meta.non_expert_bytes, meta.embed_bytes, true, meta.tied_embeddings),
+            crate::serving::expert_offload::budget::offload_resident_non_expert(meta.non_expert_bytes, meta.embed_bytes, true, meta.tied_embeddings, meta.gptq_qweight_bytes, false),
             if meta.tied_embeddings { meta.non_expert_bytes } else { meta.non_expert_bytes - dh.embed_host_bytes }
         );
         let moe = meta.moe.as_ref().unwrap();

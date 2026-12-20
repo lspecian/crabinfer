@@ -374,7 +374,11 @@ fn offload_rows_moe() {
     let spec = KvCacheSpec::new(c.kv, m.serving_dtype, &m.kv_cfg, m.num_kv_layers, 16).unwrap();
     let t = offload::vram_terms(&m, &hw, &req, &spec, c.max_model_len);
     let ring = if cache_slots < (48 - n_cpu_moe) * 128 { t.ring } else { 0 };
-    assert_eq!(t.weights, m.non_expert_bytes - m.embed_bytes + offload::OFFLOAD_STARTUP_OVERHEAD_BYTES, "embed_tokens stays on the host");
+    assert_eq!(
+        t.weights,
+        m.non_expert_bytes - m.embed_bytes + m.gptq_qweight_bytes + offload::OFFLOAD_WEIGHTS_OVERHEAD_BYTES,
+        "embed_tokens stays on the host; the raw GPTQ bytes stay in the CUDA pool"
+    );
     assert_eq!(c.vram_need, CUDA_CTX_OVERHEAD_BYTES + t.weights + ring + t.kv_bytes + cache_slots as u64 * per_slot);
     assert_eq!(c.vram_reserved, t.activations + t.floor + eb::MARGIN);
     assert!(c.vram_need + c.vram_reserved <= hw.vram_free);
@@ -467,53 +471,64 @@ fn qwen3_30b_gptq() -> ModelMeta {
     m
 }
 
-/// The 17-07 3060 row (docs/validation/autofit-3060-offload.md): k8v4, ctx
-/// 16384, n_cpu_moe 0, 5788 MiB free. Every term the server logged at that
-/// start comes out of the same budget functions here.
+/// Two recorded 3060 starts of the 30B (docs/validation/autofit-3060-offload.md),
+/// 5788 MiB free: the 17-07 run (k8v4, 16384) and the re-fit run (bf16, 8192).
+/// Per start: (kv, ctx, kv blocks, bytes/block, activations MiB, server cache
+/// budget MiB, server slots, measured PID MiB after one chat).
+const RECORDED_30B: [(KVCacheDType, usize, usize, usize, u64, f64, usize, u64); 2] = [
+    (KVCacheDType::K8V4, 16384, 4096, 651_264, 896, 446.1, 176, 4398),
+    (KVCacheDType::Auto, 8192, 2048, 1_572_864, 448, 126.1, 49, 4878),
+];
+
+/// Every term the server logged at those starts comes out of the same budget
+/// functions; the planner's slots never exceed the server's and its VRAM
+/// need is within the OPS-06 tolerance of the measurement.
 #[test]
 fn offload_row_pins_server_budget_30b() {
     use crate::serving::expert_offload::budget as eb;
     const MIB: u64 = 1 << 20;
     let m = qwen3_30b_gptq();
     let mut hw = HardwareInfo::fixed(5804, 30720);
-    hw.vram_free = 6_069_157_888; // 5788 MiB, the planner's input on that run
-    let req = PlanRequest { kv_modes: vec![KVCacheDType::K8V4], contexts: vec![16384], ..PlanRequest::default() };
-    let spec = KvCacheSpec::new(KVCacheDType::K8V4, m.serving_dtype, &m.kv_cfg, m.num_kv_layers, 16).unwrap();
-    let t = offload::vram_terms(&m, &hw, &req, &spec, 16384);
-    // Server log: "KV cache: 4096 blocks ... 651264 bytes/block".
-    assert_eq!((t.kv_blocks, spec.bytes_per_block()), (4096, 651_264));
-    // Server log: "offload prefill activation estimate 896.0 MiB ... reserving the estimate".
-    assert_eq!(t.activations, 896 * MIB);
-    // Server log: "ring 32 slots (81.0 MiB)"; floor 256 MiB, margin 64 MiB.
+    hw.vram_free = 6_069_157_888; // 5788 MiB, the planner's input on both runs
     let per_slot = offload::expert_slot_bytes(m.moe.as_ref().unwrap());
-    assert_eq!(t.ring, 32 * per_slot);
-    assert_eq!((t.floor, t.kept_free), (256 * MIB, (896 + 256 + 64) * MIB));
-    // embed_tokens (593.5 MiB) is host RAM; the raw GPTQ copy only exists at load.
-    let stored = m.non_expert_bytes - m.embed_bytes;
-    assert_eq!(t.weights, stored + offload::OFFLOAD_STARTUP_OVERHEAD_BYTES);
-    assert_eq!(t.weights_peak, stored + m.gptq_qweight_bytes);
-    // Server's sizing call on the free VRAM it measured (budget 446.1 MiB ->
-    // free0 = 446.1 + 1216 MiB) gives its 176 slots: one function, both sides.
-    let server_free0 = (446.1 * MIB as f64) as u64 + t.kept_free;
-    assert_eq!(eb::plan_offload_cache(Some(server_free0), 0, t.activations, per_slot, None).slots, 176);
-    // The planner's row is that function on its own free estimate.
-    let rows: Vec<PlanRow> = plan(&m, &hw, &req, &Phase14OffloadBudget)
-        .into_iter()
-        .filter(|r| matches!(r.offload, OffloadChoice::Experts { n_cpu_moe: 0, .. }))
-        .collect();
-    assert_eq!(rows.len(), 1);
-    let r = &rows[0];
-    assert!(r.fits, "{r:?}");
-    let planned = eb::plan_offload_cache(Some(t.free_for_cache), 0, t.activations, per_slot, None);
-    let OffloadChoice::Experts { cache_slots, .. } = r.offload else { unreachable!() };
-    assert_eq!(cache_slots, planned.slots);
-    // ... and lands within 2% of the server's 176 slots on that start.
-    assert!(cache_slots.abs_diff(176) <= 4, "planner {cache_slots} slots vs server 176");
-    assert_eq!(r.vram_need, CUDA_CTX_OVERHEAD_BYTES + t.weights + t.ring + t.kv_bytes + cache_slots as u64 * per_slot);
-    // Measured 4398 MiB (server PID after one chat); OPS-06 tolerance max(15%, 300 MiB).
-    let measured = 4398 * MIB;
-    let tol = ((measured as f64 * 0.15) as u64).max(300 * MIB);
-    assert!(r.vram_need.abs_diff(measured) <= tol, "predicted {} MiB vs measured 4398 MiB", r.vram_need / MIB);
+    for (kv, ctx, blocks, bpb, act_mib, server_budget_mib, server_slots, measured_mib) in RECORDED_30B {
+        let req = PlanRequest { kv_modes: vec![kv], contexts: vec![ctx], ..PlanRequest::default() };
+        let spec = KvCacheSpec::new(kv, m.serving_dtype, &m.kv_cfg, m.num_kv_layers, 16).unwrap();
+        let t = offload::vram_terms(&m, &hw, &req, &spec, ctx);
+        // Server log: "KV cache: N blocks ... bytes/block".
+        assert_eq!((t.kv_blocks, spec.bytes_per_block()), (blocks, bpb), "{kv:?}");
+        // Server log: "offload prefill activation estimate X MiB ... reserving the estimate".
+        assert_eq!(t.activations, act_mib * MIB, "{kv:?}");
+        // Server log: "ring 32 slots (81.0 MiB)"; floor 256 MiB, margin 64 MiB.
+        assert_eq!(t.ring, 32 * per_slot);
+        assert_eq!((t.floor, t.kept_free), (256 * MIB, (act_mib + 256 + 64) * MIB));
+        // Budget table: 1613.0 MiB non-expert = stored - embed_tokens + raw GPTQ
+        // (kept by the CUDA pool) + 112.4 MiB device growth.
+        assert_eq!(t.weights, m.non_expert_bytes - m.embed_bytes + m.gptq_qweight_bytes + offload::OFFLOAD_WEIGHTS_OVERHEAD_BYTES);
+        assert!(t.weights.abs_diff(1613 * MIB) <= 16 * MIB, "{} MiB", t.weights / MIB);
+        // The server's sizing call on the free VRAM it measured (budget + kept
+        // free) gives its slots: one function on both sides.
+        let server_free0 = (server_budget_mib * MIB as f64) as u64 + t.kept_free;
+        assert_eq!(eb::plan_offload_cache(Some(server_free0), 0, t.activations, per_slot, None).slots, server_slots);
+        // The planner's row is that function on its own free estimate.
+        let rows: Vec<PlanRow> = plan(&m, &hw, &req, &Phase14OffloadBudget)
+            .into_iter()
+            .filter(|r| matches!(r.offload, OffloadChoice::Experts { n_cpu_moe: 0, .. }))
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert!(r.fits, "{r:?}");
+        let planned = eb::plan_offload_cache(Some(t.free_for_cache), 0, t.activations, per_slot, None);
+        let OffloadChoice::Experts { cache_slots, .. } = r.offload else { unreachable!() };
+        assert_eq!(cache_slots, planned.slots);
+        assert!(cache_slots > 0 && cache_slots <= server_slots, "planner {cache_slots} vs server {server_slots} slots");
+        assert_eq!(r.vram_need, CUDA_CTX_OVERHEAD_BYTES + t.weights + t.ring + t.kv_bytes + cache_slots as u64 * per_slot);
+        // Measured PID VRAM after one chat; OPS-06 tolerance max(15%, 300 MiB);
+        // the prediction is an upper bound.
+        let measured = measured_mib * MIB;
+        let tol = ((measured as f64 * 0.15) as u64).max(300 * MIB);
+        assert!(r.vram_need >= measured && r.vram_need - measured <= tol, "{kv:?}: predicted {} MiB vs measured {measured_mib} MiB", r.vram_need / MIB);
+    }
 }
 
 /// Small fixture: every offload-row term is the budget function of the meta.
@@ -544,8 +559,8 @@ fn offload_row_pins_budget_small() {
     let req = PlanRequest { contexts: vec![4096], kv_modes: vec![KVCacheDType::Auto], reserve_mib: 32, ..PlanRequest::default() };
     let spec = KvCacheSpec::new(KVCacheDType::Auto, m.serving_dtype, &m.kv_cfg, 4, 16).unwrap();
     let t = offload::vram_terms(&m, &hw, &req, &spec, 4096);
-    let overhead = offload::OFFLOAD_STARTUP_OVERHEAD_BYTES;
-    assert_eq!(t.weights, eb::offload_resident_non_expert(m.non_expert_bytes, m.embed_bytes, true, false) + overhead);
+    let overhead = offload::OFFLOAD_WEIGHTS_OVERHEAD_BYTES;
+    assert_eq!(t.weights, eb::offload_resident_non_expert(m.non_expert_bytes, m.embed_bytes, true, false, 0, true) + overhead);
     assert_eq!(t.weights, m.non_expert_bytes - m.embed_bytes + overhead);
     assert_eq!(t.floor, eb::vram_floor(32 << 20));
     assert_eq!(t.ring, eb::offload_ring_bytes(per_slot, 8, crate::serving::expert_offload::ring::DEFAULT_RING_SLOTS, false));

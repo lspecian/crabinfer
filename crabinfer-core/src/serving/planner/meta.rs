@@ -95,8 +95,8 @@ pub struct ModelMeta {
     /// needs a device copy for the lm_head, so the host table saves no VRAM.
     pub tied_embeddings: bool,
     /// Non-expert GPTQ `*.qweight` bytes. Under offload on CUDA the loader
-    /// repacks them for Marlin and then releases the raw copy, so both exist
-    /// only during the load (the load-time peak).
+    /// repacks them for Marlin and releases the raw copy, whose bytes stay in
+    /// the CUDA memory pool (`budget::offload_resident_non_expert`).
     pub gptq_qweight_bytes: u64,
     pub moe: Option<MoeMeta>,
     pub weight_format: WeightFormat,

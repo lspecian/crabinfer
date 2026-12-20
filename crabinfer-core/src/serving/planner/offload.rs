@@ -6,9 +6,9 @@
 //! `plan_offload_cache`, the same call the server's `size_expert_cache` makes.
 //!
 //! Per row (17-07 re-fit): VRAM need = context overhead + resident non-expert
-//! weights (the loader's VRAM diet: embed_tokens on the host, plus the measured
-//! `OFFLOAD_STARTUP_OVERHEAD_BYTES`) + ring + KV +
-//! cache, i.e. the process VRAM once serving. `vram_reserved` = activations +
+//! weights (the loader's VRAM diet: embed_tokens on the host; raw GPTQ bytes
+//! kept by the CUDA pool; the measured `OFFLOAD_WEIGHTS_OVERHEAD_BYTES`) + ring
+//! + KV + cache, i.e. an upper bound of the process VRAM once serving. `vram_reserved` = activations +
 //! floor + margin, kept free and not allocated. RAM = the arena (every routed
 //! expert in Q4_0 on the host, as the Phase 14 loader lays it out). One worker
 //! and a batch cap (OFFL-09) always apply under offload.
@@ -22,17 +22,14 @@ use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvQuantMode};
 
 const MIB: u64 = 1 << 20;
 
-/// VRAM an expert-offload start holds when the server sizes the cache, beyond
-/// [`CUDA_CTX_OVERHEAD_BYTES`] + the stored resident non-expert bytes + ring +
-/// KV. Measured on the RTX 3060 Laptop with Qwen3-30B-A3B-GPTQ-Int4 (17-07
-/// re-fit, docs/validation/autofit-3060-offload.md): the server's cache budget
-/// of 446.1 MiB puts its free VRAM at sizing at 1662 MiB, 238 MiB below
-/// `5788 - 192 - 1068.5 (non-expert minus embed_tokens) - 81 (ring) - 2544 (KV)`.
-/// It is the device-side growth of the non-expert weights over their stored
-/// bytes (F32 router and RoPE tables, Marlin scales next to the GPTQ ones,
-/// allocator rounding) plus engine buffers live at that moment. Rounded up to
-/// 16 MiB; counted as resident, so the row's VRAM need is an upper bound.
-pub const OFFLOAD_STARTUP_OVERHEAD_BYTES: u64 = 240 << 20;
+/// Device-side growth of the non-expert weights over their stored bytes under
+/// expert offload: F32 router gates and RoPE tables, Marlin scales next to the
+/// GPTQ ones, allocator rounding. Measured on the RTX 3060 Laptop with
+/// Qwen3-30B-A3B-GPTQ-Int4 (17-07 re-fit, docs/validation/autofit-3060-offload.md):
+/// the server's budget table shows 1613.0 MiB of non-expert weights (ring
+/// excluded) against 1500.6 MiB stored (1662.2 non-expert - 593.5 embed_tokens
+/// + 432.0 raw GPTQ qweight), i.e. 112.4 MiB; rounded up to 16 MiB.
+pub const OFFLOAD_WEIGHTS_OVERHEAD_BYTES: u64 = 128 << 20;
 
 /// Offload rows from Phase 14's budget functions.
 pub struct Phase14OffloadBudget;
@@ -73,8 +70,9 @@ pub fn n_cpu_moe_grid(layers: usize) -> Vec<usize> {
 /// context overhead + resident non-expert weights + ring + KV + cache. The
 /// activation reserve, the floor and the margin are headroom the server keeps
 /// free, not memory it allocates; they are `vram_reserved` of the row and
-/// must fit next to the need. The load-time peak (raw GPTQ next to its Marlin
-/// copy) is checked separately and is not part of the figure.
+/// must fit next to the need. The figure is an upper bound: the raw GPTQ bytes
+/// released after the Marlin repack stay in the CUDA pool, and later
+/// allocations reuse an unpredictable part of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffloadVramTerms {
     pub batch: usize,
@@ -85,11 +83,9 @@ pub struct OffloadVramTerms {
     pub floor: u64,
     /// `budget::offload_kept_free`: activations + floor + margin.
     pub kept_free: u64,
-    /// Non-expert weights resident in VRAM (`budget::offload_resident_non_expert`
-    /// + [`OFFLOAD_STARTUP_OVERHEAD_BYTES`]).
+    /// Non-expert weights committed on the device (`budget::offload_resident_non_expert`
+    /// + [`OFFLOAD_WEIGHTS_OVERHEAD_BYTES`]).
     pub weights: u64,
-    /// Load-time peak of the non-expert weights (`budget::offload_load_peak_non_expert`).
-    pub weights_peak: u64,
     /// Transient prefill ring (`budget::offload_ring_bytes`), present while a
     /// cached layer is not fully resident.
     pub ring: u64,
@@ -119,10 +115,9 @@ pub fn vram_terms(m: &ModelMeta, hw: &HardwareInfo, req: &PlanRequest, kv: &KvCa
         head_size: c.head_size,
         max_model_len: ctx,
     });
-    let stored = eb::offload_resident_non_expert(m.non_expert_bytes, m.embed_bytes, true, m.tied_embeddings);
     let cuda = !matches!(hw.device, super::PlanDevice::Cpu);
-    let weights = stored + if cuda { OFFLOAD_STARTUP_OVERHEAD_BYTES } else { 0 };
-    let weights_peak = eb::offload_load_peak_non_expert(stored, m.gptq_qweight_bytes, cuda);
+    let weights = eb::offload_resident_non_expert(m.non_expert_bytes, m.embed_bytes, true, m.tied_embeddings, m.gptq_qweight_bytes, cuda)
+        + if cuda { OFFLOAD_WEIGHTS_OVERHEAD_BYTES } else { 0 };
     let ring = if cuda {
         eb::offload_ring_bytes(expert_slot_bytes(moe), moe.experts, DEFAULT_RING_SLOTS, req.offload_prefetch)
     } else {
@@ -137,7 +132,6 @@ pub fn vram_terms(m: &ModelMeta, hw: &HardwareInfo, req: &PlanRequest, kv: &KvCa
         floor: eb::vram_floor(reserve),
         kept_free: eb::offload_kept_free(reserve, activations),
         weights,
-        weights_peak,
         ring,
         free_for_cache,
     }
@@ -167,7 +161,7 @@ impl OffloadBudget for Phase14OffloadBudget {
             let need = CUDA_CTX_OVERHEAD_BYTES + t.weights + ring + t.kv_bytes + cache;
             let mut notes = vec![format!("single worker, batch cap {}", t.batch)];
             notes.push(format!(
-                "VRAM need is resident; keeps {:.0} MiB free (activations {:.0}, floor {:.0}, margin {:.0})",
+                "VRAM need is resident (upper bound); keeps {:.0} MiB free (activations {:.0}, floor {:.0}, margin {:.0})",
                 t.kept_free as f64 / MIB as f64,
                 t.activations as f64 / MIB as f64,
                 t.floor as f64 / MIB as f64,
@@ -181,13 +175,6 @@ impl OffloadBudget for Phase14OffloadBudget {
             if t.free_for_cache < t.kept_free {
                 fits = false;
                 notes.push("non-expert weights + KV + activations + floor exceed VRAM".to_string());
-            }
-            if CUDA_CTX_OVERHEAD_BYTES + t.weights_peak + t.ring > hw.vram_free {
-                fits = false;
-                notes.push(format!(
-                    "load peak {:.0} MiB (raw GPTQ + Marlin copy before the release) exceeds free VRAM",
-                    (CUDA_CTX_OVERHEAD_BYTES + t.weights_peak + t.ring) as f64 / MIB as f64
-                ));
             }
             match &arena_plan {
                 Ok(_) => {}
