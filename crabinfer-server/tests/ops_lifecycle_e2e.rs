@@ -440,3 +440,199 @@ async fn cuda_unload_releases_context() {
 }
 
 // ── lazy / idle (17-10) ──
+
+async fn health_loaded(state: &Arc<AppState>) -> bool {
+    let (s, v) = get_json(state, "/health").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["loaded"].as_bool().unwrap_or_else(|| panic!("no loaded field: {v}"))
+}
+
+/// Poll /health every 50 ms until `loaded == want` or `limit` passes; returns
+/// the elapsed time at the first `loaded == want`. For `want == false` it then
+/// waits (up to 5 s more) for `state == "unloaded"`: `loaded` turns false when
+/// the teardown starts, the unload counters move when it ends.
+async fn wait_loaded(state: &Arc<AppState>, want: bool, limit: Duration) -> Option<Duration> {
+    let t0 = Instant::now();
+    let seen = loop {
+        if health_loaded(state).await == want {
+            break t0.elapsed();
+        }
+        if t0.elapsed() > limit {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    if !want {
+        let t1 = Instant::now();
+        while get_json(state, "/health").await.1["state"] != "unloaded" {
+            assert!(t1.elapsed() < Duration::from_secs(5), "teardown did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    Some(seen)
+}
+
+const IDLE_UNLOADS: &str = "crabinfer_model_unloads_total{reason=\"idle\"}";
+
+// covers: OPS-03, OPS-04
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lazy_start() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // The eager reference (same directory, so the same id).
+    let (eager_id, eager_len) = {
+        let st = fixture_state(dir.path(), |_| {});
+        let (_, v) = get_json(&st, "/v1/models").await;
+        let r = (v["data"][0]["id"].clone(), v["data"][0]["max_model_len"].clone());
+        assert_eq!(unload(&st, "").await.0, StatusCode::OK);
+        r
+    };
+    assert!(eager_id.is_string() && eager_len.as_u64().unwrap() > 0);
+
+    let st = fixture_state(dir.path(), |c| c.lazy = true);
+    let t = metrics(&st).await;
+    assert_eq!(metric(&t, "crabinfer_model_loads_total"), 0.0);
+    assert_eq!(metric(&t, "crabinfer_model_loaded"), 0.0);
+    assert_eq!(metric(&t, "crabinfer_engines_live"), 0.0);
+    let (s, h) = get_json(&st, "/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["loaded"], false);
+    assert_eq!(h["state"], "unloaded");
+    assert_eq!(h["lazy"], true);
+    assert_eq!(get_text(&st, "/ready").await.0, StatusCode::OK, "unloaded + auto-load can serve");
+
+    let (s, v) = get_json(&st, "/v1/models").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["data"][0]["id"], eager_id, "{v}");
+    assert_eq!(v["data"][0]["status"], "unloaded");
+    assert_eq!(v["data"][0]["max_model_len"], eager_len);
+
+    let (s, v) = post_json(&st, "/v1/tokenize", json!({"model": "x", "prompt": "hello world"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!v["tokens"].as_array().expect("tokens").is_empty(), "{v}");
+    assert_eq!(metric(&metrics(&st).await, "crabinfer_model_loads_total"), 0.0, "tokenize stays lazy");
+
+    let (s, v) = chat(&st, "first request").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let t = metrics(&st).await;
+    assert_eq!(metric(&t, "crabinfer_model_loads_total"), 1.0);
+    assert_eq!(metric(&t, "crabinfer_engines_live"), 1.0);
+    assert!(health_loaded(&st).await);
+    let (_, v) = get_json(&st, "/v1/models").await;
+    assert_eq!(v["data"][0]["id"], eager_id);
+    assert_eq!(v["data"][0]["max_model_len"], eager_len);
+    assert_eq!(unload(&st, "").await.0, StatusCode::OK);
+}
+
+// covers: OPS-02
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_unload() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let st = fixture_state(dir.path(), |c| c.idle_unload_secs = Some(1));
+    let (s, h) = get_json(&st, "/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["idle_unload_s"], 1, "{h}");
+    assert_eq!(chat(&st, "hello").await.0, StatusCode::OK);
+    let took = wait_loaded(&st, false, Duration::from_secs(3)).await;
+    assert!(took.is_some(), "not unloaded within 3 s of the last request");
+    let t = metrics(&st).await;
+    assert_eq!(metric(&t, IDLE_UNLOADS), 1.0);
+    assert_eq!(metric(&t, "crabinfer_engines_live"), 0.0);
+    assert_eq!(metric(&t, "crabinfer_model_unloads_total{reason=\"api\"}"), 0.0);
+
+    let (s, v) = chat(&st, "after idle").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(metric(&metrics(&st).await, "crabinfer_model_loads_total"), 2.0);
+    // And the reloaded engine is idle-unloaded again.
+    assert!(wait_loaded(&st, false, Duration::from_secs(3)).await.is_some());
+    assert_eq!(metric(&metrics(&st).await, IDLE_UNLOADS), 2.0);
+}
+
+// covers: OPS-02
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_never_during_stream() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let st = fixture_state(dir.path(), |c| c.idle_unload_secs = Some(1));
+    let (s, body) = start_held_stream(&st, chat_body("hold me", 8, true)).await;
+    assert_eq!(s, StatusCode::OK);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(2500) {
+        assert!(health_loaded(&st).await, "unloaded while a stream was held ({:?})", t0.elapsed());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(metric(&metrics(&st).await, IDLE_UNLOADS), 0.0);
+    drop(body);
+    assert!(wait_loaded(&st, false, Duration::from_secs(3)).await.is_some(), "no idle unload after the stream ended");
+    assert_eq!(metric(&metrics(&st).await, IDLE_UNLOADS), 1.0);
+}
+
+// covers: OPS-02
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_counts_from_load() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let st = fixture_state(dir.path(), |c| {
+        c.lazy = true;
+        c.idle_unload_secs = Some(2);
+    });
+    // Longer than the idle period before any load: nothing to unload.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let (s, v) = load(&st).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let since_load = wait_loaded(&st, false, Duration::from_secs(4)).await.expect("idle unload within 4 s of /load");
+    assert!(since_load >= Duration::from_millis(1900), "unloaded {since_load:?} after /load (< idle 2 s)");
+    assert_eq!(metric(&metrics(&st).await, IDLE_UNLOADS), 1.0);
+}
+
+// covers: OPS-02
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_counts_from_completion() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let st = fixture_state(dir.path(), |c| c.idle_unload_secs = Some(2));
+    let (s, body) = start_held_stream(&st, chat_body("long request", 8, true)).await;
+    assert_eq!(s, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(body);
+    let since_done = wait_loaded(&st, false, Duration::from_secs(4)).await.expect("idle unload after completion");
+    assert!(since_done >= Duration::from_millis(1900), "unloaded {since_done:?} after completion (< idle 2 s)");
+    assert_eq!(metric(&metrics(&st).await, IDLE_UNLOADS), 1.0);
+}
+
+// covers: OPS-01, OPS-04
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_auto_load() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let st = fixture_state(dir.path(), |c| c.auto_load = false);
+    assert_eq!(get_text(&st, "/ready").await.0, StatusCode::OK, "loaded: ready");
+    assert_eq!(unload(&st, "").await.0, StatusCode::OK);
+    let (s, v) = chat(&st, "hello").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(v.to_string().contains("POST /load"), "{v}");
+    assert_eq!(get_text(&st, "/ready").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let (s, h) = get_json(&st, "/health").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["loaded"], false);
+    assert_eq!(metric(&metrics(&st).await, "crabinfer_model_loads_total"), 1.0, "no request-triggered load");
+    assert_eq!(load(&st).await.0, StatusCode::OK);
+    assert_eq!(chat(&st, "after load").await.0, StatusCode::OK);
+    assert_eq!(get_text(&st, "/ready").await.0, StatusCode::OK);
+}
+
+// covers: OPS-03
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lazy_requires_serving() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let e = build_state(&config(dir.path(), |c| {
+        c.serving = false;
+        c.lazy = true;
+    }))
+    .err()
+    .expect("refused")
+    .to_string();
+    assert_eq!(e, "--lazy requires --serving");
+}

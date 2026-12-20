@@ -464,3 +464,44 @@ fn idle_tick_bounds() {
     assert_eq!(idle_tick(Duration::from_millis(100)), Duration::from_millis(50));
     assert_eq!(idle_tick(Duration::from_secs(60)), Duration::from_secs(1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_slot_idle_rechecks_under_lock() {
+    let l = FakeLoader::new(Duration::ZERO, 0);
+    let idle = Duration::from_millis(200);
+    let s = slot_with(&l, SlotOptions { idle_unload: Some(idle), ..SlotOptions::default() });
+    s.load().await.unwrap();
+    // Too recent: refused.
+    assert!(s.unload_impl(None, UnloadReason::Idle, Some(idle)).await.is_err());
+    // A held lease: refused even after the idle period (Pitfall 6).
+    let lease = s.try_admit().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(s.unload_impl(None, UnloadReason::Idle, Some(idle)).await.is_err());
+    assert_eq!(s.phase(), SlotPhase::Ready);
+    run_request(&lease).await;
+    drop(lease);
+    // The watcher (started by load()) unloads once the lease has been gone for `idle`.
+    let t0 = Instant::now();
+    wait_phase(&s, SlotPhase::Unloaded).await;
+    assert!(t0.elapsed() >= Duration::from_millis(190), "{:?}", t0.elapsed());
+    assert_eq!(s.counters().unloads_idle, 1);
+    assert_eq!(s.counters().unloads_api, 0);
+    // Not Ready: the idle path is a no-op.
+    assert!(s.unload_impl(None, UnloadReason::Idle, Some(idle)).await.is_err());
+    assert_eq!(s.counters().unloads_idle, 1);
+    // The next acquire reloads.
+    drop(s.acquire().await.unwrap());
+    assert_eq!(s.counters().loads_total, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_slot_watcher_exits_with_slot() {
+    let l = FakeLoader::new(Duration::ZERO, 0);
+    let s = slot_with(&l, SlotOptions { idle_unload: Some(Duration::from_millis(100)), ..SlotOptions::default() });
+    s.spawn_background();
+    s.spawn_background(); // idempotent
+    let w = Arc::downgrade(&s);
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(w.upgrade().is_none(), "the watcher holds no strong ref");
+}
