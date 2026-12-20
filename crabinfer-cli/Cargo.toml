@@ -36,7 +36,17 @@ rustyline = "14"
 # Hidden password input for API keys
 rpassword = "7"
 # [17-08 connect]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml_edit = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+dirs = "5"
 
 [dev-dependencies]
 # [17-08 connect]
+tempfile = "3"
+toml = "0.8"
+crabinfer-core = { path = "../crabinfer-core", default-features = false, features = ["providers", "test-fixtures"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 

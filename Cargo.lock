@@ -776,12 +776,20 @@ dependencies = [
 name = "crabinfer-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "crabinfer-core",
  "crabinfer-server",
+ "dirs 5.0.1",
+ "reqwest",
  "rpassword",
  "rustyline",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "toml 0.8.23",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
