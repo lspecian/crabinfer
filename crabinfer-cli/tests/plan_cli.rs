@@ -179,3 +179,49 @@ fn plan_cli_bad_path() {
     assert_eq!(code, 2);
     assert!(err.contains("cannot read model metadata") && err.contains("does not download"), "{err}");
 }
+
+/// Head-64 dense fixture (hidden 256): k8v4 is a valid KV mode for it.
+fn dense_head64_fixture() -> PathBuf {
+    let d = tmpdir("dense64");
+    std::fs::write(
+        d.join("config.json"),
+        serde_json::json!({
+            "architectures": ["LlamaForCausalLM"], "model_type": "llama",
+            "hidden_size": 256, "intermediate_size": 512, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "num_hidden_layers": 2, "vocab_size": 256,
+            "max_position_embeddings": 1024, "rms_norm_eps": 1e-6, "rope_theta": 10000.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut t = vec![("model.embed_tokens.weight".to_string(), vec![256, 256]), ("lm_head.weight".to_string(), vec![256, 256])];
+    for i in 0..2 {
+        t.extend(attn(i, 256, 128));
+    }
+    write_header_only(&d.join("model.safetensors"), &t);
+    d
+}
+
+// covers: OPS-05, OPS-06 (owner decision 2026-12-20: k8v4 listed, never recommended)
+#[test]
+fn plan_cli_k8v4_experimental() {
+    let d = dense_head64_fixture();
+    let p = d.to_str().unwrap();
+    let (code, out, err) = run(&["plan", p, "--vram-mib", "6144", "--ram-mib", "30720"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.lines().any(|l| l.contains("k8v4*") && l.contains(" yes ")), "k8v4 rows listed and fitting:\n{out}");
+    assert!(out.contains("experimental KV mode") && out.contains("never recommended by auto-fit"), "{out}");
+    let rec = out.lines().find(|l| l.starts_with("Recommended (auto-fit):")).expect("recommended line");
+    assert!(!rec.contains("k8v4"), "{rec}");
+    let (_, out, _) = run(&["plan", p, "--vram-mib", "6144", "--ram-mib", "30720", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let rows = v["rows"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["kv_experimental"] == (r["kv"] == "k8v4")), "{rows:?}");
+    assert_ne!(v["recommended"]["kv"], "k8v4");
+    // Only k8v4 requested: recommended, and said to be experimental.
+    let (code, out, _) = run(&["plan", p, "--vram-mib", "6144", "--ram-mib", "30720", "--kv", "k8v4"]);
+    assert_eq!(code, 0);
+    let rec = out.lines().find(|l| l.starts_with("Recommended (auto-fit):")).expect("recommended line");
+    assert!(rec.contains("KV k8v4") && rec.contains("experimental KV, requested with --kv"), "{rec}");
+    let _ = std::fs::remove_dir_all(d);
+}

@@ -86,6 +86,18 @@ pub struct ModelMeta {
     pub expert_bytes_total: u64,
     /// `weight_bytes_total - expert_bytes_total`.
     pub non_expert_bytes: u64,
+    /// Bytes of the input embedding table as stored (`model.embed_tokens.weight`,
+    /// GGUF `token_embd.weight`; 0 when absent). The expert-offload loader keeps
+    /// it on the host (14-07 VRAM diet), so offload rows do not charge it to VRAM.
+    pub embed_bytes: u64,
+    /// The lm_head is the embedding table (`tie_word_embeddings`, or no
+    /// `lm_head.weight` / `output.weight` tensor): under offload the loader then
+    /// needs a device copy for the lm_head, so the host table saves no VRAM.
+    pub tied_embeddings: bool,
+    /// Non-expert GPTQ `*.qweight` bytes. Under offload on CUDA the loader
+    /// repacks them for Marlin and then releases the raw copy, so both exist
+    /// only during the load (the load-time peak).
+    pub gptq_qweight_bytes: u64,
     pub moe: Option<MoeMeta>,
     pub weight_format: WeightFormat,
     /// Float dtype the server serves in with `--dtype auto` on CUDA sm_80+ (BF16).
@@ -135,6 +147,8 @@ struct RawCfg {
     num_experts_per_tok: Option<usize>,
     #[serde(default)]
     moe_intermediate_size: Option<usize>,
+    #[serde(default)]
+    tie_word_embeddings: Option<bool>,
 }
 
 /// One safetensors header entry.
@@ -352,6 +366,14 @@ impl ModelMeta {
             x.expert_shape = raw.moe_intermediate_size.map(|i| (raw.hidden_size, i));
             x
         });
+        let tensor_bytes = |name: &str| tensors.iter().filter(|(n, _, _)| n == name).map(|(_, _, b)| *b).sum::<u64>();
+        let embed_bytes = tensor_bytes("model.embed_tokens.weight");
+        let tied_embeddings = raw.tie_word_embeddings.unwrap_or(false) || !tensors.iter().any(|(n, _, _)| n == "lm_head.weight");
+        let gptq_qweight_bytes = tensors
+            .iter()
+            .filter(|(n, _, _)| n.ends_with(".qweight") && !is_routed_expert_tensor(n))
+            .map(|(_, _, b)| *b)
+            .sum();
 
         Ok(ModelMeta {
             id: path_id(dir),
@@ -362,6 +384,9 @@ impl ModelMeta {
             weight_bytes_total: total,
             expert_bytes_total: experts_total,
             non_expert_bytes: total - experts_total,
+            embed_bytes,
+            tied_embeddings,
+            gptq_qweight_bytes,
             moe,
             weight_format,
             serving_dtype: DType::BF16,
@@ -448,6 +473,9 @@ impl ModelMeta {
             weight_bytes_total: total,
             expert_bytes_total: experts_total,
             non_expert_bytes: total - experts_total,
+            embed_bytes: ct.tensor_infos.get("token_embd.weight").map_or(0, bytes),
+            tied_embeddings: !ct.tensor_infos.contains_key("output.weight"),
+            gptq_qweight_bytes: 0,
             moe: moe_meta(experts_total, moe_layers, experts, top_k, 1),
             weight_format: WeightFormat::Gguf(dominant),
             serving_dtype: DType::BF16,
@@ -526,6 +554,13 @@ mod tests {
         let hdr = read_safetensors_header(&shard(d.path())).unwrap();
         let experts: u64 = hdr.iter().filter(|(n, _, _)| is_routed_expert_tensor(n)).map(|t| t.2).sum();
         assert_eq!(experts, m.expert_bytes_total);
+        // 17-07 re-fit: embed_tokens bytes, tie flag and non-expert qweight bytes from the header.
+        let embed: u64 = hdr.iter().filter(|(n, _, _)| n == "model.embed_tokens.weight").map(|t| t.2).sum();
+        assert!(embed > 0);
+        assert_eq!(m.embed_bytes, embed);
+        assert_eq!(m.tied_embeddings, !hdr.iter().any(|(n, _, _)| n == "lm_head.weight"));
+        let qw: u64 = hdr.iter().filter(|(n, _, _)| n.ends_with(".qweight") && !is_routed_expert_tensor(n)).map(|t| t.2).sum();
+        assert_eq!(m.gptq_qweight_bytes, qw);
     }
 
     #[test]

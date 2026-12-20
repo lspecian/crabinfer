@@ -1865,20 +1865,20 @@ fn size_expert_cache(
         .collect();
     let cap_total: usize = caps.iter().sum();
     let reserve = config.vram_reserve_mib.saturating_mul(MIB);
-    let floor = eb::DEFAULT_VRAM_FLOOR + reserve;
-    let estimate = eb::prefill_activation_estimate(
-        config.max_num_batched_tokens,
-        spec.top_k,
-        spec.shape.inter,
-        spec.shape.hidden,
-    );
-    // A prefill chunk's SDPA at the full context (tiled K/V repeat + score
-    // copies) is live at a different time than the MoE intermediates, so the
-    // estimate is the larger of the two (14-09: 2K-4K prompts OOMed on 6 GB).
+    let floor = eb::vram_floor(reserve);
+    // The same functions size the planner's offload rows (planner::offload).
     let (nh, nkv, hd) = k.attn_heads;
-    let sdpa = crabinfer_core::serving::models::attention::sdpa_prefill_peak_bytes(nh, nkv, hd, o.max_model_len) as u64;
-    let estimate = estimate.max(sdpa);
-    let (activations, act_warn) = eb::offload_activation_reserve(k.budget_reserve, estimate);
+    let (activations, act_warn) = eb::offload_activations(&eb::OffloadActivationInputs {
+        budget_reserve: k.budget_reserve,
+        batched_tokens: config.max_num_batched_tokens,
+        top_k: spec.top_k,
+        hidden: spec.shape.hidden,
+        inter: spec.shape.inter,
+        num_heads: nh,
+        num_kv_heads: nkv,
+        head_size: hd,
+        max_model_len: o.max_model_len,
+    });
     if let Some(w) = act_warn {
         tracing::warn!("{w}");
     }
@@ -1897,15 +1897,7 @@ fn size_expert_cache(
         budget_bytes = store.report().cache_bytes;
     } else {
         let free0 = free(device);
-        let planned = eb::plan_vram_cache(
-            free0,
-            eb::DEFAULT_VRAM_FLOOR,
-            reserve,
-            activations,
-            eb::MARGIN,
-            per_slot,
-            config.expert_cache_mib.explicit(),
-        );
+        let planned = eb::plan_offload_cache(free0, reserve, activations, per_slot, config.expert_cache_mib.explicit());
         for w in &planned.warnings {
             if free0.is_none() && config.expert_cache_mib == config::ExpertCacheMib::Auto {
                 tracing::info!("expert cache: {w} (CPU device: pass --expert-cache-mib N or --expert-cache-slots N)");

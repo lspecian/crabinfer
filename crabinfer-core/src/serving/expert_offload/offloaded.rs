@@ -884,6 +884,16 @@ mod tests {
         let p = &info.params;
         assert!(dh.embed_host_bytes >= (VOCAB * p.hidden * 2) as u64, "{dh:?}");
         assert_eq!(dd.embed_host_bytes, 0);
+        // 17-07 re-fit: the planner's offload rows take embed_tokens off the
+        // VRAM need with exactly the bytes the loader keeps on the host.
+        let meta = crate::serving::planner::ModelMeta::read(d.path()).unwrap();
+        assert_eq!(meta.embed_bytes, dh.embed_host_bytes, "planner embed bytes = loader's host table");
+        assert_eq!(
+            crate::serving::expert_offload::budget::offload_resident_non_expert(meta.non_expert_bytes, meta.embed_bytes, true, meta.tied_embeddings),
+            if meta.tied_embeddings { meta.non_expert_bytes } else { meta.non_expert_bytes - dh.embed_host_bytes }
+        );
+        let moe = meta.moe.as_ref().unwrap();
+        assert_eq!(crate::serving::planner::offload::expert_slot_bytes(moe), host.expert_store().unwrap().spec.shape.expert_bytes() as u64);
         assert_eq!(dh.lm_head_dtype, "F16");
         assert_eq!(dh.lm_head_bytes * 2, dh.lm_head_f32_bytes, "half lm_head");
         assert_eq!(crate::serving::models::qwen_moe::offload_lm_head_dtype(DType::BF16), DType::BF16);

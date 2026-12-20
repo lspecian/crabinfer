@@ -251,3 +251,62 @@ async fn no_fit_error() {
     let (_, h) = get_json(&st, "/health").await;
     assert!(h["last_error"].as_str().unwrap_or("").contains("smallest need"), "{h}");
 }
+
+// covers: OPS-06 (owner decision 2026-12-20: auto-fit never picks k8v4 on its own)
+#[test]
+fn autofit_never_picks_k8v4() {
+    use crabinfer_core::serving::planner::{choose_for, kv_validated};
+    use crabinfer_core::serving::quantization::KVCacheDType;
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // Head 64: k8v4 is a valid mode here, so it does fit longer contexts.
+    tiny_llama::write_tiny_llama_with(dir.path(), &tiny_llama::TinyLlamaSpec::head64()).unwrap();
+    let p = dir.path().join("config.json");
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    v["max_position_embeddings"] = json!(MAX_POS);
+    std::fs::write(&p, v.to_string()).unwrap();
+    let base = ServerConfig {
+        model_path: dir.path().to_string_lossy().to_string(),
+        serving: true,
+        cpu: true,
+        workers: 1,
+        block_size: 16,
+        max_num_seqs: 4,
+        max_num_batched_tokens: 256,
+        auto_fit: true,
+        ..ServerConfig::default()
+    };
+    let mut k8v4_longer = 0;
+    for v in (300..4000u64).step_by(10) {
+        let hw = HardwareInfo::fixed(v, RAM_MIB);
+        let rows = rows_for(&base, &hw);
+        let best = |ok: fn(KVCacheDType) -> bool| rows.iter().filter(|r| r.fits && ok(r.kv)).map(|r| r.max_model_len).max().unwrap_or(0);
+        let (validated, experimental) = (best(kv_validated), best(|k| !kv_validated(k)));
+        if experimental > validated.min(32768) && validated < 32768 {
+            k8v4_longer += 1;
+        }
+        let c = ServerConfig { plan_hardware: Some(hw.clone()), ..base.clone() };
+        match autofit::apply(&c, None) {
+            Ok((out, Some(rep))) => {
+                assert_ne!(out.kv_cache_dtype, "k8v4", "auto-fit chose k8v4 at {v} MiB: {}", rep.chosen);
+                assert_eq!(out.max_model_len, Some(validated.min(32768)), "the longest validated context at {v} MiB");
+            }
+            Ok((_, None)) => panic!("auto-fit did not run"),
+            Err(e) => assert_eq!(validated, 0, "{v} MiB: {e}"),
+        }
+        // An explicit --kv k8v4 is honoured (auto-fit fills the other fields).
+        let c = ServerConfig {
+            plan_hardware: Some(hw),
+            kv_cache_dtype: "k8v4".into(),
+            autofit_user_set: vec!["kv_cache_dtype".into()],
+            ..base.clone()
+        };
+        if let Ok((out, Some(rep))) = autofit::apply(&c, None) {
+            assert_eq!(out.kv_cache_dtype, "k8v4");
+            assert!(!rep.fields_set.contains(&"kv_cache_dtype".to_string()));
+            let want = choose_for(&rows, 32768, &[KVCacheDType::K8V4]).map(|r| r.max_model_len);
+            assert_eq!(out.max_model_len, want);
+        }
+    }
+    assert!(k8v4_longer > 0, "no VRAM size where k8v4 alone fits a longer context: the test checks nothing");
+}
