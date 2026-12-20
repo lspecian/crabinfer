@@ -9,6 +9,7 @@ pub mod state;
 pub mod system_prefix;
 pub mod types;
 // [17-10 lifecycle]
+pub mod static_meta;
 
 
 use crate::state::AppState;
@@ -160,6 +161,14 @@ pub struct ServerConfig {
     /// `--pin-prefix-max-tokens N` (default 32768): upper bound on the auto-pinned prefix.
     pub pin_prefix_max_tokens: usize,
     // [17-10 lifecycle]
+    /// `--lazy`: start without loading; the first request (or POST /load) loads (17-10).
+    pub lazy: bool,
+    /// `--idle-unload SECS`: unload after SECS without requests (None = off).
+    pub idle_unload_secs: Option<u64>,
+    /// `--load-timeout SECS` (default 300): bound on a request's wait for a load.
+    pub load_timeout_secs: u64,
+    /// Requests against an unloaded model trigger a load (default true; `--no-auto-load`).
+    pub auto_load: bool,
 
     /// Auto-pin a shared system-prompt prefix (default true; `--no-auto-pin-prefix`).
     pub auto_pin_prefix: bool,
@@ -482,6 +491,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
     if config.expert_offload && !config.serving {
         return Err("--expert-offload requires --serving (the PagedAttention serving engine)".into());
     }
+    // [17-10 lifecycle] --lazy / --idle-unload / --no-auto-load need --serving.
+    engine_slot::validate_lifecycle_flags(config)?;
     // ── host KV tier (16-05): validate the size flags before the model load ──
     validate_host_kv_flags(config)?;
 
@@ -505,6 +516,17 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         let loader = Arc::new(ServingLoader { host_ram: Some(host_ram.clone()) });
         let slot = EngineSlot::new(config.clone(), SlotOptions::from_config(config), loader.clone());
         // [17-10 lifecycle]
+        if config.lazy {
+            let meta = static_meta::resolve_static_meta(config).map_err(Box::<dyn std::error::Error>::from)?;
+            tracing::info!(
+                "Lazy start: {} (max_model_len {}, chat template {}); the model loads on the first request",
+                meta.model_id,
+                meta.max_model_len,
+                meta.chat_template_arch
+            );
+            slot.spawn_background();
+            (None, Some(slot), meta)
+        } else {
 
         // Eager load on the calling thread (no runtime is created).
         let loaded = loader.load(config).map_err(Box::<dyn std::error::Error>::from)?;
@@ -538,7 +560,9 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         }
         let meta = loaded.static_meta();
         slot.install_loaded(loaded);
+        slot.spawn_background();
         (None, Some(slot), meta)
+        }
     } else {
         let (engine, model_info, model_id) = load_legacy_engine(config)?;
         tracing::info!("Model loaded: {} ({}, {})", model_id, model_info.architecture, model_info.quantization);
@@ -687,6 +711,10 @@ impl Default for ServerConfig {
             host_kv_min_restore_blocks: 2,
             pin_prefix_max_tokens: DEFAULT_PIN_PREFIX_MAX_TOKENS,
             // [17-10 lifecycle]
+            lazy: false,
+            idle_unload_secs: None,
+            load_timeout_secs: engine_slot::DEFAULT_LOAD_TIMEOUT_SECS,
+            auto_load: true,
 
             auto_pin_prefix: true,
             // [17-07 autofit]
@@ -752,7 +780,7 @@ fn load_legacy_engine(
 }
 
 /// Map an HF `model_type` to our chat template architecture name.
-fn chat_template_arch(model_type: &str) -> &'static str {
+pub(crate) fn chat_template_arch(model_type: &str) -> &'static str {
     match model_type {
         "qwen2" | "qwen2_5" => "qwen2",
         "qwen3" | "qwen3_5" => "qwen2", // Qwen3 uses ChatML like Qwen2
@@ -2146,7 +2174,7 @@ fn parse_routing_policy(
 }
 
 /// Extract ModelInfo from GGUF metadata.
-fn extract_model_info(
+pub(crate) fn extract_model_info(
     ct: &candle_core::quantized::gguf_file::Content,
     model_path: &std::path::Path,
 ) -> Result<ModelInfo, Box<dyn std::error::Error>> {
@@ -2241,7 +2269,7 @@ fn gguf_file_type_name(ft: u32) -> String {
 }
 
 /// Load tokenizer from a tokenizer.json file adjacent to the model.
-fn load_tokenizer(
+pub(crate) fn load_tokenizer(
     model_path: &std::path::Path,
 ) -> Result<tokenizers::Tokenizer, Box<dyn std::error::Error>> {
     let model_dir = model_path

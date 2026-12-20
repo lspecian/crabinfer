@@ -231,6 +231,9 @@ struct Cli {
     #[arg(long, value_name = "on|off", value_parser = config::parse_on_off)]
     expert_prefetch: Option<bool>,
     // [17-10 lifecycle]
+    // --lazy, --idle-unload, --load-timeout, --no-auto-load (17-10)
+    #[command(flatten)]
+    lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
 
 
     // host KV tier (16-05): --host-kv-cache-mib, --host-ram-floor-mib,
@@ -323,6 +326,10 @@ async fn main() {
         expert_adapt: cli.expert_adapt,
         expert_prefetch: cli.expert_prefetch,
         // [17-10 lifecycle]
+        lazy: cli.lifecycle.lazy_override(),
+        idle_unload_secs: cli.lifecycle.idle_unload,
+        load_timeout_secs: cli.lifecycle.load_timeout,
+        auto_load: cli.lifecycle.auto_load_override(),
 
         ..Default::default()
     };

@@ -36,6 +36,8 @@ pub fn run(
     block_size: Option<usize>,
     tensor_parallel_size: Option<usize>,
     pipeline_parallel_stages: Option<usize>,
+    // [17-10 lifecycle]
+    lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
     host_kv: config::HostKvArgs,
 ) {
     // 1. Load TOML config
@@ -98,6 +100,10 @@ pub fn run(
         pipeline_parallel_stages,
         normalize_agent_headers: None,
         // [17-10 lifecycle]
+        lazy: lifecycle.lazy_override(),
+        idle_unload_secs: lifecycle.idle_unload,
+        load_timeout_secs: lifecycle.load_timeout,
+        auto_load: lifecycle.auto_load_override(),
 
         ..Default::default()
     };

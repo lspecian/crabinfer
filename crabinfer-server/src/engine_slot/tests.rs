@@ -333,3 +333,134 @@ async fn engine_slot_teardown_by_value() {
     assert!(s.peek(|_| ()).is_none());
     assert_eq!(s.last_unload().unwrap(), out);
 }
+
+// ─── 17-10 lifecycle flags (config, env, CLI, validation) ─────────────────
+
+#[test]
+fn lifecycle_config_toml_cli_env() {
+    use crate::config::{apply_cli_overrides, CliOverrides, CrabInferConfig};
+    let t: CrabInferConfig = toml::from_str(
+        "model = \"m\"\nserving = true\nlazy = true\nidle_unload_secs = 30\nload_timeout_secs = 10\nauto_load = false\n",
+    )
+    .unwrap();
+    let c = t.to_server_config();
+    assert!(c.lazy);
+    assert_eq!(c.idle_unload_secs, Some(30));
+    assert_eq!(c.load_timeout_secs, 10);
+    assert!(!c.auto_load);
+    let o = SlotOptions::from_config(&c);
+    assert!(o.lazy && !o.auto_load);
+    assert_eq!(o.idle_unload, Some(Duration::from_secs(30)));
+    assert_eq!(o.load_timeout, Duration::from_secs(10));
+
+    // Defaults.
+    let d: CrabInferConfig = toml::from_str("model = \"m\"\n").unwrap();
+    let d = d.to_server_config();
+    assert!(!d.lazy && d.auto_load);
+    assert_eq!(d.idle_unload_secs, None);
+    assert_eq!(d.load_timeout_secs, DEFAULT_LOAD_TIMEOUT_SECS);
+    let dd = ServerConfig::default();
+    assert!(!dd.lazy && dd.auto_load && dd.idle_unload_secs.is_none());
+    assert_eq!(dd.load_timeout_secs, DEFAULT_LOAD_TIMEOUT_SECS);
+    let o = SlotOptions::from_config(&dd);
+    assert_eq!(o.load_timeout, Duration::from_secs(300));
+    assert!(o.idle_unload.is_none());
+
+    // idle_unload_secs = 0 means off.
+    let z: CrabInferConfig = toml::from_str("model = \"m\"\nidle_unload_secs = 0\n").unwrap();
+    assert_eq!(z.to_server_config().idle_unload_secs, None);
+
+    // CLI wins over TOML.
+    let mut c2 = c.clone();
+    apply_cli_overrides(
+        &mut c2,
+        &CliOverrides { idle_unload_secs: Some(5), load_timeout_secs: Some(60), ..Default::default() },
+    );
+    assert_eq!(c2.idle_unload_secs, Some(5));
+    assert_eq!(c2.load_timeout_secs, 60);
+    apply_cli_overrides(&mut c2, &CliOverrides { idle_unload_secs: Some(0), ..Default::default() });
+    assert_eq!(c2.idle_unload_secs, None);
+    let mut c3 = ServerConfig::default();
+    apply_cli_overrides(&mut c3, &CliOverrides { lazy: Some(true), auto_load: Some(false), ..Default::default() });
+    assert!(c3.lazy && !c3.auto_load);
+
+    // TOML merge of CLI overrides (crabinfer.toml + flags).
+    let mut t2 = t.clone();
+    t2.merge_cli_overrides(&CliOverrides { load_timeout_secs: Some(7), ..Default::default() });
+    assert_eq!(t2.to_server_config().load_timeout_secs, 7);
+
+    // Env.
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    };
+    let mut e = ServerConfig::default();
+    apply_lifecycle_env(
+        &mut e,
+        env(&[
+            ("CRABINFER_LAZY", "1"),
+            ("CRABINFER_IDLE_UNLOAD", "45"),
+            ("CRABINFER_LOAD_TIMEOUT", "12"),
+            ("CRABINFER_AUTO_LOAD", "false"),
+        ]),
+    );
+    assert!(e.lazy && !e.auto_load);
+    assert_eq!(e.idle_unload_secs, Some(45));
+    assert_eq!(e.load_timeout_secs, 12);
+    let mut bad = ServerConfig::default();
+    apply_lifecycle_env(&mut bad, env(&[("CRABINFER_LAZY", "maybe"), ("CRABINFER_IDLE_UNLOAD", "x")]));
+    assert!(!bad.lazy && bad.idle_unload_secs.is_none());
+    apply_lifecycle_env(&mut e, env(&[("CRABINFER_IDLE_UNLOAD", "0")]));
+    assert_eq!(e.idle_unload_secs, None);
+}
+
+#[test]
+fn lifecycle_config_requires_serving() {
+    let legacy = |f: fn(&mut ServerConfig)| {
+        let mut c = ServerConfig { model_path: "m.gguf".into(), ..ServerConfig::default() };
+        f(&mut c);
+        c
+    };
+    assert_eq!(validate_lifecycle_flags(&legacy(|c| c.lazy = true)).unwrap_err(), "--lazy requires --serving");
+    assert_eq!(
+        validate_lifecycle_flags(&legacy(|c| c.idle_unload_secs = Some(3))).unwrap_err(),
+        "--idle-unload requires --serving"
+    );
+    assert_eq!(
+        validate_lifecycle_flags(&legacy(|c| c.auto_load = false)).unwrap_err(),
+        "--no-auto-load requires --serving"
+    );
+    assert!(validate_lifecycle_flags(&legacy(|_| {})).is_ok());
+    let mut s = legacy(|c| c.lazy = true);
+    s.serving = true;
+    s.idle_unload_secs = Some(3);
+    assert!(validate_lifecycle_flags(&s).is_ok());
+    // build_state refuses before touching the model.
+    let e = crate::build_state(&legacy(|c| c.lazy = true)).err().expect("refused").to_string();
+    assert_eq!(e, "--lazy requires --serving");
+}
+
+#[test]
+fn lifecycle_cli_args_parse() {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct T {
+        #[command(flatten)]
+        l: LifecycleArgs,
+    }
+    let t = T::try_parse_from(["x", "--lazy", "--idle-unload", "30", "--load-timeout", "9", "--no-auto-load"]).unwrap();
+    assert_eq!(t.l.lazy_override(), Some(true));
+    assert_eq!(t.l.idle_unload, Some(30));
+    assert_eq!(t.l.load_timeout, Some(9));
+    assert_eq!(t.l.auto_load_override(), Some(false));
+    let t = T::try_parse_from(["x"]).unwrap();
+    assert_eq!(t.l.lazy_override(), None);
+    assert_eq!(t.l.auto_load_override(), None);
+    assert!(T::try_parse_from(["x", "--idle-unload", "soon"]).is_err());
+}
+
+#[test]
+fn idle_tick_bounds() {
+    assert_eq!(idle_tick(Duration::from_secs(1)), Duration::from_millis(250));
+    assert_eq!(idle_tick(Duration::from_millis(100)), Duration::from_millis(50));
+    assert_eq!(idle_tick(Duration::from_secs(60)), Duration::from_secs(1));
+}

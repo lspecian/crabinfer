@@ -98,6 +98,14 @@ pub struct CrabInferConfig {
     /// Upper bound on the auto-pinned system-prompt prefix (default 32768).
     pub pin_prefix_max_tokens: Option<usize>,
     // [17-10 lifecycle]
+    /// Start without loading the model; load on the first request (17-10).
+    pub lazy: Option<bool>,
+    /// Unload after N seconds without requests (0 = off).
+    pub idle_unload_secs: Option<u64>,
+    /// Bound on a request's wait for a load (default 300).
+    pub load_timeout_secs: Option<u64>,
+    /// Requests trigger a load when unloaded (default true).
+    pub auto_load: Option<bool>,
 
     /// Auto-pin a shared system-prompt prefix (default true).
     pub auto_pin_prefix: Option<bool>,
@@ -189,6 +197,14 @@ pub struct CliOverrides {
     /// `--pin-prefix-max-tokens N`.
     pub pin_prefix_max_tokens: Option<usize>,
     // [17-10 lifecycle]
+    /// `--lazy`.
+    pub lazy: Option<bool>,
+    /// `--idle-unload SECS`.
+    pub idle_unload_secs: Option<u64>,
+    /// `--load-timeout SECS`.
+    pub load_timeout_secs: Option<u64>,
+    /// `--no-auto-load` (Some(false) when passed).
+    pub auto_load: Option<bool>,
 
     /// `--no-auto-pin-prefix` (Some(false) when passed).
     pub auto_pin_prefix: Option<bool>,
@@ -262,6 +278,10 @@ impl CrabInferConfig {
         merge!(host_ram_limit_mib);
         merge!(pin_prefix_max_tokens);
         // [17-10 lifecycle]
+        merge!(lazy);
+        merge!(idle_unload_secs);
+        merge!(load_timeout_secs);
+        merge!(auto_load);
 
         merge!(auto_pin_prefix);
         // [17-07 autofit]
@@ -331,6 +351,10 @@ impl CrabInferConfig {
             pin_prefix_max_tokens: self.pin_prefix_max_tokens.unwrap_or(crate::DEFAULT_PIN_PREFIX_MAX_TOKENS),
             auto_pin_prefix: self.auto_pin_prefix.unwrap_or(true),
             // [17-10 lifecycle]
+            lazy: self.lazy.unwrap_or(false),
+            idle_unload_secs: self.idle_unload_secs.filter(|&s| s > 0),
+            load_timeout_secs: self.load_timeout_secs.unwrap_or(crate::engine_slot::DEFAULT_LOAD_TIMEOUT_SECS),
+            auto_load: self.auto_load.unwrap_or(true),
 
             host_ram_simulated_available_mib: None,
             hf_repo_id: None,
@@ -537,6 +561,7 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
         }
     }
     // [17-10 lifecycle]
+    crate::engine_slot::apply_lifecycle_env(config, |k| env::var(k).ok());
 
     if let Ok(v) = env::var("CRABINFER_MTP_DEPTH") {
         match v.trim().parse::<usize>() {
@@ -740,6 +765,18 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
         config.pin_prefix_max_tokens = v;
     }
     // [17-10 lifecycle]
+    if let Some(v) = overrides.lazy {
+        config.lazy = v;
+    }
+    if let Some(v) = overrides.idle_unload_secs {
+        config.idle_unload_secs = (v > 0).then_some(v);
+    }
+    if let Some(v) = overrides.load_timeout_secs {
+        config.load_timeout_secs = v;
+    }
+    if let Some(v) = overrides.auto_load {
+        config.auto_load = v;
+    }
 
     if let Some(v) = overrides.auto_pin_prefix {
         config.auto_pin_prefix = v;

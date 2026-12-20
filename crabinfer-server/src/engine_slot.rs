@@ -149,9 +149,108 @@ impl SlotOptions {
     pub fn from_config(cfg: &ServerConfig) -> SlotOptions {
         let _ = cfg;
         // [17-10 lifecycle]
-
-        SlotOptions::default()
+        SlotOptions {
+            auto_load: cfg.auto_load,
+            lazy: cfg.lazy,
+            load_timeout: Duration::from_secs(cfg.load_timeout_secs.max(1)),
+            idle_unload: cfg.idle_unload_secs.filter(|&s| s > 0).map(Duration::from_secs),
+        }
     }
+}
+
+// ─── Lifecycle flags (17-10) ──────────────────────────────────────────────
+
+/// Default `--load-timeout` in seconds.
+pub const DEFAULT_LOAD_TIMEOUT_SECS: u64 = 300;
+
+/// `--lazy`, `--idle-unload`, `--load-timeout` and `--no-auto-load` (shared
+/// by `crabinfer-server` and `crabinfer serve`; flattened into both CLIs).
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct LifecycleArgs {
+    /// Start without loading the model (no GPU use at startup); the first
+    /// request or POST /load loads it. Requires --serving
+    #[arg(long)]
+    pub lazy: bool,
+
+    /// Unload the model after SECS without requests (frees VRAM and pinned
+    /// RAM; the next request reloads it). 0 = off. Requires --serving
+    #[arg(long, value_name = "SECS")]
+    pub idle_unload: Option<u64>,
+
+    /// Longest a request waits for a model load before 503 + Retry-After (default 300)
+    #[arg(long, value_name = "SECS")]
+    pub load_timeout: Option<u64>,
+
+    /// Do not load the model on request: requests against an unloaded model
+    /// get 503 until POST /load. Requires --serving
+    #[arg(long)]
+    pub no_auto_load: bool,
+}
+
+impl LifecycleArgs {
+    /// `CliOverrides.lazy` (None when the flag is absent).
+    pub fn lazy_override(&self) -> Option<bool> {
+        self.lazy.then_some(true)
+    }
+
+    /// `CliOverrides.auto_load` (Some(false) when `--no-auto-load` is passed).
+    pub fn auto_load_override(&self) -> Option<bool> {
+        self.no_auto_load.then_some(false)
+    }
+}
+
+fn env_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Env overrides: `CRABINFER_LAZY`, `CRABINFER_IDLE_UNLOAD`,
+/// `CRABINFER_LOAD_TIMEOUT`, `CRABINFER_AUTO_LOAD` (`get` reads a variable).
+pub fn apply_lifecycle_env(cfg: &mut ServerConfig, get: impl Fn(&str) -> Option<String>) {
+    if let Some(v) = get("CRABINFER_LAZY") {
+        match env_bool(&v) {
+            Some(b) => cfg.lazy = b,
+            None => tracing::warn!("ignoring invalid CRABINFER_LAZY={v:?} (expected true/false)"),
+        }
+    }
+    if let Some(v) = get("CRABINFER_IDLE_UNLOAD") {
+        match v.trim().parse::<u64>() {
+            Ok(n) => cfg.idle_unload_secs = (n > 0).then_some(n),
+            Err(_) => tracing::warn!("ignoring invalid CRABINFER_IDLE_UNLOAD={v:?} (expected seconds)"),
+        }
+    }
+    if let Some(v) = get("CRABINFER_LOAD_TIMEOUT") {
+        match v.trim().parse::<u64>() {
+            Ok(n) => cfg.load_timeout_secs = n,
+            Err(_) => tracing::warn!("ignoring invalid CRABINFER_LOAD_TIMEOUT={v:?} (expected seconds)"),
+        }
+    }
+    if let Some(v) = get("CRABINFER_AUTO_LOAD") {
+        match env_bool(&v) {
+            Some(b) => cfg.auto_load = b,
+            None => tracing::warn!("ignoring invalid CRABINFER_AUTO_LOAD={v:?} (expected true/false)"),
+        }
+    }
+}
+
+/// The lifecycle flags act on the serving engine slot only.
+pub fn validate_lifecycle_flags(cfg: &ServerConfig) -> Result<(), String> {
+    if cfg.serving {
+        return Ok(());
+    }
+    if cfg.lazy {
+        return Err("--lazy requires --serving".into());
+    }
+    if cfg.idle_unload_secs.is_some_and(|s| s > 0) {
+        return Err("--idle-unload requires --serving".into());
+    }
+    if !cfg.auto_load {
+        return Err("--no-auto-load requires --serving".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +537,8 @@ pub struct EngineSlot {
     last_gate_ok: AtomicU8,
     last_unload: Mutex<Option<UnloadOutcome>>,
     retired: RetiredCounters,
+    /// The idle watcher was spawned (17-10).
+    watcher: AtomicBool,
 }
 
 fn f64_bits(v: f64) -> u64 {
@@ -472,6 +573,7 @@ impl EngineSlot {
             last_gate_ok: AtomicU8::new(0),
             last_unload: Mutex::new(None),
             retired: RetiredCounters::default(),
+            watcher: AtomicBool::new(false),
         })
     }
 
@@ -524,6 +626,7 @@ impl EngineSlot {
     /// Lease the engine, loading it first when unloaded and auto-load is on.
     /// Waits are bounded by `load_timeout` (then 503 + Retry-After).
     pub async fn acquire(&self) -> Result<EngineLease, ServerError> {
+        self.spawn_background();
         let deadline = tokio::time::Instant::now() + self.opts.load_timeout;
         loop {
             if let Some(l) = self.try_admit() {
@@ -628,6 +731,7 @@ impl EngineSlot {
 
     /// Load the engine (idempotent; joins a load in flight).
     pub async fn load(&self) -> Result<LoadOutcome, ServerError> {
+        self.spawn_background();
         let deadline = tokio::time::Instant::now() + self.opts.load_timeout;
         let mut first = true;
         loop {
@@ -656,6 +760,23 @@ impl EngineSlot {
     /// `wait`, drain up to that long (then 409 and back to Ready). A
     /// `Shutdown` unload closes the slot and forces the teardown after the wait.
     pub async fn unload(&self, wait: Option<Duration>, reason: UnloadReason) -> Result<UnloadOutcome, ServerError> {
+        self.unload_impl(wait, reason, None).await
+    }
+
+    /// `unload`, or with `idle = Some(d)` the idle watcher's unload: it goes
+    /// ahead only if, under the transition lock and the slot write lock, the
+    /// slot is Ready, no lease is held, nothing waits in the engine and the
+    /// last completion (or load) is at least `d` old (Pitfall 6). Otherwise
+    /// `Err(conflict("not idle"))`, which the watcher ignores.
+    async fn unload_impl(
+        &self,
+        wait: Option<Duration>,
+        reason: UnloadReason,
+        idle: Option<Duration>,
+    ) -> Result<UnloadOutcome, ServerError> {
+        if idle.is_some() && self.phase() != SlotPhase::Ready {
+            return Err(ServerError::conflict("not idle"));
+        }
         let shutdown = reason == UnloadReason::Shutdown;
         if shutdown {
             self.closed.store(true, Ordering::Release);
@@ -673,6 +794,7 @@ impl EngineSlot {
         {
             let mut g = self.write();
             match g.phase {
+                SlotPhase::Unloaded if idle.is_some() => return Err(ServerError::conflict("not idle")),
                 SlotPhase::Unloaded => {
                     return Ok(UnloadOutcome {
                         already_unloaded: true,
@@ -686,11 +808,18 @@ impl EngineSlot {
                 }
                 SlotPhase::Ready => {
                     let n = self.active();
+                    if let Some(idle) = idle {
+                        let waiting = g.engine.as_ref().map_or(0, |e| e.pool.num_waiting());
+                        if n > 0 || waiting > 0 || self.last_done().elapsed() < idle {
+                            return Err(ServerError::conflict("not idle"));
+                        }
+                    }
                     if n > 0 && wait.is_none() && !shutdown {
                         return Err(ServerError::conflict(format!("{n} request(s) active")));
                     }
                     self.set_phase(&mut g, SlotPhase::Draining);
                 }
+                _ if idle.is_some() => return Err(ServerError::conflict("not idle")),
                 p => return Err(ServerError::internal(format!("unload: unexpected slot state {}", p.name()))),
             }
         }
@@ -777,6 +906,28 @@ impl EngineSlot {
         }
     }
 
+    /// Start the slot's background tasks (the idle-unload watcher) once, on
+    /// the current Tokio runtime. A no-op without `idle_unload`, outside a
+    /// runtime, or when already started. Called by `build_state`, `acquire`
+    /// and `load`, so the first async entry point starts it.
+    pub fn spawn_background(&self) {
+        let Some(idle) = self.opts.idle_unload else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        if self.watcher.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.me.clone();
+        rt.spawn(idle_watch(me, idle));
+    }
+
+    /// Cheap lock-free pre-check of the idle rule (re-checked under the locks).
+    fn idle_due(&self, idle: Duration) -> bool {
+        self.phase() == SlotPhase::Ready
+            && self.active() == 0
+            && self.last_done().elapsed() >= idle
+            && self.peek(|e| e.pool.num_waiting()).unwrap_or(0) == 0
+    }
+
     pub fn phase(&self) -> SlotPhase {
         self.read().phase
     }
@@ -846,6 +997,38 @@ impl EngineSlot {
     /// The config loads use.
     pub fn config(&self) -> &ServerConfig {
         &self.cfg
+    }
+}
+
+// ─── Idle watcher (17-10) ─────────────────────────────────────────────────
+
+/// Tick of the idle watcher: `idle / 4`, between 50 ms and 1 s.
+fn idle_tick(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(50), Duration::from_secs(1))
+}
+
+/// Unloads the slot after `idle` without requests. Holds only a `Weak`, so
+/// it exits once the slot is dropped (or closed by a shutdown unload).
+async fn idle_watch(slot: Weak<EngineSlot>, idle: Duration) {
+    let tick = idle_tick(idle);
+    tracing::info!("engine slot: idle unload after {idle:?} without requests");
+    loop {
+        tokio::time::sleep(tick).await;
+        let Some(s) = slot.upgrade() else { return };
+        if s.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if !s.idle_due(idle) {
+            continue;
+        }
+        match s.unload_impl(None, UnloadReason::Idle, Some(idle)).await {
+            Ok(o) => tracing::info!(
+                "engine slot: idle unload after {idle:?} (teardown {:.3}s, gate_ok {})",
+                o.teardown_secs,
+                o.gate_ok
+            ),
+            Err(e) => tracing::debug!("engine slot: idle unload skipped: {}", e.message),
+        }
     }
 }
 

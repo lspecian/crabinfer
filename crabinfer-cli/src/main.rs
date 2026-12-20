@@ -298,6 +298,9 @@ enum Commands {
         #[arg(long)]
         pipeline_parallel_stages: Option<usize>,
         // [17-10 lifecycle]
+        // --lazy, --idle-unload, --load-timeout, --no-auto-load (17-10)
+        #[command(flatten)]
+        lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
 
         // host KV tier (16-05)
         #[command(flatten)]
@@ -524,6 +527,7 @@ fn main() {
             tensor_parallel_size,
             pipeline_parallel_stages,
             // [17-10 lifecycle]
+            lifecycle,
 
             host_kv,
             // [17-07 autofit]
@@ -564,6 +568,7 @@ fn main() {
             tensor_parallel_size,
             pipeline_parallel_stages,
             // [17-10 lifecycle]
+            lifecycle,
 
             host_kv,
             // [17-07 autofit]
