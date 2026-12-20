@@ -3,12 +3,25 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Manual dry run: builds every artifact but never creates a release or
+  # publishes anywhere.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  # Cargo.toml patches candle to ../candle (the lspecian/candle fork).
+  # Pin the fork commit this release was validated with (same as ci.yml).
+  CANDLE_REV: f1bc1bba
+
+# Registry publishing (Docker Hub, npm, crates.io) is opt-in through repository
+# variables, so a release without those credentials still ships its binaries:
+#   PUBLISH_DOCKER=true  needs secrets DOCKERHUB_USERNAME, DOCKERHUB_TOKEN
+#   PUBLISH_NPM=true     needs secret NPM_TOKEN
+#   PUBLISH_CRATES=true  needs secret CARGO_REGISTRY_TOKEN (crates.io rejects git
+#                        dependencies, so candle must be published first)
 
 jobs:
   # ─── Rust binaries (CLI + Server) ───────────────────────────────
@@ -20,35 +33,34 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
-            features: "metal,providers"
+            os: macos-latest
+            features: "metal"
             artifact: crabinfer-darwin-arm64
           - target: x86_64-apple-darwin
-            os: macos-14
-            features: "metal,providers"
+            os: macos-latest
+            features: "metal"
             artifact: crabinfer-darwin-x64
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            features: "cpu-only,providers"
+            features: "cpu-only"
             artifact: crabinfer-linux-x64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            features: "cpu-only,providers"
+            os: ubuntu-24.04-arm
+            features: "cpu-only"
             artifact: crabinfer-linux-arm64
 
     steps:
       - uses: actions/checkout@v4
 
+      - name: Checkout candle fork
+        run: |
+          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
+          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install cross-compilation tools (Linux ARM64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -57,24 +69,23 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: release-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
+            release-${{ matrix.target }}-cargo-
 
       - name: Build CLI + Server
         run: |
           cargo build --release --target ${{ matrix.target }} \
             -p crabinfer-cli -p crabinfer-server \
             --no-default-features --features "${{ matrix.features }}"
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
       - name: Package binaries
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/crabinfer dist/ 2>/dev/null || true
-          cp target/${{ matrix.target }}/release/crabinfer-server dist/ 2>/dev/null || true
-          cd dist && tar czf ../${{ matrix.artifact }}.tar.gz *
+          cp target/${{ matrix.target }}/release/crabinfer dist/
+          cp target/${{ matrix.target }}/release/crabinfer-server dist/
+          cp LICENSE dist/ 2>/dev/null || true
+          tar -C dist -czf ${{ matrix.artifact }}.tar.gz .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -94,20 +105,26 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             features: "metal,providers"
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             features: "metal,providers"
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             features: "cpu-only,providers"
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             features: "cpu-only,providers"
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Checkout candle fork
+        working-directory: .
+        run: |
+          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
+          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -120,12 +137,6 @@ jobs:
           node-version: "20"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Install cross-compilation tools (Linux ARM64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -133,9 +144,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-node-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: release-node-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
           restore-keys: |
-            ${{ runner.os }}-node-${{ matrix.target }}-cargo-
+            release-node-${{ matrix.target }}-cargo-
 
       - name: Install npm dependencies
         run: npm install
@@ -144,9 +155,8 @@ jobs:
         run: |
           npx napi build --platform --release \
             --target ${{ matrix.target }} \
+            --cargo-flags="--no-default-features" \
             --features ${{ matrix.features }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -157,9 +167,14 @@ jobs:
   # ─── XCFramework (iOS + macOS) ─────────────────────────────────
   build-xcframework:
     name: XCFramework
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Checkout candle fork
+        run: |
+          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
+          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -173,31 +188,32 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: macos-xcframework-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: release-xcframework-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
           restore-keys: |
-            macos-xcframework-cargo-
+            release-xcframework-cargo-
 
       - name: Build for iOS device (arm64)
         run: |
           cargo build --release -p crabinfer-core \
             --target aarch64-apple-ios \
-            --features "metal,providers"
+            --no-default-features --features "metal,providers"
 
       - name: Build for iOS simulator (arm64)
         run: |
           cargo build --release -p crabinfer-core \
             --target aarch64-apple-ios-sim \
-            --features "metal,providers"
+            --no-default-features --features "metal,providers"
 
       - name: Build for macOS (arm64)
         run: |
           cargo build --release -p crabinfer-core \
             --target aarch64-apple-darwin \
-            --features "metal,providers"
+            --no-default-features --features "metal,providers"
 
       - name: Generate UniFFI Swift bindings
         run: |
-          cargo run -p crabinfer-core --bin uniffi-bindgen -- \
+          cargo run --release -p crabinfer-core --bin uniffi-bindgen \
+            --no-default-features --features "metal,providers" -- \
             generate crabinfer-core/src/crabinfer.udl \
             --language swift \
             --out-dir xcframework-staging
@@ -209,7 +225,7 @@ jobs:
           # Create module maps and copy headers
           for dir in ios sim macos; do
             mkdir -p xcframework-staging/$dir/Headers
-            cp xcframework-staging/*.h xcframework-staging/$dir/Headers/ 2>/dev/null || true
+            cp xcframework-staging/*.h xcframework-staging/$dir/Headers/
             cat > xcframework-staging/$dir/Headers/module.modulemap << 'MODMAP'
           framework module CrabInferCore {
             header "crabinfer_coreFFI.h"
@@ -241,9 +257,10 @@ jobs:
           name: xcframework
           path: CrabInferCore.xcframework.zip
 
-  # ─── Docker image ───────────────────────────────────────────────
+  # ─── Docker image (opt-in) ──────────────────────────────────────
   build-docker:
     name: Docker
+    if: github.event_name == 'push' && vars.PUBLISH_DOCKER == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -272,9 +289,10 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # ─── Publish npm packages ──────────────────────────────────────
+  # ─── Publish npm packages (opt-in) ──────────────────────────────
   publish-npm:
     name: Publish npm
+    if: github.event_name == 'push' && vars.PUBLISH_NPM == 'true'
     needs: build-node
     runs-on: ubuntu-latest
     steps:
@@ -312,9 +330,10 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-  # ─── Publish crates.io ─────────────────────────────────────────
+  # ─── Publish crates.io (opt-in) ─────────────────────────────────
   publish-crate:
     name: Publish crates.io
+    if: github.event_name == 'push' && vars.PUBLISH_CRATES == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -333,7 +352,8 @@ jobs:
   # ─── GitHub Release ────────────────────────────────────────────
   create-release:
     name: GitHub Release
-    needs: [build-rust, build-node, build-xcframework, build-docker]
+    if: github.event_name == 'push'
+    needs: [build-rust, build-node, build-xcframework]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -347,11 +367,15 @@ jobs:
         id: version
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
 
-      - name: Compute XCFramework checksum
+      - name: Compute checksums
         id: checksum
         run: |
           SHA=$(shasum -a 256 artifacts/xcframework/CrabInferCore.xcframework.zip | awk '{print $1}')
           echo "SHA256=$SHA" >> $GITHUB_OUTPUT
+          mkdir -p node-addons
+          for d in artifacts/node-*; do cp "$d"/*.node node-addons/; done
+          (cd artifacts && shasum -a 256 crabinfer-*/*.tar.gz xcframework/*.zip) > SHA256SUMS
+          (cd node-addons && shasum -a 256 *.node) >> SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -363,16 +387,21 @@ jobs:
             artifacts/crabinfer-linux-x64/*.tar.gz
             artifacts/crabinfer-linux-arm64/*.tar.gz
             artifacts/xcframework/CrabInferCore.xcframework.zip
+            node-addons/*.node
+            SHA256SUMS
           body: |
-            ## Installation
+            ## Downloads
 
-            **Node.js:** `npm install @crabinfer/node@${{ steps.version.outputs.VERSION }}`
+            | Platform | CLI + server | Backend |
+            |---|---|---|
+            | macOS Apple Silicon | `crabinfer-darwin-arm64.tar.gz` | Metal |
+            | macOS Intel | `crabinfer-darwin-x64.tar.gz` | Metal |
+            | Linux x64 | `crabinfer-linux-x64.tar.gz` | CPU |
+            | Linux arm64 | `crabinfer-linux-arm64.tar.gz` | CPU |
 
-            **Rust:** `cargo add crabinfer-core@${{ steps.version.outputs.VERSION }}`
-
-            **Homebrew:** `brew install crabinfer`
-
-            **Docker:** `docker pull crabinfer/server:${{ steps.version.outputs.VERSION }}`
+            Node.js native addons (`*.node`) and `CrabInferCore.xcframework.zip` are attached too.
+            The Linux binaries are CPU-only; for NVIDIA GPUs build from source with
+            `--no-default-features --features cuda,providers` (see the README).
 
             **Swift Package Manager:**
             ```swift
