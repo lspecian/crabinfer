@@ -23,7 +23,7 @@
 | int8 (`--kv int8`) | **FAIL** (only the text-equality clause) | median TTFT: cold 473.7 ms, restored 77.5 ms (**0.164×**). Restored 1744 tokens on every rep. OFF 0. Restored == GPU-hit, != cold |
 | pin | **PASS** | pin_events 1, pinned_tokens 1056 (66 blocks of a 1077-token chat prompt), third conversation's hit delta 1056 (32 of it restored from the host) |
 | baseline | **PASS** | pinned bytes 0 at start, 66,977,792 with blocks held. After exit: MemAvailable 27,401 → 27,289 MiB (−112, tolerance 256), GPU used 18 → 18 MiB |
-| offload | **SKIP** | needs the quiet window (owner decision for the 30B run). The CPU e2e `hkv03_offload_shared` covers the shared accounting |
+| offload | **PASS** (2026-12-20, quiet window) | Qwen3-30B-A3B-GPTQ-Int4: expert_arena 16,307,453,952 B and host_kv 66,502,656 B in one accountant, auto budget 2816 MiB, available 11.97 GB ≥ floor 4.29 GB. VRAM and RAM back to baseline after exit |
 | supplementary: restore, SmolLM2-360M safetensors, `--dtype f32` | **PASS** (every clause) | median TTFT: cold 612.3 ms, restored 123.7 ms (0.202×). Restored == cold == no-cache text. Restore bandwidth 3.01 GB/s (0.450 of the probe) |
 
 ## restore (default KV dtype, bf16)
@@ -92,9 +92,32 @@ The third conversation starts after the full pinned prefix. 64 blocks were still
 
 ## offload
 
-SKIP. The check starts Qwen3-30B-A3B-GPTQ-Int4 with `--expert-offload --host-kv-cache-mib auto`, which pins about 15 GiB of host RAM. The owner decided that this model runs only when no other agents or builds are running. The script therefore requires `--allow-offload` (the quiet-window confirmation) on top of its own quiet-machine preflight: MemAvailable ≥ 22 GiB, no cargo/rustc/nvcc/ld, no other GPU apps.
+**PASS** (3060 run 2026-12-20, release build of 048ef6f, quiet-GPU window).
 
-To run it in the quiet window: `flock /tmp/crabinfer-gpu.lock scripts/verify_host_kv.sh --check offload --allow-offload --server-bin target/release/crabinfer-server`.
+The check starts Qwen3-30B-A3B-GPTQ-Int4 with `--expert-offload --host-kv-cache-mib auto`, which pins about 15 GiB of host RAM. The owner decided that this model runs only when no other agents or builds are running. The script therefore requires `--allow-offload` (the quiet-window confirmation) on top of its own quiet-machine preflight: MemAvailable ≥ 22 GiB, no cargo/rustc/nvcc/ld, no other GPU apps.
+
+Command:
+
+```
+flock /tmp/crabinfer-gpu.lock bash -c 'scripts/offload_headline.sh preflight --lock-held && \
+  scripts/verify_host_kv.sh --check offload --allow-offload --server-bin target/release/crabinfer-server'
+```
+
+- Preflight: PREFLIGHT PASS. No build processes, no GPU compute apps, MemAvailable 27.56 GiB, swap activity 4 KiB in 10 s, lock held.
+- Server flags: `--expert-offload --expert-cache-mib auto --offload-max-batch 1 --max-model-len 8192 --kv int8 --host-kv-cache-mib auto`. The 3 short chats with a shared system prompt all returned 200.
+- Host KV tier log: H2D probe 6.69 GB/s; namespace a980321ea2fd08f6 (kv int8, U8), budget 2816.0 MiB, slot 811,008 B (48 layers x 4 planes), 64 MiB pinned chunks.
+
+| /metrics while serving | value |
+|---|---|
+| `crabinfer_host_ram_reserved_bytes{consumer="expert_arena"}` | 16,307,453,952 (15.19 GiB) |
+| `crabinfer_host_ram_reserved_bytes{consumer="host_kv"}` | 66,502,656 (one 64 MiB chunk in use) |
+| `crabinfer_host_kv_budget_bytes` | 2,952,790,016 (2816 MiB) |
+| `crabinfer_host_ram_available_bytes` | 11,973,308,416 |
+| `crabinfer_host_ram_floor_bytes` | 4,294,967,296 |
+
+PASS clauses: the arena is > 0, available stays ≥ the floor with both consumers live, and the auto budget is > 0 with host_kv > 0. The auto budget (2.75 GiB) was sized after the arena was reserved.
+
+After exit, GPU memory.used went back to 18 MiB (it was 18 MiB before). MemAvailable went from 28.92 to 29.12 GB, so the pinned arena and the host KV chunks were released. No server process was left.
 
 The CPU HTTP test `hkv03_offload_shared` proves the shared accounting. In one scrape, expert_arena = 2,654,208 B and host_kv = 67,092,480 B. The auto budget is sized from available RAM after the arena, which is exactly 2,654,208 B lower.
 
@@ -104,11 +127,11 @@ The CPU HTTP test `hkv03_offload_shared` proves the shared accounting. In one sc
 |---|---|---|
 | SC1: an evicted prefix is restored on a later hit, with host-tier restored tokens in /metrics and reduced prefill time | **PASS** for restore and timing; **FAIL** for the plan's extra text-equality clause in bf16/int8 (gap above, a prefix-reuse numerics finding; f32 passes) | restore and int8 checks: 1744 restored tokens per rep, TTFT 0.183× / 0.164× of cold, OFF 0. CPU `hkv01_restore_after_eviction`: identical text in f32 |
 | SC2: different cache salts, models or KV dtypes never receive each other's host blocks | **PASS** (salt measured over HTTP; model and dtype structural) | `hkv02_salt_isolation` (s2 restores 0, s1 restores 144). `hkv02_namespace_differs_by_kv_mode` (none/F32 vs int8/U8 namespaces differ). 16-02 namespace unit tests. The bf16 namespace 1923bf8e… and the int8 namespace 8ac9269e… differ on the 3060 too. Model isolation uses the same namespace with a real fingerprint (16-05) and cannot be measured separately on one server |
-| SC3: the host KV tier and the expert arena use one RAM accountant that respects a free-RAM floor | **PASS** (CPU HTTP); 3060 offload run **SKIP** (quiet window) | `hkv03_offload_shared`, `hkv03_floor_skips` (skipped{floor} > 0, every request 200), `hkv03_limit_cap`, `hkv03_reserved_matches_capacity`. The 3060 baseline check reads the 4096 MiB floor |
+| SC3: the host KV tier and the expert arena use one RAM accountant that respects a free-RAM floor | **PASS** (CPU HTTP and the 3060 Qwen3-30B offload run, 2026-12-20) | `hkv03_offload_shared`, `hkv03_floor_skips` (skipped{floor} > 0, every request 200), `hkv03_limit_cap`, `hkv03_reserved_matches_capacity`. The 3060 baseline check reads the 4096 MiB floor |
 | SC4: a new conversation or sub-agent starts after the auto-pinned system prompt, with bounded pinned size | **PASS** | pin check (1056 pinned, hit 1056). CPU `hkv04_*` (7 tests: messages sub-agent, bound exactly 32, ≤ 2 entries, per-salt) |
 | HKV-01 | PASS for demote and restore; same text-equality gap as SC1 | restore / int8 checks; `cuda_hkv01_pinned_bytes` (pinned gauge 0 → 8 MiB → 0 through the server) |
 | HKV-02 | PASS | as SC2 |
-| HKV-03 | PASS (CPU HTTP), 3060 offload SKIP | as SC3 |
+| HKV-03 | PASS (CPU HTTP and the 3060 30B offload run) | as SC3 |
 | HKV-04 | PASS | as SC4 |
 | HKV-05 | PASS | `hkv05_metric_series` (every series with its TYPE, hit_rate = hits/lookups, no duplicate TYPE lines); the script reads restored tokens, copy bytes, skips, capacity and pinned bytes from /metrics on the 3060 |
 
