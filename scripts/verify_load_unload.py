@@ -413,6 +413,14 @@ def run(cfg, rd=None, launch=launch_server, out=print):
     finally:
         stop(proc)
 
+    # Host RAM after the server exited (ab_bench rule): back within ram_tol of B0.
+    post_exit = rd.mem_avail_mib()
+    t_end = time.time() + cfg["settle_timeout"]
+    while post_exit is not None and b0["mem_avail_mib"] is not None and \
+            b0["mem_avail_mib"] - post_exit > cfg["ram_tol_mib"] and time.time() < t_end:
+        time.sleep(0.5)
+        post_exit = rd.mem_avail_mib()
+    b0["post_exit_mem_avail_mib"] = post_exit
     ev = evaluate(cfg, gate, b0, b0_pinned, samples, idle_cycle, errors)
     ev.update({"start": start, "cmd": cmd, "server_log": log})
     return (0 if ev["verdict"] == "PASS" else 1), ev
@@ -441,11 +449,19 @@ def evaluate(cfg, gate, b0, b0_pinned, samples, idle_cycle, errors):
             reasons.append(f"RssAnon slope {slope:.1f} MiB/cycle >= {RSS_MAX_SLOPE_MIB} over cycles 2..N")
     else:
         slope = None
-    if b0["mem_avail_mib"] is not None:
+    # MemAvailable: while the server runs, its own resident baseline is part of
+    # the reading, so cycles are compared with cycle 1 (drift); after it exits,
+    # the reading must return within ram_tol of B0 (as in ab_bench).
+    ma1 = samples[0]["mem_avail_mib"] if samples else None
+    if ma1 is not None:
         for s in all_s:
-            if s["mem_avail_mib"] is not None and b0["mem_avail_mib"] - s["mem_avail_mib"] > cfg["ram_tol_mib"]:
+            if s["mem_avail_mib"] is not None and ma1 - s["mem_avail_mib"] > cfg["ram_tol_mib"]:
                 reasons.append(f"cycle {s['cycle']}: MemAvailable {s['mem_avail_mib']:.0f} MiB is more than "
-                               f"{cfg['ram_tol_mib']:.0f} MiB below B0 {b0['mem_avail_mib']:.0f}")
+                               f"{cfg['ram_tol_mib']:.0f} MiB below cycle 1 ({ma1:.0f})")
+    pe = b0.get("post_exit_mem_avail_mib")
+    if pe is not None and b0["mem_avail_mib"] is not None and b0["mem_avail_mib"] - pe > cfg["ram_tol_mib"]:
+        reasons.append(f"after exit: MemAvailable {pe:.0f} MiB is more than {cfg['ram_tol_mib']:.0f} MiB below B0 "
+                       f"{b0['mem_avail_mib']:.0f}")
     commit, clean = git_facts()
     verdict = "PASS" if not reasons else "FAIL"
     return {
@@ -485,7 +501,8 @@ def verdict_block(ev):
              f"- model: `{ev.get('model')}`; gate: {ev.get('gate')} (`{ev.get('gate_name')}`)",
              f"- B0: memory.used {fmt(b0.get('gpu_used_mib'))} MiB, MemAvailable {fmt(b0.get('mem_avail_mib'))} MiB; "
              f"pinned after start {fmt(ev.get('b0_pinned'))} B; R1 (RssAnon, cycle 1) {fmt(ev.get('r1'))} MiB; "
-             f"RssAnon slope (cycles 2..N) {fmt(ev.get('rss_slope_mib_per_cycle'), 2)} MiB/cycle; MemAvailable tol {fmt(ev.get('ram_tol_mib'))} MiB",
+             f"RssAnon slope (cycles 2..N) {fmt(ev.get('rss_slope_mib_per_cycle'), 2)} MiB/cycle; MemAvailable tol {fmt(ev.get('ram_tol_mib'))} MiB "
+             f"(cycles vs cycle 1; after exit vs B0: {fmt(b0.get('post_exit_mem_avail_mib'))} MiB)",
              f"- lazy start: {json.dumps(ev.get('start', {}))}", "",
              "| cycle | load s | teardown s | PID VRAM loaded MiB | PID VRAM after MiB | memory.used MiB | ctx | pinned B | RssAnon MiB | MemAvailable MiB | gate_ok |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -533,8 +550,8 @@ def write_evidence(path, ev):
 class Stub:
     """In-process fake server + fake readers driven by one scenario."""
 
-    def __init__(self, gate_name, leak_mib=0, ctx_after=False, resid_mib=None, resid_step=0, idle_s=1):
-        self.gate_name, self.leak, self.ctx_after = gate_name, leak_mib, ctx_after
+    def __init__(self, gate_name, leak_mib=0, ctx_after=False, resid_mib=None, resid_step=0, idle_s=1, ram_drop=0):
+        self.gate_name, self.leak, self.ctx_after, self.ram_drop = gate_name, leak_mib, ctx_after, ram_drop
         self.resid, self.resid_step, self.idle_s = resid_mib, resid_step, idle_s
         self.loaded, self.unloads, self.idle_unloads, self.loads = False, 0, 0, 0
         self.lock = threading.Lock()
@@ -563,7 +580,9 @@ class Stub:
         return 300.0 + (200.0 if self.loaded else 0.0)
 
     def mem_avail_mib(self):
-        return 8000.0
+        # 400 MiB below B0 while the "server" runs (its own baseline), back after exit.
+        running = self.proc is not None and self.proc.poll() is None
+        return 8000.0 - (400.0 if running else 0.0) - self.ram_drop * self.unloads
 
     def ctx(self):
         return 1 if self.loaded or (self.unloads > 0 and self.ctx_after) else 0
@@ -719,12 +738,16 @@ def self_test():
     code, ev, _ = case("b_slope", Stub("fallback", ctx_after=True, resid_mib=300, resid_step=20), "B", cycles=6)
     assert code == 1 and any("slope" in r for r in ev["reasons"]), ev.get("reasons")
 
+    code, ev, _ = case("ram_drift", Stub("context_inactive", ram_drop=150), "A")
+    assert code == 1 and any("below cycle 1" in r for r in ev["reasons"]), ev.get("reasons")
+    assert any("after exit" in r for r in ev["reasons"]), ev.get("reasons")
+
     code, ev, _ = case("mismatch", Stub("context_inactive"), "B")
     assert code == 2 and "mismatch" in ev["env_error"], ev
 
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
-    print("verify_load_unload self-test: OK (gate mirror, A clean, A leak, B partial, B slope, gate mismatch)")
+    print("verify_load_unload self-test: OK (gate mirror, A clean, A leak, B partial, B slope, RAM drift, gate mismatch)")
     return 0
 
 
