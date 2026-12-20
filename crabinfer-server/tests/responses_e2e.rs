@@ -282,6 +282,22 @@ async fn stream_tool_call() {
     assert!(out.iter().all(|i| i["type"] != "message"), "no message item for a pure tool call: {out:?}");
     let after = metric(&metrics(&st).await, "crabinfer_responses_tool_calls_total");
     assert_eq!(after - before, 1.0);
+
+    // The model stops at EOS without `</tool_call>` (seen with Qwen2.5 under
+    // Codex): still a function_call item, never text.
+    let unclosed = SHELL_CALL_RE.trim_end_matches("</tool_call>");
+    let frames = stream(
+        &st,
+        json!({"model": st.model_id(), "input": "list the files", "tools": [shell_tool()],
+               "max_output_tokens": 200, "guided_regex": unclosed}),
+    )
+    .await;
+    check_contract(&frames);
+    assert!(frames.iter().all(|f| f.event != "response.output_text.delta"), "{:?}", names(&frames));
+    let last = frames.last().unwrap();
+    let call = last.data["response"]["output"].as_array().unwrap().iter().find(|i| i["type"] == "function_call").cloned();
+    let args: Value = serde_json::from_str(call.expect("unclosed call parsed")["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args, json!({"command": ["ls"]}));
 }
 
 // covers: OPS-08

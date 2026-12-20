@@ -338,6 +338,9 @@ mode_server() {
     # Only warning/error lines are kept (temp root masked); raw output dies with T.
     grep -iE 'warn|error|not found|fallback|denied' "$T/capture/err$i.txt" | sed "s#$T#<T>#g" | cut -c1-200 >> "$warn_file" || true
     log "turn $((i + 1)): exit $rc, final message $chars chars"
+    if [[ "$SHOW_FINAL" == 1 && -s "$T/capture/last$i.txt" ]]; then
+      sed "s#$T#<T>#g" "$T/capture/last$i.txt" | sed 's/^/  | /' >&2
+    fi
     if [[ "$i" -gt 0 ]]; then turns_json+=","; fi
     turns_json+="$(python3 -I -c 'import json,sys;a=sys.argv;print(json.dumps({"turn":int(a[1]),"prompt":a[2],"exit_code":int(a[3]),"latency_s":round(float(a[5])-float(a[4]),2),"final_message_chars":int(a[6])}))' \
       "$((i + 1))" "${prompts[$i]}" "$rc" "$t0" "$t1" "$chars")"
@@ -448,7 +451,7 @@ mode_self_test() {
   echo "codex_smoke self-test: PASS"
 }
 
-MODE=""; SERVER_URL=""; MODEL=""; EXPECT_TOOL=0; ALLOW_MODEL_LIMITED=0; TURNS=2; DOC=""; EVIDENCE=""
+MODE=""; SERVER_URL=""; MODEL=""; EXPECT_TOOL=0; SHOW_FINAL=0; ALLOW_MODEL_LIMITED=0; TURNS=2; DOC=""; EVIDENCE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --self-test) MODE=self-test ;;
@@ -458,6 +461,7 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL="${2:-}"; shift ;;
     --expect-tool) EXPECT_TOOL=1 ;;
     --allow-model-limited) ALLOW_MODEL_LIMITED=1 ;;
+    --show-final) SHOW_FINAL=1 ;;   # debug: final messages to stderr (never to --doc)
     --turns) TURNS="${2:-}"; shift ;;
     --doc) DOC="${2:-}"; shift ;;
     --evidence-out) EVIDENCE="${2:-}"; shift ;;

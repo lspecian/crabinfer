@@ -47,7 +47,7 @@ use crate::types::responses_events::{
     ResponseIds, ToolCallSplitter, Usage,
 };
 
-use super::generation::{self, extract_guided_constraint, parse_tool_calls_from_output, prepare_messages, IncrementalDecoder};
+use super::generation::{self, extract_guided_constraint, parse_tool_calls_lenient, prepare_messages, IncrementalDecoder};
 use super::timeout::{Deadline, TimedOut};
 
 /// Generation budget of one Responses request (separate from the chat
@@ -250,7 +250,7 @@ fn submit(state: &AppState, lease: &EngineLease, job: &Job) -> Result<Submitted,
 }
 
 fn to_parsed(text: &str) -> Option<Vec<ParsedCall>> {
-    parse_tool_calls_from_output(text)
+    parse_tool_calls_lenient(text)
         .map(|v| v.into_iter().map(|c| ParsedCall { name: c.function.name, arguments: c.function.arguments }).collect())
 }
 

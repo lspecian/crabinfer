@@ -430,6 +430,22 @@ pub(crate) fn parse_tool_calls_from_output(text: &str) -> Option<Vec<ToolCall>> 
     }
 }
 
+/// [`parse_tool_calls_from_output`], plus: a trailing `<tool_call>` that the
+/// model left unclosed (it stopped at EOS right after the JSON, which Qwen2.5
+/// does) counts as closed by the end of the output. The call is only accepted
+/// when its JSON parses, so a truncated call is still not a call. Used by
+/// `/v1/responses`; chat keeps the strict parser.
+pub(crate) fn parse_tool_calls_lenient(text: &str) -> Option<Vec<ToolCall>> {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+    let unclosed = text.rfind(OPEN).is_some_and(|i| !text[i..].contains(CLOSE));
+    if !unclosed {
+        return parse_tool_calls_from_output(text);
+    }
+    let closed = format!("{}\n{CLOSE}", text.trim_end());
+    parse_tool_calls_from_output(&closed)
+}
+
 /// Unique id for a tool call (`call_` is prefixed by the caller):
 /// unix millis (11 hex) + a process-wide counter (8 hex), so calls minted in
 /// the same nanosecond burst never collide (the old `subsec_nanos` id could).
@@ -478,6 +494,27 @@ mod tests {
         assert_eq!(d.push(1, dec), "");
         assert_eq!(d.push(2, dec), "é");
         assert_eq!(d.finish(dec), "");
+    }
+
+    #[test]
+    fn lenient_parser_accepts_trailing_unclosed_call() {
+        let text = "<tool_call>\n{\"name\": \"exec_command\",\"arguments\":{\"cmd\":\"ls -l\"}}";
+        assert!(parse_tool_calls_from_output(text).is_none(), "strict parser unchanged");
+        let calls = parse_tool_calls_lenient(text).expect("lenient");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "exec_command");
+        assert_eq!(calls[0].function.arguments, r#"{"cmd":"ls -l"}"#);
+        // A closed call followed by an unclosed one: both.
+        let two = "<tool_call>{\"name\": \"a\", \"arguments\": {}}</tool_call>\n<tool_call>{\"name\": \"b\", \"arguments\": {}}";
+        let names: Vec<String> = parse_tool_calls_lenient(two).unwrap().into_iter().map(|c| c.function.name).collect();
+        assert_eq!(names, ["a", "b"]);
+        // Truncated JSON is still not a call; plain text is not a call.
+        assert!(parse_tool_calls_lenient("<tool_call>{\"name\": \"a\", \"argu").is_none());
+        assert!(parse_tool_calls_lenient("<tool_call>").is_none());
+        assert!(parse_tool_calls_lenient("no tools here").is_none());
+        // Closed input is parsed exactly as the strict parser does.
+        let closed = "<tool_call>{\"name\": \"x\", \"arguments\": {\"k\": 1}}</tool_call>";
+        assert_eq!(parse_tool_calls_lenient(closed).unwrap()[0].function.arguments, r#"{"k":1}"#);
     }
 
     #[test]
