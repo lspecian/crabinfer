@@ -1,36 +1,188 @@
 {
-  "commit": "cfc0f7138f64fe020c721e989a849940398fe22e",
+  "commit": "4cb3bfcce9e753e5630ff132a89ca37c39f7225e",
   "tree_clean": true,
   "models": [
     {
       "id": "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
       "row": {
         "weights": "native",
-        "kv": "k8v4",
-        "max_model_len": 16384,
+        "kv": "auto",
+        "max_model_len": 8192,
         "offload": {
           "n_cpu_moe": 0,
-          "cache_slots": 68
+          "cache_slots": 18
         },
-        "vram_need": 6000242688,
+        "vram_need": 5263028224,
+        "vram_reserved": 805306368,
+        "kv_experimental": false,
         "ram_need": 16307453952,
         "fits": true,
-        "headroom_vram": 68915200,
-        "headroom_ram": 9136828416,
+        "headroom_vram": 823296,
+        "headroom_ram": 8858615808,
         "notes": [
-          "single worker, batch cap 4"
+          "single worker, batch cap 4",
+          "VRAM need is resident (upper bound); keeps 768 MiB free (activations 448, floor 256, margin 64)"
         ]
       },
-      "predicted": 6000242688,
-      "measured": 4611637248,
-      "tolerance": 691745587.1999999,
+      "predicted": 5263028224,
+      "measured": 5114953728,
+      "tolerance": 767243059.1999999,
       "chat_ok": true,
       "oom": false,
-      "pass": false,
-      "reason": "|predicted - measured| 1324 MiB > tolerance 660 MiB",
-      "server_chosen": "weights native, KV k8v4, ctx 16384, expert offload"
+      "pass": true,
+      "reason": "",
+      "server_chosen": "weights native, KV auto, ctx 8192, expert offload"
     }
   ],
-  "verdict": "FAIL",
-  "reason": "Qwen/Qwen3-30B-A3B-GPTQ-Int4: |predicted - measured| 1324 MiB > tolerance 660 MiB"
+  "verdict": "PASS",
+  "date": "2026-12-20",
+  "server_observed": {
+    "cache_slots": 49,
+    "cache_mib": 124.0,
+    "cache_budget_mib": 126.1,
+    "non_expert_weights_mib": 1613.0,
+    "ring_mib": 81.0,
+    "kv_mib": 3072.0,
+    "free_after_fill_mib": 894.1,
+    "note": "second start of 4cb3bfc with the log kept; PID VRAM 4878 MiB after one chat"
+  },
+  "rerun_dense_rows": {
+    "commit": "4cb3bfcce9e753e5630ff132a89ca37c39f7225e",
+    "tree_clean": true,
+    "models": [
+      {
+        "id": "Qwen/Qwen2.5-0.5B-Instruct",
+        "row": {
+          "weights": "native",
+          "kv": "auto",
+          "max_model_len": 32768,
+          "offload": "none",
+          "vram_need": 1986408192,
+          "vram_reserved": 0,
+          "kv_experimental": false,
+          "ram_need": 0,
+          "fits": true,
+          "headroom_vram": 3474156185,
+          "headroom_ram": 25269669888,
+          "notes": [
+            "context grid clipped to max_position 32768 (dropped [65536, 131072])"
+          ]
+        },
+        "predicted": 1986408192,
+        "measured": 1954545664,
+        "tolerance": 314572800,
+        "chat_ok": true,
+        "oom": false,
+        "pass": true,
+        "reason": "",
+        "server_chosen": "weights native, KV auto, ctx 32768, offload none, VRAM 1.8 GiB, RAM -"
+      },
+      {
+        "id": "Qwen/Qwen2.5-1.5B-Instruct",
+        "row": {
+          "weights": "native",
+          "kv": "auto",
+          "max_model_len": 32768,
+          "offload": "none",
+          "vram_need": 4694993920,
+          "vram_reserved": 0,
+          "kv_experimental": false,
+          "ram_need": 0,
+          "fits": true,
+          "headroom_vram": 765570457,
+          "headroom_ram": 25145475072,
+          "notes": [
+            "context grid clipped to max_position 32768 (dropped [65536, 131072])"
+          ]
+        },
+        "predicted": 4694993920,
+        "measured": 4638900224,
+        "tolerance": 695835033.6,
+        "chat_ok": true,
+        "oom": false,
+        "pass": true,
+        "reason": "",
+        "server_chosen": "weights native, KV auto, ctx 32768, offload none, VRAM 4.4 GiB, RAM -"
+      }
+    ],
+    "verdict": "PASS"
+  },
+  "history": [
+    {
+      "commit": "cfc0f7138f64fe020c721e989a849940398fe22e",
+      "tree_clean": true,
+      "models": [
+        {
+          "id": "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+          "row": {
+            "weights": "native",
+            "kv": "k8v4",
+            "max_model_len": 16384,
+            "offload": {
+              "n_cpu_moe": 0,
+              "cache_slots": 68
+            },
+            "vram_need": 6000242688,
+            "ram_need": 16307453952,
+            "fits": true,
+            "headroom_vram": 68915200,
+            "headroom_ram": 9136828416,
+            "notes": [
+              "single worker, batch cap 4"
+            ]
+          },
+          "predicted": 6000242688,
+          "measured": 4611637248,
+          "tolerance": 691745587.1999999,
+          "chat_ok": true,
+          "oom": false,
+          "pass": false,
+          "reason": "|predicted - measured| 1324 MiB > tolerance 660 MiB",
+          "server_chosen": "weights native, KV k8v4, ctx 16384, expert offload"
+        }
+      ],
+      "verdict": "FAIL",
+      "reason": "Qwen/Qwen3-30B-A3B-GPTQ-Int4: |predicted - measured| 1324 MiB > tolerance 660 MiB",
+      "note": "first 17-07 run (old planner: activations + floor counted as need, embed_tokens charged to VRAM, KV k8v4 picked by auto-fit)"
+    },
+    {
+      "commit": "d83e6b3cedfce13965ad62c6dd5c2f0cd6c3e82d",
+      "tree_clean": true,
+      "models": [
+        {
+          "id": "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+          "row": {
+            "weights": "native",
+            "kv": "auto",
+            "max_model_len": 8192,
+            "offload": {
+              "n_cpu_moe": 0,
+              "cache_slots": 144
+            },
+            "vram_need": 5261914112,
+            "vram_reserved": 805306368,
+            "kv_experimental": false,
+            "ram_need": 16307453952,
+            "fits": true,
+            "headroom_vram": 1937408,
+            "headroom_ram": 8889966592,
+            "notes": [
+              "single worker, batch cap 4",
+              "VRAM need is resident; keeps 768 MiB free (activations 448, floor 256, margin 64)"
+            ]
+          },
+          "predicted": 5261914112,
+          "measured": 5114953728,
+          "tolerance": 767243059.1999999,
+          "chat_ok": true,
+          "oom": false,
+          "pass": true,
+          "reason": "",
+          "server_chosen": "weights native, KV auto, ctx 8192, expert offload"
+        }
+      ],
+      "verdict": "PASS",
+      "note": "superseded intermediate run: VRAM PASS, but the planner promised 144 cache slots vs 49 on the server (fitted 240 MiB startup constant); corrected in 4cb3bfc"
+    }
+  ]
 }

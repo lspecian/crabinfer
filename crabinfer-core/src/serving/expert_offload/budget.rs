@@ -316,6 +316,92 @@ pub fn offload_activation_reserve(budget_reserve: u64, estimate: u64) -> (u64, O
     }
 }
 
+// ─── Shared by the server's cache sizing and the planner (17-07, OPS-06) ──
+//
+// `crabinfer-server`'s `size_expert_cache` and `planner::offload` call these,
+// so the planner's offload rows cannot drift from what the server allocates.
+
+/// Free VRAM the server keeps after the cache fill: [`DEFAULT_VRAM_FLOOR`] +
+/// `--vram-reserve-mib`.
+pub fn vram_floor(reserve: u64) -> u64 {
+    DEFAULT_VRAM_FLOOR + reserve
+}
+
+/// Inputs of [`offload_activations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffloadActivationInputs {
+    /// The KV budget's activation reserve (`MemoryBudget.activation_reserve`).
+    pub budget_reserve: u64,
+    /// Batched tokens per forward under offload (`--max-num-batched-tokens`, clamped).
+    pub batched_tokens: usize,
+    pub top_k: usize,
+    pub hidden: usize,
+    pub inter: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_size: usize,
+    pub max_model_len: usize,
+}
+
+/// The activation reserve the cache sizing keeps free: the MoE prefill
+/// estimate or a prefill chunk's SDPA peak at the full context (live at
+/// different times, so the larger), against the KV budget's reserve
+/// ([`offload_activation_reserve`]). 14-09: 2K-4K prompts OOMed on 6 GB
+/// without the SDPA term.
+pub fn offload_activations(i: &OffloadActivationInputs) -> (u64, Option<String>) {
+    let estimate = prefill_activation_estimate(i.batched_tokens, i.top_k, i.inter, i.hidden);
+    let sdpa = crate::serving::models::attention::sdpa_prefill_peak_bytes(i.num_heads, i.num_kv_heads, i.head_size, i.max_model_len)
+        as u64;
+    offload_activation_reserve(i.budget_reserve, estimate.max(sdpa))
+}
+
+/// The cache plan from the free VRAM measured after weights, KV and the ring:
+/// [`plan_vram_cache`] with [`DEFAULT_VRAM_FLOOR`] and [`MARGIN`].
+pub fn plan_offload_cache(free: Option<u64>, reserve: u64, activations: u64, per_slot: u64, explicit_mib: Option<u64>) -> VramCachePlanned {
+    plan_vram_cache(free, DEFAULT_VRAM_FLOOR, reserve, activations, MARGIN, per_slot, explicit_mib)
+}
+
+/// VRAM headroom an offload start keeps free after the fill (not resident
+/// memory): activations + floor + margin. The cache budget is free VRAM minus
+/// exactly this ([`plan_vram_cache`]).
+pub fn offload_kept_free(reserve: u64, activations: u64) -> u64 {
+    vram_floor(reserve) + activations + MARGIN
+}
+
+/// Non-expert weight bytes an offload start keeps committed on the device
+/// (the 14-07 VRAM diet, `VramDiet`), from the stored bytes:
+/// - the embedding table stays on the host unless the lm_head is tied to it
+///   (then the lm_head needs its own device copy of the same size);
+/// - on CUDA the raw GPTQ qweights stay counted: `release_raw_gptq` drops
+///   them after the Marlin repack, but the bytes go back to the CUDA memory
+///   pool, not to the device (the loader's measured "Marlin VRAM delta" is 0
+///   on the RTX 3060). Later allocations reuse part of that pool memory, so
+///   the process can end up below this figure (an upper bound, never above).
+pub fn offload_resident_non_expert(
+    non_expert_bytes: u64,
+    embed_bytes: u64,
+    host_embed: bool,
+    tied_embeddings: bool,
+    raw_gptq_qweight: u64,
+    cuda: bool,
+) -> u64 {
+    let mut b = non_expert_bytes;
+    if host_embed && !tied_embeddings {
+        b = b.saturating_sub(embed_bytes);
+    }
+    if cuda {
+        b += raw_gptq_qweight;
+    }
+    b
+}
+
+/// VRAM of the transient prefill ring (CUDA) the store allocates while a cached
+/// layer is not fully resident: [`super::ring::ring_parts`] x the slot size.
+pub fn offload_ring_bytes(per_slot: u64, num_experts: usize, ring_slots: usize, prefetch: bool) -> u64 {
+    let pf = if prefetch { super::prefetch::MAX_PREFETCH_CUDA } else { 0 };
+    super::ring::ring_parts(ring_slots, num_experts, pf, true).total_slots() as u64 * per_slot
+}
+
 /// Default ranking without a profile: expert ids ascending, round-robin over
 /// layers (`(0,0), (1,0), .., (0,1), (1,1), ..`), so slots spread evenly.
 pub fn default_ranking(num_layers: usize, num_experts: usize) -> Vec<(usize, u32)> {

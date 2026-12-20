@@ -14,7 +14,7 @@
 use crate::ServerConfig;
 use crabinfer_core::serving::host_ram::HostRamAccountant;
 use crabinfer_core::serving::planner::{
-    self, choose, default_target_ctx, kv_flag, plan, row_summary, smallest_need, HardwareInfo, ModelMeta, NoOffload,
+    self, choose_for, default_target_ctx, kv_flag, plan, row_summary, smallest_need, HardwareInfo, ModelMeta, NoOffload,
     OffloadBudget, OffloadChoice, Phase14OffloadBudget, PlanDevice, PlanRequest, WeightQuant,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -180,6 +180,7 @@ pub fn apply(
         workers: cfg.workers.max(1),
         block_size: cfg.block_size,
         offload_max_batch: cfg.offload_max_batch,
+        offload_prefetch: cfg.expert_prefetch,
         weight_quant: vec![if cfg.quantization.eq_ignore_ascii_case("int8") {
             WeightQuant::Int8Runtime
         } else {
@@ -214,7 +215,9 @@ pub fn apply(
     if let (true, Some(n)) = (user("max_model_len"), cfg.max_model_len) {
         target = target.max(n);
     }
-    let Some(row) = choose(&rows, target) else {
+    // Validated KV modes only (never k8v4 on its own); an explicit --kv k8v4
+    // leaves req.kv_modes = [k8v4] and is honoured.
+    let Some(row) = choose_for(&rows, target, &req.kv_modes) else {
         let smallest = smallest_need(&rows)
             .map(|r| format!("smallest need {} MiB VRAM / {} MiB RAM ({})", mib(r.vram_need), mib(r.ram_need), row_summary(r)))
             .unwrap_or_else(|| "no row could be sized".to_string());
@@ -258,7 +261,9 @@ pub fn apply(
         // The server's budget subtracts all VRAM in use, so memory used by
         // other processes is added back; 5% margin, capped at 0.95.
         let elsewhere = hw.vram_total.saturating_sub(hw.vram_free);
-        let u = ((row.vram_need + elsewhere) as f64 / hw.vram_total as f64 + 0.05).min(0.95);
+        // Offload rows keep vram_reserved (activations + floor + margin) free on
+        // top of their resident need.
+        let u = ((row.vram_need + row.vram_reserved + elsewhere) as f64 / hw.vram_total as f64 + 0.05).min(0.95);
         out.gpu_memory_utilization = (u * 1000.0).ceil() / 1000.0;
         set.push("gpu_memory_utilization".into());
     }

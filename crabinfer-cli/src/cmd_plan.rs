@@ -7,7 +7,7 @@
 //! would apply. Never loads weights, never creates a CUDA context.
 
 use crabinfer_core::serving::planner::{
-    self, choose, default_target_ctx, format_table, kv_flag, plan, row_summary, smallest_need, HardwareInfo, ModelMeta,
+    self, choose_for, default_target_ctx, format_table, kv_flag, plan, row_summary, smallest_need, HardwareInfo, ModelMeta,
     OffloadChoice, Phase14OffloadBudget, PlanDevice, PlanRequest, PlanRow,
 };
 use crabinfer_core::serving::quantization::KVCacheDType;
@@ -26,7 +26,8 @@ pub struct PlanArgs {
     #[arg(long = "context", value_name = "N")]
     pub contexts: Vec<usize>,
 
-    /// KV cache modes to evaluate (comma list of auto,int8,k8v4; default all)
+    /// KV cache modes to evaluate (comma list of auto,int8,k8v4; default all). k8v4 rows are
+    /// experimental and only recommended when --kv names experimental modes alone
     #[arg(long, value_name = "LIST", value_delimiter = ',')]
     pub kv: Vec<String>,
 
@@ -150,6 +151,8 @@ fn row_json(r: &PlanRow) -> serde_json::Value {
         "max_model_len": r.max_model_len,
         "offload": offload,
         "vram_need": r.vram_need,
+        "vram_reserved": r.vram_reserved,
+        "kv_experimental": !planner::kv_validated(r.kv),
         "ram_need": r.ram_need,
         "fits": r.fits,
         "headroom_vram": r.headroom_vram,
@@ -201,7 +204,8 @@ pub fn run(a: &PlanArgs) -> i32 {
         };
         let rows = plan(&meta, &hw, &req, &Phase14OffloadBudget);
         let target = a.target_ctx.unwrap_or_else(|| default_target_ctx(&meta));
-        let pick = choose(&rows, target);
+        // Validated KV modes only, unless --kv named experimental modes alone.
+        let pick = choose_for(&rows, target, &req.kv_modes);
         if a.json {
             out_json.push(serde_json::json!({
                 "model": model,
@@ -226,7 +230,8 @@ pub fn run(a: &PlanArgs) -> i32 {
                 if let OffloadChoice::Experts { n_cpu_moe, .. } = r.offload {
                     flags.push_str(&format!(" --expert-offload --n-cpu-moe {n_cpu_moe}"));
                 }
-                println!("Recommended (auto-fit): {} (target ctx {target}; {flags})", row_summary(r));
+                let exp = if planner::kv_validated(r.kv) { "" } else { "; experimental KV, requested with --kv" };
+                println!("Recommended (auto-fit): {} (target ctx {target}; {flags}{exp})", row_summary(r));
             }
             None => {
                 let smallest = smallest_need(&rows)

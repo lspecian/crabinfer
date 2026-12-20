@@ -40,6 +40,43 @@ fn err(m: impl Into<String>) -> candle_core::Error {
 /// Prefetch partitions (alternating by target layer parity).
 pub const PREFETCH_PARTS: usize = 2;
 
+/// Partition sizes of a ring ([`TransientRing::with_prefetch`]'s layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingParts {
+    pub halves: usize,
+    pub half_slots: usize,
+    /// Slots per prefetch partition ([`PREFETCH_PARTS`] of them; 0 = none).
+    pub pf_slots: usize,
+}
+
+impl RingParts {
+    /// No halves and no prefetch partitions (no ring is allocated).
+    pub fn is_empty(&self) -> bool {
+        self.halves == 0 && self.pf_slots == 0
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.halves * self.half_slots + if self.pf_slots > 0 { PREFETCH_PARTS * self.pf_slots } else { 0 }
+    }
+}
+
+/// The ring layout for `ring_slots` prefill slots and `pf_slots` prefetch
+/// slots per partition: halves exist on CUDA with `ring_slots > 0` only. The
+/// allocator and the planner (17-07: ring VRAM of an offload row) both use it.
+pub fn ring_parts(ring_slots: usize, num_experts: usize, pf_slots: usize, cuda: bool) -> RingParts {
+    let (halves, half_slots) = if ring_slots == 0 || !cuda {
+        (0, 0)
+    } else {
+        let r = ring_slots.min(2 * num_experts);
+        if r >= 2 {
+            (2, r / 2)
+        } else {
+            (1, 1)
+        }
+    };
+    RingParts { halves, half_slots, pf_slots: pf_slots.min(num_experts) }
+}
+
 /// R shared Q4_0 slots in two alternating halves, plus optional prefetch
 /// partitions.
 pub struct TransientRing {
@@ -71,20 +108,11 @@ impl TransientRing {
         pf_slots: usize,
     ) -> Result<Option<Self>> {
         let cuda = device.is_cuda();
-        let (halves, half_slots) = if ring_slots == 0 || !cuda {
-            (0, 0)
-        } else {
-            let r = ring_slots.min(2 * num_experts);
-            if r >= 2 {
-                (2, r / 2)
-            } else {
-                (1, 1)
-            }
-        };
-        let pf_slots = pf_slots.min(num_experts);
-        if halves == 0 && pf_slots == 0 {
+        let parts = ring_parts(ring_slots, num_experts, pf_slots, cuda);
+        if parts.is_empty() {
             return Ok(None);
         }
+        let (halves, half_slots, pf_slots) = (parts.halves, parts.half_slots, parts.pf_slots);
         let mut parts = vec![half_slots; halves];
         if pf_slots > 0 {
             parts.extend([pf_slots; PREFETCH_PARTS]);

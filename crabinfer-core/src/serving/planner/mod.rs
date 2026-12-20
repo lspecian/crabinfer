@@ -73,6 +73,8 @@ pub struct PlanRequest {
     pub offload_max_batch: usize,
     /// Batched-token cap under offload (server `OFFLOAD_MAX_BATCHED_TOKENS`, 512).
     pub offload_max_batched_tokens: usize,
+    /// `--expert-prefetch on`: the ring gains two prefetch partitions.
+    pub offload_prefetch: bool,
 }
 
 impl Default for PlanRequest {
@@ -91,6 +93,7 @@ impl Default for PlanRequest {
             block_size: 16,
             offload_max_batch: 4,
             offload_max_batched_tokens: 512,
+            offload_prefetch: false,
         }
     }
 }
@@ -109,9 +112,17 @@ pub struct PlanRow {
     pub kv: KVCacheDType,
     pub max_model_len: usize,
     pub offload: OffloadChoice,
+    /// VRAM the configuration allocates. No-offload rows: overhead + weights
+    /// + activation reserve + KV + reserve. Offload rows: the resident process
+    /// VRAM once serving (see `offload::OffloadVramTerms`).
     pub vram_need: u64,
+    /// VRAM the configuration keeps free on top of `vram_need` (offload rows:
+    /// activations + floor + margin; 0 for no-offload rows, whose need already
+    /// holds the activation reserve).
+    pub vram_reserved: u64,
     pub ram_need: u64,
     pub fits: bool,
+    /// Free VRAM minus `vram_need + vram_reserved` (no-offload: usable VRAM minus need).
     pub headroom_vram: i64,
     pub headroom_ram: i64,
     pub notes: Vec<String>,
@@ -194,6 +205,7 @@ fn unfit(wq: WeightQuant, kv: KVCacheDType, ctx: usize, notes: Vec<String>) -> P
         max_model_len: ctx,
         offload: OffloadChoice::None,
         vram_need: 0,
+        vram_reserved: 0,
         ram_need: 0,
         fits: false,
         headroom_vram: 0,
@@ -260,6 +272,7 @@ pub fn plan(m: &ModelMeta, hw: &HardwareInfo, req: &PlanRequest, offload: &dyn O
                     max_model_len: ctx,
                     offload: OffloadChoice::None,
                     vram_need: need,
+                    vram_reserved: 0,
                     ram_need,
                     fits,
                     headroom_vram: usable as i64 - need as i64,
@@ -288,17 +301,46 @@ fn kv_rank(kv: KVCacheDType) -> u8 {
     }
 }
 
-/// Auto-fit choice among fitting rows with `max_model_len <= target_ctx`.
+/// KV modes that passed the v1 KV quality gate (float: fp16/bf16/f32, and
+/// int8). k8v4 is experimental (KVQ-04 partial): auto-fit never picks it on
+/// its own (owner decision 2026-12-20).
+pub fn kv_validated(kv: KVCacheDType) -> bool {
+    match kv.quant_mode() {
+        KvQuantMode::None | KvQuantMode::Int8 => kv != KVCacheDType::Fp8E4M3,
+        KvQuantMode::K8V4 => false,
+    }
+}
+
+/// Auto-fit choice among fitting rows with `max_model_len <= target_ctx` and a
+/// validated KV mode ([`kv_validated`]): when no validated row fits at a
+/// context, a shorter context wins, never an experimental KV mode.
 /// Deterministic ranking (first key wins):
 /// 1. no offload before expert offload;
 /// 2. larger context (the largest <= min(target, max_position); rows are already clipped);
-/// 3. at the same context: float KV, then int8, then k8v4;
+/// 3. at the same context: float KV, then int8 (then k8v4 under [`choose_for`]);
 /// 4. native weights before runtime int8;
 /// 5. fewer notes, then larger VRAM headroom, then input order.
 pub fn choose(rows: &[PlanRow], target_ctx: usize) -> Option<&PlanRow> {
+    choose_inner(rows, target_ctx, false)
+}
+
+/// [`choose`] for a request whose KV modes the user named. Experimental KV
+/// rows are eligible only when the user asked for experimental modes alone
+/// (`--kv k8v4`: auto-fit then fills only the other fields); otherwise
+/// exactly [`choose`].
+pub fn choose_for<'a>(rows: &'a [PlanRow], target_ctx: usize, kv_modes: &[KVCacheDType]) -> Option<&'a PlanRow> {
+    choose_inner(rows, target_ctx, experimental_requested(kv_modes))
+}
+
+/// True when every requested KV mode is experimental (the user chose one explicitly).
+pub fn experimental_requested(kv_modes: &[KVCacheDType]) -> bool {
+    !kv_modes.is_empty() && kv_modes.iter().all(|k| !kv_validated(*k))
+}
+
+fn choose_inner(rows: &[PlanRow], target_ctx: usize, allow_experimental: bool) -> Option<&PlanRow> {
     rows.iter()
         .enumerate()
-        .filter(|(_, r)| r.fits && r.max_model_len <= target_ctx)
+        .filter(|(_, r)| r.fits && r.max_model_len <= target_ctx && (allow_experimental || kv_validated(r.kv)))
         .min_by_key(|(i, r)| {
             (
                 r.offload != OffloadChoice::None,
@@ -313,11 +355,12 @@ pub fn choose(rows: &[PlanRow], target_ctx: usize) -> Option<&PlanRow> {
         .map(|(_, r)| r)
 }
 
+/// Table label; experimental modes carry a `*` (see the table footer).
 fn kv_label(kv: KVCacheDType, m: &ModelMeta) -> String {
     match kv.quant_mode() {
         KvQuantMode::None => format!("{:?}", kv.resolve(m.serving_dtype)).to_lowercase(),
         KvQuantMode::Int8 => "int8".into(),
-        KvQuantMode::K8V4 => "k8v4".into(),
+        KvQuantMode::K8V4 => "k8v4*".into(),
     }
 }
 
@@ -407,6 +450,12 @@ pub fn format_table(rows: &[PlanRow], hw: &HardwareInfo, m: &ModelMeta) -> Strin
             ram,
             if r.fits { "yes" } else { "no" },
             r.notes.join("; ")
+        );
+    }
+    if rows.iter().any(|r| !kv_validated(r.kv)) {
+        let _ = writeln!(
+            s,
+            " * experimental KV mode (did not pass the full v1 KV quality gate): listed for reference, never recommended by auto-fit; pass --kv k8v4 to use it"
         );
     }
     s
