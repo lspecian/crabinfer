@@ -132,3 +132,7 @@ Resume file: None
 - Execution model: per-phase worktrees crabinfer-wt-{12,13,15} on wt/{N}; plans start with `git merge v1.1-impl`; orchestrator merges each finished plan. GPU lock /tmp/crabinfer-gpu.lock.
 - Carry-forward for Phase 16: `--swap-space` still no-op in server; HKV must add a server e2e showing nonzero then zero pinned bytes.
 - Known gaps logged: AWQ packing likely wrong (12-07 adds AWQ grouped parity), Marlin under graph capture untested (GPTQ/AWQ run eager).
+
+## 2026-12-20: v1.1 complete
+
+All phases 11-17 done; milestone audit 46/47 green (KVQ-04 partial by owner decision), approved by Luis. PR #1 (v1.1-impl -> main) open. Candle fork commits (ios-metal-fix up to f1bc1bba) still unpushed. Next: merge PR, then /gsd:complete-milestone and v1.2 planning (see v1.2 follow-ups in the PR body).

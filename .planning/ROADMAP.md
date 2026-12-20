@@ -204,7 +204,7 @@ Critical path: 11 -> 12 -> 14 -> 16 -> 17. Phase 13 runs in parallel with Phase 
 | 14. Expert Offload | v1.1 | 10/10 | Complete | 2026-12-20 |
 | 15. Speculative Drafting | v1.1 | 9/9 | Complete | 2026-12-19 |
 | 16. Host KV Tier & Pinned Prefix | v1.1 | 10/11 | Complete (16-08 not required) | 2026-12-20 |
-| 17. Ops & UX | v1.1 | 11/11 | Complete (17-09 owner review pending) | 2026-12-20 |
+| 17. Ops & UX | v1.1 | 11/11 | Complete | 2026-12-20 |
 
 ---
 *v1.0 shipped 2026-07-01. v1.1 roadmap created 2026-11-24.*
