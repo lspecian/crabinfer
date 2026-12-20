@@ -89,3 +89,7 @@ VERDICT: PASS (gate A)
   optimization level; load times would be shorter in release.
 - MemAvailable is a whole-machine reading on a machine shared with another build; the RssAnon
   check on the server PID is the precise host-RAM signal.
+- 30B offload rows (quiet-GPU window, 2026-12-20): Qwen3-30B-A3B-GPTQ-Int4 with `--expert-offload`,
+  3 API cycles plus 1 idle cycle on the release build. The result was `VERDICT: PASS (gate A)`:
+  15.19 GiB pinned per load, `pinned 0 B` and the PID absent after every unload, and teardown in
+  1.34-1.37 s. See `load-unload-3060-offload.md` and `load-unload-3060-offload.evidence.json`.
