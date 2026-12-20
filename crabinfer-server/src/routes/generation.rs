@@ -1,0 +1,492 @@
+//! Shared generation core (17-06): prompt building, tool and response-format
+//! injection, guided-constraint extraction, tool-call parsing and token
+//! collection. Extracted from `routes/openai.rs` with no behaviour change for
+//! `/v1/chat/completions`; `/v1/responses` (routes/responses.rs) runs on the
+//! same functions, so both endpoints render tools and parse `<tool_call>`
+//! output identically.
+
+use crate::chat_template::apply_chat_template;
+use crate::error::ServerError;
+use crate::state::AppState;
+use crate::types::common::ChatMessage;
+use crate::types::openai::{FunctionCall, ResponseFormat, ToolCall, ToolChoice, ToolDefinition};
+use crabinfer_core::serving::engine_loop::GeneratedToken;
+use crabinfer_core::serving::guided::GuidedConstraint;
+use crabinfer_core::serving::sequence::{FinishReason, SamplingParams};
+use crabinfer_core::serving::worker_pool::WorkerPool;
+
+use super::timeout::{Deadline, TimedOut};
+
+// ---------------------------------------------------------------------------
+// Prompt -> tokens -> sampling params -> collect
+// ---------------------------------------------------------------------------
+
+/// A templated, tokenized prompt.
+pub(crate) struct BuiltPrompt {
+    pub text: String,
+    pub tokens: Vec<u32>,
+    /// System-prefix pin hint (Phase 16), from the leading system messages.
+    pub pin_prefix_tokens: Option<usize>,
+}
+
+/// Apply the chat template to already prepared messages (see
+/// [`prepare_messages`]), tokenize, and compute the system-prefix pin hint.
+pub(crate) fn build_prompt(
+    state: &AppState,
+    engine: &WorkerPool,
+    messages: &[ChatMessage],
+) -> Result<BuiltPrompt, ServerError> {
+    let architecture = super::openai::resolve_architecture(state);
+    let text = apply_chat_template(&architecture, messages);
+    let tokens = engine
+        .encode(&text)
+        .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, messages, &tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
+    Ok(BuiltPrompt { text, tokens, pin_prefix_tokens })
+}
+
+/// The sampling fields every chat-style endpoint sets; callers add the rest
+/// with struct-update syntax.
+pub(crate) fn sampling_params(
+    temperature: f32,
+    top_p: f32,
+    max_tokens: usize,
+    guided_constraint: Option<GuidedConstraint>,
+    model: &str,
+    pin_prefix_tokens: Option<usize>,
+) -> SamplingParams {
+    // Optional LoRA adapter from the model field (e.g. "llama:my-adapter").
+    let (_base_model, lora_adapter) = crabinfer_core::serving::lora::parse_model_adapter(model);
+    SamplingParams {
+        temperature,
+        top_p,
+        max_tokens,
+        guided_constraint,
+        lora_adapter: lora_adapter.map(|s| s.to_string()),
+        pin_prefix_tokens,
+        ..SamplingParams::default()
+    }
+}
+
+/// Generated token ids of one finished request.
+#[derive(Debug, Default)]
+pub(crate) struct Collected {
+    pub ids: Vec<u32>,
+    /// None when the channel closed without a finish reason.
+    pub finish: Option<FinishReason>,
+}
+
+/// Why [`collect`] stopped early.
+#[derive(Debug)]
+pub(crate) enum CollectError {
+    /// The deadline passed; `generated` tokens had arrived. The caller drops
+    /// the receiver, which cancels the sequence.
+    TimedOut { generated: usize },
+    /// The engine reported a forward-pass error.
+    Engine,
+}
+
+/// Receive tokens until a finish reason, channel close, engine error or the
+/// deadline. `on_token` sees every token (the error sentinel included) before
+/// it is checked, in arrival order.
+pub(crate) async fn collect(
+    rx: &mut tokio::sync::mpsc::Receiver<GeneratedToken>,
+    deadline: &Deadline,
+    mut on_token: impl FnMut(&GeneratedToken),
+) -> Result<Collected, CollectError> {
+    let mut out = Collected::default();
+    loop {
+        match deadline.recv(rx).await {
+            Ok(Some(tok)) => {
+                on_token(&tok);
+                if tok.finish_reason == Some(FinishReason::Error) {
+                    return Err(CollectError::Engine);
+                }
+                out.ids.push(tok.token_id);
+                if let Some(reason) = tok.finish_reason {
+                    out.finish = Some(reason);
+                    return Ok(out);
+                }
+            }
+            Ok(None) => return Ok(out),
+            Err(TimedOut) => return Err(CollectError::TimedOut { generated: out.ids.len() }),
+        }
+    }
+}
+
+/// Incremental detokenization: emits only text that is final (a token that
+/// ends inside a multi-byte character is held until the character is
+/// complete). Decodes a short window, not the whole output, per token.
+#[derive(Debug, Default)]
+pub(crate) struct IncrementalDecoder {
+    ids: Vec<u32>,
+    prefix_offset: usize,
+    read_offset: usize,
+}
+
+impl IncrementalDecoder {
+    /// Add one token; returns the newly final text (possibly empty).
+    pub fn push(&mut self, id: u32, decode: impl Fn(&[u32]) -> String) -> String {
+        self.ids.push(id);
+        let prefix = decode(&self.ids[self.prefix_offset..self.read_offset]);
+        let full = decode(&self.ids[self.prefix_offset..]);
+        if full.ends_with('\u{FFFD}') || full.len() <= prefix.len() && full.starts_with(&prefix) {
+            return String::new(); // incomplete character, or nothing new yet
+        }
+        // Normally `full` extends `prefix`; if the tokenizer re-merged the
+        // window, emit what follows the longest common prefix.
+        let common = if full.starts_with(&prefix) {
+            prefix.len()
+        } else {
+            full.char_indices()
+                .zip(prefix.chars())
+                .find(|((_, a), b)| a != b)
+                .map(|((i, _), _)| i)
+                .unwrap_or(prefix.len().min(full.len()))
+        };
+        let common = (0..=common).rev().find(|&i| full.is_char_boundary(i)).unwrap_or(0);
+        self.prefix_offset = self.read_offset;
+        self.read_offset = self.ids.len();
+        full[common..].to_string()
+    }
+
+    /// Whatever is still held (an incomplete character at the very end).
+    pub fn finish(&self, decode: impl Fn(&[u32]) -> String) -> String {
+        let prefix = decode(&self.ids[self.prefix_offset..self.read_offset]);
+        let full = decode(&self.ids[self.prefix_offset..]);
+        if full.len() > prefix.len() && full.starts_with(&prefix) {
+            full[prefix.len()..].to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message preparation (tool & response_format injection)
+// ---------------------------------------------------------------------------
+
+/// Prepare messages for template application.
+///
+/// - Injects tool definitions as a system message if tools are provided
+/// - Injects response_format constraints as a system message
+/// - Converts `tool` role messages into user messages
+/// - Converts assistant tool_calls into visible `<tool_call>` text
+pub(crate) fn prepare_messages(
+    messages: &[crate::types::common::ChatMessage],
+    tools: &Option<Vec<ToolDefinition>>,
+    tool_choice: &Option<ToolChoice>,
+    response_format: &Option<ResponseFormat>,
+) -> Vec<crate::types::common::ChatMessage> {
+    use crate::types::common::ChatMessage;
+
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 2);
+
+    // Inject tools system message if tools are provided
+    if let Some(ref tools) = tools {
+        if !tools.is_empty() {
+            let tools_prompt = build_tools_system_prompt(tools, tool_choice);
+            out.push(ChatMessage {
+                role: "system".to_string(),
+                content: Some(tools_prompt.into()),
+                tool_call_id: None,
+                tool_calls: None,
+                name: None,
+            });
+        }
+    }
+
+    // Inject response_format constraint
+    if let Some(ref fmt) = response_format {
+        if let Some(prompt) = build_response_format_prompt(fmt) {
+            out.push(ChatMessage {
+                role: "system".to_string(),
+                content: Some(prompt.into()),
+                tool_call_id: None,
+                tool_calls: None,
+                name: None,
+            });
+        }
+    }
+
+    // Convert messages, handling special roles
+    for msg in messages {
+        match msg.role.as_str() {
+            "tool" => {
+                // Convert tool result into a user-visible message
+                let tool_name = msg.name.as_deref().unwrap_or("tool");
+                let tool_id = msg.tool_call_id.as_deref().unwrap_or("unknown");
+                let result_text = msg.content_str();
+                out.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: Some(format!(
+                        "[Tool result for {tool_name} (call_id: {tool_id})]:\n{result_text}"
+                    ).into()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    name: None,
+                });
+            }
+            "assistant" if msg.tool_calls.is_some() => {
+                // Convert assistant tool_calls into visible text
+                let mut content = msg.content_str().to_string();
+                if let Some(ref calls) = msg.tool_calls {
+                    for call in calls {
+                        content.push_str(&format!(
+                            "\n<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
+                            call.function.name, call.function.arguments
+                        ));
+                    }
+                }
+                out.push(ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Some(content.into()),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    name: None,
+                });
+            }
+            _ => {
+                out.push(msg.clone());
+            }
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tool call parsing
+// ---------------------------------------------------------------------------
+
+/// Build a system prompt snippet describing available tools.
+///
+/// This is injected into the prompt when `tools` are provided, so the model
+/// knows the function signatures and can produce structured tool calls.
+pub(crate) fn build_tools_system_prompt(tools: &[ToolDefinition], tool_choice: &Option<ToolChoice>) -> String {
+    let mut prompt = String::from(
+        "You have access to the following tools. To call a tool, respond with a JSON object \
+         wrapped in <tool_call> tags. You may call multiple tools.\n\n\
+         Format:\n\
+         <tool_call>\n\
+         {\"name\": \"function_name\", \"arguments\": {\"arg1\": \"value1\"}}\n\
+         </tool_call>\n\n\
+         Available tools:\n",
+    );
+
+    for tool in tools {
+        if tool.type_field != "function" {
+            continue;
+        }
+        prompt.push_str(&format!("\n### {}\n", tool.function.name));
+        if let Some(ref desc) = tool.function.description {
+            prompt.push_str(&format!("{}\n", desc));
+        }
+        if let Some(ref params) = tool.function.parameters {
+            prompt.push_str(&format!(
+                "Parameters: {}\n",
+                serde_json::to_string(params).unwrap_or_default()
+            ));
+        }
+    }
+
+    // Add guidance based on tool_choice
+    match tool_choice {
+        Some(ToolChoice::String(s)) if s == "required" => {
+            prompt.push_str("\nYou MUST call at least one tool in your response.\n");
+        }
+        Some(ToolChoice::String(s)) if s == "none" => {
+            prompt.push_str("\nDo NOT call any tools. Respond with text only.\n");
+        }
+        Some(ToolChoice::Specific(spec)) => {
+            prompt.push_str(&format!(
+                "\nYou MUST call the tool named \"{}\".\n",
+                spec.function.name
+            ));
+        }
+        _ => {} // "auto" or None — model decides
+    }
+
+    prompt
+}
+
+// ---------------------------------------------------------------------------
+// Response format (JSON mode / structured output)
+// ---------------------------------------------------------------------------
+
+/// Extract a guided decoding constraint from the request's response_format.
+///
+/// Returns `Some(GuidedConstraint)` for `json_schema` type (token-level DFA masking).
+/// Returns `None` for `json_object` (prompt-only), `text`, or missing format.
+/// The prompt-based injection (`build_response_format_prompt`) still runs alongside
+/// the token-level constraint for belt-and-suspenders reliability.
+pub(crate) fn extract_guided_constraint(response_format: &Option<ResponseFormat>) -> Option<GuidedConstraint> {
+    let fmt = response_format.as_ref()?;
+    match fmt.type_field.as_str() {
+        "json_schema" => {
+            let spec = fmt.json_schema.as_ref()?;
+            let schema = spec.schema.as_ref()?;
+            Some(GuidedConstraint::JsonSchema(schema.clone()))
+        }
+        _ => None, // "text", "json_object", unknown -- no token-level constraint
+    }
+}
+
+/// Build a system prompt for response_format constraints.
+///
+/// Returns `None` for "text" (no constraint) or unrecognized types.
+pub(crate) fn build_response_format_prompt(fmt: &ResponseFormat) -> Option<String> {
+    match fmt.type_field.as_str() {
+        "json_object" => Some(
+            "You must respond with valid JSON only. Do not include any text outside the JSON object. \
+             Do not wrap the response in markdown code blocks. Output a single JSON object."
+                .to_string(),
+        ),
+        "json_schema" => {
+            let spec = fmt.json_schema.as_ref()?;
+            let mut prompt = format!(
+                "You must respond with valid JSON that conforms to the \"{}\" schema.\n\
+                 Do not include any text outside the JSON object. \
+                 Do not wrap the response in markdown code blocks.\n",
+                spec.name
+            );
+            if let Some(ref desc) = spec.description {
+                prompt.push_str(&format!("Description: {desc}\n"));
+            }
+            if let Some(ref schema) = spec.schema {
+                prompt.push_str(&format!(
+                    "JSON Schema:\n{}\n",
+                    serde_json::to_string_pretty(schema).unwrap_or_default()
+                ));
+            }
+            if spec.strict == Some(true) {
+                prompt.push_str("Your response MUST strictly match every field, type, and constraint in the schema.\n");
+            }
+            Some(prompt)
+        }
+        _ => None, // "text" or unknown — no constraint
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Tool call parsing
+// ---------------------------------------------------------------------------
+
+/// Try to parse tool calls from model output text.
+///
+/// Looks for `<tool_call>...</tool_call>` blocks containing JSON with
+/// `name` and `arguments` fields. Returns `None` if no tool calls found.
+pub(crate) fn parse_tool_calls_from_output(text: &str) -> Option<Vec<ToolCall>> {
+    let mut calls = Vec::new();
+    let mut search_from = 0;
+
+    loop {
+        let start_tag = "<tool_call>";
+        let end_tag = "</tool_call>";
+
+        let start = match text[search_from..].find(start_tag) {
+            Some(pos) => search_from + pos + start_tag.len(),
+            None => break,
+        };
+        let end = match text[start..].find(end_tag) {
+            Some(pos) => start + pos,
+            None => break,
+        };
+        search_from = end + end_tag.len();
+
+        let json_str = text[start..end].trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
+            let name = parsed
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let arguments = parsed
+                .get("arguments")
+                .map(|v| {
+                    if v.is_string() {
+                        v.as_str().unwrap_or("{}").to_string()
+                    } else {
+                        serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+                    }
+                })
+                .unwrap_or_else(|| "{}".to_string());
+
+            calls.push(ToolCall {
+                id: format!("call_{}", generate_tool_call_id()),
+                type_field: "function".to_string(),
+                function: FunctionCall { name, arguments },
+            });
+        }
+    }
+
+    if calls.is_empty() {
+        None
+    } else {
+        Some(calls)
+    }
+}
+
+/// Unique id for a tool call (`call_` is prefixed by the caller):
+/// unix millis (11 hex) + a process-wide counter (8 hex), so calls minted in
+/// the same nanosecond burst never collide (the old `subsec_nanos` id could).
+pub(crate) fn generate_tool_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:011x}{n:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_chars(table: &'static [&'static str]) -> impl Fn(&[u32]) -> String {
+        move |ids: &[u32]| ids.iter().map(|&i| table[i as usize]).collect()
+    }
+
+    #[test]
+    fn incremental_decoder_concatenates_to_full_text() {
+        let table: &[&str] = &["he", "llo", " ", "wor", "ld"];
+        let dec = decode_chars(table);
+        let mut d = IncrementalDecoder::default();
+        let mut s = String::new();
+        for id in [0u32, 1, 2, 3, 4] {
+            s.push_str(&d.push(id, &dec));
+        }
+        s.push_str(&d.finish(&dec));
+        assert_eq!(s, "hello world");
+    }
+
+    #[test]
+    fn incremental_decoder_holds_partial_utf8() {
+        // Byte-level tokens: "é" = [0xC3, 0xA9] split over two tokens.
+        let dec = |ids: &[u32]| {
+            let bytes: Vec<u8> = ids.iter().map(|&i| [b'a', 0xC3, 0xA9][i as usize]).collect();
+            String::from_utf8_lossy(&bytes).to_string()
+        };
+        let mut d = IncrementalDecoder::default();
+        assert_eq!(d.push(0, dec), "a");
+        assert_eq!(d.push(1, dec), "");
+        assert_eq!(d.push(2, dec), "é");
+        assert_eq!(d.finish(dec), "");
+    }
+
+    #[test]
+    fn tool_call_ids_unique_in_a_burst() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let id = generate_tool_call_id();
+            assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+            assert!(seen.insert(id));
+        }
+    }
+}

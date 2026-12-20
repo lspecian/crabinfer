@@ -7,6 +7,7 @@ pub mod guided;
 pub mod health;
 pub mod openai;
 // [17-06 responses]
+pub mod generation;
 
 pub mod timeout;
 pub mod tokenize;
