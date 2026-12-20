@@ -274,6 +274,15 @@ Artifacts: `/tmp/crabinfer-kvq-head/int8/gate-result.json`, `/tmp/crabinfer-kvq-
 `/tmp/crabinfer-kvq-head/needle-*-fp16.json` (fresh fp16 baselines),
 `/tmp/crabinfer-kvq-head/int8/logs/chunked-*-int8/{a,b}.out` (both arms with logprobs).
 
+## Decision on the HEAD re-run (2026-12-20)
+
+The project owner chose to keep Run 2's PASS as the result of record for KVQ-02.
+The re-run at 048ef6f reproduced every harness number (PPL, top-1, KL) and the needle cells exactly.
+Only the chunked sub-check failed (1/64 and 11/64 matching greedy tokens against the frozen 32).
+That sub-check moved because ad080aa corrected SmolLM2's chat template, which changed the test prompt (7761 to 7715 tokens) onto near-ties (top-2 margins of 0.03-0.09 nats).
+A prompt processed in one pass attends to the unrounded K/V, while chunked prefill reads the int8 cache, so greedy output can differ on near-ties; fp16 matches 64/64, so chunking itself is exact.
+This is recorded as a known limit of quantized KV, not a regression. The frozen thresholds (b7c928b) are unchanged and the chunked prompt was not re-frozen.
+
 ## Not measured / caveats
 
 - **ab_bench throughput (informational, ungated):** not run. The GPU was shared and busy, and
