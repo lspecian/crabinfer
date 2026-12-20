@@ -1,3 +1,4 @@
+use crate::engine_slot::{EngineCounterSnapshot, EngineSlot, SlotPhase};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -23,8 +24,33 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "uptime_seconds": uptime_seconds,
     });
 
-    // Add serving engine metrics when loaded (read through the slot, no admission)
-    let kv = state.slot.as_ref().and_then(|slot| {
+    // Engine state (17-11): the same fields in every state.
+    {
+        let obj = response.as_object_mut().unwrap();
+        match state.slot.as_ref() {
+            Some(slot) => {
+                let phase = slot.phase();
+                let opts = slot.options();
+                obj.insert("loaded".into(), json!(phase == SlotPhase::Ready));
+                obj.insert("state".into(), json!(phase.name()));
+                obj.insert("last_error".into(), json!(slot.last_error()));
+                obj.insert("active_requests".into(), json!(slot.active()));
+                obj.insert("lazy".into(), json!(opts.lazy));
+                obj.insert("idle_unload_s".into(), json!(opts.idle_unload.map(|d| d.as_secs())));
+            }
+            None => {
+                obj.insert("loaded".into(), json!(state.engine.is_some()));
+                obj.insert("state".into(), json!(if state.engine.is_some() { "ready" } else { "unloaded" }));
+                obj.insert("last_error".into(), Value::Null);
+                obj.insert("active_requests".into(), json!(state.metrics.requests_running.load(Ordering::Relaxed)));
+                obj.insert("lazy".into(), json!(false));
+                obj.insert("idle_unload_s".into(), Value::Null);
+            }
+        }
+    }
+
+    // KV fields only when Ready (read through the slot, no admission)
+    let kv = state.slot.as_ref().filter(|s| s.phase() == SlotPhase::Ready).and_then(|slot| {
         slot.peek(|loaded| {
             let engine = &loaded.pool;
             (engine.kv_cache_usage(), engine.kv_blocks_used(), engine.kv_blocks_total(), engine.in_flight_count())
@@ -43,17 +69,101 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 /// GET /ready — Kubernetes readiness probe.
 ///
-/// Returns 200 when the server is ready to accept requests.
-/// Returns 503 if the engine is not yet loaded or has been shut down.
+/// 200 when the server can serve: the engine is Ready, or it is Unloaded and
+/// a request would auto-load it. 503 otherwise (loading, draining, unloading,
+/// unloaded without auto-load, shut down).
 pub async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
-    // Check if we have at least one engine available
-    let has_engine = state.engine.is_some()
-        || state.slot.as_ref().is_some_and(|s| s.phase() == crate::engine_slot::SlotPhase::Ready);
-    if has_engine {
+    let can_serve = match state.slot.as_ref() {
+        Some(s) => match s.phase() {
+            SlotPhase::Ready => true,
+            SlotPhase::Unloaded => s.options().auto_load,
+            _ => false,
+        },
+        None => state.engine.is_some(),
+    };
+    if can_serve {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+/// Engine lifecycle series (17-11). Reads only slot state and the free CUDA
+/// context probe (`cuDevicePrimaryCtxGetState`, never creates a context).
+pub fn lifecycle_metrics_text(slot: &EngineSlot) -> String {
+    use crabinfer_core::serving::lifecycle;
+    use std::fmt::Write;
+    let phase = slot.phase();
+    let c = slot.counters();
+    let mut out = String::with_capacity(2048);
+    let _ = write!(
+        out,
+        "# HELP crabinfer_model_loaded 1 if the model is loaded and serving.\n\
+         # TYPE crabinfer_model_loaded gauge\n\
+         crabinfer_model_loaded {}\n\
+         # HELP crabinfer_model_state Engine slot state (1 for the current state).\n\
+         # TYPE crabinfer_model_state gauge\n",
+        (phase == SlotPhase::Ready) as u8
+    );
+    for p in SlotPhase::ALL {
+        let _ = writeln!(out, "crabinfer_model_state{{state=\"{}\"}} {}", p.name(), (p == phase) as u8);
+    }
+    let _ = write!(
+        out,
+        "# HELP crabinfer_model_loads_total Completed model loads.\n\
+         # TYPE crabinfer_model_loads_total counter\n\
+         crabinfer_model_loads_total {}\n\
+         # HELP crabinfer_model_unloads_total Completed model unloads, by reason.\n\
+         # TYPE crabinfer_model_unloads_total counter\n\
+         crabinfer_model_unloads_total{{reason=\"api\"}} {}\n\
+         crabinfer_model_unloads_total{{reason=\"idle\"}} {}\n\
+         crabinfer_model_unloads_total{{reason=\"shutdown\"}} {}\n\
+         # HELP crabinfer_model_load_seconds Duration of the last model load.\n\
+         # TYPE crabinfer_model_load_seconds gauge\n\
+         crabinfer_model_load_seconds {:.6}\n\
+         # HELP crabinfer_model_teardown_seconds Duration of the last engine teardown.\n\
+         # TYPE crabinfer_model_teardown_seconds gauge\n\
+         crabinfer_model_teardown_seconds {:.6}\n\
+         # HELP crabinfer_engines_live Engines of this server still alive (0 after an unload).\n\
+         # TYPE crabinfer_engines_live gauge\n\
+         crabinfer_engines_live {}\n\
+         # HELP crabinfer_engines_live_process Serving engines alive in the whole process.\n\
+         # TYPE crabinfer_engines_live_process gauge\n\
+         crabinfer_engines_live_process {}\n",
+        c.loads_total,
+        c.unloads_api,
+        c.unloads_idle,
+        c.unloads_shutdown,
+        c.last_load_secs,
+        c.last_teardown_secs,
+        slot.engines_live(),
+        lifecycle::engines_live(),
+    );
+    if let Some(active) = lifecycle::cuda_primary_ctx_active(0) {
+        let _ = write!(
+            out,
+            "# HELP crabinfer_cuda_context_active 1 if the CUDA primary context of device 0 is active.\n\
+             # TYPE crabinfer_cuda_context_active gauge\n\
+             crabinfer_cuda_context_active {}\n",
+            active as u8
+        );
+    }
+    let _ = write!(
+        out,
+        "# HELP crabinfer_release_gate VRAM release gate in force (label gate).\n\
+         # TYPE crabinfer_release_gate gauge\n\
+         crabinfer_release_gate{{gate=\"{}\"}} 1\n\
+         # HELP crabinfer_release_gate_ok 1 if the last unload met the release gate (1 before any unload).\n\
+         # TYPE crabinfer_release_gate_ok gauge\n\
+         crabinfer_release_gate_ok {}\n\
+         # HELP crabinfer_active_requests Requests currently holding the engine.\n\
+         # TYPE crabinfer_active_requests gauge\n\
+         crabinfer_active_requests {}\n",
+        lifecycle::RELEASE_GATE.name(),
+        c.last_gate_ok.unwrap_or(true) as u8,
+        slot.active(),
+    );
+    out
 }
 
 /// GET /metrics — Prometheus text exposition format
@@ -284,6 +394,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let loaded_text = state.slot.as_ref().and_then(|slot| {
         slot.peek(|loaded| {
             let engine = &loaded.pool;
+            // Engine counters report retired (unloaded engines) + live (17-11).
+            let c = slot.retired().total_with(Some(&EngineCounterSnapshot::of_loaded(loaded)));
             let mut out = String::new();
             let kv_used = engine.kv_blocks_used();
             let kv_total = engine.kv_blocks_total();
@@ -334,12 +446,12 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                  crabinfer_cuda_graph_replays_total {}\n",
                 engine.cuda_graphs_enabled() as u8,
                 engine.cuda_graphs_captured(),
-                engine.cuda_graph_replays()
+                c.graph_replays
             ));
             let prefix_hit_rate = engine.prefix_cache_hit_rate();
-            let prefix_hits = engine.prefix_cache_hits();
-            let prefix_misses = engine.prefix_cache_misses();
-            let prefix_hit_tokens = engine.prefix_cache_hit_tokens();
+            let prefix_hits = c.prefix_hits;
+            let prefix_misses = c.prefix_misses;
+            let prefix_hit_tokens = c.prefix_hit_tokens;
             let num_waiting = engine.num_waiting();
             out.push_str(&format!(
                 "# HELP crabinfer_prefix_cache_hit_rate Prefix cache hit rate (0.0-1.0).\n\
@@ -360,11 +472,11 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
             ));
             // host KV tier + host RAM accountant (16-05).
             out.push_str(&host_kv_metrics_text(
-                engine.host_kv_stats().as_ref(),
+                engine.host_kv_stats().map(|_| c.host_kv.clone()).as_ref(),
                 engine.host_kv_namespace().as_ref(),
                 loaded.host_kv.as_ref(),
                 &state.host_ram.snapshot(),
-                engine.prompt_tokens_computed(),
+                c.prompt_tokens_computed,
             ));
             // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
             out.push_str(&fa2_varlen_gauge_text(
@@ -387,29 +499,29 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                  # HELP crabinfer_guided_cache_evictions Total guided decoding index cache evictions.\n\
                  # TYPE crabinfer_guided_cache_evictions counter\n\
                  crabinfer_guided_cache_evictions {}\n",
-                gc.hits, gc.misses, gc.size, gc.evictions,
+                c.guided_hits, c.guided_misses, gc.size, c.guided_evictions,
             ));
 
             // Speculative drafting counters (Phase 15), summed across workers.
-            out.push_str(&spec_metrics_text(&engine.spec_metrics()));
+            out.push_str(&spec_metrics_text(&c.spec));
             // MoE step metrics (12-06). Emitted for every serving model (zeros
             // for dense ones) so dashboards stay stable.
-            out.push_str(&moe_metrics_text(&engine.moe_metrics()));
+            out.push_str(&moe_metrics_text(&c.moe));
 
             // Expert offload (Phase 14): only when --expert-offload is on.
             if let Some(ref o) = loaded.offload {
             out.push_str(&offload_metrics_text(
                 &o.store.report(),
-                &o.store.stats(),
+                &c.offload,
                 o.workers,
                 o.max_batch,
                 o.max_model_len,
             ));
-            out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
+            out.push_str(&offload_metrics_text_v2(&c.offload, &o.store.request_hit_rate(), &o.store.probe()));
             out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
             out.push_str(&offload_profile_metrics_text(o.profile_loaded, o.profile_rejected));
             out.push_str(&offload_adapt_metrics_text(
-                &o.store.stats(),
+                &c.offload,
                 o.store.adapt_enabled(),
                 o.store.prefetch_enabled(),
             ));
@@ -423,6 +535,9 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         None => out.push_str(&state.host_ram.snapshot().prometheus_text()),
     }
     // [17-11 lifecycle-metrics]
+    if let Some(slot) = state.slot.as_ref() {
+        out.push_str(&lifecycle_metrics_text(slot));
+    }
 
     // Tokens per second (computed gauge)
     let uptime_seconds = std::time::SystemTime::now()
@@ -848,5 +963,43 @@ mod kv_mode_tests {
         assert!(t.contains("crabinfer_kv_cache_dtype{dtype=\"int8\"} 1\n"), "{t}");
         assert!(t.contains("# TYPE crabinfer_kv_bytes_per_block gauge"));
         assert!(t.contains("crabinfer_kv_bytes_per_block 4352\n"), "{t}");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_metrics_tests {
+    use super::lifecycle_metrics_text;
+    use crate::engine_slot::{EngineLoader, EngineSlot, LoadedEngine, SlotOptions};
+
+    struct NoLoad;
+    impl EngineLoader for NoLoad {
+        fn load(&self, _: &crate::ServerConfig) -> Result<LoadedEngine, String> {
+            Err("no".into())
+        }
+    }
+
+    #[test]
+    fn lifecycle_metrics_unloaded_shape() {
+        let slot = EngineSlot::new(crate::ServerConfig::default(), SlotOptions::default(), std::sync::Arc::new(NoLoad));
+        let t = lifecycle_metrics_text(&slot);
+        for line in [
+            "crabinfer_model_loaded 0\n",
+            "crabinfer_model_state{state=\"unloaded\"} 1\n",
+            "crabinfer_model_state{state=\"ready\"} 0\n",
+            "crabinfer_model_loads_total 0\n",
+            "crabinfer_model_unloads_total{reason=\"api\"} 0\n",
+            "crabinfer_model_unloads_total{reason=\"idle\"} 0\n",
+            "crabinfer_model_unloads_total{reason=\"shutdown\"} 0\n",
+            "crabinfer_engines_live 0\n",
+            "crabinfer_release_gate{gate=\"context_inactive\"} 1\n",
+            "crabinfer_release_gate_ok 1\n",
+            "crabinfer_active_requests 0\n",
+        ] {
+            assert!(t.contains(line), "missing {line:?}\n{t}");
+        }
+        for name in ["crabinfer_model_load_seconds", "crabinfer_model_teardown_seconds", "crabinfer_engines_live_process"] {
+            assert!(t.contains(&format!("# TYPE {name} gauge\n")), "{name}");
+        }
+        assert_eq!(t.matches("crabinfer_model_state{").count(), 5);
     }
 }

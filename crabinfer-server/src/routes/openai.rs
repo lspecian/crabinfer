@@ -20,6 +20,20 @@ const MAX_TOKENS_CAP: usize = 16384;
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
 ) -> Json<ModelsResponse> {
+    use crate::engine_slot::SlotPhase;
+    // Serving mode: the same entry in every slot state (17-11).
+    let (status, loaded, max_model_len) = match state.slot.as_ref() {
+        Some(slot) => {
+            let phase = slot.phase();
+            let status = match phase {
+                SlotPhase::Ready | SlotPhase::Draining => "loaded",
+                SlotPhase::Loading => "loading",
+                SlotPhase::Unloaded | SlotPhase::Unloading => "unloaded",
+            };
+            (Some(status.to_string()), Some(phase == SlotPhase::Ready), Some(state.max_model_len()))
+        }
+        None => (None, None, None),
+    };
     Json(ModelsResponse {
         object: "list".to_string(),
         data: vec![ModelObject {
@@ -27,6 +41,9 @@ pub async fn list_models(
             object: "model".to_string(),
             created: state.created_at,
             owned_by: "crabinfer".to_string(),
+            status,
+            loaded,
+            max_model_len,
         }],
     })
 }

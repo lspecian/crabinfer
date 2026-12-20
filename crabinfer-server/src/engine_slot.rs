@@ -218,9 +218,20 @@ pub struct EngineCounterSnapshot {
     pub spec: crabinfer_core::serving::draft::SpecMetricsSnapshot,
     pub moe: crabinfer_core::serving::engine_loop::MoeMetricsSnapshot,
     pub host_kv: crabinfer_core::serving::host_kv::HostKvStatsSnapshot,
+    /// Expert offload store counters (17-11; zeros without offload).
+    pub offload: crabinfer_core::serving::expert_offload::OffloadStatsSnapshot,
 }
 
 impl EngineCounterSnapshot {
+    /// Pool counters plus the expert offload store counters.
+    pub fn of_loaded(e: &LoadedEngine) -> Self {
+        let mut s = Self::of(&e.pool);
+        if let Some(o) = e.offload.as_ref() {
+            s.offload = o.store.stats();
+        }
+        s
+    }
+
     pub fn of(pool: &WorkerPool) -> Self {
         let gc = pool.guided_cache_stats();
         Self {
@@ -235,6 +246,7 @@ impl EngineCounterSnapshot {
             spec: pool.spec_metrics(),
             moe: pool.moe_metrics(),
             host_kv: pool.host_kv_stats().unwrap_or_default(),
+            offload: Default::default(),
         }
     }
 
@@ -268,6 +280,22 @@ impl EngineCounterSnapshot {
             spec: self.spec + o.spec,
             moe: self.moe.merge(o.moe),
             host_kv,
+            offload: {
+                let (a, b) = (&self.offload, &o.offload);
+                crabinfer_core::serving::expert_offload::OffloadStatsSnapshot {
+                    hits: a.hits + b.hits,
+                    misses: a.misses + b.misses,
+                    cpu_experts: a.cpu_experts + b.cpu_experts,
+                    cpu_token_rows: a.cpu_token_rows + b.cpu_token_rows,
+                    pcie_bytes: a.pcie_bytes + b.pcie_bytes,
+                    steps: a.steps + b.steps,
+                    layers_overlapped: a.layers_overlapped + b.layers_overlapped,
+                    tokens: a.tokens + b.tokens,
+                    swaps: a.swaps + b.swaps,
+                    prefetch_issued: a.prefetch_issued + b.prefetch_issued,
+                    prefetch_used: a.prefetch_used + b.prefetch_used,
+                }
+            },
         }
     }
 }
@@ -687,7 +715,7 @@ impl EngineSlot {
             self.set_phase(&mut g, SlotPhase::Unloaded);
             return Err(ServerError::internal("unload: Ready slot without an engine"));
         };
-        self.retired.fold(&EngineCounterSnapshot::of(&engine.pool));
+        self.retired.fold(&EngineCounterSnapshot::of_loaded(&engine));
         if shutdown && self.active() > 0 {
             // Forced: stop the workers so streams end and their leases drop.
             engine.pool.shutdown();

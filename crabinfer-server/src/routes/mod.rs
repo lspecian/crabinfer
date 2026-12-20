@@ -1,5 +1,6 @@
 pub mod anthropic;
 // [17-11 admin]
+pub mod admin;
 
 pub mod embeddings;
 pub mod guided;
@@ -27,6 +28,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/ready", get(health::ready))
         .route("/metrics", get(health::metrics))
         // [17-11 admin]
+        .route("/load", post(admin::load_handler))
+        .route("/unload", post(admin::unload_handler))
 
         // OpenAI-compatible
         .route("/v1/models", get(openai::list_models))
