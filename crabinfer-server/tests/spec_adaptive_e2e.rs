@@ -35,6 +35,7 @@ fn switches(text: &str, to: &str) -> f64 {
     metric(text, &format!(r#"crabinfer_spec_source_switches_total{{to="{to}"}}"#))
 }
 
+// covers: DRAFT-05, DRAFT-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adaptive_switches() {
     let target = tempfile::tempdir().unwrap();
@@ -83,6 +84,7 @@ async fn adaptive_switches() {
     assert_eq!(metric(&text, "crabinfer_spec_mtp_enabled"), 1.0);
 }
 
+// covers: DRAFT-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_without_draft_sources_is_harmless() {
     let target = tempfile::tempdir().unwrap();
@@ -110,6 +112,7 @@ async fn auto_without_draft_sources_is_harmless() {
     assert_eq!(metric(&text, "crabinfer_spec_mtp_enabled"), 0.0);
 }
 
+// covers: DRAFT-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sampled_requests_bypass() {
     let target = tempfile::tempdir().unwrap();

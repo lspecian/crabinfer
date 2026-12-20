@@ -138,6 +138,7 @@ fn refuses_conflicting_flags() {
 
 // ── budget and gauges ──
 
+// covers: KVQ-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn budget_override_sets_blocks_auto() {
     let mc = tiny_llama_config();
@@ -178,6 +179,7 @@ async fn budget_override_sets_blocks_auto() {
 
 /// Same pinned budget, fp16 vs int8: the server's block plan (no allocation)
 /// gives int8 ~1.9x the blocks at D=64 and 1.6x at head 16 (scales count).
+// covers: KVQ-03
 #[test]
 fn budget_ratio_fp16_vs_int8_startup() {
     let budget = MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0);
@@ -230,6 +232,7 @@ fn int8_bpb() -> u64 {
         .bytes_per_block() as u64
 }
 
+// covers: KVQ-01, KVQ-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn int8_serves_and_reports_mode() {
     let dir = tempfile::tempdir().unwrap();
@@ -263,6 +266,7 @@ async fn int8_serves_and_reports_mode() {
 /// cache kernels) vs int8 (serves a request): int8 has >= 1.55x the blocks
 /// at head 16 (64 vs 40 bytes per token-head, 1.6x), exactly the pure
 /// helper's prediction.
+// covers: KVQ-01, KVQ-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn int8_block_ratio_at_equal_budget() {
     let mc = tiny_llama_config();
@@ -306,6 +310,7 @@ async fn int8_block_ratio_at_equal_budget() {
 /// A repeated prompt spanning >= 3 full blocks under int8: the second
 /// request is a prefix-cache hit (int8-tagged block hashes) with identical
 /// greedy output.
+// covers: KVQ-01, KVQ-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn int8_prefix_hit_identical_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -357,6 +362,7 @@ fn head64_bpb(kv: KVCacheDType) -> u64 {
     KvCacheSpec::new(kv, candle_core::DType::F32, &mc, mc.num_layers, 16).unwrap().bytes_per_block() as u64
 }
 
+// covers: KVQ-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn k8v4_serves_and_reports_mode() {
     let dir = tempfile::tempdir().unwrap();
@@ -391,6 +397,7 @@ async fn k8v4_serves_and_reports_mode() {
 /// cache kernels with F32 activations) vs k8v4 (serves a request): k8v4
 /// has >= 2.3x the blocks at D=64 (256 vs 108 bytes per token-head,
 /// 2.37x), exactly the pure helper's prediction.
+// covers: KVQ-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn k8v4_block_ratio_at_equal_budget() {
     let mc = head64_config();
@@ -432,6 +439,7 @@ async fn k8v4_block_ratio_at_equal_budget() {
 /// A repeated prompt spanning >= 3 full blocks under k8v4: the second
 /// request is a prefix-cache hit (k8v4-tagged block hashes) with identical
 /// greedy output.
+// covers: KVQ-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn k8v4_prefix_hit_identical_output() {
     let dir = tempfile::tempdir().unwrap();

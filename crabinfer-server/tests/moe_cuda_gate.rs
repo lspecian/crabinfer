@@ -173,16 +173,19 @@ async fn gate(name: &str) {
     drop(state);
 }
 
+// covers: MOE-01, MOE-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen2_moe_default_is_fused_half() {
     gate("qwen2_moe").await;
 }
 
+// covers: MOE-01, MOE-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen3_moe_default_is_fused_half() {
     gate("qwen3_moe").await;
 }
 
+// covers: MOE-01, MOE-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ds_v2_yarn_default_is_fused_half() {
     gate("ds_v2_yarn").await;
@@ -190,6 +193,7 @@ async fn ds_v2_yarn_default_is_fused_half() {
 
 /// DeepSeek V3 routing (sigmoid + bias, noaux_tc groups, renorm, scale 2.5)
 /// on the default BF16 FusedHalf path.
+// covers: MOE-01, MOE-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ds_v3_default_is_fused_half() {
     gate("ds_v3").await;

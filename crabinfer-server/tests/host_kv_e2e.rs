@@ -198,6 +198,7 @@ fn assert_restore_bound(d: &Deltas) {
 
 // ── HKV-01: restore after eviction ──
 
+// covers: HKV-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv01_restore_after_eviction() {
     let dir = tempfile::tempdir().unwrap();
@@ -209,6 +210,7 @@ async fn hkv01_restore_after_eviction() {
     assert!(metric(&t, "crabinfer_host_kv_capacity_bytes") > 0.0, "{t}");
 }
 
+// covers: HKV-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv01_chat_restore() {
     let dir = tempfile::tempdir().unwrap();
@@ -232,6 +234,7 @@ async fn hkv01_chat_restore() {
     assert_eq!(warm, cold, "chat: host-restored text differs from cold");
 }
 
+// covers: HKV-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv01_swap_space_alias() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,6 +251,7 @@ async fn hkv01_swap_space_alias() {
     assert_eq!(warm, cold);
 }
 
+// covers: HKV-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv01_disabled() {
     let dir = tempfile::tempdir().unwrap();
@@ -261,6 +265,7 @@ async fn hkv01_disabled() {
     assert_eq!(warm, cold, "text must not depend on the tier");
 }
 
+// covers: HKV-01
 #[test]
 fn hkv01_conflict() {
     let e = resolve_host_kv_size(Some("512"), Some(1.0), false).unwrap_err();
@@ -277,6 +282,7 @@ fn hkv01_conflict() {
 
 // ── HKV-02: isolation ──
 
+// covers: HKV-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv02_salt_isolation() {
     let dir = tempfile::tempdir().unwrap();
@@ -295,6 +301,7 @@ async fn hkv02_salt_isolation() {
     assert!(r1 > 0.0, "s1 again restored nothing");
 }
 
+// covers: HKV-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv02_namespace_differs_by_kv_mode() {
     let ns = |t: &str| -> Vec<String> {
@@ -325,6 +332,7 @@ async fn hkv02_namespace_differs_by_kv_mode() {
 
 // ── HKV-03: host RAM floor, cap, shared accountant ──
 
+// covers: HKV-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv03_floor_skips() {
     let dir = tempfile::tempdir().unwrap();
@@ -338,6 +346,7 @@ async fn hkv03_floor_skips() {
     assert_eq!(metric(&t, "crabinfer_host_ram_floor_bytes") as u64, 1u64 << 50);
 }
 
+// covers: HKV-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv03_reserved_matches_capacity() {
     let dir = tempfile::tempdir().unwrap();
@@ -352,6 +361,7 @@ async fn hkv03_reserved_matches_capacity() {
     assert_eq!(st.host_ram.reserved(crabinfer_core::serving::host_ram::HostRamConsumer::HostKv) as f64, reserved);
 }
 
+// covers: HKV-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv03_limit_cap() {
     let dir = tempfile::tempdir().unwrap();
@@ -364,6 +374,7 @@ async fn hkv03_limit_cap() {
 
 /// The expert arena and the host tier reserve from ONE accountant; the
 /// auto tier budget is computed from the post-arena available RAM.
+// covers: HKV-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv03_offload_shared() {
     use offload_common::{fixture, offload_config, OffloadFixture};
@@ -416,6 +427,7 @@ async fn hkv03_offload_shared() {
 }
 
 /// build_state never mutates HostRamAccountant::global() (only the binaries do).
+// covers: HKV-03
 #[test]
 fn global_untouched_by_build_state() {
     let g = HostRamAccountant::global();
@@ -435,6 +447,7 @@ fn global_untouched_by_build_state() {
 
 // ── HKV-05: metric series ──
 
+// covers: HKV-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv05_metric_series() {
     let dir = tempfile::tempdir().unwrap();
@@ -495,6 +508,7 @@ async fn hkv05_metric_series() {
 /// Pinned chunks appear in crabinfer_pinned_host_bytes once blocks are
 /// demoted and go back to the baseline after the state is dropped (closes
 /// the 11-02 --swap-space finding). Run under `flock /tmp/crabinfer-gpu.lock`.
+// covers: HKV-01
 #[cfg(feature = "cuda")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cuda_hkv01_pinned_bytes() {
@@ -577,6 +591,7 @@ async fn flood(state: &Arc<AppState>) {
 const PIN_TOKENS: &str = "crabinfer_prefix_pinned_tokens";
 const PIN_EVENTS: &str = "crabinfer_prefix_pin_events_total";
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_pin_after_two_conversations() {
     let dir = tempfile::tempdir().unwrap();
@@ -595,6 +610,7 @@ async fn hkv04_pin_after_two_conversations() {
     assert_eq!(metric(&t, PIN_TOKENS), p, "{t}");
 }
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_new_conversation_starts_after_prefix() {
     let dir = tempfile::tempdir().unwrap();
@@ -614,6 +630,7 @@ async fn hkv04_new_conversation_starts_after_prefix() {
     assert!(hit >= p, "new conversation hit {hit} < pinned {p}");
 }
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_subagent_messages_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -646,6 +663,7 @@ async fn hkv04_subagent_messages_path() {
     assert!(hit >= p, "sub-agent hit {hit} < pinned {p}");
 }
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_bound_exact() {
     let dir = tempfile::tempdir().unwrap();
@@ -661,6 +679,7 @@ async fn hkv04_bound_exact() {
     }
 }
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_entries_bounded() {
     let dir = tempfile::tempdir().unwrap();
@@ -684,6 +703,7 @@ async fn hkv04_entries_bounded() {
     assert!(metric(&t, PIN_EVENTS) >= 2.0, "{t}");
 }
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_salt_separate() {
     let dir = tempfile::tempdir().unwrap();
@@ -700,6 +720,7 @@ async fn hkv04_salt_separate() {
     assert_eq!(hit, 0.0, "tenant t2 reused t1's pinned prefix");
 }
 
+// covers: HKV-04
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hkv04_disabled() {
     let dir = tempfile::tempdir().unwrap();

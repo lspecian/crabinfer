@@ -104,6 +104,7 @@ fn assert_clean_ok(status: StatusCode, body: &Value, max_tokens: u64) {
     assert!(body["choices"][0]["text"].is_string(), "no text: {body}");
 }
 
+// covers: MOE-07
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn distinct_experts_metric() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,6 +151,7 @@ async fn distinct_experts_metric() {
     assert_eq!(total % steps, 0.0, "calls {total} not a multiple of steps {steps}");
 }
 
+// covers: MOE-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nonfinite_not_cached() {
     let dir = tempfile::tempdir().unwrap();
@@ -181,6 +183,7 @@ async fn nonfinite_not_cached() {
     assert_eq!(metric(&m, "crabinfer_moe_nonfinite_total"), 2.0);
 }
 
+// covers: MOE-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_batch_clean_survives() {
     let dir = tempfile::tempdir().unwrap();
@@ -196,6 +199,7 @@ async fn mixed_batch_clean_survives() {
     assert_eq!(metric(&metrics(&state).await, "crabinfer_moe_nonfinite_total"), 1.0);
 }
 
+// covers: MOE-07
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_workers_isolated_stats() {
     let dir = tempfile::tempdir().unwrap();

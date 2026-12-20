@@ -59,6 +59,7 @@ fn metric(text: &str, name: &str) -> Option<f64> {
 }
 
 
+// covers: FOUND-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kv_budget_shared_across_two_workers() {
     let dir = tempfile::tempdir().unwrap();
@@ -85,6 +86,7 @@ async fn kv_budget_shared_across_two_workers() {
     assert_eq!(blocks_total as u64, 2 * report.blocks_per_worker);
 }
 
+// covers: FOUND-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moe_fixture_runs_eager_without_enforce_flag() {
     let dir = tempfile::tempdir().unwrap();

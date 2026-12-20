@@ -29,6 +29,7 @@ fn metric(text: &str, name: &str) -> f64 {
         .unwrap_or_else(|| panic!("metric {name} missing:\n{text}"))
 }
 
+// covers: MOE-07
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_env_override() {
     // Set before any model loads (single test in this binary).

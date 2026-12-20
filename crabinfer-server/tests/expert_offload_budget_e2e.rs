@@ -87,6 +87,7 @@ async fn offl03_child() {
 /// OFFL-03 on the GPU: the cache is sized after KV with a floor, the reserve
 /// flag moves the budget by exactly its MiB, the VRAM budget (not the E cap)
 /// binds, free VRAM stays above the floor, and KV is capped.
+// covers: OFFL-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl03_size_last() {
     if !ON_CUDA {
@@ -139,6 +140,7 @@ async fn offl03_size_last() {
 
 /// OFFL-03 on the CPU: `--expert-cache-mib 1` gives floor(1 MiB / per_slot)
 /// slots, capped by placement; `auto` gives 0.
+// covers: OFFL-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl03_cpu_explicit() {
     let _g = serial();
@@ -182,6 +184,7 @@ fn skewed_cfg(dir: &std::path::Path, profile: &std::path::Path) -> crabinfer_ser
 /// OFFL-05: the profile saved after run 1 is fingerprinted, ranks the hot
 /// experts first, and a restart with it fills the cache with them and gets a
 /// higher hit rate on the same prompt than a restart without a profile.
+// covers: OFFL-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl05_profile_roundtrip() {
     let _g = serial();
@@ -247,6 +250,7 @@ async fn offl05_profile_roundtrip() {
 
 /// OFFL-05: a profile whose fingerprint does not match the checkpoint (one
 /// innocuous config.json key added) is rejected: loaded 0, rejected_total 1.
+// covers: OFFL-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offl05_mismatch() {
     let _g = serial();

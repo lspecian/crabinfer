@@ -133,6 +133,7 @@ fn executor_calls(text: &str, label: &str) -> f64 {
 /// GPTQ Qwen3-MoE (the Phase 14 quantization shape: sym, g128, desc_act false,
 /// v1 zeros) serves the dense twin's golden continuation. On CUDA every MoE
 /// layer runs the IndexedW4A16 executor with zero host syncs.
+// covers: MOE-05, MOE-03
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen3_moe_gptq_serves_golden() {
     use crabinfer_core::serving::testing::tiny_qwen_moe::{qwen3_moe_gptq_params, write_tiny_qwen_moe};
@@ -156,6 +157,7 @@ async fn qwen3_moe_gptq_serves_golden() {
 /// Same 40-char prompt, max_tokens 1 (the measured step is a prefill, where
 /// distinct experts can exceed k): the skewed router touches fewer distinct
 /// experts per MoE layer than an unskewed fixture with the same top_k 2.
+// covers: MOE-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen3_moe_skew_visible() {
     use crabinfer_core::serving::testing::tiny_qwen_moe::{
@@ -189,6 +191,7 @@ async fn qwen3_moe_skew_visible() {
 /// order, true zeros, `quant_method: awq`), so it must serve the same dense
 /// twin golden. IndexedW4A16 rejects AWQ by design, so every MoE layer runs
 /// Grouped on CPU and CUDA alike.
+// covers: MOE-05
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen3_moe_awq_serves_golden() {
     use crabinfer_core::serving::testing::tiny_qwen_moe::{qwen3_moe_gptq_params, write_tiny_qwen_moe_awq};
@@ -225,38 +228,45 @@ async fn deepseek_serves_golden(name: &str) {
 
 /// DeepSeek V3: sigmoid scores + e_score_correction_bias, noaux_tc group
 /// selection, norm_topk_prob and routed_scaling_factor 2.5.
+// covers: MOE-02, MOE-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ds_v3_serves_golden() {
     deepseek_serves_golden("ds_v3").await;
 }
 
 /// DeepSeek V2 group_limited_greedy routing with routed_scaling_factor 2.0.
+// covers: MOE-02, MOE-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ds_v2_group_serves_golden() {
     deepseek_serves_golden("ds_v2_group").await;
 }
 
 /// DeepSeek V2 softmax greedy with YaRN rope (scale 1.0).
+// covers: MOE-02, MOE-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ds_v2_yarn_serves_golden() {
     deepseek_serves_golden("ds_v2_yarn").await;
 }
 
+// covers: MOE-03, MOE-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen2_moe_serves_golden() {
     serves_golden("qwen2_moe").await;
 }
 
+// covers: MOE-03, MOE-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen3_moe_serves_golden() {
     serves_golden("qwen3_moe").await;
 }
 
+// covers: MOE-04, MOE-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn olmoe_serves_golden() {
     serves_golden("olmoe").await;
 }
 
+// covers: MOE-03
 #[test]
 fn qwen3_next_rejected_at_startup() {
     let dir = tempfile::tempdir().unwrap();

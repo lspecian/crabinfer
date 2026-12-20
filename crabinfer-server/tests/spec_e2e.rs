@@ -44,6 +44,7 @@ fn perturb_vocab(dir: &Path, extra: usize) {
     std::fs::write(&cfg_path, cfg.to_string()).unwrap();
 }
 
+// covers: DRAFT-01, DRAFT-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_model_target_equals_draft() {
     let target = tempfile::tempdir().unwrap();
@@ -93,6 +94,7 @@ async fn draft_model_target_equals_draft() {
     assert!(metric(&text, r#"crabinfer_spec_draft_tokens_accepted_total{source="model"}"#) > 0.0);
 }
 
+// covers: DRAFT-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_model_vocab_mismatch_rejected() {
     let target = tempfile::tempdir().unwrap();
@@ -113,6 +115,7 @@ async fn draft_model_vocab_mismatch_rejected() {
     assert!(err.contains(&VOCAB.to_string()) && err.contains(&(VOCAB + 8).to_string()), "{err}");
 }
 
+// covers: DRAFT-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spec_model_without_draft_rejected() {
     let target = tempfile::tempdir().unwrap();
@@ -124,6 +127,7 @@ async fn spec_model_without_draft_rejected() {
     assert!(err.contains("--draft-model"), "{err}");
 }
 
+// covers: DRAFT-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_shape() {
     let target = tempfile::tempdir().unwrap();
@@ -161,6 +165,7 @@ async fn metrics_shape() {
 /// DRAFT-02: n-gram drafts are accepted through the server on a repetitive
 /// prompt (tiny MiMo BigramIdentity target: its greedy continuation cycles),
 /// with greedy output identical to spec off.
+// covers: DRAFT-02
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ngram_accepts_on_repetition() {
     use crabinfer_core::serving::testing::tiny_mimo::{write_tiny_mimo, TinyMimoVariant};
@@ -198,6 +203,7 @@ async fn ngram_accepts_on_repetition() {
 /// DRAFT-03 (CI): tiny MiMo BigramIdentity's MTP layer predicts the target's
 /// next token, so `--spec mtp` accepts > 90% through the server, with greedy
 /// output identical to spec off and `crabinfer_spec_mtp_enabled` 1.
+// covers: DRAFT-03, DRAFT-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mtp_identity_accepts_http() {
     use crabinfer_core::serving::testing::tiny_mimo::{write_tiny_mimo, TinyMimoVariant};

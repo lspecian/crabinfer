@@ -127,6 +127,7 @@ async fn chat_text(state: &Arc<AppState>) -> String {
         .to_string()
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefix_output_equality() {
     let dir = tempfile::tempdir().unwrap();
@@ -153,6 +154,7 @@ async fn prefix_output_equality() {
 }
 
 /// Same check on the tiny Llama fixture: cold vs prefix-hit vs no-cache.
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefix_output_equality_tiny_llama() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,6 +173,7 @@ async fn prefix_output_equality_tiny_llama() {
     assert_eq!(warm, reference, "prefix-cache hit changed the greedy output");
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_expose_prefix_counters() {
     let dir = tempfile::tempdir().unwrap();
@@ -215,6 +218,7 @@ async fn replay(state: &Arc<AppState>) -> Vec<f64> {
     totals
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_with_normalization() {
     let dir = tempfile::tempdir().unwrap();
@@ -230,6 +234,7 @@ async fn replay_with_normalization() {
     assert_eq!(metric(&state, "crabinfer_prompt_normalized_total").await, 3.0);
 }
 
+// covers: PNORM-01
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_without_normalization() {
     let dir = tempfile::tempdir().unwrap();
