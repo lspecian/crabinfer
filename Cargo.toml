@@ -13,3 +13,7 @@ opt-level = 3
 candle-core = { path = "../candle/candle-core" }
 candle-nn = { path = "../candle/candle-nn" }
 candle-transformers = { path = "../candle/candle-transformers" }
+# Every candle crate must come from the same checkout, or Metal/flash-attn builds
+# see two copies of candle-metal-kernels (mismatched Device types).
+candle-metal-kernels = { path = "../candle/candle-metal-kernels" }
+candle-flash-attn = { path = "../candle/candle-flash-attn" }
