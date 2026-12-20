@@ -70,6 +70,10 @@ pub struct ResponsesRequest {
     pub reasoning: Option<serde_json::Value>,
     #[serde(default)]
     pub include: Option<serde_json::Value>,
+    /// CrabInfer extension (17-06): constrain the whole output to this regex
+    /// (token-level guided decoding). Takes precedence over `text.format`.
+    #[serde(default)]
+    pub guided_regex: Option<String>,
 }
 
 fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
