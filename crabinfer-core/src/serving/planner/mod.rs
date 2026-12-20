@@ -10,9 +10,11 @@
 
 pub mod hardware;
 pub mod meta;
+pub mod offload;
 
 pub use hardware::{HardwareInfo, PlanDevice};
 pub use meta::{ModelMeta, MoeMeta, WeightFormat};
+pub use offload::Phase14OffloadBudget;
 
 use crate::serving::gpu_memory::{activation_reserve, MIN_BLOCKS_PER_WORKER};
 use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvQuantMode};
@@ -65,6 +67,10 @@ pub struct PlanRequest {
     pub gpu_memory_utilization: f64,
     /// KV block size (`--block-size`, server default 16).
     pub block_size: usize,
+    /// Expert offload batch cap (`--offload-max-batch`, server default 4).
+    pub offload_max_batch: usize,
+    /// Batched-token cap under offload (server `OFFLOAD_MAX_BATCHED_TOKENS`, 512).
+    pub offload_max_batched_tokens: usize,
 }
 
 impl Default for PlanRequest {
@@ -81,6 +87,8 @@ impl Default for PlanRequest {
             reserve_mib: 0,
             gpu_memory_utilization: 0.90,
             block_size: 16,
+            offload_max_batch: 4,
+            offload_max_batched_tokens: 512,
         }
     }
 }
@@ -257,7 +265,10 @@ pub fn plan(m: &ModelMeta, hw: &HardwareInfo, req: &PlanRequest, offload: &dyn O
                     notes,
                 });
                 if is_moe && wq == WeightQuant::Native {
-                    offload_rows.extend(offload.offload_rows(m, hw, req, &spec, ctx));
+                    offload_rows.extend(offload.offload_rows(m, hw, req, &spec, ctx).into_iter().map(|mut r| {
+                        r.kv = kv;
+                        r
+                    }));
                 }
             }
         }
@@ -306,6 +317,43 @@ fn kv_label(kv: KVCacheDType, m: &ModelMeta) -> String {
         KvQuantMode::Int8 => "int8".into(),
         KvQuantMode::K8V4 => "k8v4".into(),
     }
+}
+
+/// The `--kv-cache-dtype` flag value of a row's KV mode ("auto" for float).
+pub fn kv_flag(kv: KVCacheDType) -> &'static str {
+    match kv.quant_mode() {
+        KvQuantMode::None => "auto",
+        KvQuantMode::Int8 => "int8",
+        KvQuantMode::K8V4 => "k8v4",
+    }
+}
+
+/// One-line description of a row (the `Recommended (auto-fit):` line and the server's auto-fit log).
+pub fn row_summary(r: &PlanRow) -> String {
+    let off = match &r.offload {
+        OffloadChoice::None => "offload none".to_string(),
+        OffloadChoice::Experts { n_cpu_moe, cache_slots } => {
+            format!("expert offload (n_cpu_moe {n_cpu_moe}, cache {cache_slots} slots)")
+        }
+    };
+    format!(
+        "weights {}, KV {}, ctx {}, {off}, VRAM {}, RAM {}",
+        r.weight_quant.label(),
+        kv_flag(r.kv),
+        r.max_model_len,
+        gib(r.vram_need),
+        if r.ram_need == 0 { "-".to_string() } else { gib(r.ram_need) }
+    )
+}
+
+/// The smallest VRAM need among rows with a computed need (for "nothing fits" errors).
+pub fn smallest_need(rows: &[PlanRow]) -> Option<&PlanRow> {
+    rows.iter().filter(|r| r.vram_need > 0).min_by_key(|r| (r.vram_need, r.ram_need))
+}
+
+/// Default auto-fit target context: `min(max_position, 32768)`.
+pub fn default_target_ctx(m: &ModelMeta) -> usize {
+    m.max_position.min(32768)
 }
 
 fn gib(b: u64) -> String {

@@ -7,6 +7,7 @@ mod cmd_mcp;
 mod cmd_models;
 mod cmd_run;
 mod cmd_serve;
+mod cmd_plan;
 
 use clap::{Parser, Subcommand};
 
@@ -22,6 +23,8 @@ enum Commands {
     /// Show device capabilities and recommended models
     Info,
     // [17-07 plan]
+    /// What fits on this machine: weight quant x KV x context x expert offload rows (metadata only)
+    Plan(cmd_plan::PlanArgs),
 
 
     /// One-shot inference
@@ -420,6 +423,7 @@ fn main() {
     match cli.command {
         Commands::Info => cmd_info::run(),
         // [17-07 plan]
+        Commands::Plan(a) => std::process::exit(cmd_plan::run(&a)),
 
         Commands::Run {
             model,

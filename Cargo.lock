@@ -781,6 +781,7 @@ dependencies = [
  "crabinfer-server",
  "rpassword",
  "rustyline",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

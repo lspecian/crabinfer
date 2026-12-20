@@ -63,6 +63,9 @@ pub struct MoeMeta {
     pub top_k: usize,
     /// Bytes of one routed expert in one layer (`expert_bytes_total / (layers * experts)`).
     pub expert_bytes: u64,
+    /// `(hidden, moe_intermediate_size)` of one routed expert when config.json
+    /// names it (17-07: Phase 14's `ExpertShape::expert_bytes` sizes the Q4_0 arena from it).
+    pub expert_shape: Option<(usize, usize)>,
 }
 
 /// Everything the planner needs about a model, from metadata only.
@@ -130,6 +133,8 @@ struct RawCfg {
     n_routed_experts: Option<usize>,
     #[serde(default)]
     num_experts_per_tok: Option<usize>,
+    #[serde(default)]
+    moe_intermediate_size: Option<usize>,
 }
 
 /// One safetensors header entry.
@@ -249,6 +254,7 @@ fn moe_meta(experts_total: u64, layers: usize, experts: Option<usize>, top_k: Op
         experts,
         top_k: top_k.unwrap_or(default_top_k),
         expert_bytes: experts_total / (layers * experts) as u64,
+        expert_shape: None,
     })
 }
 
@@ -342,6 +348,10 @@ impl ModelMeta {
             }
             _ => None,
         };
+        let moe = moe.map(|mut x| {
+            x.expert_shape = raw.moe_intermediate_size.map(|i| (raw.hidden_size, i));
+            x
+        });
 
         Ok(ModelMeta {
             id: path_id(dir),

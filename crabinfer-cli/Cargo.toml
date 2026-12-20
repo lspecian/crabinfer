@@ -29,6 +29,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # Logging
 tracing = "0.1"
 tracing-subscriber = "0.3"
+# `crabinfer plan --json` (17-07)
+serde_json = "1"
 
 # Interactive chat REPL
 rustyline = "14"
