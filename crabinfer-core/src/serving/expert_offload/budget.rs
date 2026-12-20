@@ -73,8 +73,51 @@ pub fn read_memlock_soft() -> Option<u64> {
     None
 }
 
+/// macOS: total RAM from `hw.memsize`, available RAM from Mach VM statistics
+/// (free + inactive + speculative + purgeable pages, i.e. what the kernel can
+/// hand out without swapping). Returns None if either call fails.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc's Mach bindings point at the mach2 crate; they still work.
+fn read_macos_meminfo() -> Option<(u64, u64)> {
+    unsafe {
+        let mut total: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let name = b"hw.memsize\0";
+        if libc::sysctlbyname(
+            name.as_ptr() as *const libc::c_char,
+            &mut total as *mut u64 as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+            || total == 0
+        {
+            return None;
+        }
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        if libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            &mut stats as *mut libc::vm_statistics64 as libc::host_info64_t,
+            &mut count,
+        ) != libc::KERN_SUCCESS
+        {
+            return None;
+        }
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        let page = if page > 0 { page as u64 } else { 16384 };
+        let pages = stats.free_count as u64
+            + stats.inactive_count as u64
+            + stats.speculative_count as u64
+            + stats.purgeable_count as u64;
+        Some((total, (pages * page).min(total)))
+    }
+}
+
 /// Read MemTotal/MemAvailable, the cgroup v2 limits and RLIMIT_MEMLOCK.
-/// Non-Linux: memory fields are 0 (unknown), so `plan_arena` refuses.
+/// Linux reads /proc/meminfo; macOS uses sysctl + Mach VM statistics.
+/// Elsewhere the memory fields are 0 (unknown), so `plan_arena` refuses.
 pub fn read_host_ram_info() -> HostRamInfo {
     let mut info = HostRamInfo { memlock_soft: read_memlock_soft(), ..Default::default() };
     if let Some((t, a)) =
@@ -82,6 +125,13 @@ pub fn read_host_ram_info() -> HostRamInfo {
     {
         info.mem_total = t;
         info.mem_available = a;
+    }
+    #[cfg(target_os = "macos")]
+    if info.mem_total == 0 {
+        if let Some((t, a)) = read_macos_meminfo() {
+            info.mem_total = t;
+            info.mem_available = a;
+        }
     }
     if let Some(path) =
         std::fs::read_to_string("/proc/self/cgroup").ok().as_deref().and_then(parse_cgroup_v2_path)
