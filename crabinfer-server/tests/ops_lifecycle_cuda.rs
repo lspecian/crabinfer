@@ -138,6 +138,15 @@ async fn run_scenario(name: &str, cfg: ServerConfig, hooks: Hooks) -> Value {
         assert_eq!(s, StatusCode::OK, "{name} cycle {cycle}: chat {v}");
         assert!(v["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0, "{name} cycle {cycle}: no tokens {v}");
         assert!(v["choices"][0]["message"]["content"].is_string(), "{v}");
+        // /v1/responses (17-06) holds its own lease: the unload below must still reach the gate.
+        let (s, v) = post_json(
+            &st,
+            "/v1/responses",
+            json!({"model": st.model_id(), "input": format!("cycle {cycle} hi"), "max_output_tokens": 8}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{name} cycle {cycle}: responses {v}");
+        assert!(v["output"].is_array(), "{name} cycle {cycle}: responses {v}");
         (hooks.while_loaded)(st.clone()).await;
         let t = metrics(&st).await;
         assert_eq!(metric(&t, "crabinfer_model_loaded"), 1.0);
