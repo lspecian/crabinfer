@@ -791,7 +791,15 @@ mod tests {
     }
 
     fn cfg(slots: usize) -> OffloadConfig {
-        OffloadConfig { cache_slots_per_layer: Some(slots), cpu_threads: Some(2), ..Default::default() }
+        // Tiny fixtures need almost no RAM: use a 256 MiB free floor instead of the
+        // 4 GiB production headroom, so the tests don't depend on how much RAM the
+        // runner happens to have free (macOS CI had 3.97 GiB).
+        OffloadConfig {
+            cache_slots_per_layer: Some(slots),
+            cpu_threads: Some(2),
+            host_ram: Some(HostRamAccountant::shared(256 << 20, None)),
+            ..Default::default()
+        }
     }
 
     fn load_offloaded(dir: &Path, dev: &Device, c: OffloadConfig) -> Box<dyn ModelRunner> {
