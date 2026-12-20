@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CANDLE_REV: f1bc1bba
 
 jobs:
   build-and-test:
@@ -26,10 +27,19 @@ jobs:
             features: "cpu-only,providers"
             node_features: "cpu-only,providers"
             build_node: true
+            # The crates default to Metal; Linux must turn defaults off.
+            feature_flags: "--no-default-features"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Cargo.toml patches candle to ../candle (the lspecian/candle fork).
+      # Pin the fork commit this branch was validated with.
+      - name: Checkout candle fork
+        run: |
+          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
+          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,19 +51,19 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Build workspace
-        run: cargo build --workspace --features ${{ matrix.features }}
+        run: cargo build --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
 
       - name: Run tests
-        run: cargo test --workspace --features ${{ matrix.features }}
+        run: cargo test --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
 
       - name: Build crabinfer-node binding
         if: matrix.build_node
-        run: cargo build -p crabinfer-node --features ${{ matrix.node_features }}
+        run: cargo build -p crabinfer-node ${{ matrix.feature_flags }} --features ${{ matrix.node_features }}
 
   electron-demo:
     name: Check Electron Demo App

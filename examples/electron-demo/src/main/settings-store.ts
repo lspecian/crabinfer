@@ -35,7 +35,7 @@ export function getSettings() {
   const raw = getStore().store
   const providers: Record<string, { apiKey: string; baseUrl?: string; defaultModel?: string }> = {}
 
-  for (const [name, config] of Object.entries(raw.providers)) {
+  for (const [name, config] of Object.entries(raw.providers as StoredSettings['providers'])) {
     let apiKey = ''
     if (config.encryptedApiKey && safeStorage.isEncryptionAvailable()) {
       try {
