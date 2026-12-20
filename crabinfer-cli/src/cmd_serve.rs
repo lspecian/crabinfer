@@ -39,6 +39,8 @@ pub fn run(
     // [17-10 lifecycle]
     lifecycle: crabinfer_server::engine_slot::LifecycleArgs,
     host_kv: config::HostKvArgs,
+    // [17-07 autofit]
+    autofit: crabinfer_server::autofit::AutofitArgs,
 ) {
     // 1. Load TOML config
     let toml_cfg = match config::load_config(config_path.map(Path::new)) {
@@ -110,6 +112,7 @@ pub fn run(
     let mut overrides = overrides;
     host_kv.apply(&mut overrides);
     // [17-07 autofit]
+    autofit.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 

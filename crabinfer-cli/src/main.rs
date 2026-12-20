@@ -309,6 +309,9 @@ enum Commands {
         #[command(flatten)]
         host_kv: crabinfer_server::config::HostKvArgs,
         // [17-07 autofit]
+        // --auto-fit, --auto-fit-target-ctx (17-07)
+        #[command(flatten)]
+        autofit: crabinfer_server::autofit::AutofitArgs,
 
     },
     // [17-08 connect]
@@ -535,6 +538,7 @@ fn main() {
 
             host_kv,
             // [17-07 autofit]
+            autofit,
 
         } => cmd_serve::run(
             config.as_deref(),
@@ -576,6 +580,7 @@ fn main() {
 
             host_kv,
             // [17-07 autofit]
+            autofit,
 
         ),
         // [17-08 connect]

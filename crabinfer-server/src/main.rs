@@ -241,6 +241,9 @@ struct Cli {
     #[command(flatten)]
     host_kv: config::HostKvArgs,
     // [17-07 autofit]
+    // --auto-fit, --auto-fit-target-ctx (17-07)
+    #[command(flatten)]
+    autofit: crabinfer_server::autofit::AutofitArgs,
 
 }
 
@@ -336,6 +339,7 @@ async fn main() {
     let mut overrides = overrides;
     cli.host_kv.apply(&mut overrides);
     // [17-07 autofit]
+    cli.autofit.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 

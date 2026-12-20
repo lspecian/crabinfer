@@ -57,8 +57,12 @@ impl AppState {
         self.meta(|m| m.tokenizer.clone()).flatten()
     }
 
-    /// Effective context window (0 when unknown).
+    /// Effective context window (0 when unknown): the loaded engine's when
+    /// loaded (it reflects --auto-fit, 17-07), else the static metadata.
     pub fn max_model_len(&self) -> usize {
+        if let Some(n) = self.slot.as_ref().and_then(|s| s.peek(|e| e.max_model_len)) {
+            return n;
+        }
         self.meta(|m| m.max_model_len).unwrap_or(0)
     }
 

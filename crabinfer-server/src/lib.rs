@@ -173,6 +173,15 @@ pub struct ServerConfig {
     /// Auto-pin a shared system-prompt prefix (default true; `--no-auto-pin-prefix`).
     pub auto_pin_prefix: bool,
     // [17-07 autofit]
+    /// `--auto-fit`: fill unset settings from the hardware planner at load time (17-07).
+    pub auto_fit: bool,
+    /// `--auto-fit-target-ctx N` (default min(max_position, 32768)).
+    pub auto_fit_target_ctx: Option<usize>,
+    /// Auto-fit fields the user set in TOML, env or CLI (auto-fit keeps them).
+    pub autofit_user_set: Vec<String>,
+    /// Tests only: plan against this hardware instead of nvidia-smi + the accountant.
+    #[doc(hidden)]
+    pub plan_hardware: Option<crabinfer_core::serving::planner::HardwareInfo>,
 
     /// Tests only: simulate this much available host RAM (MiB) in the
     /// per-AppState accountant. Also allows `auto` tier sizing on CPU.
@@ -718,6 +727,10 @@ impl Default for ServerConfig {
 
             auto_pin_prefix: true,
             // [17-07 autofit]
+            auto_fit: false,
+            auto_fit_target_ctx: None,
+            autofit_user_set: Vec::new(),
+            plan_hardware: None,
 
             host_ram_simulated_available_mib: None,
             hf_repo_id: None,

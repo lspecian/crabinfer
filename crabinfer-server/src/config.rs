@@ -110,6 +110,10 @@ pub struct CrabInferConfig {
     /// Auto-pin a shared system-prompt prefix (default true).
     pub auto_pin_prefix: Option<bool>,
     // [17-07 autofit]
+    /// Fill unset settings from the hardware planner at load time (17-07).
+    pub auto_fit: Option<bool>,
+    /// Auto-fit target context (default min(max_position, 32768)).
+    pub auto_fit_target_ctx: Option<usize>,
 
 }
 
@@ -209,6 +213,10 @@ pub struct CliOverrides {
     /// `--no-auto-pin-prefix` (Some(false) when passed).
     pub auto_pin_prefix: Option<bool>,
     // [17-07 autofit]
+    /// `--auto-fit`.
+    pub auto_fit: Option<bool>,
+    /// `--auto-fit-target-ctx N`.
+    pub auto_fit_target_ctx: Option<usize>,
 
 }
 
@@ -285,6 +293,8 @@ impl CrabInferConfig {
 
         merge!(auto_pin_prefix);
         // [17-07 autofit]
+        merge!(auto_fit);
+        merge!(auto_fit_target_ctx);
 
     }
 
@@ -359,6 +369,17 @@ impl CrabInferConfig {
             host_ram_simulated_available_mib: None,
             hf_repo_id: None,
             // [17-07 autofit]
+            auto_fit: self.auto_fit.unwrap_or(false),
+            auto_fit_target_ctx: self.auto_fit_target_ctx,
+            autofit_user_set: crate::autofit::user_set_from(&[
+                ("max_model_len", self.max_model_len.is_some()),
+                ("kv_cache_dtype", self.kv_cache_dtype.is_some()),
+                ("expert_offload", self.expert_offload.is_some()),
+                ("n_cpu_moe", self.n_cpu_moe.is_some()),
+                ("max_num_seqs", self.max_num_seqs.is_some()),
+                ("gpu_memory_utilization", self.gpu_memory_utilization.is_some()),
+            ]),
+            plan_hardware: None,
 
         }
     }
@@ -570,6 +591,7 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
         }
     }
     // [17-07 autofit]
+    crate::autofit::apply_autofit_env(config, |k| env::var(k).ok());
 
 }
 
@@ -782,6 +804,7 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
         config.auto_pin_prefix = v;
     }
     // [17-07 autofit]
+    crate::autofit::apply_autofit_cli(config, overrides);
 
 }
 

@@ -374,6 +374,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
     out.push_str(&pinned_gauge_text());
     // [17-07 autofit]
+    out.push_str(&crate::autofit::metrics_text(&state));
 
 
     // Latency histograms
