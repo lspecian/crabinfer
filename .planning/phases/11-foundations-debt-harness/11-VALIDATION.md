@@ -43,6 +43,8 @@ created: 2026-12-19
 | FOUND-01 | Real VRAM ≤ fraction with `--workers 3` on 3060 | script | `scripts/verify_kv_budget.sh` | ❌ W0 | ⬜ pending |
 | FOUND-02 | Graph gate: Unsupported → disabled w/ reason; dense → enabled | unit | `... --lib engine_loop::tests::graph_gate` | ❌ W0 | ⬜ pending |
 | FOUND-02 | DeepSeek reports Unsupported; Llama Supported | unit | `... --lib graph_capture` | ❌ W0 | ⬜ pending |
+| FOUND-01 | HTTP: KV budget shared across two workers stays within the fraction | e2e | `cargo test -p crabinfer-server --no-default-features --features cpu-only --test memory_budget_e2e kv_budget_shared_across_two_workers` | ✅ | ✅ green |
+| FOUND-02 | HTTP: MoE fixture serves eager (graphs disabled with reason) without --enforce-eager | e2e | `cargo test -p crabinfer-server --no-default-features --features cpu-only --test memory_budget_e2e moe_fixture_runs_eager_without_enforce_flag` | ✅ | ✅ green |
 | FOUND-03 | Tiny-MoE fixture loads; CPU forward gives finite logits | unit | `cargo test -p crabinfer-core --no-default-features --features cpu-only,providers,test-fixtures --lib tiny_moe` | ❌ W0 | ⬜ pending |
 | FOUND-03 | Server generates via fixture, no network | integration | `cargo test -p crabinfer-server --no-default-features --features cpu-only --test tiny_moe_e2e` | ❌ W0 | ⬜ pending |
 | FOUND-04 | Bench interleaving + baseline-failure exit code | script self-test | `python3 scripts/ab_bench.py --self-test` | ❌ W0 | ⬜ pending |

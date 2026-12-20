@@ -37,13 +37,13 @@ Full details: [milestones/v1.0-ROADMAP.md](milestones/v1.0-ROADMAP.md)
 
 **Acceptance rule (all phases):** every runtime feature is verified end-to-end through the real server/engine path with an observable effect (metric counter, VRAM delta, or output change). API-surface-only wiring does not count as complete.
 
-- [ ] **Phase 11: Foundations, Debt & Harness** - Shared memory budget, graph-capture flag, tiny-MoE fixture, A/B bench, v1.0 debt, billing-header normalization
-- [ ] **Phase 12: Batched MoE & MoE Arch Coverage** *(research flag)* - GPU-routed batched MoE; DeepSeek, Qwen2/3-MoE, OLMoE, Marlin experts
-- [ ] **Phase 13: KV Quantization** - int8 KV (and k8v4) with quality gates
-- [ ] **Phase 14: Expert Offload** *(deepest research flag, highest risk)* - Pinned-RAM experts, CPU misses, VRAM cache; Qwen3-30B-A3B on 6GB
-- [ ] **Phase 15: Speculative Drafting** *(research flag)* - DraftSource abstraction, n-gram, MTP, adaptive selection
-- [ ] **Phase 16: Host KV Tier & Pinned Prefix** - Host-RAM prefix tier and auto-pinned system prompt
-- [ ] **Phase 17: Ops & UX** - Load/unload, idle unload, planner, connect, Responses API, final integration audit
+- [x] **Phase 11: Foundations, Debt & Harness** - Shared memory budget, graph-capture flag, tiny-MoE fixture, A/B bench, v1.0 debt, billing-header normalization
+- [x] **Phase 12: Batched MoE & MoE Arch Coverage** *(research flag)* - GPU-routed batched MoE; DeepSeek, Qwen2/3-MoE, OLMoE, Marlin experts
+- [x] **Phase 13: KV Quantization** - int8 KV (and k8v4) with quality gates
+- [x] **Phase 14: Expert Offload** *(deepest research flag, highest risk)* - Pinned-RAM experts, CPU misses, VRAM cache; Qwen3-30B-A3B on 6GB
+- [x] **Phase 15: Speculative Drafting** *(research flag)* - DraftSource abstraction, n-gram, MTP, adaptive selection
+- [x] **Phase 16: Host KV Tier & Pinned Prefix** - Host-RAM prefix tier and auto-pinned system prompt
+- [x] **Phase 17: Ops & UX** - Load/unload, idle unload, planner, connect, Responses API, final integration audit
 
 ## Phase Details
 
@@ -198,13 +198,13 @@ Critical path: 11 -> 12 -> 14 -> 16 -> 17. Phase 13 runs in parallel with Phase 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | All 1-10 | v1.0 | 34/34 | Shipped | 2026-07-01 |
-| 11. Foundations, Debt & Harness | 1/7 | In Progress   |  | - |
-| 12. Batched MoE & MoE Arch Coverage | v1.1 | 0/TBD | Not started | - |
-| 13. KV Quantization | v1.1 | 0/9 | Planned | - |
-| 14. Expert Offload | v1.1 | 0/TBD | Not started | - |
-| 15. Speculative Drafting | v1.1 | 0/TBD | Not started | - |
-| 16. Host KV Tier & Pinned Prefix | v1.1 | 0/TBD | Not started | - |
-| 17. Ops & UX | v1.1 | 0/TBD | Not started | - |
+| 11. Foundations, Debt & Harness | v1.1 | 7/7 | Complete | 2026-12-19 |
+| 12. Batched MoE & MoE Arch Coverage | v1.1 | 8/8 | Complete | 2026-12-19 |
+| 13. KV Quantization | v1.1 | 9/9 | Complete (k8v4 experimental) | 2026-12-19 |
+| 14. Expert Offload | v1.1 | 10/10 | Complete | 2026-12-20 |
+| 15. Speculative Drafting | v1.1 | 9/9 | Complete | 2026-12-19 |
+| 16. Host KV Tier & Pinned Prefix | v1.1 | 10/11 | Complete (16-08 not required) | 2026-12-20 |
+| 17. Ops & UX | v1.1 | 11/11 | Complete (17-09 owner review pending) | 2026-12-20 |
 
 ---
 *v1.0 shipped 2026-07-01. v1.1 roadmap created 2026-11-24.*
