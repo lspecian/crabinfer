@@ -97,10 +97,14 @@ pub fn run(
         tensor_parallel_size,
         pipeline_parallel_stages,
         normalize_agent_headers: None,
+        // [17-10 lifecycle]
+
         ..Default::default()
     };
     let mut overrides = overrides;
     host_kv.apply(&mut overrides);
+    // [17-07 autofit]
+
     config::apply_cli_overrides(&mut server_config, &overrides);
 
     // host KV tier (16-05): fail fast on conflicting --swap-space / --host-kv-cache-mib.

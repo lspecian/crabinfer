@@ -32,7 +32,8 @@ const TIGHT: Duration = Duration::from_millis(1);
 /// The engine must drop the timed-out sequence (no generation after the
 /// client got its answer).
 async fn assert_engine_idle(st: &Arc<AppState>, what: &str) {
-    let engine = st.serving_engine.as_ref().unwrap();
+    let lease = st.slot.as_ref().unwrap().current_for_test().expect("loaded");
+    let engine = &lease.pool;
     let t0 = Instant::now();
     while engine.in_flight_count() != 0 {
         assert!(t0.elapsed() < Duration::from_secs(10), "{what}: engine still has {} in-flight requests", engine.in_flight_count());

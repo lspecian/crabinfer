@@ -230,11 +230,15 @@ struct Cli {
     /// into the transient ring during the current layer (default off)
     #[arg(long, value_name = "on|off", value_parser = config::parse_on_off)]
     expert_prefetch: Option<bool>,
+    // [17-10 lifecycle]
+
 
     // host KV tier (16-05): --host-kv-cache-mib, --host-ram-floor-mib,
     // --host-ram-limit-mib, --pin-prefix-max-tokens, --no-auto-pin-prefix
     #[command(flatten)]
     host_kv: config::HostKvArgs,
+    // [17-07 autofit]
+
 }
 
 #[tokio::main]
@@ -318,10 +322,14 @@ async fn main() {
         expert_profile_save_secs: cli.expert_profile_save_secs,
         expert_adapt: cli.expert_adapt,
         expert_prefetch: cli.expert_prefetch,
+        // [17-10 lifecycle]
+
         ..Default::default()
     };
     let mut overrides = overrides;
     cli.host_kv.apply(&mut overrides);
+    // [17-07 autofit]
+
     config::apply_cli_overrides(&mut server_config, &overrides);
 
     // host KV tier (16-05): fail fast on conflicting --swap-space / --host-kv-cache-mib.

@@ -1,8 +1,12 @@
 pub mod anthropic;
+// [17-11 admin]
+
 pub mod embeddings;
 pub mod guided;
 pub mod health;
 pub mod openai;
+// [17-06 responses]
+
 pub mod timeout;
 pub mod tokenize;
 
@@ -22,10 +26,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
         .route("/metrics", get(health::metrics))
+        // [17-11 admin]
+
         // OpenAI-compatible
         .route("/v1/models", get(openai::list_models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/completions", post(openai::completions))
+        // [17-06 responses]
+
         // Guided decoding
         .route("/v1/guided/completions", post(guided::guided_completions))
         .route("/v1/embeddings", post(embeddings::create_embeddings))

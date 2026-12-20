@@ -4,6 +4,7 @@
 //! via `strict_constraints` (default: true → HTTP 400 on invalid constraint).
 
 use crate::chat_template::apply_chat_template;
+use crate::engine_slot::{EngineLease, LeasedStream, SseBody};
 use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::guided::{GuidedCompletionRequest, GuidedConstraintSpec};
@@ -47,10 +48,12 @@ pub async fn guided_completions(
 ) -> Result<axum::response::Response, ServerError> {
     state.metrics.inc_request();
 
-    let engine = state
-        .serving_engine
-        .as_ref()
-        .ok_or_else(|| ServerError::service_unavailable("serving engine not available"))?;
+    let Some(slot) = state.slot.as_ref() else {
+        state.metrics.dec_running();
+        return Err(ServerError::service_unavailable("serving engine not available"));
+    };
+    let lease = super::openai::acquire_lease(&state, slot).await?;
+    let engine = &lease.pool;
 
     let core_constraint = to_core_constraint(&req.constraint);
 
@@ -77,7 +80,7 @@ pub async fn guided_completions(
         return Ok(
             guided_completions_stream(
                 Arc::clone(&state),
-                engine.clone(),
+                lease,
                 req,
                 validated_constraint,
             )
@@ -211,7 +214,7 @@ pub async fn guided_completions(
         id: format!("guidedcmpl-{}", now),
         object: "chat.completion".to_string(),
         created: now,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         choices: vec![Choice {
             index: 0,
             message: ChoiceMessage {
@@ -235,21 +238,18 @@ pub async fn guided_completions(
 /// Streaming variant for `/v1/guided/completions`.
 async fn guided_completions_stream(
     state: Arc<AppState>,
-    engine: crabinfer_core::serving::worker_pool::WorkerPool,
+    lease: EngineLease,
     req: GuidedCompletionRequest,
     validated_constraint: Option<GuidedConstraint>,
 ) -> Result<
-    Sse<
-        axum::response::sse::KeepAliveStream<
-            ReceiverStream<Result<Event, std::convert::Infallible>>,
-        >,
-    >,
+    Sse<axum::response::sse::KeepAliveStream<SseBody>>,
     ServerError,
 > {
+    let engine = &lease.pool;
     let architecture = super::openai::resolve_architecture(&state);
     let messages = req.messages.clone();
     let prompt = apply_chat_template(&architecture, &messages);
-    let model_id = state.model_id.clone();
+    let model_id = state.model_id();
 
     let prompt_tokens = engine
         .encode(&prompt)
@@ -294,6 +294,8 @@ async fn guided_completions_stream(
         .as_secs();
     let chunk_id = format!("guidedcmpl-{}", now);
 
+    // The task keeps only the receiver and the tokenizer; the lease lives in the SSE body.
+    let detok = lease.detokenizer();
     let (tx, sse_rx) = tokio::sync::mpsc::channel(32);
 
     tokio::spawn(async move {
@@ -350,7 +352,7 @@ async fn guided_completions_stream(
                         tracing::error!("streaming request failed: model forward pass error");
                         String::new()
                     } else {
-                        engine.decode(&[tok.token_id]).unwrap_or_default()
+                        detok.decode(&[tok.token_id]).unwrap_or_default()
                     };
                     let is_done = tok.finish_reason.is_some();
                     if let Some(reason) = tok.finish_reason {
@@ -363,7 +365,7 @@ async fn guided_completions_stream(
                             entries
                                 .iter()
                                 .map(|e| TopLogprobEntry {
-                                    token: engine.decode(&[e.token_id]).unwrap_or_default(),
+                                    token: detok.decode(&[e.token_id]).unwrap_or_default(),
                                     logprob: e.logprob,
                                 })
                                 .collect()
@@ -483,5 +485,5 @@ async fn guided_completions_stream(
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
-    Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(LeasedStream::new(ReceiverStream::new(sse_rx), Some(lease))).keep_alive(KeepAlive::default()))
 }

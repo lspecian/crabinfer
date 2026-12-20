@@ -17,7 +17,7 @@
 //!
 //! # Rules after 17-04 (for every plan that lands later)
 //!
-//! - `state.serving_engine` no longer exists. Tests use `state.slot.as_ref().unwrap().current_for_test().expect("loaded")` (an `EngineLease`, deref to `LoadedEngine`, `.pool` is the WorkerPool); routes use `slot.acquire().await?`.
+//! - state.serving\_engine no longer exists. Tests use `state.slot.as_ref().unwrap().current_for_test().expect("loaded")` (an `EngineLease`, deref to `LoadedEngine`, `.pool` is the WorkerPool); routes use `slot.acquire().await?`.
 //! - Per-engine state that holds VRAM, pinned or host-tier memory, a HostRamReservation, or any `Arc` reaching a Device/Tensor goes into `LoadedEngine`, never `AppState`. Process-level state (HostRamAccountant instance, metrics, config) stays in AppState.
 //! - New engine counters exposed in /metrics are added to `RetiredCounters` so they stay monotonic across reloads.
 //! - New ServerConfig fields go below the owner anchor convention (add your own anchor if none exists) and must be read outside config/main (17-09 reports orphans).
@@ -353,6 +353,28 @@ impl<S: tokio_stream::Stream + Unpin> tokio_stream::Stream for LeasedStream<S> {
         std::pin::Pin::new(&mut self.inner).poll_next(cx)
     }
 }
+
+/// What a streaming producer task keeps after submit: the host tokenizer
+/// (never the engine). `decode` matches `WorkerPool::decode` (special tokens skipped).
+#[derive(Clone)]
+pub struct Detokenizer(pub Arc<CachedTokenizer>);
+
+impl Detokenizer {
+    pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
+        self.0.decode(ids, true).map_err(|e| e.to_string())
+    }
+}
+
+impl EngineLease {
+    pub fn detokenizer(&self) -> Detokenizer {
+        Detokenizer(self.engine.tokenizer.clone())
+    }
+}
+
+/// SSE body type of the streaming routes: the event receiver plus the lease.
+pub type SseBody = LeasedStream<
+    tokio_stream::wrappers::ReceiverStream<Result<axum::response::sse::Event, std::convert::Infallible>>,
+>;
 
 // ─── The slot ─────────────────────────────────────────────────────────────
 

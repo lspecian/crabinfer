@@ -163,10 +163,13 @@ pub fn free_vram() -> Option<u64> {
 /// Drop `state` and wait (up to 30 s) until every engine thread has dropped
 /// its model, so the arena, pinned memory and slot cache are released.
 pub fn drop_and_wait(state: Arc<AppState>) {
-    let live = state.serving_engine.as_ref().map(|p| p.live_tokens()).unwrap_or_default();
-    if let Some(p) = state.serving_engine.as_ref() {
-        p.shutdown();
+    let slot = state.slot.clone();
+    let live = slot.as_ref().and_then(|s| s.peek(|e| e.pool.live_tokens())).unwrap_or_default();
+    if let Some(s) = slot.as_ref() {
+        s.peek(|e| e.pool.shutdown());
+        assert_eq!(s.active(), 0, "a lease is still held");
     }
+    drop(slot);
     assert_eq!(Arc::strong_count(&state), 1, "AppState still shared");
     drop(state);
     let t0 = std::time::Instant::now();

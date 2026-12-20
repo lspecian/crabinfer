@@ -69,8 +69,9 @@ async fn offl08_metrics_move() {
     assert_eq!(one, after[7], "rates are <= 1");
     assert!(metric(&t1, "crabinfer_expert_request_hit_rate_bucket{le=\"0.1\"}") <= one);
     // No live per-request accumulators remain.
-    let store = &st.offload.as_ref().unwrap().store;
-    assert_eq!(store.request_hit_rate().count, after[7] as u64);
+    let lease = st.slot.as_ref().unwrap().current_for_test().expect("loaded");
+    assert_eq!(lease.offload.as_ref().unwrap().store.request_hit_rate().count, after[7] as u64);
+    drop(lease);
     drop_and_wait(st);
 }
 

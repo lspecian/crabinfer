@@ -60,7 +60,8 @@ async fn offl03_child() {
     let free_after = free_vram().unwrap_or(0);
     chat(&st, "size last", 4).await;
     let t = metrics_text(&st).await;
-    let o = st.offload.as_ref().unwrap();
+    let lease = st.slot.as_ref().unwrap().current_for_test().expect("loaded");
+    let o = lease.offload.as_ref().unwrap();
     println!("{}", o.budget_table);
     let kv_bpb = metric(&t, "crabinfer_kv_bytes_per_block") as u64;
     let cap = crabinfer_core::serving::gpu_memory::offload_kv_blocks(o.max_batch, o.max_model_len, 16) as u64;
@@ -77,6 +78,7 @@ async fn offl03_child() {
         o.max_model_len,
         o.store.ring_report().1,
     );
+    drop(lease);
     drop_and_wait(st);
     let pinned1 = crabinfer_core::serving::swap::PinnedAccountant::global().bytes();
     println!("{line} pinned_before={pinned0} pinned_after={pinned1}");
@@ -222,11 +224,13 @@ async fn offl05_profile_roundtrip() {
     // Run 2: same path -> loaded, cache holds the profile's top 3 per layer.
     let st = state(&skewed_cfg(dir.path(), &path));
     assert_eq!(scrape(&st, "crabinfer_expert_profile_loaded").await, 1.0);
-    let store = &st.offload.as_ref().unwrap().store;
+    let lease = st.slot.as_ref().unwrap().current_for_test().expect("loaded");
+    let store = &lease.offload.as_ref().unwrap().store;
     for l in 0..layers {
         let res: Vec<u32> = store.cache().read().unwrap().residents(l).into_iter().flatten().collect();
         assert_eq!(res, prof.layer_order(l)[..3].to_vec(), "layer {l}: cache filled hottest first");
     }
+    drop(lease);
     let with = hit_rate(&st, PROBE, 12).await;
     drop_and_wait(st);
 

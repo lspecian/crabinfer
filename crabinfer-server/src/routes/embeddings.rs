@@ -15,10 +15,12 @@ pub async fn create_embeddings(
 ) -> Result<Json<EmbeddingResponse>, ServerError> {
     state.metrics.inc_request();
 
-    let engine = state
-        .serving_engine
-        .as_ref()
-        .ok_or_else(|| ServerError::service_unavailable("Serving engine not available"))?;
+    let Some(slot) = state.slot.as_ref() else {
+        state.metrics.dec_running();
+        return Err(ServerError::service_unavailable("Serving engine not available"));
+    };
+    let lease = super::openai::acquire_lease(&state, slot).await?;
+    let engine = &lease.pool;
 
     let texts = req.input.into_texts();
 
@@ -52,7 +54,7 @@ pub async fn create_embeddings(
     Ok(Json(EmbeddingResponse {
         object: "list".to_string(),
         data,
-        model: state.model_id.clone(),
+        model: state.model_id(),
         usage: EmbeddingUsage {
             prompt_tokens,
             total_tokens: prompt_tokens,

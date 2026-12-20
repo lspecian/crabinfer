@@ -200,7 +200,8 @@ async fn mixed_batch_clean_survives() {
 async fn two_workers_isolated_stats() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_for(dir.path(), true, 2);
-    let pool = state.serving_engine.as_ref().expect("serving engine");
+    let lease = state.slot.as_ref().unwrap().current_for_test().expect("loaded");
+    let pool = &lease.pool;
     assert_eq!(pool.num_workers(), 2);
 
     // Round-robin routing: each concurrent pair lands on both workers.

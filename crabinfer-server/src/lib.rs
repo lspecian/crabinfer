@@ -8,6 +8,8 @@ pub mod routes;
 pub mod state;
 pub mod system_prefix;
 pub mod types;
+// [17-10 lifecycle]
+
 
 use crate::state::AppState;
 use crabinfer_core::{EngineConfig, ModelInfo, engine::CrabInferEngine};
@@ -157,12 +159,20 @@ pub struct ServerConfig {
     pub host_kv_min_restore_blocks: usize,
     /// `--pin-prefix-max-tokens N` (default 32768): upper bound on the auto-pinned prefix.
     pub pin_prefix_max_tokens: usize,
+    // [17-10 lifecycle]
+
     /// Auto-pin a shared system-prompt prefix (default true; `--no-auto-pin-prefix`).
     pub auto_pin_prefix: bool,
+    // [17-07 autofit]
+
     /// Tests only: simulate this much available host RAM (MiB) in the
     /// per-AppState accountant. Also allows `auto` tier sizing on CPU.
     #[doc(hidden)]
     pub host_ram_simulated_available_mib: Option<u64>,
+    /// HF repo id the model was resolved from by [`resolve_model_source`]
+    /// (`model_path` is then the local snapshot dir). The model id is the
+    /// repo id when set.
+    pub hf_repo_id: Option<String>,
 }
 
 // ─── host KV tier (16-05) ─────────────────────────────────────────────────
@@ -343,10 +353,16 @@ pub fn apply_host_ram_flags_to_global(config: &ServerConfig) {
 /// compatible endpoints until a SIGINT is received.
 pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     config::apply_env_overrides(&mut config);
+    // HF repo ids are downloaded here, on the server's runtime (no nested
+    // runtime in the load path); the loader only sees local paths.
+    if config.serving {
+        resolve_model_source(&mut config).await?;
+    }
     let state = build_state(&config)?;
 
-    // OFFL-05: periodic expert profile save (also saved on graceful shutdown).
-    if state.offload.is_some() && config.expert_profile_save_secs > 0 {
+    // OFFL-05: periodic expert profile save (also saved on unload and on
+    // graceful shutdown). Reads the engine through the slot; a no-op while unloaded.
+    if config.expert_offload && config.expert_profile_save_secs > 0 {
         let st = state.clone();
         let every = std::time::Duration::from_secs(config.expert_profile_save_secs);
         tokio::spawn(async move {
@@ -393,7 +409,7 @@ pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::err
     // Bonjour/mDNS advertisement (macOS only)
     #[cfg(target_os = "macos")]
     let _advertise_child = if config.advertise {
-        let service_name = format!("CrabInfer - {}", state.model_id);
+        let service_name = format!("CrabInfer - {}", state.model_id());
         tracing::info!("Advertising via Bonjour: {} on port {}", service_name, config.port);
         match std::process::Command::new("dns-sd")
             .args(["-R", &service_name, "_crabinfer._tcp", "local", &config.port.to_string()])
@@ -429,11 +445,6 @@ pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// Load the model and build the shared [`AppState`] without binding a socket.
-///
-/// Used by [`run_server`] and by in-process HTTP tests (via `create_router`).
-/// When `config.serving` is true and the model is a HuggingFace repo ID this
-/// uses `block_in_place`, so it must run on a multi-thread tokio runtime.
 /// Free memory on `device` after a stream sync (CUDA only; `None` elsewhere).
 /// Queries the device's own context, so no extra context or handle is created.
 fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
@@ -448,6 +459,12 @@ fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
     None
 }
 
+/// Load the model and build the shared [`AppState`] without binding a socket.
+///
+/// Used by [`run_server`] and by in-process HTTP tests (via `create_router`).
+/// Sync, and creates no runtime: in serving mode the engine is loaded on the
+/// calling thread and installed into the [`engine_slot::EngineSlot`]. HF repo
+/// ids must be resolved first ([`resolve_model_source`]).
 pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::error::Error>> {
     tracing::info!("Loading model: {}", config.model_path);
 
@@ -481,58 +498,116 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         }
     };
 
-    let (engine, serving_engine, model_info, model_id, kv_budget, offload, host_kv) = if config.serving {
-        load_serving_engine(config, &host_ram)?
-    } else {
-        let (e, s, mi, id, kb, o) = load_legacy_engine(config)?;
-        (e, s, mi, id, kb, o, None)
-    };
-
-    tracing::info!(
-        "Model loaded: {} ({}, {})",
-        model_id,
-        model_info.architecture,
-        model_info.quantization
-    );
-
     let metrics = state::ServerMetrics::new();
-    // Expert offload: re-check free VRAM on the first request (Pitfall 10).
-    if let (Some(o), true) = (offload.as_ref(), cfg!(feature = "cuda")) {
-        let device = o.store.device().clone();
-        let floor = o.vram_floor;
-        metrics.set_first_request_hook(Box::new(move || {
-            if let Some(f) = crabinfer_core::serving::gpu_memory::device_free_bytes(&device) {
-                if (f as u64) < floor {
-                    tracing::warn!(
-                        "expert offload: free VRAM {:.1} MiB at the first request is below the {:.1} MiB floor",
-                        f as f64 / (1u64 << 20) as f64,
-                        floor as f64 / (1u64 << 20) as f64
-                    );
-                } else {
-                    tracing::info!("expert offload: free VRAM {:.1} MiB at the first request", f as f64 / (1u64 << 20) as f64);
+
+    let (engine, slot, meta) = if config.serving {
+        use engine_slot::{EngineLoader, EngineSlot, SlotOptions};
+        let loader = Arc::new(ServingLoader { host_ram: Some(host_ram.clone()) });
+        let slot = EngineSlot::new(config.clone(), SlotOptions::from_config(config), loader.clone());
+        // [17-10 lifecycle]
+
+        // Eager load on the calling thread (no runtime is created).
+        let loaded = loader.load(config).map_err(Box::<dyn std::error::Error>::from)?;
+        tracing::info!(
+            "Model loaded: {} ({}, {}) in {:.2}s",
+            loaded.model_id,
+            loaded.model_info.architecture,
+            loaded.model_info.quantization,
+            loaded.load_secs
+        );
+        // Expert offload: re-check free VRAM on the first request (Pitfall 10).
+        // The hook holds only a Weak to the store, so it never keeps the
+        // device alive across an unload.
+        if let (Some(o), true) = (loaded.offload.as_ref(), cfg!(feature = "cuda")) {
+            let store = Arc::downgrade(&o.store);
+            let floor = o.vram_floor;
+            metrics.set_first_request_hook(Box::new(move || {
+                let Some(store) = store.upgrade() else { return };
+                if let Some(f) = crabinfer_core::serving::gpu_memory::device_free_bytes(store.device()) {
+                    if (f as u64) < floor {
+                        tracing::warn!(
+                            "expert offload: free VRAM {:.1} MiB at the first request is below the {:.1} MiB floor",
+                            f as f64 / (1u64 << 20) as f64,
+                            floor as f64 / (1u64 << 20) as f64
+                        );
+                    } else {
+                        tracing::info!("expert offload: free VRAM {:.1} MiB at the first request", f as f64 / (1u64 << 20) as f64);
+                    }
                 }
-            }
-        }));
-    }
+            }));
+        }
+        let meta = loaded.static_meta();
+        slot.install_loaded(loaded);
+        (None, Some(slot), meta)
+    } else {
+        let (engine, model_info, model_id) = load_legacy_engine(config)?;
+        tracing::info!("Model loaded: {} ({}, {})", model_id, model_info.architecture, model_info.quantization);
+        let meta = state::StaticModelMeta {
+            model_id,
+            tokenizer: None,
+            chat_template_arch: model_info.architecture.clone(),
+            max_model_len: config.context_length as usize,
+        };
+        (Some(engine), None, meta)
+    };
 
     Ok(Arc::new(AppState {
         engine,
         inference_lock: tokio::sync::Mutex::new(()),
-        serving_engine,
-        model_info,
-        model_id,
+        slot,
+        static_meta: std::sync::RwLock::new(Some(meta)),
         created_at,
         metrics,
         chat_template: config.chat_template.clone(),
-        kv_budget,
         normalize_agent_headers: config.normalize_agent_headers,
-        offload,
         request_timeout: (config.request_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(config.request_timeout_secs)),
         host_ram,
-        host_kv,
         system_prefix: system_prefix::SystemPrefixCache::new(config.auto_pin_prefix),
     }))
+}
+
+/// Resolve a HuggingFace repo id in `cfg.model_path` to its local snapshot
+/// directory (downloading it if needed) and record the id in
+/// `cfg.hf_repo_id`. A no-op for local paths. Async: call it on the server's
+/// runtime before [`build_state`]; the loader refuses unresolved repo ids.
+pub async fn resolve_model_source(cfg: &mut ServerConfig) -> Result<(), String> {
+    if !crabinfer_core::serving::hub_download::is_hf_repo_id(&cfg.model_path) {
+        return Ok(());
+    }
+    let repo_id = cfg.model_path.clone();
+    tracing::info!("Detected HuggingFace repo ID: {repo_id}");
+    let local_dir = crabinfer_core::serving::hub_download::ensure_model_cached(&repo_id)
+        .await
+        .map_err(|e| format!("Failed to download model from HuggingFace Hub: {e}"))?;
+    tracing::info!("Model cached at: {}", local_dir.display());
+    cfg.model_path = local_dir.to_string_lossy().into_owned();
+    cfg.hf_repo_id = Some(repo_id);
+    Ok(())
+}
+
+/// The serving-engine loader used by [`build_state`] and request-triggered
+/// loads ([`engine_slot::EngineSlot::load`] runs it in `spawn_blocking`).
+pub struct ServingLoader {
+    /// The AppState's host RAM accountant (16-05). None: a fresh one from the config flags.
+    pub host_ram: Option<Arc<crabinfer_core::serving::host_ram::HostRamAccountant>>,
+}
+
+impl engine_slot::EngineLoader for ServingLoader {
+    fn load(&self, cfg: &ServerConfig) -> Result<engine_slot::LoadedEngine, String> {
+        let t0 = std::time::Instant::now();
+        let (cfg, autofit) = autofit::apply(cfg, self.host_ram.as_deref())?;
+        let host_ram = self.host_ram.clone().unwrap_or_else(|| {
+            crabinfer_core::serving::host_ram::HostRamAccountant::shared(
+                cfg.host_ram_floor_mib << 20,
+                cfg.host_ram_limit_mib.map(|m| m << 20),
+            )
+        });
+        let mut loaded = load_serving_pool(&cfg, &host_ram).map_err(|e| e.to_string())?;
+        loaded.autofit = autofit;
+        loaded.load_secs = t0.elapsed().as_secs_f64();
+        Ok(loaded)
+    }
 }
 
 /// Primary `eos_token_id` of a safetensors model directory: the first id of
@@ -611,8 +686,13 @@ impl Default for ServerConfig {
             host_ram_limit_mib: None,
             host_kv_min_restore_blocks: 2,
             pin_prefix_max_tokens: DEFAULT_PIN_PREFIX_MAX_TOKENS,
+            // [17-10 lifecycle]
+
             auto_pin_prefix: true,
+            // [17-07 autofit]
+
             host_ram_simulated_available_mib: None,
+            hf_repo_id: None,
         }
     }
 }
@@ -652,17 +732,7 @@ pub fn draft_kv_blocks(
 /// Load the legacy single-request engine.
 fn load_legacy_engine(
     config: &ServerConfig,
-) -> Result<
-    (
-        Option<Arc<CrabInferEngine>>,
-        Option<crabinfer_core::serving::worker_pool::WorkerPool>,
-        ModelInfo,
-        String,
-        Option<state::KvBudgetReport>,
-        Option<state::OffloadState>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<(Arc<CrabInferEngine>, ModelInfo, String), Box<dyn std::error::Error>> {
     let engine_config = EngineConfig {
         model_path: config.model_path.clone(),
         max_tokens: 4096,
@@ -678,7 +748,7 @@ fn load_legacy_engine(
     let model_info = engine.model_info()?;
     let model_id = model_info.model_name.clone();
 
-    Ok((Some(Arc::new(engine)), None, model_info, model_id, None, None))
+    Ok((Arc::new(engine), model_info, model_id))
 }
 
 /// Map an HF `model_type` to our chat template architecture name.
@@ -866,43 +936,26 @@ pub(crate) fn gguf_chat_template(ct: &candle_core::quantized::gguf_file::Content
 /// When `config.workers > 1`, multiple engine workers are created sharing the
 /// same model weights (candle tensors are Arc-based internally) but each with
 /// its own KV cache. KV cache blocks are split evenly across workers.
-fn load_serving_engine(
+fn load_serving_pool(
     config: &ServerConfig,
     host_ram: &Arc<crabinfer_core::serving::host_ram::HostRamAccountant>,
-) -> Result<
-    (
-        Option<Arc<CrabInferEngine>>,
-        Option<crabinfer_core::serving::worker_pool::WorkerPool>,
-        ModelInfo,
-        String,
-        Option<state::KvBudgetReport>,
-        Option<state::OffloadState>,
-        Option<state::HostKvReport>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<engine_slot::LoadedEngine, Box<dyn std::error::Error>> {
     use candle_core::quantized::gguf_file;
     use crabinfer_core::serving::engine_loop::{EngineHandle, ServingEngineConfig};
     use crabinfer_core::serving::models::load_model_from_gguf;
     use crabinfer_core::serving::quantization::QuantizationMethod;
     use crabinfer_core::serving::worker_pool::WorkerPool;
 
-    // ── Resolve HF repo ID to local cache if needed ──
-    let (resolved_model_path, hf_repo_id) =
-        if crabinfer_core::serving::hub_download::is_hf_repo_id(&config.model_path) {
-            tracing::info!("Detected HuggingFace repo ID: {}", config.model_path);
-            let repo_id = config.model_path.clone();
-            let local_dir = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    crabinfer_core::serving::hub_download::ensure_model_cached(&repo_id).await
-                })
-            })
-            .map_err(|e| format!("Failed to download model from HuggingFace Hub: {e}"))?;
-            tracing::info!("Model cached at: {}", local_dir.display());
-            (local_dir, Some(config.model_path.clone()))
-        } else {
-            (std::path::PathBuf::from(&config.model_path), None)
-        };
+    // ── HF repo ids are resolved by resolve_model_source (async, before the load) ──
+    if crabinfer_core::serving::hub_download::is_hf_repo_id(&config.model_path) {
+        return Err(format!(
+            "unresolved HF repo id: call resolve_model_source first ({})",
+            config.model_path
+        )
+        .into());
+    }
+    let resolved_model_path = std::path::PathBuf::from(&config.model_path);
+    let hf_repo_id = config.hf_repo_id.clone();
 
     let model_path = resolved_model_path.as_path();
     let is_safetensors = crabinfer_core::serving::safetensors_loader::is_safetensors_dir(model_path);
@@ -1155,7 +1208,24 @@ fn load_serving_engine(
                 let handle = EngineHandle::new_embedding_only(model, tokenizer);
                 let pool = WorkerPool::new(vec![handle]);
                 tracing::info!("Embedding-only serving engine started");
-                return Ok((None, Some(pool), model_info, model_id, None, None, None));
+                let tokenizer = Arc::new(crabinfer_core::serving::tokenizer_cache::CachedTokenizer::new(
+                    pool.tokenizer().clone(),
+                    2048,
+                ));
+                return Ok(engine_slot::LoadedEngine {
+                    pool,
+                    device,
+                    max_model_len: model_info.context_length as usize,
+                    model_info,
+                    model_id,
+                    tokenizer,
+                    kv_budget: None,
+                    load_secs: 0.0,
+                    effective_config: config.clone(),
+                    autofit: None,
+                    offload: None,
+                    host_kv: None,
+                });
             }
         }
     }
@@ -1647,7 +1717,24 @@ fn load_serving_engine(
         )?;
     }
 
-    Ok((None, Some(pool), model_info, model_id, Some(kv_report), offload_state, Some(host_kv_report)))
+    let tokenizer = Arc::new(crabinfer_core::serving::tokenizer_cache::CachedTokenizer::new(
+        pool.tokenizer().clone(),
+        2048,
+    ));
+    Ok(engine_slot::LoadedEngine {
+        pool,
+        device: sizing_device,
+        model_info,
+        model_id,
+        tokenizer,
+        kv_budget: Some(kv_report),
+        max_model_len: config.max_model_len.unwrap_or(model_config.max_seq_len),
+        load_secs: 0.0,
+        effective_config: config.clone(),
+        autofit: None,
+        offload: offload_state,
+        host_kv: Some(host_kv_report),
+    })
 }
 
 /// Outcome of the startup expert-profile lookup.
@@ -2246,37 +2333,19 @@ async fn shutdown_signal(state: Arc<AppState>) {
 
     tracing::info!("Shutdown signal received, draining in-flight requests...");
 
-    // Signal the engine to stop accepting new work
-    if let Some(ref engine) = state.serving_engine {
-        engine.shutdown();
-
-        // Wait for in-flight requests to complete (up to 30s)
-        let drain_deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(30);
-        loop {
-            let in_flight = engine.in_flight_count();
-            if in_flight == 0 {
-                tracing::info!("All in-flight requests completed");
-                break;
-            }
-            if tokio::time::Instant::now() >= drain_deadline {
-                tracing::warn!(
-                    "Drain timeout reached with {} requests still in-flight, forcing shutdown",
-                    in_flight
-                );
-                break;
-            }
-            tracing::debug!("Waiting for {} in-flight requests to drain...", in_flight);
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        tracing::info!("Serving engine shut down");
-    }
-    // OFFL-05: persist the expert profile on a graceful shutdown.
-    if state.offload.is_some() {
-        match state.save_expert_profile() {
-            Ok(Some(p)) => tracing::info!("expert profile saved to {}", p.display()),
-            Ok(None) => {}
-            Err(e) => tracing::warn!("expert profile save failed: {e}"),
+    // Drain (up to 30 s), save the expert profile and tear the engine down
+    // through the slot; later requests get 503.
+    if let Some(slot) = state.slot.as_ref() {
+        match slot
+            .unload(Some(std::time::Duration::from_secs(30)), engine_slot::UnloadReason::Shutdown)
+            .await
+        {
+            Ok(o) => tracing::info!(
+                "Serving engine shut down (teardown {:.3}s, engines_live {})",
+                o.teardown_secs,
+                o.engines_live_after
+            ),
+            Err(e) => tracing::warn!("serving engine shutdown: {}", e.message),
         }
     }
 }

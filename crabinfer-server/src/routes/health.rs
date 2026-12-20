@@ -19,17 +19,18 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     let mut response = json!({
         "status": "ok",
-        "model": state.model_id,
+        "model": state.model_id(),
         "uptime_seconds": uptime_seconds,
     });
 
-    // Add serving engine metrics when available
-    if let Some(ref engine) = state.serving_engine {
-        let kv_used = engine.kv_blocks_used();
-        let kv_total = engine.kv_blocks_total();
-        let kv_usage = engine.kv_cache_usage();
-        let in_flight = engine.in_flight_count();
-
+    // Add serving engine metrics when loaded (read through the slot, no admission)
+    let kv = state.slot.as_ref().and_then(|slot| {
+        slot.peek(|loaded| {
+            let engine = &loaded.pool;
+            (engine.kv_cache_usage(), engine.kv_blocks_used(), engine.kv_blocks_total(), engine.in_flight_count())
+        })
+    });
+    if let Some((kv_usage, kv_used, kv_total, in_flight)) = kv {
         let obj = response.as_object_mut().unwrap();
         obj.insert("kv_cache_usage".into(), json!(kv_usage));
         obj.insert("kv_cache_blocks_used".into(), json!(kv_used));
@@ -46,7 +47,8 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// Returns 503 if the engine is not yet loaded or has been shut down.
 pub async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
     // Check if we have at least one engine available
-    let has_engine = state.engine.is_some() || state.serving_engine.is_some();
+    let has_engine = state.engine.is_some()
+        || state.slot.as_ref().is_some_and(|s| s.phase() == crate::engine_slot::SlotPhase::Ready);
     if has_engine {
         StatusCode::OK
     } else {
@@ -261,6 +263,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     );
 
     out.push_str(&pinned_gauge_text());
+    // [17-07 autofit]
+
 
     // Latency histograms
     out.push_str(&m.request_latency.to_prometheus(
@@ -276,143 +280,149 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         "Inter-token latency in seconds.",
     ));
 
-    // KV cache metrics (only when serving engine is active)
-    if let Some(ref engine) = state.serving_engine {
-        let kv_used = engine.kv_blocks_used();
-        let kv_total = engine.kv_blocks_total();
-        let kv_usage = engine.kv_cache_usage();
-        let in_flight = engine.in_flight_count();
-        out.push_str(&format!(
-            "# HELP crabinfer_kv_cache_blocks_used Number of KV cache blocks in use.\n\
-             # TYPE crabinfer_kv_cache_blocks_used gauge\n\
-             crabinfer_kv_cache_blocks_used {kv_used}\n\
-             # HELP crabinfer_kv_cache_blocks_total Total KV cache blocks allocated.\n\
-             # TYPE crabinfer_kv_cache_blocks_total gauge\n\
-             crabinfer_kv_cache_blocks_total {kv_total}\n\
-             # HELP crabinfer_kv_cache_usage_ratio KV cache usage ratio (0.0-1.0).\n\
-             # TYPE crabinfer_kv_cache_usage_ratio gauge\n\
-             crabinfer_kv_cache_usage_ratio {kv_usage:.4}\n\
-             # HELP crabinfer_in_flight_requests Number of in-flight inference requests.\n\
-             # TYPE crabinfer_in_flight_requests gauge\n\
-             crabinfer_in_flight_requests {in_flight}\n"
-        ));
-        if let Some(ref b) = state.kv_budget {
-            let allocated = kv_total as u64 * b.bytes_per_block;
+    // Serving engine metrics: read through the slot (no admission) while loaded.
+    let loaded_text = state.slot.as_ref().and_then(|slot| {
+        slot.peek(|loaded| {
+            let engine = &loaded.pool;
+            let mut out = String::new();
+            let kv_used = engine.kv_blocks_used();
+            let kv_total = engine.kv_blocks_total();
+            let kv_usage = engine.kv_cache_usage();
+            let in_flight = engine.in_flight_count();
             out.push_str(&format!(
-                "# HELP crabinfer_kv_budget_bytes KV cache byte budget computed at startup.\n\
-                 # TYPE crabinfer_kv_budget_bytes gauge\n\
-                 crabinfer_kv_budget_bytes {}\n\
-                 # HELP crabinfer_kv_allocated_bytes KV cache bytes allocated across all workers.\n\
-                 # TYPE crabinfer_kv_allocated_bytes gauge\n\
-                 crabinfer_kv_allocated_bytes {allocated}\n",
-                b.budget_bytes
+                "# HELP crabinfer_kv_cache_blocks_used Number of KV cache blocks in use.\n\
+                 # TYPE crabinfer_kv_cache_blocks_used gauge\n\
+                 crabinfer_kv_cache_blocks_used {kv_used}\n\
+                 # HELP crabinfer_kv_cache_blocks_total Total KV cache blocks allocated.\n\
+                 # TYPE crabinfer_kv_cache_blocks_total gauge\n\
+                 crabinfer_kv_cache_blocks_total {kv_total}\n\
+                 # HELP crabinfer_kv_cache_usage_ratio KV cache usage ratio (0.0-1.0).\n\
+                 # TYPE crabinfer_kv_cache_usage_ratio gauge\n\
+                 crabinfer_kv_cache_usage_ratio {kv_usage:.4}\n\
+                 # HELP crabinfer_in_flight_requests Number of in-flight inference requests.\n\
+                 # TYPE crabinfer_in_flight_requests gauge\n\
+                 crabinfer_in_flight_requests {in_flight}\n"
             ));
-            out.push_str(&kv_mode_gauge_text(&b.kv_mode, b.bytes_per_block));
+            if let Some(ref b) = loaded.kv_budget {
+                let allocated = kv_total as u64 * b.bytes_per_block;
+                out.push_str(&format!(
+                    "# HELP crabinfer_kv_budget_bytes KV cache byte budget computed at startup.\n\
+                     # TYPE crabinfer_kv_budget_bytes gauge\n\
+                     crabinfer_kv_budget_bytes {}\n\
+                     # HELP crabinfer_kv_allocated_bytes KV cache bytes allocated across all workers.\n\
+                     # TYPE crabinfer_kv_allocated_bytes gauge\n\
+                     crabinfer_kv_allocated_bytes {allocated}\n",
+                    b.budget_bytes
+                ));
+                out.push_str(&kv_mode_gauge_text(&b.kv_mode, b.bytes_per_block));
+                out.push_str(&format!(
+                    "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 off CUDA).\n\
+                     # TYPE crabinfer_model_weights_vram_bytes gauge\n\
+                     crabinfer_model_weights_vram_bytes {}\n",
+                    b.weights_vram_bytes
+                ));
+            }
             out.push_str(&format!(
-                "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 off CUDA).\n\
-                 # TYPE crabinfer_model_weights_vram_bytes gauge\n\
-                 crabinfer_model_weights_vram_bytes {}\n",
-                b.weights_vram_bytes
+                "# HELP crabinfer_cuda_graphs_enabled 1 if CUDA graph capture is enabled for the served model.\n\
+                 # TYPE crabinfer_cuda_graphs_enabled gauge\n\
+                 crabinfer_cuda_graphs_enabled {}\n\
+                 # HELP crabinfer_cuda_graphs_captured Number of CUDA graphs captured.\n\
+                 # TYPE crabinfer_cuda_graphs_captured gauge\n\
+                 crabinfer_cuda_graphs_captured {}\n\
+                 # HELP crabinfer_cuda_graph_replays_total Decode steps served by CUDA graph replay.\n\
+                 # TYPE crabinfer_cuda_graph_replays_total counter\n\
+                 crabinfer_cuda_graph_replays_total {}\n",
+                engine.cuda_graphs_enabled() as u8,
+                engine.cuda_graphs_captured(),
+                engine.cuda_graph_replays()
             ));
-        }
-        out.push_str(&format!(
-            "# HELP crabinfer_cuda_graphs_enabled 1 if CUDA graph capture is enabled for the served model.\n\
-             # TYPE crabinfer_cuda_graphs_enabled gauge\n\
-             crabinfer_cuda_graphs_enabled {}\n\
-             # HELP crabinfer_cuda_graphs_captured Number of CUDA graphs captured.\n\
-             # TYPE crabinfer_cuda_graphs_captured gauge\n\
-             crabinfer_cuda_graphs_captured {}\n\
-             # HELP crabinfer_cuda_graph_replays_total Decode steps served by CUDA graph replay.\n\
-             # TYPE crabinfer_cuda_graph_replays_total counter\n\
-             crabinfer_cuda_graph_replays_total {}\n",
-            engine.cuda_graphs_enabled() as u8,
-            engine.cuda_graphs_captured(),
-            engine.cuda_graph_replays()
-        ));
-        let prefix_hit_rate = engine.prefix_cache_hit_rate();
-        let prefix_hits = engine.prefix_cache_hits();
-        let prefix_misses = engine.prefix_cache_misses();
-        let prefix_hit_tokens = engine.prefix_cache_hit_tokens();
-        let num_waiting = engine.num_waiting();
-        out.push_str(&format!(
-            "# HELP crabinfer_prefix_cache_hit_rate Prefix cache hit rate (0.0-1.0).\n\
-             # TYPE crabinfer_prefix_cache_hit_rate gauge\n\
-             crabinfer_prefix_cache_hit_rate {prefix_hit_rate:.4}\n\
-             # HELP crabinfer_prefix_cache_hits_total Admitted sequences that reused prefix-cached KV blocks.\n\
-             # TYPE crabinfer_prefix_cache_hits_total counter\n\
-             crabinfer_prefix_cache_hits_total {prefix_hits}\n\
-             # HELP crabinfer_prefix_cache_misses_total Admitted sequences that reused no cached blocks.\n\
-             # TYPE crabinfer_prefix_cache_misses_total counter\n\
-             crabinfer_prefix_cache_misses_total {prefix_misses}\n\
-             # HELP crabinfer_prefix_cache_hit_tokens_total Prompt tokens served from the prefix cache instead of prefill (includes host-tier restores).\n\
-             # TYPE crabinfer_prefix_cache_hit_tokens_total counter\n\
-             crabinfer_prefix_cache_hit_tokens_total {prefix_hit_tokens}\n\
-             # HELP crabinfer_requests_waiting Number of requests waiting in scheduler queue.\n\
-             # TYPE crabinfer_requests_waiting gauge\n\
-             crabinfer_requests_waiting {num_waiting}\n"
-        ));
-        // host KV tier + host RAM accountant (16-05).
-        out.push_str(&host_kv_metrics_text(
-            engine.host_kv_stats().as_ref(),
-            engine.host_kv_namespace().as_ref(),
-            state.host_kv.as_ref(),
-            &state.host_ram.snapshot(),
-            engine.prompt_tokens_computed(),
-        ));
-        // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
-        out.push_str(&fa2_varlen_gauge_text(
-            crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ));
+            let prefix_hit_rate = engine.prefix_cache_hit_rate();
+            let prefix_hits = engine.prefix_cache_hits();
+            let prefix_misses = engine.prefix_cache_misses();
+            let prefix_hit_tokens = engine.prefix_cache_hit_tokens();
+            let num_waiting = engine.num_waiting();
+            out.push_str(&format!(
+                "# HELP crabinfer_prefix_cache_hit_rate Prefix cache hit rate (0.0-1.0).\n\
+                 # TYPE crabinfer_prefix_cache_hit_rate gauge\n\
+                 crabinfer_prefix_cache_hit_rate {prefix_hit_rate:.4}\n\
+                 # HELP crabinfer_prefix_cache_hits_total Admitted sequences that reused prefix-cached KV blocks.\n\
+                 # TYPE crabinfer_prefix_cache_hits_total counter\n\
+                 crabinfer_prefix_cache_hits_total {prefix_hits}\n\
+                 # HELP crabinfer_prefix_cache_misses_total Admitted sequences that reused no cached blocks.\n\
+                 # TYPE crabinfer_prefix_cache_misses_total counter\n\
+                 crabinfer_prefix_cache_misses_total {prefix_misses}\n\
+                 # HELP crabinfer_prefix_cache_hit_tokens_total Prompt tokens served from the prefix cache instead of prefill (includes host-tier restores).\n\
+                 # TYPE crabinfer_prefix_cache_hit_tokens_total counter\n\
+                 crabinfer_prefix_cache_hit_tokens_total {prefix_hit_tokens}\n\
+                 # HELP crabinfer_requests_waiting Number of requests waiting in scheduler queue.\n\
+                 # TYPE crabinfer_requests_waiting gauge\n\
+                 crabinfer_requests_waiting {num_waiting}\n"
+            ));
+            // host KV tier + host RAM accountant (16-05).
+            out.push_str(&host_kv_metrics_text(
+                engine.host_kv_stats().as_ref(),
+                engine.host_kv_namespace().as_ref(),
+                loaded.host_kv.as_ref(),
+                &state.host_ram.snapshot(),
+                engine.prompt_tokens_computed(),
+            ));
+            // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
+            out.push_str(&fa2_varlen_gauge_text(
+                crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ));
 
-        // Guided decoding index cache metrics
-        let gc = engine.guided_cache_stats();
-        out.push_str(&format!(
-            "# HELP crabinfer_guided_cache_hits Total guided decoding index cache hits.\n\
-             # TYPE crabinfer_guided_cache_hits counter\n\
-             crabinfer_guided_cache_hits {}\n\
-             # HELP crabinfer_guided_cache_misses Total guided decoding index cache misses.\n\
-             # TYPE crabinfer_guided_cache_misses counter\n\
-             crabinfer_guided_cache_misses {}\n\
-             # HELP crabinfer_guided_cache_size Current number of entries in the guided decoding index cache.\n\
-             # TYPE crabinfer_guided_cache_size gauge\n\
-             crabinfer_guided_cache_size {}\n\
-             # HELP crabinfer_guided_cache_evictions Total guided decoding index cache evictions.\n\
-             # TYPE crabinfer_guided_cache_evictions counter\n\
-             crabinfer_guided_cache_evictions {}\n",
-            gc.hits, gc.misses, gc.size, gc.evictions,
-        ));
+            // Guided decoding index cache metrics
+            let gc = engine.guided_cache_stats();
+            out.push_str(&format!(
+                "# HELP crabinfer_guided_cache_hits Total guided decoding index cache hits.\n\
+                 # TYPE crabinfer_guided_cache_hits counter\n\
+                 crabinfer_guided_cache_hits {}\n\
+                 # HELP crabinfer_guided_cache_misses Total guided decoding index cache misses.\n\
+                 # TYPE crabinfer_guided_cache_misses counter\n\
+                 crabinfer_guided_cache_misses {}\n\
+                 # HELP crabinfer_guided_cache_size Current number of entries in the guided decoding index cache.\n\
+                 # TYPE crabinfer_guided_cache_size gauge\n\
+                 crabinfer_guided_cache_size {}\n\
+                 # HELP crabinfer_guided_cache_evictions Total guided decoding index cache evictions.\n\
+                 # TYPE crabinfer_guided_cache_evictions counter\n\
+                 crabinfer_guided_cache_evictions {}\n",
+                gc.hits, gc.misses, gc.size, gc.evictions,
+            ));
 
-        // Speculative drafting counters (Phase 15), summed across workers.
-        out.push_str(&spec_metrics_text(&engine.spec_metrics()));
-        // MoE step metrics (12-06). Emitted for every serving model (zeros
-        // for dense ones) so dashboards stay stable.
-        out.push_str(&moe_metrics_text(&engine.moe_metrics()));
+            // Speculative drafting counters (Phase 15), summed across workers.
+            out.push_str(&spec_metrics_text(&engine.spec_metrics()));
+            // MoE step metrics (12-06). Emitted for every serving model (zeros
+            // for dense ones) so dashboards stay stable.
+            out.push_str(&moe_metrics_text(&engine.moe_metrics()));
+
+            // Expert offload (Phase 14): only when --expert-offload is on.
+            if let Some(ref o) = loaded.offload {
+            out.push_str(&offload_metrics_text(
+                &o.store.report(),
+                &o.store.stats(),
+                o.workers,
+                o.max_batch,
+                o.max_model_len,
+            ));
+            out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
+            out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
+            out.push_str(&offload_profile_metrics_text(o.profile_loaded, o.profile_rejected));
+            out.push_str(&offload_adapt_metrics_text(
+                &o.store.stats(),
+                o.store.adapt_enabled(),
+                o.store.prefetch_enabled(),
+            ));
+            }
+            out
+        })
+    });
+    match loaded_text {
+        Some(t) => out.push_str(&t),
+        // Legacy engine or unloaded: no tier, the accountant series are still emitted.
+        None => out.push_str(&state.host_ram.snapshot().prometheus_text()),
     }
-
-    // The legacy engine has no tier; the accountant series are still emitted.
-    if state.serving_engine.is_none() {
-        out.push_str(&state.host_ram.snapshot().prometheus_text());
-    }
-
-    // Expert offload (Phase 14): only when --expert-offload is on.
-    if let Some(ref o) = state.offload {
-        out.push_str(&offload_metrics_text(
-            &o.store.report(),
-            &o.store.stats(),
-            o.workers,
-            o.max_batch,
-            o.max_model_len,
-        ));
-        out.push_str(&offload_metrics_text_v2(&o.store.stats(), &o.store.request_hit_rate(), &o.store.probe()));
-        out.push_str(&offload_budget_metrics_text(o.cache_budget_bytes, o.vram_floor));
-        out.push_str(&offload_profile_metrics_text(o.profile_loaded, o.profile_rejected));
-        out.push_str(&offload_adapt_metrics_text(
-            &o.store.stats(),
-            o.store.adapt_enabled(),
-            o.store.prefetch_enabled(),
-        ));
-    }
+    // [17-11 lifecycle-metrics]
 
     // Tokens per second (computed gauge)
     let uptime_seconds = std::time::SystemTime::now()
@@ -428,6 +438,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
              crabinfer_tokens_per_second {tps:.2}\n"
         ));
     }
+    // [17-06 responses]
 
     out
 }
