@@ -193,6 +193,10 @@ proc_mib() { nvidia-smi --query-compute-apps=pid,used_memory --format=csv,nohead
 
 for MODEL in "${MODELS[@]}"; do
   log="$WORK/server.log"
+  # Plan on the idle GPU (the server's own VRAM would hide the row). `crabinfer plan`
+  # reads the local cache only, so an uncached model is planned once the server fetched it.
+  planned=0
+  "$CLI" plan "$MODEL" --json >"$WORK/plan.json" 2>"$WORK/plan.err" && planned=1
   # shellcheck disable=SC2086
   "$BIN" --model "$MODEL" --serving --auto-fit --port "$PORT" $EXTRA >"$log" 2>&1 &
   SERVER_PID=$!
@@ -202,8 +206,9 @@ for MODEL in "${MODELS[@]}"; do
     kill -0 "$SERVER_PID" 2>/dev/null || break
     sleep 0.5
   done
-  # Plan after the server resolved the model: `crabinfer plan` reads the local cache only.
-  "$CLI" plan "$MODEL" --json >"$WORK/plan.json" 2>"$WORK/plan.err" || echo "{}" >"$WORK/plan.json"
+  if [[ $planned == 0 ]]; then
+    "$CLI" plan "$MODEL" --json >"$WORK/plan.json" 2>"$WORK/plan.err" || echo "{}" >"$WORK/plan.json"
+  fi
   chat_ok=0 pred="" meas="" chosen=""
   if [[ $ready == 1 ]]; then
     code=$(curl -s -o "$WORK/chat.json" -w '%{http_code}' "http://127.0.0.1:$PORT/v1/chat/completions" \
