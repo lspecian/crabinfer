@@ -125,7 +125,13 @@ def default_config():
         {"ids": ["OPS-06"], "plan": "17-07", "what": "30B offload row of the 3060 auto-fit check"},
         {"ids": ["KVQ-02"], "plan": "13-07", "what": "int8 KV quality gate re-run at HEAD"},
     ]
+    pending_h100 = [
+        {"ids": ["FOUND-06"], "plan": "11-07", "what": "H100 runtime validation run (paid rental, human-gated)"},
+        {"ids": ["MOE-02"], "plan": "12-08", "what": "real DeepSeek-V2-Lite-Chat check on the H100 (Task 3)"},
+        {"ids": ["DRAFT-03"], "plan": "15-08", "what": "H100 MiMo-7B-RL bf16 MTP run (Task 2)"},
+    ]
     return {
+        "pending_h100": pending_h100,
         "classes": classes, "evidence": evidence, "artifacts": artifacts,
         "human_pending": human_pending, "owner_decisions": owner_decisions,
         "pending_quiet_gpu": pending_quiet_gpu, "planning": PLANNING,
@@ -837,8 +843,29 @@ def orphan_scan(repo, cfg):
                 # A TOML field with a same-named ServerConfig field is read through it.
                 readers = readers or new_server_fields[f]
             if not readers:
-                orphans.append({"struct": struct, "file": rel, "field": f})
+                orphans.append({"struct": struct, "file": rel, "field": f,
+                                "excluded_reads": excluded_reads(repo, excl, pat)})
     return orphans
+
+
+def excluded_reads(repo, excl, pat):
+    """file:line of `.field` reads in the excluded files (outside #[cfg(test)] mods), so a
+    reviewer can see whether config.rs hands the value on (e.g. into a core config)."""
+    out = []
+    for crate in sorted(glob.glob(os.path.join(repo, "crabinfer-*"))):
+        for root, _, files in os.walk(os.path.join(crate, "src")):
+            for fn in sorted(files):
+                if fn not in excl:
+                    continue
+                p = os.path.join(root, fn)
+                nc, _ = lex_rust(open(p, encoding="utf-8", errors="replace").read())
+                cut = re.search(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", nc)
+                if cut:
+                    nc = nc[:cut.start()]
+                for i, line in enumerate(nc.splitlines(), 1):
+                    if pat.search(line) and not re.search(r"\b(overrides|cli|self)\.", line):
+                        out.append("%s:%d" % (os.path.relpath(p, repo), i))
+    return out[:6]
 
 
 # ─── Audit ──────────────────────────────────────────────────────────────────
@@ -986,6 +1013,9 @@ def audit(repo, requirements, validation_paths, cfg, run=False, cuda=False, lock
         for p in cfg["pending_quiet_gpu"]:
             if rid in p["ids"]:
                 row["notes"].append("pending quiet-GPU window (%s): %s" % (p["plan"], p["what"]))
+        for p in cfg.get("pending_h100", []):
+            if rid in p["ids"]:
+                row["notes"].append("pending H100 (%s): %s" % (p["plan"], p["what"]))
         if row["status"] == "human_pending" and rid not in cfg["human_pending"]:
             row["status"] = "fail"
         out_rows.append(row)
@@ -997,7 +1027,8 @@ def audit(repo, requirements, validation_paths, cfg, run=False, cuda=False, lock
         "commit": head, "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "mode": "run+cuda" if run and cuda else ("run" if run else "dry"),
         "rows": out_rows, "orphans": orphans, "open_plans": open_plans,
-        "pending_quiet_gpu": cfg["pending_quiet_gpu"], "tag_notes": tag_notes,
+        "pending_quiet_gpu": cfg["pending_quiet_gpu"], "pending_h100": cfg.get("pending_h100", []),
+        "tag_notes": tag_notes,
         "validation_files": [os.path.basename(p) for p in validation_paths],
     }
 
@@ -1011,9 +1042,16 @@ def find_open_plans(cfg):
             if not os.path.isfile(s):
                 out.append({"plan": plan, "state": "no SUMMARY"})
                 continue
-            m = re.search(r"^\s*tasks:\s*\"?([^\n\"]*pending[^\n\"]*)", open(s, encoding="utf-8").read(), re.M | re.I)
-            if m:
+            text = open(s, encoding="utf-8").read()
+            st = re.search(r"^status:\s*(skipped|partial|blocked)\b.*$", text, re.M | re.I)
+            m = re.search(r"^\s*tasks:\s*\"?([^\n\"]*pending[^\n\"]*)", text, re.M | re.I)
+            h = re.search(r"^#+ .*(?:H100|human).*PENDING.*$|^#+ .*PENDING.*(?:H100|human).*$", text, re.M | re.I)
+            if st:
+                out.append({"plan": plan, "state": "status: " + st.group(1)})
+            elif m:
                 out.append({"plan": plan, "state": m.group(1).strip()})
+            elif h:
+                out.append({"plan": plan, "state": "SUMMARY heading: " + h.group(0).lstrip("# ").strip()})
     return out
 
 
@@ -1070,12 +1108,17 @@ def render_report(data):
     L += ["- %s: %s" % (r["id"], "; ".join(r["notes"])) for r in flagged] or ["None."]
     L += ["", "## PENDING (quiet-GPU window; not run by this audit, do not fail it)", ""]
     L += ["- %s (%s): %s" % (", ".join(p["ids"]), p["plan"], p["what"]) for p in data["pending_quiet_gpu"]] or ["None."]
+    L += ["", "## PENDING (H100, human-gated)", ""]
+    L += ["- %s (%s): %s" % (", ".join(p["ids"]), p["plan"], p["what"]) for p in data.get("pending_h100", [])] or ["None."]
     L += ["", "## Open cross-phase plans", ""]
     L += ["- %s: %s" % (p["plan"], p["state"]) for p in data["open_plans"]] or ["None."]
     L += ["", "## ORPHANS (informational; never change the exit code)", "",
           "v1.1 fields of ServerConfig / CrabInferConfig not read outside config.rs, main.rs, cmd_serve.rs "
           "and tests (a TOML field counts as read when the same-named ServerConfig field is read).", ""]
-    L += ["- `%s.%s` (%s)" % (o["struct"], o["field"], o["file"]) for o in data["orphans"]] or ["None."]
+    L += ["- `%s.%s` (%s)%s" % (o["struct"], o["field"], o["file"],
+                                 ("; reads only in excluded files: " + ", ".join(o["excluded_reads"]))
+                                 if o.get("excluded_reads") else "; no reads anywhere")
+          for o in data["orphans"]] or ["None."]
     if data["tag_notes"]:
         L += ["", "## Tag notes", ""] + ["- %s" % n for n in data["tag_notes"]]
     L += ["", "## Test detail", ""]
