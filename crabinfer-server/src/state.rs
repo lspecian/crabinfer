@@ -34,6 +34,29 @@ pub struct AppState {
     /// Per-request generation timeout (`--request-timeout-secs`); `None` =
     /// no timeout.
     pub request_timeout: Option<std::time::Duration>,
+    /// This server's host RAM accountant (16-05). The expert arena and every
+    /// worker's host KV tier reserve from it; `/metrics` renders its snapshot.
+    /// `HostRamAccountant::global()` is only the process default.
+    pub host_ram: Arc<crabinfer_core::serving::host_ram::HostRamAccountant>,
+    /// Host KV tier sizing at startup (serving engine only).
+    pub host_kv: Option<HostKvReport>,
+    /// Memoized system-prefix tokenization for the HKV-04 pin hint (16-06).
+    pub system_prefix: crate::system_prefix::SystemPrefixCache,
+}
+
+/// Host KV tier sizing decided at startup (16-05), exposed via /metrics.
+#[derive(Debug, Clone, Default)]
+pub struct HostKvReport {
+    /// Total tier budget across workers (0 = tier off).
+    pub budget_bytes: u64,
+    /// Budget per worker (`budget_bytes / workers`, rounded down to the 64 MiB chunk).
+    pub per_worker_bytes: u64,
+    /// Where the size came from: host-kv-cache-mib, swap-space, auto-default, default-off.
+    pub source: String,
+    /// Pinned host chunks (CUDA).
+    pub pinned: bool,
+    /// `host_ram.available()` when the tier was sized (after the model and arena load).
+    pub available_at_sizing: u64,
 }
 
 impl AppState {

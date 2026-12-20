@@ -132,6 +132,9 @@ async fn serving_chat_completions(
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
     let prompt_token_count = prompt_tokens.len() as u32;
     tracing::debug!("Encoded {} tokens", prompt_token_count);
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, &messages, &prompt_tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
 
     let max_tokens = (req.max_tokens.unwrap_or(256) as usize).min(MAX_TOKENS_CAP);
     let temperature = req.temperature.unwrap_or(0.7);
@@ -157,6 +160,7 @@ async fn serving_chat_completions(
         guided_constraint,
         lora_adapter,
         cache_salt: req.cache_salt.clone(),
+        pin_prefix_tokens,
         ..SamplingParams::default()
     };
 
@@ -442,6 +446,9 @@ async fn serving_chat_completions_stream(
         .encode(&prompt)
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
     let prompt_token_count = prompt_tokens.len() as u32;
+    let pin_prefix_tokens = state.system_prefix.hint(&architecture, &messages, &prompt_tokens, |s| {
+        engine.encode(s).map_err(|e| e.to_string())
+    });
 
     let max_tokens = (req.max_tokens.unwrap_or(256) as usize).min(MAX_TOKENS_CAP);
     let temperature = req.temperature.unwrap_or(0.7);
@@ -471,6 +478,7 @@ async fn serving_chat_completions_stream(
         guided_constraint,
         lora_adapter,
         cache_salt: req.cache_salt.clone(),
+        pin_prefix_tokens,
         ..SamplingParams::default()
     };
 
