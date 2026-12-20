@@ -2,6 +2,8 @@ pub mod chat_template;
 pub mod config;
 pub mod prompt_normalize;
 pub mod error;
+pub mod engine_slot;
+pub mod autofit;
 pub mod routes;
 pub mod state;
 pub mod system_prefix;

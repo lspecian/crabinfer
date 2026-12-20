@@ -44,6 +44,18 @@ pub struct AppState {
     pub system_prefix: crate::system_prefix::SystemPrefixCache,
 }
 
+/// Model facts that stay valid across unloads (17-04): set on the first load
+/// (or, under `--lazy`, from metadata at startup) and kept while unloaded.
+#[derive(Clone)]
+pub struct StaticModelMeta {
+    pub model_id: String,
+    /// Host-only tokenizer (None in legacy mode).
+    pub tokenizer: Option<Arc<crabinfer_core::serving::tokenizer_cache::CachedTokenizer>>,
+    /// Chat template architecture (model metadata; `--chat-template` overrides it).
+    pub chat_template_arch: String,
+    pub max_model_len: usize,
+}
+
 /// Host KV tier sizing decided at startup (16-05), exposed via /metrics.
 #[derive(Debug, Clone, Default)]
 pub struct HostKvReport {
