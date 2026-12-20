@@ -7,6 +7,8 @@ pub mod guided;
 pub mod health;
 pub mod openai;
 // [17-06 responses]
+pub mod generation;
+pub mod responses;
 
 pub mod timeout;
 pub mod tokenize;
@@ -36,6 +38,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/completions", post(openai::completions))
         // [17-06 responses]
+        .route(
+            "/v1/responses",
+            post(responses::create).layer(DefaultBodyLimit::max(responses::MAX_RESPONSES_BODY_BYTES)),
+        )
+        .route("/v1/responses/compact", post(responses::compact_unsupported))
 
         // Guided decoding
         .route("/v1/guided/completions", post(guided::guided_completions))

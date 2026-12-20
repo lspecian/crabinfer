@@ -1,0 +1,39 @@
+{
+  "codex_launch": "node18",
+  "codex_version": "codex-cli 0.179.0",
+  "codex_warnings": [
+    "2026-12-20T01:13:58.787737Z ERROR codex_core::tools::router: error=`justification` requires an explicit `sandbox_permissions`; use `sandbox_permissions: \"require_escalated\"` for unsandboxed execution,",
+    "Command denied by sandbox",
+    "I encountered an error while trying to execute the command. It seems there was an issue with the loopback device. Let's try running the command again using a different method to list the files in the",
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.",
+    "warning: Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces.",
+    "warning: Model metadata for `Qwen/Qwen2.5-1.5B-Instruct` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."
+  ],
+  "commit": "1e33e8d6ecedc467af4b6204d0ed05af3b355189",
+  "expect_tool": true,
+  "max_model_len": 32768,
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "reason": null,
+  "responses_requests_delta": 5,
+  "tool_calls_delta": 3,
+  "tool_outputs_delta": 6,
+  "tool_round_trip": "yes",
+  "tree_clean": true,
+  "turns": [
+    {
+      "exit_code": 0,
+      "final_message_chars": 305,
+      "latency_s": 57.97,
+      "prompt": "list the files in this directory",
+      "turn": 1
+    },
+    {
+      "exit_code": 0,
+      "final_message_chars": 159,
+      "latency_s": 8.74,
+      "prompt": "what is in hello.txt?",
+      "turn": 2
+    }
+  ],
+  "verdict": "PASS"
+}

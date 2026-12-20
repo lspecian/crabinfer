@@ -555,6 +555,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
         ));
     }
     // [17-06 responses]
+    out.push_str(&super::responses::metrics_text());
 
     out
 }

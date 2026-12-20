@@ -2,6 +2,7 @@ mod cmd_assistant;
 mod cmd_auth;
 mod cmd_bench;
 mod cmd_chat;
+mod cmd_connect; // [17-08 connect]
 mod cmd_info;
 mod cmd_mcp;
 mod cmd_models;
@@ -315,6 +316,8 @@ enum Commands {
 
     },
     // [17-08 connect]
+    /// Point Claude Code, OpenCode or Codex CLI at the local server (prints by default; --write applies)
+    Connect(cmd_connect::ConnectArgs),
 
 }
 
@@ -584,6 +587,7 @@ fn main() {
 
         ),
         // [17-08 connect]
+        Commands::Connect(args) => std::process::exit(cmd_connect::run(args)),
 
     }
 }

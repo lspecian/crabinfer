@@ -29,8 +29,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # Logging
 tracing = "0.1"
 tracing-subscriber = "0.3"
-# `crabinfer plan --json` (17-07)
-serde_json = "1"
 
 # Interactive chat REPL
 rustyline = "14"
@@ -38,7 +36,17 @@ rustyline = "14"
 # Hidden password input for API keys
 rpassword = "7"
 # [17-08 connect]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml_edit = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+dirs = "5"
 
 [dev-dependencies]
 # [17-08 connect]
+tempfile = "3"
+toml = "0.8"
+crabinfer-core = { path = "../crabinfer-core", default-features = false, features = ["providers", "test-fixtures"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
