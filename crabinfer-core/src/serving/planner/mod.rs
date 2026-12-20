@@ -21,11 +21,13 @@ use crate::serving::quantization::{KVCacheDType, KvCacheSpec, KvQuantMode};
 
 const MIB: u64 = 1 << 20;
 
-/// CUDA context + cuBLAS/cuRAND + module overhead per process.
-/// Placeholder; 17-07 replaces it with the 3060 measurement (17-01 measured
-/// 118 MiB per-process VRAM after unload with the context alive, ~160 MiB with
-/// the tiny fixture loaded).
-pub const CUDA_CTX_OVERHEAD_BYTES: u64 = 300 << 20;
+/// CUDA context + cuBLAS/cuRAND + PTX modules + CUDA graphs per process.
+/// Measured on the RTX 3060 Laptop (17-07, docs/validation/autofit-3060.md):
+/// idle per-process VRAM minus weights minus allocated KV was 187 MiB
+/// (Qwen2.5-0.5B) and 174 MiB (Qwen2.5-1.5B); 17-01 measured 118 MiB for a bare
+/// context with cuBLAS/cuRAND. Rounded up to 16 MiB. Per-request activations
+/// are covered by the activation reserve term, not by this constant.
+pub const CUDA_CTX_OVERHEAD_BYTES: u64 = 192 << 20;
 
 /// Sequences the KV cache must hold at the full row context. The server only
 /// requires `max_model_len` to fit one sequence; more concurrency at that
