@@ -208,6 +208,72 @@ the two SmolLM2 cells, as the 13-05 baseline documented.
 The earlier run 1 (8a33738) was `Verdict: FAIL`, and I have kept it in this record. No
 threshold was edited between run 1 and run 2, or since.
 
+## Re-run at HEAD 048ef6f (2026-12-20, quiet-GPU window). Verdict: FAIL (chunked only)
+
+This is a re-run of the same gate on the v1.1 HEAD. It does not replace the result of record
+above (run 2, b0b5714, `Verdict: PASS`). The thresholds are the same frozen file:
+`git diff b7c928b HEAD` on `kv-quality-thresholds.json` and `kv-quality.md` is empty.
+
+- **Binaries:** built by the gate from 048ef6f (`bin/commit`), `cuda,flash-attn`, LTO off,
+  codegen-units 16. FA2 varlen ran in every cell (1536, 1536, 1200, 2352 calls, the same as run 2).
+- **Corpus:** the same file (`KVQ_CORPUS=/tmp/crabinfer-kvq/corpus.txt`), sha prefix 97fc76e26ea50992.
+- **fp16 baseline recomputed:** the out dir's parent was a new, empty directory
+  (`/tmp/crabinfer-kvq-head`), so the gate re-ran the validity check and every fp16 needle
+  baseline at HEAD. It did not reuse the cached 13-05 `needle-*-fp16.json`.
+- **Command:** the same as the gate command above, with `KVQ_CORPUS=/tmp/crabinfer-kvq/corpus.txt`
+  and `--out-dir /tmp/crabinfer-kvq-head/int8`. The machine was quiet, and the GPU lock was held.
+
+| Model | N | PPL rel delta (limit) | top-1 (limit) | mean KL (limit) | needle fp16 / int8 | chunked prefix (>= 32) | Cell |
+|---|---|---|---|---|---|---|---|
+| smollm2-gguf | 8192 | 0.00092 (0.005) PASS | 0.97405 (0.97) PASS | 0.00275 (0.01) PASS | 9/9 / 9/9 PASS | **11/64 FAIL** | FAIL |
+| smollm2-st | 8192 | 0.00114 (0.005) PASS | 0.98200 (0.97) PASS | 0.00125 (0.01) PASS | 8/9 / 8/9 PASS | **1/64 FAIL** | FAIL |
+| qwen2.5-0.5b | 8192 | -0.00043 (0.005) PASS | 0.98451 (0.98) PASS | 0.00190 (0.01) PASS | 9/9 / 9/9 PASS | SKIPPED (info) | PASS |
+| qwen2.5-0.5b | 16384 | -0.00001 (0.005) PASS | 0.98763 (0.98) PASS | 0.00156 (0.01) PASS | 6/9 / 8/9 PASS | n/a | PASS |
+
+`Verdict: FAIL` (gate exit 1). The only failing criterion is chunked vs single-shot greedy on
+the two SmolLM2 cells. The re-run reproduces every other result:
+
+- **Harness:** every harness number (PPL, top-1, KL, p99, and the bf16 noise floor) is
+  identical to run 2 to the printed precision. The int8 KV path and K smoothing did not change.
+- **Needle:** passes. The SmolLM2 needle cells are informative now (fp16 9/9 and 8/9, against
+  0/9 in run 2).
+- **Validity:** Qwen2.5-0.5B is VALID (" Paris.", PPL at 2048 = 10.70).
+
+**Why chunked fails now and passed at b0b5714:**
+
+- **The chat template changed.** ad080aa ("pick the chat template from the model's own
+  chat_template") is not an ancestor of b0b5714. At b0b5714, SmolLM2 was rendered with the
+  Llama-3 template, the wrong-template defect that this record already noted for the needle.
+  At HEAD it gets ChatML, which is correct. The same request JSON from run 2 tokenizes to 7715
+  prompt tokens at HEAD, against 7761 at b0b5714, so the gate now measures a different (and
+  correct) prompt.
+- **The prompt hits near-ties.** With ChatML, the summary prompt's greedy path is close to a
+  tie early on. The two arms diverge where the top-2 logprob gap is tiny:
+  - smollm2-st, token 2: chunked picks ' doc' (-1.403) over ' provided' (-1.495); single-shot
+    picks ' provided' (-1.433) over ' doc' (-1.522).
+  - smollm2-gguf, token 12: ' properly' (-2.856) vs ' build' (-2.884) chunked, and ' build'
+    (-2.749) vs ' properly' (-2.876) single-shot.
+- **This is the documented chunked numerics, at int8 scale.** Single-shot prefill attends to the
+  unrounded fresh K/V. Chunked prefill reads the context from the cache, which here is int8 (see
+  "Known numerics" in kv-quality.md). Chunking itself is exact at HEAD: with `--mode fp16` the
+  same two pairs are 64/64 identical (`/tmp/crabinfer-kvq-diag/fp16`).
+- **The failure is deterministic.** A second int8 chunked-only run gave the same 1/64 and
+  11/64 (`/tmp/crabinfer-kvq-diag/int8`). Replaying run 2's exact request on the HEAD binary,
+  with the new template, also gives prefix 1.
+
+**Status:** KVQ-02 at HEAD does not meet the frozen chunked criterion on SmolLM2. The thresholds
+were not changed, and the result of record still stands for the b0b5714 code. Closing this needs
+a decision from the owner, for example one of these:
+
+- make single-shot prefill under a quantized cache attend to the quantize/dequantize-rounded
+  K/V, so both arms see the same context (a kernel/attention change, not done here);
+- re-baseline the chunked prompt under the corrected template, which would be a change to the
+  method and needs a new freeze.
+
+Artifacts: `/tmp/crabinfer-kvq-head/int8/gate-result.json`, `/tmp/crabinfer-kvq-head/int8-gate.log`,
+`/tmp/crabinfer-kvq-head/needle-*-fp16.json` (fresh fp16 baselines),
+`/tmp/crabinfer-kvq-head/int8/logs/chunked-*-int8/{a,b}.out` (both arms with logprobs).
+
 ## Not measured / caveats
 
 - **ab_bench throughput (informational, ungated):** not run. The GPU was shared and busy, and
