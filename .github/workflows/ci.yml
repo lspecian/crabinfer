@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - platform: macOS-ARM64
-            os: macos-14
+            os: macos-latest
             features: "metal,providers"
             node_features: "metal,providers"
             build_node: true
