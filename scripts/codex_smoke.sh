@@ -21,8 +21,21 @@
 # Usage:
 #   scripts/codex_smoke.sh --self-test
 #   scripts/codex_smoke.sh --capture            # stub capture -> redacted fixtures
-#   scripts/codex_smoke.sh --server <url> [--model <id>] [--expect-tool]   # 17-06
+#   scripts/codex_smoke.sh --server <url> [--model <id>] [--turns N] [--expect-tool]
+#        [--allow-model-limited] [--doc <md>] [--evidence-out <json>]       # 17-06
 #   scripts/codex_smoke.sh --from-connect                                  # 17-09
+#
+# --server: <url> must be http://127.0.0.1:<port>. Runs up to 2 `codex exec`
+# turns in $T/work (which holds hello.txt): "list the files in this
+# directory" and "what is in hello.txt?". A turn passes with exit code 0 and
+# a non-empty final message. --expect-tool also needs a tool round trip, read
+# from the server's /metrics (never from request bodies):
+# crabinfer_responses_tool_calls_total and crabinfer_responses_tool_outputs_total
+# must both rise. --allow-model-limited records a missing round trip as
+# "model-limited" instead of failing. --doc rewrites the block between
+# <!-- verdict:begin --> and <!-- verdict:end -->; --evidence-out writes the
+# same fields as JSON. Exactly one line `CODEX_SMOKE: PASS` or
+# `CODEX_SMOKE: FAIL (<reason>)` is printed and written.
 set -euo pipefail
 
 CODEX_VERSION=0.179.0
@@ -120,7 +133,7 @@ guard_isolated() {
 }
 
 make_isolated_env() {
-  local port="$1" model="$2"
+  local port="$1" model="$2" ctx="${3:-}"
   T="$(mktemp -d /var/tmp/crabinfer-codex-run.XXXXXX)"
   mkdir -p "$T/home" "$T/codex" "$T/xdg" "$T/claude" "$T/work" "$T/capture"
   echo "hello from the codex smoke test" > "$T/work/hello.txt"
@@ -149,14 +162,19 @@ stream_idle_timeout_ms = 600000
 [model_providers.crabinfer.capabilities]
 remote_compaction = "unsupported"
 EOF
+  # Top-level key: must precede the first [table], so it is inserted after line 3.
+  if [[ -n "$ctx" ]]; then sed -i "3a model_context_window = $ctx" "$T/codex/config.toml"; fi
   ISO_HOME="$T/home"; ISO_CODEX_HOME="$T/codex"; ISO_XDG="$T/xdg"; ISO_CLAUDE="$T/claude"
   HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" XDG_CONFIG_HOME="$ISO_XDG" CLAUDE_CONFIG_DIR="$ISO_CLAUDE" \
     guard_isolated
 }
 
-# run_codex <prompt>: codex exec flags were checked against `codex exec --help` (0.179.0).
+# run_codex <prompt> [last-message-file]: codex exec flags were checked
+# against `codex exec --help` (0.179.0).
 run_codex() {
-  local prompt="$1"
+  local prompt="$1" last="${2:-}"
+  local extra=()
+  if [[ -n "$last" ]]; then extra=(-o "$last"); fi
   HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" XDG_CONFIG_HOME="$ISO_XDG" CLAUDE_CONFIG_DIR="$ISO_CLAUDE" \
     guard_isolated
   ( cd "$T/work" && timeout 300 env -i \
@@ -164,7 +182,7 @@ run_codex() {
       HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" XDG_CONFIG_HOME="$ISO_XDG" CLAUDE_CONFIG_DIR="$ISO_CLAUDE" \
       TERM=dumb \
       "$(codex_bin)" exec --strict-config --skip-git-repo-check --ephemeral --color never \
-        -C "$T/work" --sandbox read-only "$prompt" < /dev/null )
+        -C "$T/work" --sandbox read-only ${extra[@]+"${extra[@]}"} "$prompt" < /dev/null )
 }
 
 free_port() {
@@ -180,6 +198,212 @@ wait_port() {
     sleep 0.1
   done
   return 1
+}
+
+# ─── --server (17-06) ───────────────────────────────────────────────────────
+
+# metric_value <metrics text file> <series>: the sample value, 0 when absent.
+metric_value() {
+  python3 -I -c '
+import sys
+want = sys.argv[2]
+for line in open(sys.argv[1]):
+    if line.startswith("#"):
+        continue
+    k, _, v = line.rstrip("\n").rpartition(" ")
+    if k == want:
+        print(int(float(v)))
+        break
+else:
+    print(0)
+' "$1" "$2"
+}
+
+# fetch <url> <out>: loopback only, no proxies.
+fetch() {
+  python3 -I -c '
+import sys, urllib.request
+u = sys.argv[1]
+assert u.startswith("http://127.0.0.1:"), u
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+open(sys.argv[2], "wb").write(opener.open(u, timeout=30).read())
+' "$1" "$2"
+}
+
+# write_verdict <fields.json> <doc or ""> <evidence or "">: prints the verdict
+# line, rewrites the doc's verdict block and writes the evidence JSON.
+write_verdict() {
+  python3 -I -c '
+import json, sys
+fields = json.load(open(sys.argv[1]))
+doc, ev = sys.argv[2], sys.argv[3]
+if fields["verdict"] == "PASS":
+    line = "CODEX_SMOKE: PASS"
+else:
+    line = "CODEX_SMOKE: FAIL (%s)" % (fields.get("reason") or "unknown")
+if doc:
+    text = open(doc).read()
+    b, e = "<!-- verdict:begin -->", "<!-- verdict:end -->"
+    if text.count(b) != 1 or text.count(e) != 1 or text.index(b) > text.index(e):
+        sys.exit("write_verdict: %s needs exactly one verdict block" % doc)
+    rows = [
+        "| Field | Value |", "|---|---|",
+        "| commit | `%s` |" % fields["commit"],
+        "| tree_clean | %s |" % str(fields["tree_clean"]).lower(),
+        "| codex version | `%s` |" % fields["codex_version"],
+        "| CODEX_LAUNCH | `%s` |" % fields["codex_launch"],
+        "| model | `%s` (max_model_len %s) |" % (fields["model"], fields["max_model_len"]),
+        "| tool round trip | %s (tool calls +%s, tool outputs +%s) |"
+        % (fields["tool_round_trip"], fields["tool_calls_delta"], fields["tool_outputs_delta"]),
+        "| responses requests | +%s |" % fields["responses_requests_delta"],
+    ]
+    for t in fields["turns"]:
+        rows.append("| turn %d | `%s`: exit %d, %.1f s, final message %d chars |"
+                    % (t["turn"], t["prompt"], t["exit_code"], t["latency_s"], t["final_message_chars"]))
+    block = b + "\n" + "\n".join(rows) + "\n\n" + line + "\n" + e
+    pre, rest = text.split(b, 1)
+    post = rest.split(e, 1)[1]
+    open(doc, "w").write(pre + block + post)
+if ev:
+    with open(ev, "w") as f:
+        json.dump(fields, f, indent=2, sort_keys=True)
+        f.write("\n")
+print(line)
+' "$@"
+}
+
+# build_fields <out> <turns json> <commit> <tree_clean> <version> <model> <ctx>
+#              <d_calls> <d_outs> <d_req> <warnings file>
+build_fields() {
+  python3 -I -c '
+import json, sys
+(out, turns, commit, clean, version, launch, model, ctx, d_calls, d_outs, d_req, expect, allow, warn) = sys.argv[1:]
+turns = json.loads(turns)
+d_calls, d_outs, d_req = int(d_calls), int(d_outs), int(d_req)
+if d_calls >= 1 and d_outs >= 1:
+    tool = "yes"
+else:
+    tool = "model-limited" if allow == "1" else "no"
+bad = [t for t in turns if t["exit_code"] != 0 or t["final_message_chars"] == 0]
+reason = None
+if not turns:
+    reason = "no turns ran"
+elif bad:
+    reason = "turn %d: exit %d, final message %d chars" % (bad[0]["turn"], bad[0]["exit_code"], bad[0]["final_message_chars"])
+elif d_req < len(turns):
+    reason = "server saw %d responses requests for %d turns" % (d_req, len(turns))
+elif expect == "1" and tool == "no":
+    reason = "no tool round trip (tool calls +%d, tool outputs +%d)" % (d_calls, d_outs)
+warnings = sorted(set(l.strip() for l in open(warn) if l.strip()))
+json.dump({
+    "commit": commit, "tree_clean": clean == "true", "codex_version": version, "codex_launch": launch,
+    "model": model, "max_model_len": int(ctx or 0), "turns": turns, "tool_round_trip": tool,
+    "tool_calls_delta": d_calls, "tool_outputs_delta": d_outs, "responses_requests_delta": d_req,
+    "expect_tool": expect == "1", "codex_warnings": warnings[:20],
+    "verdict": "PASS" if reason is None else "FAIL", "reason": reason,
+}, open(out, "w"), indent=2)
+' "$@"
+}
+
+mode_server() {
+  [[ "$SERVER_URL" =~ ^http://127\.0\.0\.1:([0-9]+)/?$ ]] || die "--server must be http://127.0.0.1:<port> (got $SERVER_URL)"
+  local port="${BASH_REMATCH[1]}"
+  local base="http://127.0.0.1:$port"
+  ensure_codex
+  local pre; pre="$(mktemp -d /var/tmp/crabinfer-codex-run.XXXXXX)"
+  fetch "$base/v1/models" "$pre/models.json" || { rm -rf -- "$pre"; die "server not reachable at $base"; }
+  local served_id ctx
+  served_id="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["data"][0]["id"])' "$pre/models.json")"
+  ctx="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["data"][0].get("max_model_len") or "")' "$pre/models.json")"
+  [[ -n "$MODEL" ]] || MODEL="$served_id"
+  log "server model: $served_id (max_model_len ${ctx:-unknown}); codex model: $MODEL"
+  fetch "$base/metrics" "$pre/m0.txt"
+  make_isolated_env "$port" "$MODEL" "$ctx"
+  mv "$pre/models.json" "$pre/m0.txt" "$T/capture/"
+  rmdir "$pre"
+
+  local prompts=("list the files in this directory" "what is in hello.txt?")
+  local warn_file="$T/capture/warnings.txt" turns_json="[" i rc t0 t1 chars
+  : > "$warn_file"
+  for ((i = 0; i < TURNS && i < ${#prompts[@]}; i++)); do
+    log "turn $((i + 1)): ${prompts[$i]}"
+    t0="$(date +%s.%N)"
+    set +e
+    run_codex "${prompts[$i]}" "$T/capture/last$i.txt" > "$T/capture/out$i.txt" 2> "$T/capture/err$i.txt"
+    rc=$?
+    set -e
+    t1="$(date +%s.%N)"
+    chars=0
+    if [[ -s "$T/capture/last$i.txt" ]]; then chars="$(tr -d '[:space:]' < "$T/capture/last$i.txt" | wc -c)"; fi
+    # Only warning/error lines are kept (temp root masked); raw output dies with T.
+    grep -iE 'warn|error|not found|fallback|denied' "$T/capture/err$i.txt" | sed "s#$T#<T>#g" | cut -c1-200 >> "$warn_file" || true
+    log "turn $((i + 1)): exit $rc, final message $chars chars"
+    if [[ "$SHOW_FINAL" == 1 && -s "$T/capture/last$i.txt" ]]; then
+      sed "s#$T#<T>#g" "$T/capture/last$i.txt" | sed 's/^/  | /' >&2
+    fi
+    if [[ "$i" -gt 0 ]]; then turns_json+=","; fi
+    turns_json+="$(python3 -I -c 'import json,sys;a=sys.argv;print(json.dumps({"turn":int(a[1]),"prompt":a[2],"exit_code":int(a[3]),"latency_s":round(float(a[5])-float(a[4]),2),"final_message_chars":int(a[6])}))' \
+      "$((i + 1))" "${prompts[$i]}" "$rc" "$t0" "$t1" "$chars")"
+  done
+  turns_json+="]"
+  fetch "$base/metrics" "$T/capture/m1.txt"
+  local m0="$T/capture/m0.txt" m1="$T/capture/m1.txt"
+  local s_true='crabinfer_responses_requests_total{stream="true"}' s_false='crabinfer_responses_requests_total{stream="false"}'
+  local d_calls d_outs d_req
+  d_calls=$(( $(metric_value "$m1" crabinfer_responses_tool_calls_total) - $(metric_value "$m0" crabinfer_responses_tool_calls_total) ))
+  d_outs=$(( $(metric_value "$m1" crabinfer_responses_tool_outputs_total) - $(metric_value "$m0" crabinfer_responses_tool_outputs_total) ))
+  d_req=$(( $(metric_value "$m1" "$s_true") + $(metric_value "$m1" "$s_false") - $(metric_value "$m0" "$s_true") - $(metric_value "$m0" "$s_false") ))
+
+  # tree_clean ignores only the two files this run writes.
+  local commit tree_clean=true doc_rel="" ev_rel=""
+  commit="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  if [[ -n "$DOC" ]]; then doc_rel="$(realpath -m --relative-to="$REPO_DIR" "$DOC")"; fi
+  if [[ -n "$EVIDENCE" ]]; then ev_rel="$(realpath -m --relative-to="$REPO_DIR" "$EVIDENCE")"; fi
+  if git -C "$REPO_DIR" status --porcelain --untracked-files=all | cut -c4- | grep -vxF -e "${doc_rel:-//}" -e "${ev_rel:-//}" | grep -q .; then
+    tree_clean=false
+  fi
+  local version
+  version="$(env -i PATH="$(launch_path)" HOME="$ISO_HOME" CODEX_HOME="$ISO_CODEX_HOME" TERM=dumb "$(codex_bin)" --version 2>/dev/null || true)"
+  build_fields "$T/capture/fields.json" "$turns_json" "$commit" "$tree_clean" "$version" "$CODEX_LAUNCH" "$MODEL" "$ctx" \
+    "$d_calls" "$d_outs" "$d_req" "$EXPECT_TOOL" "$ALLOW_MODEL_LIMITED" "$warn_file"
+  if [[ -s "$warn_file" ]]; then log "codex warnings:"; sed 's/^/  /' "$warn_file" >&2; fi
+  local line
+  line="$(write_verdict "$T/capture/fields.json" "$DOC" "$EVIDENCE")"
+  echo "$line"
+  [[ "$line" == "CODEX_SMOKE: PASS" ]]
+}
+
+self_test_writer() {
+  local d; d="$(mktemp -d /var/tmp/crabinfer-codex-run.XXXXXX)"
+  printf '# head\n<!-- verdict:begin -->\nold\n<!-- verdict:end -->\ntail\n' > "$d/doc.md"
+  printf '{"turn":1,"prompt":"p","exit_code":0,"latency_s":1.5,"final_message_chars":3}' > "$d/turn.json"
+  : > "$d/warn.txt"
+  build_fields "$d/f.json" "[$(cat "$d/turn.json")]" abc true "codex-cli 0.179.0" node18 m 4096 1 1 2 1 0 "$d/warn.txt"
+  [[ "$(write_verdict "$d/f.json" "$d/doc.md" "$d/ev.json")" == "CODEX_SMOKE: PASS" ]] || die "self-test: writer line"
+  [[ "$(grep -c '^CODEX_SMOKE: ' "$d/doc.md")" == 1 ]] && grep -qx 'CODEX_SMOKE: PASS' "$d/doc.md" || die "self-test: doc verdict"
+  grep -qx '# head' "$d/doc.md" && grep -qx 'tail' "$d/doc.md" && ! grep -qx 'old' "$d/doc.md" || die "self-test: doc block"
+  python3 -I -c 'import json,sys;d=json.load(open(sys.argv[1]));assert d["verdict"]=="PASS" and d["tree_clean"] is True and d["tool_round_trip"]=="yes"' "$d/ev.json" \
+    || die "self-test: evidence json"
+  # No tool round trip: FAIL with --expect-tool, model-limited PASS with --allow-model-limited.
+  build_fields "$d/f.json" "[$(cat "$d/turn.json")]" abc true v node18 m 4096 0 0 2 1 0 "$d/warn.txt"
+  [[ "$(write_verdict "$d/f.json" "$d/doc.md" "")" == "CODEX_SMOKE: FAIL (no tool round trip (tool calls +0, tool outputs +0))" ]] \
+    || die "self-test: fail line"
+  [[ "$(grep -c '^CODEX_SMOKE: ' "$d/doc.md")" == 1 ]] && grep -q '^CODEX_SMOKE: FAIL' "$d/doc.md" || die "self-test: fail in doc"
+  build_fields "$d/f.json" "[$(cat "$d/turn.json")]" abc true v node18 m 4096 0 0 2 1 1 "$d/warn.txt"
+  [[ "$(write_verdict "$d/f.json" "" "$d/ev.json")" == "CODEX_SMOKE: PASS" ]] || die "self-test: model-limited"
+  python3 -I -c 'import json,sys;assert json.load(open(sys.argv[1]))["tool_round_trip"]=="model-limited"' "$d/ev.json" || die "self-test: model-limited json"
+  # A failed turn fails the run.
+  build_fields "$d/f.json" '[{"turn":1,"prompt":"p","exit_code":1,"latency_s":1,"final_message_chars":0}]' abc true v node18 m 1 1 1 1 0 0 "$d/warn.txt"
+  [[ "$(write_verdict "$d/f.json" "" "")" == "CODEX_SMOKE: FAIL (turn 1: exit 1, final message 0 chars)" ]] || die "self-test: failed turn"
+  printf 'no markers\n' > "$d/bad.md"
+  if write_verdict "$d/f.json" "$d/bad.md" "" >/dev/null 2>&1; then die "self-test: writer accepted a doc without markers"; fi
+  printf '# HELP x\ncrabinfer_responses_requests_total{stream="true"} 4\ncrabinfer_responses_tool_calls_total 2\n' > "$d/m.txt"
+  [[ "$(metric_value "$d/m.txt" 'crabinfer_responses_requests_total{stream="true"}')" == 4 ]] || die "self-test: metric"
+  [[ "$(metric_value "$d/m.txt" crabinfer_responses_tool_outputs_total)" == 0 ]] || die "self-test: missing metric"
+  if ( SERVER_URL=http://10.0.0.1:8080; mode_server ) >/dev/null 2>&1; then die "self-test: non-loopback server accepted"; fi
+  if ( SERVER_URL=http://localhost:8080; mode_server ) >/dev/null 2>&1; then die "self-test: non-numeric host accepted"; fi
+  rm -rf -- "$d"
+  log "verdict writer: PASS"
 }
 
 # ─── Modes ──────────────────────────────────────────────────────────────────
@@ -223,10 +447,11 @@ mode_self_test() {
   log "guard_isolated: PASS"
   python3 -I "$SCRIPT_DIR/codex_capture_stub.py" --self-test
   python3 -I "$SCRIPT_DIR/redact_codex_capture.py" --self-test
+  self_test_writer
   echo "codex_smoke self-test: PASS"
 }
 
-MODE=""; SERVER_URL=""; MODEL=""; EXPECT_TOOL=0
+MODE=""; SERVER_URL=""; MODEL=""; EXPECT_TOOL=0; SHOW_FINAL=0; ALLOW_MODEL_LIMITED=0; TURNS=2; DOC=""; EVIDENCE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --self-test) MODE=self-test ;;
@@ -235,7 +460,12 @@ while [[ $# -gt 0 ]]; do
     --from-connect) MODE=from-connect ;;
     --model) MODEL="${2:-}"; shift ;;
     --expect-tool) EXPECT_TOOL=1 ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    --allow-model-limited) ALLOW_MODEL_LIMITED=1 ;;
+    --show-final) SHOW_FINAL=1 ;;   # debug: final messages to stderr (never to --doc)
+    --turns) TURNS="${2:-}"; shift ;;
+    --doc) DOC="${2:-}"; shift ;;
+    --evidence-out) EVIDENCE="${2:-}"; shift ;;
+    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
@@ -244,7 +474,7 @@ done
 case "$MODE" in
   self-test) mode_self_test ;;
   capture) mode_capture ;;
-  server) echo "--server is implemented in 17-06 (url=$SERVER_URL model=$MODEL expect_tool=$EXPECT_TOOL)"; exit 3 ;;
+  server) mode_server ;;
   from-connect) echo "--from-connect is implemented in 17-09"; exit 3 ;;
   *) die "pick a mode: --self-test | --capture | --server <url> | --from-connect" ;;
 esac
