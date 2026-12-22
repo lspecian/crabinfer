@@ -42,17 +42,13 @@ lto = "thin"
 strip = true
 opt-level = 3
 
-# Standalone workspace: this crate is NOT a member of the repo-root workspace,
-# so it carries its own copy of the candle [patch] (the root workspace patches
-# to `../candle`, a sibling checkout of the owner's candle fork). An absolute
-# path is used because git worktrees nest this crate at a different depth;
-# in a plain checkout `../../../../candle` is equivalent. Point these at your
-# own candle checkout, or delete the section to build against the git branch.
+# Standalone workspace (not a member of the root workspace), so it repeats the
+# root's candle [patch]: the candle fork is checked out as a sibling of the repo.
 [workspace]
 
 [patch."https://github.com/lspecian/candle"]
-candle-core = { path = "/Users/lspecian/Development/candle/candle-core" }
-candle-nn = { path = "/Users/lspecian/Development/candle/candle-nn" }
-candle-transformers = { path = "/Users/lspecian/Development/candle/candle-transformers" }
-candle-metal-kernels = { path = "/Users/lspecian/Development/candle/candle-metal-kernels" }
-candle-flash-attn = { path = "/Users/lspecian/Development/candle/candle-flash-attn" }
+candle-core = { path = "../../../../candle/candle-core" }
+candle-nn = { path = "../../../../candle/candle-nn" }
+candle-transformers = { path = "../../../../candle/candle-transformers" }
+candle-metal-kernels = { path = "../../../../candle/candle-metal-kernels" }
+candle-flash-attn = { path = "../../../../candle/candle-flash-attn" }

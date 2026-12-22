@@ -1,6 +1,5 @@
-//! CrabInfer Tauri demo — Rust backend for the React UI ported from
-//! `examples/electron-demo`. Commands call crabinfer-core directly; there is
-//! no Node/napi bridge.
+//! CrabInfer Tauri demo — Rust backend for the React UI. Commands call
+//! crabinfer-core directly; there is no Node/napi bridge.
 
 pub mod backend;
 mod commands;

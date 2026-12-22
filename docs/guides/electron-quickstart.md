@@ -283,17 +283,14 @@ console.log(`Routed to: ${response.routingDecision.providerName}`)
 
 ## Next Steps
 
-- **Agent Runtime**: Add tool calling with the agent bridge — see the full Electron demo
+- **Agent Runtime**: Add tool calling with the agent bridge
 - **Model Catalog**: Browse and download models from the curated catalog
 - **Smart Routing**: See [Smart Routing Guide](smart-routing.md) for all 5 routing policies
 - **Server Mode**: Run CrabInfer as an HTTP server — see [Server Guide](server-quickstart.md)
 
 ## Full Example
 
-See the complete Electron demo at `examples/electron-demo/` which includes:
-- Menu bar app with global shortcut
-- React + Tailwind dark theme UI
-- Model catalog with download progress
-- Chat with streaming and stats
-- Agent with tool calling and MCP
-- Settings with encrypted API key storage
+CrabInfer's desktop demo is now a Tauri app that calls `crabinfer-core` directly instead of
+going through `@crabinfer/node`. See `examples/tauri-demo/` for a menu bar app with a global
+shortcut, React + Tailwind UI, model catalog with download progress, streaming chat with stats,
+and settings with API keys in the macOS Keychain.

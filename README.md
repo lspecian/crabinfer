@@ -119,8 +119,8 @@ print(response.choices[0].message.content)
 ┌──────────────────────────────────────────────────────────────┐
 │  Applications                                                 │
 │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────────┐│
-│  │ iOS Demo │ │ Electron │ │   CLI    │ │  HTTP Server     ││
-│  │ (Swift)  │ │  (React) │ │ (Rust)   │ │ (OpenAI compat)  ││
+│  │ iOS Demo │ │ Node app │ │Tauri, CLI│ │  HTTP Server     ││
+│  │ (Swift)  │ │  (JS)    │ │ (Rust)   │ │ (OpenAI compat)  ││
 │  └────┬─────┘ └────┬─────┘ └────┬─────┘ └────────┬─────────┘│
 ├───────┼─────────────┼────────────┼────────────────┼──────────┤
 │  SDKs │             │            │                │           │
@@ -177,7 +177,7 @@ crabinfer/
 ├── crabinfer-server/           # OpenAI/Anthropic-compatible HTTP server
 ├── examples/
 │   ├── ios-demo/               # SwiftUI demo with chat, model loader, Metal
-│   ├── electron-demo/          # Electron + React menu bar app with agent
+│   ├── tauri-demo/             # Tauri v2 + React menu bar app (Rust backend, Metal)
 │   ├── node-minimal/           # 20-line Node.js inference example
 │   └── python-client/          # Python OpenAI SDK against crabinfer serve
 ├── .github/workflows/          # CI (build + test) and Release pipelines
@@ -221,7 +221,8 @@ cargo test --workspace
 ## Guides
 
 - [Add LLM inference to your iOS app](docs/guides/ios-quickstart.md)
-- [Build an Electron app with local AI](docs/guides/electron-quickstart.md)
+- [Use local AI from Node.js or Electron](docs/guides/electron-quickstart.md)
+- [Desktop app with Tauri](examples/tauri-demo/README.md)
 - [Run a local OpenAI-compatible server](docs/guides/server-quickstart.md)
 - [Smart routing: local + cloud in one API](docs/guides/smart-routing.md)
 

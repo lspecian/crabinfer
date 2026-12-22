@@ -65,23 +65,48 @@ jobs:
         if: matrix.build_node
         run: cargo build -p crabinfer-node ${{ matrix.feature_flags }} --features ${{ matrix.node_features }}
 
-  electron-demo:
-    name: Check Electron Demo App
-    runs-on: ubuntu-latest
+  tauri-demo:
+    name: Check Tauri Demo App
+    runs-on: macos-latest
     defaults:
       run:
-        working-directory: examples/electron-demo
+        working-directory: examples/tauri-demo
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Checkout candle fork
+        working-directory: .
+        run: |
+          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
+          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Install dependencies
-        run: npm install
+      - name: Cache cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/tauri-demo/src-tauri/target
+          key: ${{ runner.os }}-tauri-cargo-${{ hashFiles('examples/tauri-demo/src-tauri/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
+          restore-keys: |
+            ${{ runner.os }}-tauri-cargo-
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Install dependencies
+        run: npm ci
+
+      # Typechecks and builds the frontend into dist/, which the Rust build embeds.
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build Rust backend and tests
+        working-directory: examples/tauri-demo/src-tauri
+        run: cargo test --no-run

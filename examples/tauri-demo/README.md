@@ -1,8 +1,8 @@
 # CrabInfer Tauri Demo
 
-A Tauri v2 version of [`examples/electron-demo`](../electron-demo): the same
-React 18 + Tailwind UI, but the backend is Rust and calls `crabinfer-core`
-directly. There is no Node runtime and no napi bridge.
+CrabInfer's desktop demo: a Tauri v2 app (it replaced the earlier Electron demo) with a
+React 18 + Tailwind UI and a Rust backend that calls `crabinfer-core` directly.
+There is no Node runtime and no napi bridge.
 
 ```
 React UI (src/)  ──invoke/listen──▶  Tauri commands (src-tauri/src/commands.rs)
@@ -15,9 +15,9 @@ React UI (src/)  ──invoke/listen──▶  Tauri commands (src-tauri/src/com
 ```
 
 - `src/api.ts` sets up `window.crabinfer` on top of `@tauri-apps/api` `invoke` and `listen`,
-  so the components and hooks are copied unchanged from the Electron demo.
-- Each Electron IPC channel has a matching command: `models:download` becomes `models_download`, and so on.
-  Events keep their Electron names: `inference:stream-token` (`{ text, done }`),
+  so the components and hooks were carried over unchanged from the Electron demo.
+- Each former Electron IPC channel has a matching command: `models:download` became `models_download`, and so on.
+  Events keep their old names: `inference:stream-token` (`{ text, done }`),
   `models:download-progress`, `agent:tool-executed` and `agent:conversation-cleared`.
 - Generation runs on Tauri's blocking pool. `inference_stop` sets a cancellation
   flag that the token loop checks after each token.
@@ -28,11 +28,10 @@ React UI (src/)  ──invoke/listen──▶  Tauri commands (src-tauri/src/com
 ## Prerequisites
 
 - macOS on Apple Silicon, with Xcode command line tools, Rust stable and Node 20 or later.
-- A checkout of the candle fork. `src-tauri/Cargo.toml` is its **own Cargo
-  workspace**: it is not a member of the repo-root workspace. It patches the candle crates to
-  `/Users/lspecian/Development/candle` using an absolute path, because git worktrees nest this crate
-  at different depths. Edit the `[patch]` section to point at your own checkout,
-  or delete it to build against the `ios-metal-fix` git branch.
+- The candle fork (`lspecian/candle`, branch `ios-metal-fix`) checked out as `../candle`, a sibling of
+  this repo, the same as for the root workspace. `src-tauri/` is its **own Cargo workspace** (not a
+  member of the repo-root workspace), so it repeats the root's candle `[patch]` with paths
+  relative to itself.
 
 ## Run
 
