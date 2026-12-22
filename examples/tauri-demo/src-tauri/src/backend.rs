@@ -1,0 +1,510 @@
+//! Tauri-independent backend: owns the crabinfer-core engine, download
+//! manager and agent state. Commands in `commands.rs` are thin async wrappers
+//! around this; integration tests drive it directly without a webview.
+//!
+//! Ported from the Electron demo's `inference-bridge.ts` / `agent-bridge.ts`,
+//! which reached the same crabinfer-core APIs through `crabinfer-node`.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crabinfer_core::catalog::{CatalogEntry, ModelCategory};
+use crabinfer_core::download::{DownloadProgressListener, ModelDownloadManager};
+use crabinfer_core::engine::{peek_model_metadata, CrabInferEngine};
+use crabinfer_core::provider::ChatMessage as CoreChatMessage;
+use serde::{Deserialize, Serialize};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+// ─── DTOs (camelCase, matching src/types/index.ts) ──────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfoDto {
+    pub device_model: String,
+    pub chip_name: String,
+    pub chip_variant: String,
+    pub total_memory_bytes: u64,
+    pub available_memory_bytes: u64,
+    pub has_metal_gpu: bool,
+    pub has_neural_engine: bool,
+    pub recommended_quant: String,
+    pub max_model_size_b: u32,
+    pub max_model_file_size_bytes: u64,
+    pub recommended_context_length: u32,
+}
+
+impl From<crabinfer_core::DeviceInfo> for DeviceInfoDto {
+    fn from(d: crabinfer_core::DeviceInfo) -> Self {
+        Self {
+            device_model: d.device_model,
+            chip_name: d.chip_name,
+            chip_variant: d.chip_variant,
+            total_memory_bytes: d.total_memory_bytes,
+            available_memory_bytes: d.available_memory_bytes,
+            has_metal_gpu: d.has_metal_gpu,
+            has_neural_engine: d.has_neural_engine,
+            recommended_quant: d.recommended_quant,
+            max_model_size_b: d.max_model_size_b,
+            max_model_file_size_bytes: d.max_model_file_size_bytes,
+            recommended_context_length: d.recommended_context_length,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModelDto {
+    pub id: String,
+    pub name: String,
+    pub hf_repo: String,
+    pub gguf_file: String,
+    pub size_bytes: u64,
+    pub param_count_b: f32,
+    pub active_param_count_b: f32,
+    pub quant: String,
+    pub architecture: String,
+    pub min_ram_gb: u32,
+    pub category: String,
+    pub is_moe: bool,
+    pub requires_auth: bool,
+    pub is_downloaded: bool,
+}
+
+fn category_name(c: &ModelCategory) -> &'static str {
+    match c {
+        ModelCategory::General => "General",
+        ModelCategory::Code => "Code",
+        ModelCategory::Reasoning => "Reasoning",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseStats {
+    pub tokens_generated: u32,
+    pub tokens_per_second: f64,
+    pub time_to_first_token_ms: f64,
+    pub total_time_ms: f64,
+    pub peak_memory_bytes: u64,
+    pub backend: String,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub catalog_id: String,
+    pub bytes_downloaded: u64,
+    pub bytes_total: u64,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolExecution {
+    pub tool_name: String,
+    pub arguments: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResponse {
+    pub text: String,
+    pub tool_executions: Vec<AgentToolExecution>,
+    pub rounds: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatus {
+    pub model_loaded: bool,
+    pub tool_count: u32,
+    pub mcp_server_count: u32,
+    pub fact_count: u32,
+    pub tool_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentFact {
+    pub key: String,
+    pub value: String,
+}
+
+// ─── Chat template selection ────────────────────────────────────────────────
+
+/// Map a GGUF architecture to a crabinfer-core chat template name.
+///
+/// Mirrors the Electron bridge: many "llama"-architecture GGUFs (SmolLM2 etc.)
+/// actually use ChatML, so unknown/llama defaults to ChatML instead of core's
+/// llama3 template.
+fn template_for(architecture: &str) -> &'static str {
+    let arch = architecture.to_lowercase();
+    if arch.contains("qwen") {
+        "chatml"
+    } else if arch.contains("phi") {
+        "phi3"
+    } else if arch.contains("gemma") {
+        "gemma"
+    } else {
+        "chatml"
+    }
+}
+
+fn apply_template(architecture: &str, messages: &[ChatMessage]) -> String {
+    let core: Vec<CoreChatMessage> = messages
+        .iter()
+        .map(|m| CoreChatMessage { role: m.role.clone(), content: m.content.clone() })
+        .collect();
+    crabinfer_core::chat_template::apply_chat_template(template_for(architecture), &core)
+}
+
+/// Architectures known to produce correct output on Metal. Others (e.g. the
+/// "llama" family used by SmolLM2, qwen3moe) fall back to CPU, as in Electron.
+/// Set `CRABINFER_FORCE_METAL=1` to override.
+const METAL_SAFE_ARCHS: &[&str] = &["qwen2", "qwen3"];
+
+// ─── Backend ────────────────────────────────────────────────────────────────
+
+struct Loaded {
+    engine: Arc<CrabInferEngine>,
+    architecture: String,
+}
+
+#[derive(Default)]
+struct AgentState {
+    conversation: Vec<ChatMessage>,
+    facts: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub struct Backend {
+    loaded: Mutex<Option<Loaded>>,
+    stop_requested: Arc<AtomicBool>,
+    downloads: OnceLock<Arc<ModelDownloadManager>>,
+    agent: Mutex<AgentState>,
+}
+
+impl Backend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // Device / catalog ------------------------------------------------------
+
+    pub fn version(&self) -> String {
+        crabinfer_core::version()
+    }
+
+    pub fn device_info(&self) -> DeviceInfoDto {
+        crabinfer_core::detect_device().into()
+    }
+
+    fn download_manager(&self) -> Result<Arc<ModelDownloadManager>> {
+        if let Some(dm) = self.downloads.get() {
+            return Ok(dm.clone());
+        }
+        let dm = Arc::new(ModelDownloadManager::new().map_err(err)?);
+        Ok(self.downloads.get_or_init(|| dm).clone())
+    }
+
+    fn to_dto(&self, entries: Vec<CatalogEntry>) -> Result<Vec<CatalogModelDto>> {
+        let dm = self.download_manager()?;
+        Ok(entries
+            .into_iter()
+            .map(|e| CatalogModelDto {
+                is_downloaded: dm.is_downloaded(e.id.clone()),
+                category: category_name(&e.category).to_string(),
+                id: e.id,
+                name: e.name,
+                hf_repo: e.hf_repo,
+                gguf_file: e.gguf_file,
+                size_bytes: e.size_bytes,
+                param_count_b: e.param_count_b,
+                active_param_count_b: e.active_param_count_b,
+                quant: e.quant,
+                architecture: e.architecture,
+                min_ram_gb: e.min_ram_gb,
+                is_moe: e.is_moe,
+                requires_auth: e.requires_auth,
+            })
+            .collect())
+    }
+
+    pub fn catalog(&self) -> Result<Vec<CatalogModelDto>> {
+        self.to_dto(crabinfer_core::model_catalog())
+    }
+
+    pub fn recommended(&self) -> Result<Vec<CatalogModelDto>> {
+        self.to_dto(crabinfer_core::recommended_models(crabinfer_core::detect_device()))
+    }
+
+    pub fn is_downloaded(&self, catalog_id: &str) -> Result<bool> {
+        Ok(self.download_manager()?.is_downloaded(catalog_id.to_string()))
+    }
+
+    pub fn model_path(&self, catalog_id: &str) -> Result<Option<String>> {
+        Ok(self.download_manager()?.model_path(catalog_id.to_string()))
+    }
+
+    /// Blocking download with progress callback.
+    pub fn download(
+        &self,
+        catalog_id: &str,
+        on_progress: impl Fn(DownloadProgress) + Send + Sync + 'static,
+    ) -> Result<()> {
+        struct Listener<F> {
+            id: String,
+            f: F,
+        }
+        impl<F: Fn(DownloadProgress) + Send + Sync> DownloadProgressListener for Listener<F> {
+            fn on_progress(&self, bytes_downloaded: u64, bytes_total: u64, phase: String) {
+                (self.f)(DownloadProgress {
+                    catalog_id: self.id.clone(),
+                    bytes_downloaded,
+                    bytes_total,
+                    phase,
+                });
+            }
+        }
+        let entry = crabinfer_core::catalog_entry(catalog_id.to_string())
+            .ok_or_else(|| format!("Model {catalog_id} not found in catalog"))?;
+        let listener = Listener { id: catalog_id.to_string(), f: on_progress };
+        self.download_manager()?
+            .download(entry, Some(Box::new(listener)))
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    // Inference -------------------------------------------------------------
+
+    /// Blocking model load (call from a worker thread).
+    pub fn load_model(&self, model_path: &str) -> Result<()> {
+        let device = crabinfer_core::detect_device();
+        let ctx_len = if device.recommended_context_length > 0 {
+            device.recommended_context_length
+        } else {
+            2048
+        };
+
+        let arch = match peek_model_metadata(model_path, ctx_len) {
+            Ok((info, _)) => info.architecture.to_lowercase(),
+            Err(e) => {
+                eprintln!("[tauri-demo] peek_model_metadata failed ({e}); using CPU");
+                String::new()
+            }
+        };
+        let force_metal = std::env::var("CRABINFER_FORCE_METAL").map_or(false, |v| v == "1");
+        let use_metal =
+            device.has_metal_gpu && (force_metal || METAL_SAFE_ARCHS.contains(&arch.as_str()));
+
+        // model_path is left empty on purpose: CrabInferEngine::new() auto-loads
+        // a non-empty path, and load_model() below would then load it a second
+        // time (the Electron/napi path does exactly that).
+        let engine = CrabInferEngine::new(crabinfer_core::EngineConfig {
+            model_path: String::new(),
+            max_tokens: 2048,
+            temperature: 0.7,
+            top_p: 1.0,
+            context_length: ctx_len,
+            use_metal,
+            memory_limit_bytes: device.available_memory_bytes,
+            metallib_path: String::new(),
+        })
+        .map_err(err)?;
+
+        // Drop any previous model before loading the next to free memory.
+        self.unload();
+        engine.load_model(model_path.to_string()).map_err(err)?;
+
+        let architecture = engine.model_info().map(|i| i.architecture).unwrap_or(arch);
+        eprintln!(
+            "[tauri-demo] Model loaded: arch={architecture}, backend={}",
+            if use_metal { "Metal" } else { "CPU" }
+        );
+        *self.loaded.lock().unwrap() = Some(Loaded { engine: Arc::new(engine), architecture });
+        Ok(())
+    }
+
+    pub fn unload(&self) {
+        if let Some(l) = self.loaded.lock().unwrap().take() {
+            l.engine.unload_model();
+        }
+    }
+
+    /// `Loaded` is only stored after a successful `load_model`, so its presence
+    /// is the loaded flag. Deliberately not `engine.is_model_loaded()`: that
+    /// takes the engine's model mutex, which `next_token` holds for the whole
+    /// prefill — the UI thread would stall on every status poll mid-generation.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.lock().unwrap().is_some()
+    }
+
+    fn current(&self) -> Result<(Arc<CrabInferEngine>, String)> {
+        self.loaded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|l| (l.engine.clone(), l.architecture.clone()))
+            .ok_or_else(|| "No model loaded".to_string())
+    }
+
+    /// Blocking non-streaming completion.
+    pub fn complete(&self, messages: &[ChatMessage], max_tokens: u32) -> Result<String> {
+        let (engine, arch) = self.current()?;
+        let prompt = apply_template(&arch, messages);
+        engine.complete(prompt, max_tokens, 0.7).map_err(err)
+    }
+
+    /// Request the in-flight stream to stop after the current token.
+    pub fn stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocking token-by-token generation. `on_token(text, done)` is called for
+    /// every token and exactly once with `done = true` at the end (EOS, stop,
+    /// max tokens, or error). The engine lock is not held across tokens, so
+    /// `stop()` / `is_loaded()` stay responsive.
+    pub fn stream(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        mut on_token: impl FnMut(&str, bool),
+    ) -> Result<()> {
+        let (engine, arch) = self.current()?;
+        let prompt = apply_template(&arch, messages);
+        self.stop_requested.store(false, Ordering::SeqCst);
+
+        engine.reset();
+        let mut result = Ok(());
+        for i in 0..max_tokens {
+            if self.stop_requested.load(Ordering::SeqCst) {
+                break;
+            }
+            // Prompt is only consumed on the first call (prefill).
+            let p = if i == 0 { prompt.clone() } else { String::new() };
+            match engine.next_token(p) {
+                Ok(Some(tok)) if !tok.is_end_of_sequence => on_token(&tok.text, false),
+                Ok(_) => break,
+                Err(e) => {
+                    result = Err(err(e));
+                    break;
+                }
+            }
+        }
+        // reset() records streaming stats for runs that ended by stop/max_tokens
+        // and clears the KV cache for the next turn.
+        engine.reset();
+        self.stop_requested.store(false, Ordering::SeqCst);
+        on_token("", true);
+        result
+    }
+
+    pub fn last_stats(&self) -> Option<ResponseStats> {
+        let (engine, arch) = self.current().ok()?;
+        let s = engine.last_stats()?;
+        Some(ResponseStats {
+            tokens_generated: s.tokens_generated,
+            tokens_per_second: s.tokens_per_second,
+            time_to_first_token_ms: s.time_to_first_token_ms,
+            total_time_ms: s.total_time_ms,
+            peak_memory_bytes: s.peak_memory_bytes,
+            backend: s.compute_backend,
+            provider: "local".into(),
+            model: if arch.is_empty() { "loaded".into() } else { arch },
+        })
+    }
+
+    // Agent (passthrough, same as the Electron demo) ------------------------
+
+    pub fn agent_tools(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn agent_status(&self) -> AgentStatus {
+        AgentStatus {
+            model_loaded: self.is_loaded(),
+            tool_count: 0,
+            mcp_server_count: 0,
+            fact_count: self.agent.lock().unwrap().facts.len() as u32,
+            tool_names: Vec::new(),
+        }
+    }
+
+    fn agent_system_prompt(facts: &BTreeMap<String, String>) -> String {
+        let mut parts = vec![
+            "You are CrabInfer Assistant, a helpful AI running locally on the user's Mac.".to_string(),
+            "Think step by step. Provide a clear and helpful response.".to_string(),
+            "If you're unsure about something, ask the user for clarification.".to_string(),
+            String::new(),
+        ];
+        if !facts.is_empty() {
+            parts.push("## Remembered Facts".into());
+            parts.extend(facts.iter().map(|(k, v)| format!("- {k}: {v}")));
+            parts.push(String::new());
+        }
+        parts.join("\n")
+    }
+
+    /// Single-round agent turn (no tool execution — crabinfer-node does not
+    /// expose the tool loop either, so the Electron demo is passthrough too).
+    pub fn agent_run(&self, message: &str, _max_rounds: u32) -> Result<AgentResponse> {
+        let messages = {
+            let mut st = self.agent.lock().unwrap();
+            st.conversation.push(ChatMessage { role: "user".into(), content: message.into() });
+            let mut m = vec![ChatMessage {
+                role: "system".into(),
+                content: Self::agent_system_prompt(&st.facts),
+            }];
+            m.extend(st.conversation.iter().cloned());
+            m
+        };
+        let text = self.complete(&messages, 2048)?;
+        self.agent
+            .lock()
+            .unwrap()
+            .conversation
+            .push(ChatMessage { role: "assistant".into(), content: text.clone() });
+        Ok(AgentResponse { text, tool_executions: Vec::new(), rounds: 1 })
+    }
+
+    pub fn agent_clear(&self) {
+        self.agent.lock().unwrap().conversation.clear();
+    }
+
+    pub fn agent_conversation(&self) -> Vec<ChatMessage> {
+        self.agent.lock().unwrap().conversation.clone()
+    }
+
+    pub fn add_fact(&self, key: String, value: String) {
+        self.agent.lock().unwrap().facts.insert(key, value);
+    }
+
+    pub fn remove_fact(&self, key: &str) -> bool {
+        self.agent.lock().unwrap().facts.remove(key).is_some()
+    }
+
+    pub fn facts(&self) -> Vec<AgentFact> {
+        self.agent
+            .lock()
+            .unwrap()
+            .facts
+            .iter()
+            .map(|(k, v)| AgentFact { key: k.clone(), value: v.clone() })
+            .collect()
+    }
+}

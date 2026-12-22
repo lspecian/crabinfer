@@ -1,0 +1,58 @@
+[package]
+name = "crabinfer-tauri-demo"
+version = "0.1.0"
+edition = "2021"
+description = "CrabInfer Tauri demo — local LLM chat with a Rust backend calling crabinfer-core directly"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "crabinfer_tauri_demo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "crabinfer-tauri-demo"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Metal is crabinfer-core's default feature; `providers` enables model downloads.
+crabinfer-core = { path = "../../../crabinfer-core", features = ["providers"] }
+# API keys live in the macOS Keychain (Electron used safeStorage for the same job).
+keyring = { version = "3", features = ["apple-native"] }
+
+[features]
+# Tauri uses this to switch to the dev server URL in `cargo tauri dev`.
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+# Inference in an unoptimised build is unusably slow; optimise dependencies
+# (candle, tokenizers) while keeping the app crate itself fast to rebuild.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = 3
+
+# Standalone workspace: this crate is NOT a member of the repo-root workspace,
+# so it carries its own copy of the candle [patch] (the root workspace patches
+# to `../candle`, a sibling checkout of the owner's candle fork). An absolute
+# path is used because git worktrees nest this crate at a different depth;
+# in a plain checkout `../../../../candle` is equivalent. Point these at your
+# own candle checkout, or delete the section to build against the git branch.
+[workspace]
+
+[patch."https://github.com/lspecian/candle"]
+candle-core = { path = "/Users/lspecian/Development/candle/candle-core" }
+candle-nn = { path = "/Users/lspecian/Development/candle/candle-nn" }
+candle-transformers = { path = "/Users/lspecian/Development/candle/candle-transformers" }
+candle-metal-kernels = { path = "/Users/lspecian/Development/candle/candle-metal-kernels" }
+candle-flash-attn = { path = "/Users/lspecian/Development/candle/candle-flash-attn" }
