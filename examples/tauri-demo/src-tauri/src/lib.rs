@@ -13,6 +13,7 @@ use tauri::{Manager, WindowEvent};
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(Arc::new(backend::Backend::new()));
@@ -38,6 +39,7 @@ pub fn run() {
             commands::inference_load,
             commands::inference_unload,
             commands::inference_is_loaded,
+            commands::inference_backend,
             commands::inference_complete,
             commands::inference_stream_start,
             commands::inference_stop,

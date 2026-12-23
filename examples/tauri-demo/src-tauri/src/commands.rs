@@ -5,12 +5,14 @@
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::backend::{
     AgentFact, AgentResponse, AgentStatus, Backend, CatalogModelDto, ChatMessage, DeviceInfoDto,
-    ResponseStats,
+    LoadInfo, ResponseStats,
 };
+use crate::notify::StreamEnd;
 use crate::settings::{AppSettings, SettingsStore};
 
 type B<'a> = State<'a, Arc<Backend>>;
@@ -81,11 +83,19 @@ pub async fn models_download(app: AppHandle, b: B<'_>, catalog_id: String) -> R<
 // ─── Inference ──────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn inference_load(app: AppHandle, b: B<'_>, model_path: String) -> R<()> {
+pub async fn inference_load(app: AppHandle, b: B<'_>, model_path: String) -> R<LoadInfo> {
     let b = b.inner().clone();
-    blocking(move || b.load_model(&model_path).map(|_| ())).await?;
+    let res = blocking(move || b.load_model(&model_path)).await;
+    // Refresh on error too: a failed load leaves nothing loaded.
     crate::tray::refresh(&app);
-    Ok(())
+    res
+}
+
+/// The loaded model's backend choice, or `None` when nothing is loaded.
+/// Lets the webview rebuild its backend badge after a reload.
+#[tauri::command]
+pub fn inference_backend(b: B<'_>) -> Option<LoadInfo> {
+    b.load_info()
 }
 
 #[tauri::command]
@@ -123,13 +133,35 @@ pub async fn inference_stream_start(
     max_tokens: u32,
 ) -> R<()> {
     let b = b.inner().clone();
-    blocking(move || {
+    let emit_app = app.clone();
+    let res = blocking(move || {
         b.stream(&messages, max_tokens, |text, done| {
-            let _ = app.emit("inference:stream-token", StreamToken { text, done });
+            let _ = emit_app.emit("inference:stream-token", StreamToken { text, done });
         })
-        .map(|_| ())
     })
-    .await
+    .await;
+
+    let (end, text) = match &res {
+        Ok((end, text)) => (*end, text.as_str()),
+        Err(_) => (StreamEnd::Error, ""),
+    };
+    let (visible, focused) = app
+        .get_webview_window("main")
+        .map(|w| (w.is_visible().unwrap_or(false), w.is_focused().unwrap_or(false)))
+        .unwrap_or((false, false));
+    if crate::notify::should_notify(visible, focused, end) {
+        if let Err(e) = app
+            .notification()
+            .builder()
+            .title("CrabInfer: reply ready")
+            .body(crate::notify::preview(text))
+            .show()
+        {
+            eprintln!("[tauri-demo] Failed to show notification: {e}");
+        }
+    }
+
+    res.map(|_| ())
 }
 
 #[tauri::command]
