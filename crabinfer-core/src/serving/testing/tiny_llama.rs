@@ -1572,15 +1572,36 @@ pub(crate) mod context_prefill {
         prompt_len: usize,
         chunk: usize,
     ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        chunked_vs_single_with(dev, &TinyLlamaSpec::default(), dtype, kv_dtype, prompt_len, chunk)
+    }
+
+    /// [`chunked_vs_single`] for any [`TinyLlamaSpec`] (20-04: Metal head
+    /// 64/256 and GQA 8). The default spec gives the original fixture.
+    pub(crate) fn chunked_vs_single_with(
+        dev: &Device,
+        spec: &TinyLlamaSpec,
+        dtype: DType,
+        kv_dtype: DType,
+        prompt_len: usize,
+        chunk: usize,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         assert!(prompt_len <= NUM_BLOCKS * BLOCK_SIZE);
         let d = tempfile::tempdir().unwrap();
-        write_tiny_llama(d.path()).unwrap();
+        write_tiny_llama_with(d.path(), spec).unwrap();
         let model = load_model_from_safetensors(d.path(), dev, QuantizationMethod::None, dtype).unwrap();
         let backend = detect_backend(Some(dev));
         let ids: Vec<u32> = (0..prompt_len).map(|i| ((i * 7 + 3) % (VOCAB - 1) + 1) as u32).collect();
         let run = |chunk: usize| -> Vec<Vec<f32>> {
-            let kv = allocate_kv_caches(NUM_LAYERS, NUM_BLOCKS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE, kv_dtype, dev)
-                .unwrap();
+            let kv = allocate_kv_caches(
+                spec.num_layers,
+                NUM_BLOCKS,
+                spec.num_kv_heads,
+                spec.head_size,
+                BLOCK_SIZE,
+                kv_dtype,
+                dev,
+            )
+            .unwrap();
             let mut rows = Vec::with_capacity(prompt_len);
             let mut start = 0;
             while start < prompt_len {

@@ -56,6 +56,15 @@ pub static FA2_VARLEN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// suffix, mixed batches) through `gather_kv_quant`. Test/diagnostic counter.
 pub static KV_QUANT_MULTI_ROW_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of the per-sequence candle fallback in `gather_context` (a
+    /// backend without a native `gather_kv`) on this thread. Thread-local so
+    /// tests using mock backends on other test threads cannot disturb the
+    /// count; forward-level tests run the model on the test thread.
+    pub(crate) static GATHER_FALLBACK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 // ─── PagedAttentionLayer ──────────────────────────────────────────────────
 
 /// Shared attention layer that dispatches to paged attention for decode
@@ -381,7 +390,7 @@ impl PagedAttentionLayer {
     /// Gather every sequence's context `[0, seq_lens[i])` from the paged
     /// cache as `[sum(seq_lens), Hkv, D]` in `out_dtype`.
     ///
-    /// Backends without a native `gather_kv` (Metal, test mocks) fall back to
+    /// Backends without a native `gather_kv` (test mocks) fall back to
     /// the per-sequence candle gather shared with DeepSeek MLA.
     fn gather_context(
         &self,
@@ -418,6 +427,8 @@ impl PagedAttentionLayer {
         ) {
             Ok(kv) => Ok(kv),
             Err(e) if e.to_string().contains("gather_kv not supported") => {
+                #[cfg(test)]
+                GATHER_FALLBACK_CALLS.with(|c| c.set(c.get() + 1));
                 let mut ks = Vec::with_capacity(ctx.seq_lens.len());
                 let mut vs = Vec::with_capacity(ctx.seq_lens.len());
                 for (i, &n) in ctx.seq_lens.iter().enumerate() {
