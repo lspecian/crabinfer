@@ -1,0 +1,59 @@
+{
+  "_comment": "Gate prompts of the Phase 23 spike. Order and refs from ~/.crabinfer/qwen4-ref/scripts/ref_runs.sh (llama-simple -m Qwen4-35B-A3B-Q4_K_M.gguf -n 64 \"$p\", greedy, raw text, no chat template). ids from llama-tokenize --ids, equal to HF tokenizers over tokenizer-compat/tokenizer.json; no BOS (add_bos_token=false).",
+  "prompts": [
+    {
+      "name": "p0",
+      "text": "Write a short story about a lighthouse keeper.",
+      "ids": [
+        7734,
+        264,
+        2716,
+        3255,
+        883,
+        264,
+        324,
+        55965,
+        51624,
+        13
+      ],
+      "n_tokens": 10,
+      "ref": "simple_p0.txt",
+      "n_predict": 64
+    },
+    {
+      "name": "p1",
+      "text": "Explain how a hash map works, step by step.",
+      "ids": [
+        814,
+        20139,
+        1204,
+        264,
+        5010,
+        2336,
+        4138,
+        11,
+        2923,
+        539,
+        2923,
+        13
+      ],
+      "n_tokens": 12,
+      "ref": "simple_p1.txt",
+      "n_predict": 64
+    },
+    {
+      "name": "p2",
+      "text": "The capital of France is",
+      "ids": [
+        760,
+        6511,
+        314,
+        9338,
+        369
+      ],
+      "n_tokens": 5,
+      "ref": "simple_p2.txt",
+      "n_predict": 64
+    }
+  ]
+}
