@@ -398,7 +398,7 @@ dependencies = [
 [[package]]
 name = "candle-core"
 version = "0.11.1"
-source = "git+https://github.com/lspecian/candle?rev=91dc258305bed5fc26ea3ab1e61afed4532324e4#91dc258305bed5fc26ea3ab1e61afed4532324e4"
+source = "git+https://github.com/lspecian/candle?rev=1fac4a42501dfc963d6f3a9600b250d4538c2f3b#1fac4a42501dfc963d6f3a9600b250d4538c2f3b"
 dependencies = [
  "byteorder",
  "candle-kernels",
@@ -429,7 +429,7 @@ dependencies = [
 [[package]]
 name = "candle-flash-attn"
 version = "0.11.1"
-source = "git+https://github.com/lspecian/candle?rev=91dc258305bed5fc26ea3ab1e61afed4532324e4#91dc258305bed5fc26ea3ab1e61afed4532324e4"
+source = "git+https://github.com/lspecian/candle?rev=1fac4a42501dfc963d6f3a9600b250d4538c2f3b#1fac4a42501dfc963d6f3a9600b250d4538c2f3b"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -440,7 +440,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.11.1"
-source = "git+https://github.com/lspecian/candle?rev=91dc258305bed5fc26ea3ab1e61afed4532324e4#91dc258305bed5fc26ea3ab1e61afed4532324e4"
+source = "git+https://github.com/lspecian/candle?rev=1fac4a42501dfc963d6f3a9600b250d4538c2f3b#1fac4a42501dfc963d6f3a9600b250d4538c2f3b"
 dependencies = [
  "cudaforge",
 ]
@@ -448,7 +448,7 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.11.1"
-source = "git+https://github.com/lspecian/candle?rev=91dc258305bed5fc26ea3ab1e61afed4532324e4#91dc258305bed5fc26ea3ab1e61afed4532324e4"
+source = "git+https://github.com/lspecian/candle?rev=1fac4a42501dfc963d6f3a9600b250d4538c2f3b#1fac4a42501dfc963d6f3a9600b250d4538c2f3b"
 dependencies = [
  "block2",
  "half",
@@ -463,7 +463,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.11.1"
-source = "git+https://github.com/lspecian/candle?rev=91dc258305bed5fc26ea3ab1e61afed4532324e4#91dc258305bed5fc26ea3ab1e61afed4532324e4"
+source = "git+https://github.com/lspecian/candle?rev=1fac4a42501dfc963d6f3a9600b250d4538c2f3b#1fac4a42501dfc963d6f3a9600b250d4538c2f3b"
 dependencies = [
  "candle-core",
  "candle-metal-kernels",
@@ -480,7 +480,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.11.1"
-source = "git+https://github.com/lspecian/candle?rev=91dc258305bed5fc26ea3ab1e61afed4532324e4#91dc258305bed5fc26ea3ab1e61afed4532324e4"
+source = "git+https://github.com/lspecian/candle?rev=1fac4a42501dfc963d6f3a9600b250d4538c2f3b#1fac4a42501dfc963d6f3a9600b250d4538c2f3b"
 dependencies = [
  "byteorder",
  "candle-core",
