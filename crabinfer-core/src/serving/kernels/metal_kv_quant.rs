@@ -409,18 +409,106 @@ pub(crate) fn copy_blocks_quant(
 /// shader). Query / output `[num_seqs, num_heads, D]` in F32 or F16.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paged_attention_int8(
-    _output: &Tensor,
-    _query: &Tensor,
+    output: &Tensor,
+    query: &Tensor,
     key_cache: &Tensor,
     value_cache: &Tensor,
     q: &KvQuantLayer,
-    _block_tables: &Tensor,
-    _context_lens: &Tensor,
-    _config: &PagedAttentionConfig,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    config: &PagedAttentionConfig,
 ) -> Result<()> {
-    let _ = Int8Geom::check("paged_attention_quant", key_cache, value_cache, q)?;
-    let _ = DECODE_THREADS;
-    candle_core::bail!("paged_attention_quant (int8) not implemented on Metal yet")
+    const OP: &str = "paged_attention_quant";
+    let g = Int8Geom::check(OP, key_cache, value_cache, q)?;
+    let (num_seqs, num_heads, head_size) = query.dims3()?;
+    if head_size != g.d || config.head_size != g.d || config.num_kv_heads != g.h {
+        candle_core::bail!("{OP}: query/config do not match the cache geometry");
+    }
+    if num_heads == 0 || num_heads % g.h != 0 {
+        candle_core::bail!("{OP}: num_heads {num_heads} is not a multiple of num_kv_heads {}", g.h);
+    }
+    if output.dtype() != query.dtype() || output.dims() != query.dims() {
+        candle_core::bail!("{OP}: output must match query dtype and shape");
+    }
+    if !output.is_contiguous() {
+        candle_core::bail!("{OP}: output must be contiguous");
+    }
+    let name = format!("paged_attention_int8_{}", suffix(OP, query.dtype())?);
+    if block_tables.rank() != 2 || block_tables.dims()[0] < num_seqs || context_lens.elem_count() < num_seqs {
+        candle_core::bail!(
+            "{OP}: block_tables {:?} / context_lens {:?} do not cover {num_seqs} sequences",
+            block_tables.dims(),
+            context_lens.dims()
+        );
+    }
+    if num_seqs == 0 {
+        return Ok(());
+    }
+    let dev = key_cache.device();
+    for t in [output, query, block_tables, context_lens] {
+        if !t.device().same_device(dev) {
+            candle_core::bail!("{OP}: all tensors must be on the cache's Metal device");
+        }
+    }
+    let query = query.contiguous()?;
+    // Stays on the device: never read back.
+    let block_tables = i32_contiguous(block_tables)?;
+    let context_lens = i32_contiguous(context_lens)?;
+    let max_blocks_per_seq = block_tables.dims()[1];
+    let smooth = q.check_k_smooth(OP, g.h, g.d)?;
+    let device = metal_device(key_cache)?;
+    let pipe = pipeline(device.metal_device(), &name)?;
+
+    let guard = device.command_encoder()?;
+    let enc: &ComputeCommandEncoder = guard.as_ref();
+    enc.set_compute_pipeline_state(&pipe);
+    {
+        let og = output.storage_and_layout();
+        let qg = query.storage_and_layout();
+        let kcg = key_cache.storage_and_layout();
+        let vcg = value_cache.storage_and_layout();
+        let ksg = q.k_scale.storage_and_layout();
+        let vsg = q.v_scale.storage_and_layout();
+        let btg = block_tables.storage_and_layout();
+        let clg = context_lens.storage_and_layout();
+        let (ob, oo) = buf!(output, og);
+        let (qb, qo) = buf!(query, qg);
+        let (kcb, kco) = buf!(key_cache, kcg);
+        let (vcb, vco) = buf!(value_cache, vcg);
+        let (ksb, kso) = buf!(q.k_scale, ksg);
+        let (vsb, vso) = buf!(q.v_scale, vsg);
+        let (btb, bto) = buf!(block_tables, btg);
+        let (clb, clo) = buf!(context_lens, clg);
+        enc.set_output_buffer(0, Some(ob), oo);
+        enc.set_input_buffer(1, Some(qb), qo);
+        enc.set_input_buffer(2, Some(kcb), kco);
+        enc.set_input_buffer(3, Some(vcb), vco);
+        enc.set_input_buffer(4, Some(ksb), kso);
+        enc.set_input_buffer(5, Some(vsb), vso);
+        enc.set_input_buffer(6, Some(btb), bto);
+        enc.set_input_buffer(7, Some(clb), clo);
+        let ksm_guard = smooth.map(|t| t.storage_and_layout());
+        match (&ksm_guard, smooth) {
+            (Some(gd), Some(t)) => {
+                let (b, o) = buf!(t, gd);
+                enc.set_input_buffer(8, Some(b), o);
+            }
+            _ => enc.set_input_buffer(8, Some(ksb), kso),
+        }
+        set_bytes(enc, 9, &(num_heads as i32));
+        set_bytes(enc, 10, &(g.h as i32));
+        set_bytes(enc, 11, &(g.d as i32));
+        set_bytes(enc, 12, &(g.b as i32));
+        set_bytes(enc, 13, &(max_blocks_per_seq as i32));
+        set_bytes(enc, 14, &config.scale);
+        set_bytes(enc, 15, &(smooth.is_some() as i32));
+        enc.dispatch_thread_groups(
+            MTLSize { width: num_heads, height: num_seqs, depth: 1 },
+            MTLSize { width: DECODE_THREADS, height: 1, depth: 1 },
+        );
+    }
+    drop(guard);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -787,5 +875,283 @@ mod tests {
             assert!(blkf(&ks, dst).iter().any(|&x| x != 0.0));
         }
         println!("metal_int8 copy_blocks_quant: data and scale planes copied exactly");
+    }
+
+    // ─── decode ──────────────────────────────────────────────────────────
+
+    /// Planes + inputs of one decode case on both devices.
+    struct Decode {
+        pg: Int8Planes,
+        pc: Int8Planes,
+        qg: Tensor,
+        qc: Tensor,
+        btg: Tensor,
+        btc: Tensor,
+        clg: Tensor,
+        clc: Tensor,
+        cfg: PagedAttentionConfig,
+        dtype: DType,
+    }
+
+    impl Decode {
+        #[allow(clippy::too_many_arguments)]
+        fn new(metal: &Device, dtype: DType, hs: usize, (nh, hkv): (usize, usize), ctx: &[usize], smooth: bool, seed: u64) -> Self {
+            let s = smooth.then(|| outlier_k(1, hkv, hs, seed + 7).1);
+            let (pg, pc, bt, mb) = fill(metal, dtype, ctx, hkv, hs, seed, s.as_deref());
+            let ns = ctx.len();
+            let qc = Tensor::from_vec(pseudo_random(ns * nh * hs, seed + 9), (ns, nh, hs), &Device::Cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let cl: Vec<i32> = ctx.iter().map(|&c| c as i32).collect();
+            Self {
+                pg,
+                pc,
+                qg: qc.to_device(metal).unwrap(),
+                qc,
+                btg: Tensor::from_vec(bt.clone(), (ns, mb), metal).unwrap(),
+                btc: Tensor::from_vec(bt, (ns, mb), &Device::Cpu).unwrap(),
+                clg: Tensor::new(cl.as_slice(), metal).unwrap(),
+                clc: Tensor::new(cl.as_slice(), &Device::Cpu).unwrap(),
+                cfg: PagedAttentionConfig {
+                    head_size: hs,
+                    num_kv_heads: hkv,
+                    scale: 1.0 / (hs as f32).sqrt(),
+                    max_context_len: ctx.iter().copied().max().unwrap_or(0),
+                },
+                dtype,
+            }
+        }
+
+        fn metal(&self) -> Vec<f32> {
+            let out = Tensor::zeros(self.qg.dims(), self.dtype, self.qg.device()).unwrap();
+            paged_attention_int8(&out, &self.qg, &self.pg.k, &self.pg.v, &self.pg.layer(), &self.btg, &self.clg, &self.cfg)
+                .unwrap();
+            host_f32(&out)
+        }
+
+        /// CPU reference in F32 over the same (rounded) query values.
+        fn cpu(&self) -> Vec<f32> {
+            let out = Tensor::zeros(self.qc.dims(), DType::F32, &Device::Cpu).unwrap();
+            CpuBackend::new()
+                .paged_attention_quant(&out, &self.qc, &self.pc.k, &self.pc.v, &self.pc.layer(), &self.btc, &self.clc, &self.cfg)
+                .unwrap();
+            host_f32(&out)
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    fn tol(dtype: DType) -> f32 {
+        if dtype == DType::F32 { 2e-3 } else { 2e-2 }
+    }
+
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_paged_attention_matches_cpu() {
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        let mut worst = [0f32; 2];
+        for (di, dtype) in [DType::F32, DType::F16].into_iter().enumerate() {
+            for hs in [16usize, 64, 128, 256] {
+                for heads in [(4usize, 2usize), (16, 2), (32, 8)] {
+                    for ctx in [&[1usize, 16, 300][..], &[17, 300, 16], &[600, 1100, 513]] {
+                        for smooth in [false, true] {
+                            let c = Decode::new(&metal, dtype, hs, heads, ctx, smooth, 50 + hs as u64);
+                            let (a, b) = (c.metal(), c.cpu());
+                            let diff = max_abs_diff(&a, &b);
+                            let mag = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                            let tag = format!("decode {dtype:?} D={hs} heads={heads:?} ctx={ctx:?} smooth={smooth}");
+                            println!("metal_int8 {tag}: max diff {diff:.2e} (|out| max {mag:.3})");
+                            assert!(diff <= tol(dtype), "{tag}: diff {diff} > {}", tol(dtype));
+                            assert!(mag > 1e-3, "{tag}: CPU output ~0");
+                            assert!(a.iter().all(|v| v.is_finite()), "{tag}: non-finite");
+                            worst[di] = worst[di].max(diff);
+                        }
+                    }
+                }
+            }
+        }
+        println!("metal_int8 decode worst max diff: F32 {:.2e}, F16 {:.2e}", worst[0], worst[1]);
+    }
+
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_paged_attention_long_context() {
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        for dtype in [DType::F32, DType::F16] {
+            for (hs, heads) in [(64usize, (520usize, 4usize)), (128, (4, 2))] {
+                for ctx in [3000usize, 9000] {
+                    let c = Decode::new(&metal, dtype, hs, heads, &[ctx], false, 77);
+                    let (a, b) = (c.metal(), c.cpu());
+                    let diff = max_abs_diff(&a, &b);
+                    let tag = format!("long {dtype:?} D={hs} heads={heads:?} ctx={ctx}");
+                    println!("metal_int8 {tag}: max diff {diff:.2e}");
+                    assert!(diff <= tol(dtype), "{tag}: diff {diff}");
+                    assert!(b.iter().any(|v| v.abs() > 1e-3));
+                }
+            }
+        }
+        decode_timing(&metal);
+    }
+
+    /// Informational (22-04 doc): one (32 heads, 8 kv, D 128) decode at ctx
+    /// 8192, int8 vs the float V2 kernel on the same shapes, F16 activations,
+    /// wall time with a sync, mean of 20 after 3 warm-ups. The GPU may be
+    /// shared with other jobs (contended timing).
+    fn decode_timing(metal: &Device) {
+        use crate::serving::kernels::MetalBackend;
+        let (nh, hkv, hs, ctx, dtype) = (32usize, 8usize, 128usize, 8192usize, DType::F16);
+        let nb = ctx / B;
+        let bt: Vec<i32> = (0..nb as i32).collect();
+        let btg = Tensor::from_vec(bt, (1, nb), metal).unwrap();
+        let clg = Tensor::new(&[ctx as i32], metal).unwrap();
+        let k = Tensor::from_vec(pseudo_random(ctx * hkv * hs, 1), (ctx, hkv, hs), metal).unwrap().to_dtype(dtype).unwrap();
+        let v = Tensor::from_vec(pseudo_random(ctx * hkv * hs, 2), (ctx, hkv, hs), metal).unwrap().to_dtype(dtype).unwrap();
+        let slots = Tensor::new((0..ctx as i32).collect::<Vec<_>>().as_slice(), metal).unwrap();
+        let q = Tensor::from_vec(pseudo_random(nh * hs, 3), (1, nh, hs), metal).unwrap().to_dtype(dtype).unwrap();
+        let out = Tensor::zeros((1, nh, hs), dtype, metal).unwrap();
+        let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 1.0 / (hs as f32).sqrt(), max_context_len: ctx };
+        let p = Int8Planes::new(nb, hkv, hs, B, metal);
+        reshape_and_cache_int8(&k, &v, &p.k, &p.v, &p.layer(), &slots).unwrap();
+        let be = MetalBackend::new();
+        let (fk, fv) = be.allocate_kv_caches(1, nb, hkv, hs, dtype, metal).unwrap();
+        be.reshape_and_cache(&k, &v, &fk[0], &fv[0], &slots).unwrap();
+        metal.synchronize().unwrap();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..3 {
+                f();
+            }
+            metal.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                f();
+                metal.synchronize().unwrap();
+            }
+            t0.elapsed().as_secs_f64() * 1e3 / 20.0
+        };
+        let t_int8 = time(&|| paged_attention_int8(&out, &q, &p.k, &p.v, &p.layer(), &btg, &clg, &cfg).unwrap());
+        let t_float = time(&|| be.paged_attention(&out, &q, &fk[0], &fv[0], &btg, &clg, &cfg).unwrap());
+        println!(
+            "metal_int8 timing (contended, wall + sync, mean of 20): (32 heads, 8 kv, D 128) ctx 8192 F16: \
+             int8 {t_int8:.3} ms, float V2 {t_float:.3} ms"
+        );
+    }
+
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_paged_attention_zero_ctx() {
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        for dtype in [DType::F32, DType::F16] {
+            for ctx in [&[0usize, 37][..], &[25, 0, 0]] {
+                let (nh, hs) = (4usize, 64usize);
+                let c = Decode::new(&metal, dtype, hs, (nh, 2), ctx, false, 5);
+                // Poison the output first: zeros must be written, not left.
+                let out = Tensor::ones(c.qg.dims(), dtype, &metal).unwrap();
+                paged_attention_int8(&out, &c.qg, &c.pg.k, &c.pg.v, &c.pg.layer(), &c.btg, &c.clg, &c.cfg).unwrap();
+                let a = host_f32(&out);
+                let b = c.cpu();
+                for (s, &n) in ctx.iter().enumerate() {
+                    let row = &a[s * nh * hs..(s + 1) * nh * hs];
+                    if n == 0 {
+                        assert!(row.iter().all(|&x| x.to_bits() == 0), "{dtype:?} {ctx:?}: seq {s} not exact zeros");
+                    } else {
+                        assert!(max_abs_diff(row, &b[s * nh * hs..(s + 1) * nh * hs]) <= tol(dtype));
+                    }
+                }
+            }
+        }
+        println!("metal_int8 zero_ctx: empty sequences give exact zeros");
+    }
+
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_nonfinite_input() {
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        let (nh, hkv, hs, n) = (4usize, 2usize, 64usize, 20usize);
+        for dtype in [DType::F32, DType::F16] {
+            let p = Int8Planes::new(2, hkv, hs, B, &metal);
+            let mut k = pseudo_random(n * hkv * hs, 1);
+            let mut v = pseudo_random(n * hkv * hs, 2);
+            k[5] = f32::NAN;
+            k[hs + 3] = f32::INFINITY;
+            k[3 * hs + 7] = f32::NEG_INFINITY;
+            v[2 * hs] = f32::NAN;
+            v[4 * hs + 1] = f32::INFINITY;
+            let kt = Tensor::from_vec(k, (n, hkv, hs), &Device::Cpu).unwrap().to_dtype(dtype).unwrap().to_device(&metal).unwrap();
+            let vt = Tensor::from_vec(v, (n, hkv, hs), &Device::Cpu).unwrap().to_dtype(dtype).unwrap().to_device(&metal).unwrap();
+            let slots: Vec<i32> = (0..n as i32).collect();
+            let sm = Tensor::new(slots.as_slice(), &metal).unwrap();
+            reshape_and_cache_int8(&kt, &vt, &p.k, &p.v, &p.layer(), &sm).unwrap();
+            let (_, _, ks, vs) = planes_to_cpu(&p).host();
+            assert!(ks.iter().chain(&vs).all(|s| s.is_finite()), "{dtype:?}: non-finite scale");
+            for si in [16usize, 17] {
+                assert!((ks[si] - 65504.0 / 127.0).abs() < 1e-2, "{dtype:?}: Inf scale {}", ks[si]);
+            }
+            let q = Tensor::from_vec(pseudo_random(nh * hs, 3), (1, nh, hs), &Device::Cpu).unwrap().to_dtype(dtype).unwrap().to_device(&metal).unwrap();
+            let out = Tensor::zeros((1, nh, hs), dtype, &metal).unwrap();
+            let bt = Tensor::new(&[[0i32, 1]], &metal).unwrap();
+            let cl = Tensor::new(&[n as i32], &metal).unwrap();
+            let cfg = PagedAttentionConfig { head_size: hs, num_kv_heads: hkv, scale: 0.125, max_context_len: n };
+            paged_attention_int8(&out, &q, &p.k, &p.v, &p.layer(), &bt, &cl, &cfg).unwrap();
+            assert!(host_f32(&out).iter().all(|v| v.is_finite()), "{dtype:?}: non-finite attention output");
+            let (gk, gv) = gather_kv_int8(&p.k, &p.v, &p.layer(), &bt, &[n], hkv, hs, B, dtype).unwrap();
+            assert!(host_f32(&gk).iter().chain(host_f32(&gv).iter()).all(|v| v.is_finite()));
+        }
+        println!("metal_int8 nonfinite: finite scales (Inf -> 65504/127), decode and gather");
+    }
+
+    /// Decode bit-identical run to run and within tolerance of CPU, while a
+    /// second thread loads the same GPU (own command queue) with matmuls.
+    /// `CRABINFER_METAL_STRESS_ITERS` iterations per case (default 20).
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_decode_deterministic() {
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        let iters: usize = std::env::var("CRABINFER_METAL_STRESS_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let load = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let Ok(dev) = Device::new_metal(0) else { return 0usize };
+                let a = Tensor::from_vec(pseudo_random(512 * 512, 1), (512, 512), &dev).unwrap();
+                let mut n = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = a.matmul(&a).unwrap().sum_all().unwrap().to_vec0::<f32>().unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        for (hs, heads, ctx, dtype) in [
+            (64usize, (520usize, 4usize), &[9000usize][..], DType::F32),
+            (128, (4, 2), &[600, 700], DType::F32),
+            (128, (4, 2), &[600, 700], DType::F16),
+        ] {
+            let c = Decode::new(&metal, dtype, hs, heads, ctx, true, 33);
+            let want = c.cpu();
+            let first = c.metal();
+            let mut failures = Vec::new();
+            let mut worst = 0f32;
+            for i in 0..iters {
+                let a = if i == 0 { first.clone() } else { c.metal() };
+                let d = max_abs_diff(&a, &want);
+                worst = worst.max(d);
+                let same = a.iter().zip(&first).all(|(x, y)| x.to_bits() == y.to_bits());
+                if d > tol(dtype) || !same {
+                    failures.push((i, d, same));
+                }
+            }
+            println!(
+                "metal_int8 deterministic D={hs} {heads:?} {ctx:?} {dtype:?} smooth: {iters} iterations, {} failures, worst max diff {worst:.2e}",
+                failures.len()
+            );
+            assert!(failures.is_empty(), "(iteration, max diff, identical to run 0): {failures:?}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let n = load.join().unwrap();
+        println!("metal_int8 deterministic: background GPU load ran {n} matmuls meanwhile");
     }
 }

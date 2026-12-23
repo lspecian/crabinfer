@@ -247,6 +247,152 @@ template <typename T>
     }
 }
 
+// ─── Decode attention over int8 pages ────────────────────────────────────
+//
+// Grid (num_heads, num_seqs), 256 threads = 8 simdgroups. No per-token
+// barriers and no context-length limit: simdgroup w walks tokens
+// t = w, w + 8, ... with its own online softmax (running max m, sum l and
+// per-lane accumulators); lane l owns dims d = l + 32 i (lanes with d >= D
+// contribute 0, which covers D = 16). The 8 partial states are merged once
+// through threadgroup memory at the end.
+//
+//   q'[d]  = q[d] * k_smooth[kvh, d]        (smoothing on)
+//   score  = (sum_d q'[d] * k_i8[d]) * ks * scale
+//   out[d] = sum_t softmax(score)_t * vs_t * v_i8[t, d]
+//
+// Summation order differs from the CPU reference, so decode is checked
+// against tolerances (13-04 / CUDA); fast::exp is fine here and only here.
+
+template <typename T>
+[[kernel]] void paged_attention_int8(
+    device T             *output             [[buffer(0)]],   // [num_seqs, num_heads, D]
+    const device T       *query              [[buffer(1)]],   // [num_seqs, num_heads, D]
+    const device uchar   *key_cache          [[buffer(2)]],
+    const device uchar   *value_cache        [[buffer(3)]],
+    const device float   *k_scale            [[buffer(4)]],
+    const device float   *v_scale            [[buffer(5)]],
+    const device int     *block_tables       [[buffer(6)]],   // [num_seqs, max_blocks_per_seq]
+    const device int     *context_lens       [[buffer(7)]],   // [num_seqs]
+    const device float   *k_smooth           [[buffer(8)]],   // [Hkv, D]; dummy when has_smooth == 0
+    constant int         &num_heads          [[buffer(9)]],
+    constant int         &num_kv_heads       [[buffer(10)]],
+    constant int         &head_size          [[buffer(11)]],
+    constant int         &block_size         [[buffer(12)]],
+    constant int         &max_blocks_per_seq [[buffer(13)]],
+    constant float       &scale              [[buffer(14)]],
+    constant int         &has_smooth         [[buffer(15)]],
+    uint2 tgid      [[threadgroup_position_in_grid]],
+    uint  tid       [[thread_index_in_threadgroup]],
+    uint  simd_lane [[thread_index_in_simdgroup]],
+    uint  simd_id   [[simdgroup_index_in_threadgroup]])
+{
+    // 8 * (2 + 256) floats = 8256 bytes, static (no host-set length).
+    threadgroup float s_m[KVQ_DECODE_SIMDS];
+    threadgroup float s_l[KVQ_DECODE_SIMDS];
+    threadgroup float s_acc[KVQ_DECODE_SIMDS * KVQ_MAX_HEAD];
+
+    const int D = head_size;
+    const uint head = tgid.x;
+    const uint seq = tgid.y;
+    device T *out = output + ((ulong)seq * (ulong)num_heads + head) * (ulong)D;
+    const int ctx = context_lens[seq];
+    if (ctx <= 0) {
+        // Uniform per threadgroup: exact zeros, no barrier reached.
+        for (int d = tid; d < D; d += KVQ_DECODE_SIMDS * 32) out[d] = T(0.0f);
+        return;
+    }
+    const int kvh = (int)head / (num_heads / num_kv_heads);
+    const bool smooth = has_smooth != 0;
+    const int ni = (D + 31) / 32;
+
+    float qv[KVQ_MAX_DIMS_PER_LANE];
+    const device T *q = query + ((ulong)seq * (ulong)num_heads + head) * (ulong)D;
+    for (int i = 0; i < KVQ_MAX_DIMS_PER_LANE; i++) {
+        const int d = (int)simd_lane + 32 * i;
+        float x = 0.0f;
+        if (i < ni && d < D) {
+            x = (float)q[d];
+            if (smooth) x = x * k_smooth[(ulong)kvh * (ulong)D + (ulong)d];
+        }
+        qv[i] = x;
+    }
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float acc[KVQ_MAX_DIMS_PER_LANE];
+    for (int i = 0; i < KVQ_MAX_DIMS_PER_LANE; i++) acc[i] = 0.0f;
+
+    const device int *bt = block_tables + (ulong)seq * (ulong)max_blocks_per_seq;
+    const ulong head_stride = (ulong)D * (ulong)block_size;
+    for (int t = (int)simd_id; t < ctx; t += KVQ_DECODE_SIMDS) {
+        const ulong blk = (ulong)bt[t / block_size];
+        const ulong off = (ulong)(t % block_size);
+        const ulong hb = blk * (ulong)num_kv_heads + (ulong)kvh;
+        const ulong base = hb * head_stride;
+        const ulong si = hb * (ulong)block_size + off;
+
+        float partial = 0.0f;
+        for (int i = 0; i < KVQ_MAX_DIMS_PER_LANE; i++) {
+            const int d = (int)simd_lane + 32 * i;
+            if (i < ni && d < D) {
+                const uchar c = key_cache[base + (ulong)(d / KVQ_X) * (ulong)block_size * KVQ_X + off * KVQ_X + (ulong)(d % KVQ_X)];
+                partial += qv[i] * kvq_val(c);
+            }
+        }
+        const float dot = simd_sum(partial);
+        const float score = dot * k_scale[si] * scale;
+        const float vs = v_scale[si];
+
+        // Online softmax (all lanes hold the same score, m and l).
+        float corr, p;
+        if (l == 0.0f) {
+            corr = 0.0f; p = 1.0f; m = score;
+        } else if (score > m) {
+            corr = fast::exp(m - score); p = 1.0f; m = score;
+        } else {
+            corr = 1.0f; p = fast::exp(score - m);
+        }
+        l = l * corr + p;
+        const float pv = p * vs;
+        for (int i = 0; i < KVQ_MAX_DIMS_PER_LANE; i++) {
+            const int d = (int)simd_lane + 32 * i;
+            if (i < ni && d < D) {
+                const uchar c = value_cache[base + (ulong)d * (ulong)block_size + off];
+                acc[i] = acc[i] * corr + pv * kvq_val(c);
+            }
+        }
+    }
+
+    // Merge the 8 simdgroup states. Each slot is written once and only read
+    // after the barrier, so one barrier suffices (no slot reuse).
+    if (simd_lane == 0) {
+        s_m[simd_id] = m;
+        s_l[simd_id] = l;
+    }
+    for (int i = 0; i < KVQ_MAX_DIMS_PER_LANE; i++) {
+        const int d = (int)simd_lane + 32 * i;
+        if (i < ni && d < D) s_acc[simd_id * KVQ_MAX_HEAD + d] = acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float M = -FLT_MAX;
+    for (int w = 0; w < KVQ_DECODE_SIMDS; w++) {
+        if (s_l[w] > 0.0f) M = max(M, s_m[w]);
+    }
+    float wts[KVQ_DECODE_SIMDS];
+    float L = 0.0f;
+    for (int w = 0; w < KVQ_DECODE_SIMDS; w++) {
+        wts[w] = s_l[w] > 0.0f ? fast::exp(s_m[w] - M) : 0.0f;
+        L += s_l[w] * wts[w];
+    }
+    const float inv_l = 1.0f / L;
+    for (int d = tid; d < D; d += KVQ_DECODE_SIMDS * 32) {
+        float o = 0.0f;
+        for (int w = 0; w < KVQ_DECODE_SIMDS; w++) o += s_acc[w * KVQ_MAX_HEAD + d] * wts[w];
+        out[d] = T(o * inv_l);
+    }
+}
+
 // ─── copy_blocks for quantized planes ────────────────────────────────────
 //
 // Copies `words_per_block` 4-byte words per [src, dst] pair of one plane
@@ -293,6 +439,18 @@ template [[host_name(NAME)]] \
     constant int&, constant int&, constant int&, constant int&, constant int&, \
     uint, uint, uint);
 
+#define INSTANTIATE_PA_INT8(T, NAME) \
+template [[host_name(NAME)]] \
+[[kernel]] void paged_attention_int8<T>( \
+    device T*, const device T*, const device uchar*, const device uchar*, \
+    const device float*, const device float*, const device int*, const device int*, \
+    const device float*, \
+    constant int&, constant int&, constant int&, constant int&, constant int&, \
+    constant float&, constant int&, \
+    uint2, uint, uint, uint);
+
+INSTANTIATE_PA_INT8(float, "paged_attention_int8_float")
+INSTANTIATE_PA_INT8(half,  "paged_attention_int8_half")
 INSTANTIATE_RESHAPE_INT8(float, "reshape_and_cache_int8_float")
 INSTANTIATE_RESHAPE_INT8(half,  "reshape_and_cache_int8_half")
 INSTANTIATE_GATHER_INT8(float, "gather_kv_int8_float")
