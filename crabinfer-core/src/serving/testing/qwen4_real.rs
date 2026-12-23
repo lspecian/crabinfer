@@ -368,6 +368,9 @@ fn real_qwen4_load() {
     eprintln!("qwen4_gpu_alloc_bytes={}", l.gpu_after);
     eprintln!("qwen4_gpu_alloc_before_bytes={}", l.gpu_before);
     eprintln!("qwen4_gpu_alloc_now_bytes={}", gpu_alloc_bytes(&r.dev));
+    let mut kinds = r.model.moe_executor_kinds();
+    kinds.dedup();
+    eprintln!("qwen4_moe_executor={kinds:?}");
     let c = r.model.qwen4_config();
     assert_eq!((c.n_layers, c.attn_layers.len(), c.experts), (40, 10, 256));
     assert!(l.gpu_after < GPU_LIMIT_BYTES, "GPU allocation {} B >= {GPU_LIMIT_BYTES} B: is the PLE table on the device?", l.gpu_after);
