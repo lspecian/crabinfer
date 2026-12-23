@@ -235,7 +235,7 @@ own_pids() { # this script's ancestors, itself, its descendants and the server i
   local p=$$
   while [ -n "$p" ] && [ "$p" != "0" ] && [ "$p" != "1" ]; do
     echo "$p"
-    p=$(echo "$table" | awk -v c="$p" '$1 == c { print $2; exit }')
+    p=$(echo "$table" | awk -v c="$p" '$1 == c { print $2 }')  # no early exit: avoids SIGPIPE on echo
   done
   echo "$table" | awk -v root=$$ '
     { parent[$1] = $2 }
@@ -733,7 +733,7 @@ metrics_checks() { # metrics_checks <executor>
 raw_completion() { # raw_completion <prompt> <max_tokens>: greedy text from /v1/completions
   jq -nc --arg m "$MODEL_ID" --arg p "$1" --argjson n "$2" '{model:$m,prompt:$p,temperature:0,max_tokens:$n}' \
     | curl -sf --max-time 600 "$BASE/v1/completions" -H 'content-type: application/json' -d @- \
-    | jq -r '.choices[0].text'
+    | jq -j '.choices[0].text'
 }
 
 # llama_compare <prompt> <ours file> <llama-simple stdout> <theirs out file>: chars=<common prefix>
@@ -745,6 +745,8 @@ ours = open(sys.argv[2], encoding="utf-8").read()
 out = open(sys.argv[3], encoding="utf-8", errors="replace").read()
 i = out.find(prompt)
 theirs = out[i + len(prompt):] if i >= 0 else out
+if theirs.endswith("\n") and not ours.endswith("\n"):
+    theirs = theirs[:-1]  # llama-simple ends its output with a newline
 n = 0
 for a, b in zip(ours, theirs):
     if a != b:
