@@ -159,7 +159,21 @@ struct GenerationGuard<'a>(&'a AtomicBool);
 
 impl Drop for GenerationGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Guard used only by `complete()`: when the call exits (normally, on
+/// cancel or on error) it clears `cancel_requested` so a cancel that lands
+/// late (after the last cancel check) never leaks into the next generation.
+/// Declared before the `GenerationGuard` so it drops after it: a cancel()
+/// that observed `generating == true` just before the call ended is still
+/// wiped instead of cancelling the next generation.
+struct CancelClearGuard<'a>(&'a AtomicBool);
+
+impl Drop for CancelClearGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -185,6 +199,14 @@ pub struct CrabInferEngine {
     load_count: AtomicU64,
     /// Canonicalised path of the currently loaded model (for idempotent loads).
     loaded_path: Mutex<Option<PathBuf>>,
+    /// Set by `cancel()` (lock-free); consumed by the next cancel check in
+    /// `next_token()` / `complete()`.
+    cancel_requested: AtomicBool,
+    /// Background gate: while set, generation and loads return `Suspended`.
+    suspended: AtomicBool,
+    /// Lock-free mirror of `streaming.is_some()` so `cancel()` can tell a
+    /// live stream (between two `next_token` calls) from an idle engine.
+    stream_active: AtomicBool,
 }
 
 impl CrabInferEngine {
@@ -220,6 +242,9 @@ impl CrabInferEngine {
             model_loaded: AtomicBool::new(false),
             load_count: AtomicU64::new(0),
             loaded_path: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            stream_active: AtomicBool::new(false),
         };
 
         // Auto-load model if path provided
@@ -236,10 +261,98 @@ impl CrabInferEngine {
         self.load_count.load(Ordering::Relaxed)
     }
 
+    /// Request that the running generation stop.
+    ///
+    /// Lock-free: takes no mutex, so it is safe to call from the main thread
+    /// while a forward pass holds the model mutex. The in-flight `next_token`
+    /// or `complete` call notices it at its next check (at most one more
+    /// token), the stream then ends with `Ok(None)` and `last_stats` is set.
+    /// A no-op when nothing is generating and no stream is active.
+    pub fn cancel(&self) {
+        if self.generating.load(Ordering::SeqCst) || self.stream_active.load(Ordering::SeqCst) {
+            self.cancel_requested.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a cancel is pending (test/diagnostic aid).
+    #[doc(hidden)]
+    pub fn cancel_pending(&self) -> bool {
+        self.cancel_requested.load(Ordering::SeqCst)
+    }
+
+    /// Gate the engine for the app going to the background.
+    ///
+    /// Sets the suspended flag, cancels any generation, and waits (polling,
+    /// no mutex held) up to `timeout_ms` for the in-flight call to return.
+    /// When idle it drains the Metal command queue so no GPU work is left
+    /// running. Never blocks on the model mutex. Returns whether the engine
+    /// went idle within the timeout. While suspended, `next_token`,
+    /// `complete` and `load_model` return `CrabInferError::Suspended`.
+    pub fn suspend(&self, timeout_ms: u32) -> bool {
+        // Store `suspended` before reading `generating` (both SeqCst): a
+        // generation that wins the `generating` CAS after this point sees
+        // `suspended` in its post-CAS check, and one that won it before is
+        // seen by the poll below.
+        self.suspended.store(true, Ordering::SeqCst);
+        self.cancel();
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let idle = loop {
+            if !self.generating.load(Ordering::SeqCst) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        if idle {
+            match self.metal_device.try_lock() {
+                Ok(guard) => {
+                    if let Some(dev @ Device::Metal(_)) = guard.as_ref() {
+                        if let Err(e) = dev.synchronize() {
+                            log_debug!("[CrabInfer] suspend: Metal synchronize failed: {}", e);
+                        }
+                    }
+                }
+                Err(_) => {
+                    log_debug!("[CrabInfer] suspend: metal_device busy, skipped synchronize");
+                }
+            }
+        } else {
+            log_debug!("[CrabInfer] suspend: generation still running after {} ms", timeout_ms);
+        }
+        idle
+    }
+
+    /// Lift the background gate set by `suspend()`. Also clears any pending
+    /// cancel so the next generation runs normally.
+    pub fn resume(&self) {
+        self.suspended.store(false, Ordering::SeqCst);
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether `suspend()` is in effect.
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::SeqCst)
+    }
+
+    /// Mark the stream finished: clear the lock-free mirror and any pending
+    /// cancel so it does not leak into the next generation.
+    fn end_stream_flags(&self) {
+        self.stream_active.store(false, Ordering::SeqCst);
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
     /// Load a model. Idempotent: loading the same (canonicalised) path again
     /// while it is already loaded is a no-op.
     pub fn load_model(&self, model_path: String) -> Result<(), CrabInferError> {
         log_debug!("[CrabInfer] load_model called: {}", model_path);
+
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(CrabInferError::Suspended);
+        }
 
         // Check if file exists
         if !std::path::Path::new(&model_path).exists() {
@@ -486,6 +599,7 @@ impl CrabInferEngine {
         *self.model_info.lock_recover() = Some(info);
         // Reset streaming state when loading a new model
         *self.streaming.lock_recover() = None;
+        self.stream_active.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -505,10 +619,17 @@ impl CrabInferEngine {
         temperature: f32,
     ) -> Result<String, CrabInferError> {
         // Prevent concurrent generation calls from corrupting KV cache state
-        if self.generating.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if self.generating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(CrabInferError::InferenceFailed);
         }
+        // Declared before the generation guard so it drops after it (see
+        // CancelClearGuard).
+        let _cancel_guard = CancelClearGuard(&self.cancel_requested);
         let _gen_guard = GenerationGuard(&self.generating);
+        // Pairs with suspend(): it stores `suspended` before reading `generating`.
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(CrabInferError::Suspended);
+        }
 
         let mut model_guard = self.model.lock_recover();
         let loaded = model_guard.as_mut().ok_or(CrabInferError::ModelLoadFailed { reason: "no model loaded".into() })?;
@@ -603,6 +724,12 @@ impl CrabInferEngine {
                 break;
             }
 
+            // cancel(): stop and return the text produced so far
+            if self.cancel_requested.swap(false, Ordering::SeqCst) {
+                log_debug!("[CrabInfer] complete(): cancelled after {} tokens", generated_count);
+                break;
+            }
+
             // Check memory pressure periodically (every 32 tokens)
             if i % 32 == 0 {
                 let mut mem = self.memory_manager.lock_recover();
@@ -692,13 +819,31 @@ impl CrabInferEngine {
     /// Call `reset()` to start a new generation.
     pub fn next_token(&self, prompt: String) -> Result<Option<TokenOutput>, CrabInferError> {
         // Prevent concurrent generation calls from corrupting KV cache state
-        if self.generating.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if self.generating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(CrabInferError::InferenceFailed);
         }
         let _gen_guard = GenerationGuard(&self.generating);
+        // Pairs with suspend(): it stores `suspended` before reading `generating`.
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(CrabInferError::Suspended);
+        }
 
         let mut model_guard = self.model.lock_recover();
         let loaded = model_guard.as_mut().ok_or(CrabInferError::ModelLoadFailed { reason: "no model loaded".into() })?;
+
+        // cancel() landed before this call (or between two calls of a live
+        // stream): end the stream now.
+        if self.cancel_requested.swap(false, Ordering::SeqCst) {
+            let state = self.streaming.lock_recover().take();
+            if let Some(s) = state.as_ref() {
+                self.store_streaming_stats(s);
+            }
+            // Leave a clean KV cache (Qwen3's ConcatKvCache only appends).
+            loaded.weights.clear_kv_cache();
+            self.end_stream_flags();
+            log_debug!("[CrabInfer] next_token: cancelled, stream ended");
+            return Ok(None);
+        }
 
         // Check memory pressure
         {
@@ -706,6 +851,9 @@ impl CrabInferEngine {
             let pressure = mem.check_pressure();
             if matches!(pressure, MemoryPressure::Terminal) {
                 log_debug!("[CrabInfer] Terminal memory pressure, stopping");
+                // The streaming state is kept (unchanged behaviour), so
+                // `stream_active` stays true; only drop a pending cancel.
+                self.cancel_requested.store(false, Ordering::SeqCst);
                 return Ok(None);
             }
         }
@@ -799,6 +947,15 @@ impl CrabInferEngine {
                 backend_label: format!("{:?}", loaded.device),
             };
 
+            // cancel() during prefill: do not keep the stream.
+            if self.cancel_requested.swap(false, Ordering::SeqCst) {
+                log_debug!("[CrabInfer] next_token: cancelled during prefill");
+                self.store_streaming_stats(&state);
+                loaded.weights.clear_kv_cache();
+                self.end_stream_flags();
+                return Ok(None);
+            }
+
             // Sample first token
             let token_id = state.logits_processor
                 .sample(&logits)
@@ -809,6 +966,7 @@ impl CrabInferEngine {
             if token_id == loaded.eos_token_id {
                 log_debug!("[CrabInfer] EOS on first token, stopping");
                 self.store_streaming_stats(&state);
+                self.end_stream_flags();
                 return Ok(None);
             }
 
@@ -826,6 +984,7 @@ impl CrabInferEngine {
 
             self.store_streaming_stats(&state);
             *streaming_guard = Some(state);
+            self.stream_active.store(true, Ordering::SeqCst);
 
             return Ok(Some(TokenOutput {
                 text,
@@ -845,6 +1004,7 @@ impl CrabInferEngine {
             log_debug!("[CrabInfer] Context overflow at token {}, stopping", gen_count);
             self.store_streaming_stats(state);
             *streaming_guard = None;
+            self.end_stream_flags();
             return Ok(None);
         }
 
@@ -892,6 +1052,7 @@ impl CrabInferEngine {
             log_debug!("[CrabInfer] EOS at token #{}", gen_count + 1);
             self.store_streaming_stats(state);
             *streaming_guard = None;
+            self.end_stream_flags();
             return Ok(Some(TokenOutput {
                 text: String::new(),
                 token_id,
@@ -981,6 +1142,7 @@ impl CrabInferEngine {
         if let Some(s) = state.as_ref() {
             self.store_streaming_stats(s);
         }
+        self.end_stream_flags();
         // Clear KV caches for models that don't auto-reset (e.g. Qwen3)
         if let Some(loaded) = self.model.lock_recover().as_mut() {
             loaded.weights.clear_kv_cache();
@@ -1044,6 +1206,7 @@ impl CrabInferEngine {
         let old_model = self.model.lock_recover().take();
         *self.model_info.lock_recover() = None;
         *self.streaming.lock_recover() = None;
+        self.stream_active.store(false, Ordering::SeqCst);
         *self.last_stats.lock_recover() = None;
 
         if let Some(loaded) = old_model {
@@ -1856,6 +2019,147 @@ mod tests {
         assert_stats(&engine, 4);
     }
 
+
+    // ---- cancel / suspend / resume (19-02) ----
+
+    #[test]
+    fn cancel_when_idle_is_noop() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.cancel();
+        assert!(!engine.cancel_pending());
+    }
+
+    #[test]
+    fn cancel_during_live_stream_between_calls_is_kept() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.stream_active.store(true, Ordering::SeqCst);
+        engine.cancel();
+        assert!(engine.cancel_pending(), "cancel between two next_token calls must persist");
+        // Stream ends (EOS / overflow path) -> flag cleared.
+        engine.end_stream_flags();
+        assert!(!engine.cancel_pending());
+        assert!(!engine.stream_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancel_while_generating_is_lock_free() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        engine.generating.store(true, Ordering::SeqCst);
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _g = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let mut ok = false;
+        for _ in 0..2 {
+            let t = Instant::now();
+            engine.cancel();
+            if t.elapsed() < Duration::from_millis(10) {
+                ok = true;
+                break;
+            }
+        }
+        assert!(engine.cancel_pending());
+        h.join().unwrap();
+        engine.generating.store(false, Ordering::SeqCst);
+        assert!(ok, "cancel blocked on the model mutex");
+    }
+
+    #[test]
+    fn late_cancel_does_not_leak_into_next_generation() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        assert!(engine
+            .generating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok());
+        {
+            // Same declaration order as complete().
+            let _cancel_guard = CancelClearGuard(&engine.cancel_requested);
+            let _gen_guard = GenerationGuard(&engine.generating);
+            // cancel lands after complete()'s last per-iteration check
+            engine.cancel();
+            assert!(engine.cancel_pending());
+        }
+        assert!(!engine.generating.load(Ordering::SeqCst));
+        assert!(!engine.cancel_pending(), "late cancel leaked past complete() exit");
+    }
+
+    #[test]
+    fn suspend_gates_generation_and_load_until_resume() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let p = stub_tempfile("suspend");
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        assert!(engine.suspend(50), "idle engine suspends immediately");
+        assert!(engine.is_suspended());
+        assert!(matches!(engine.next_token("hi".into()), Err(CrabInferError::Suspended)));
+        assert!(matches!(engine.complete("hi".into(), 4, 0.0), Err(CrabInferError::Suspended)));
+        assert!(matches!(
+            engine.load_model(p.to_string_lossy().into_owned()),
+            Err(CrabInferError::Suspended)
+        ));
+        assert_eq!(engine.load_count(), 0);
+        // The Suspended rejection must release `generating`.
+        assert!(!engine.generating.load(Ordering::SeqCst));
+        engine.resume();
+        assert!(!engine.is_suspended());
+        assert!(!engine.cancel_pending());
+        engine.load_model(p.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(engine.load_count(), 1);
+        // Without real weights next_token gets past the gate and fails on the model.
+        assert!(!matches!(engine.next_token("hi".into()), Err(CrabInferError::Suspended)));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn suspend_times_out_when_generation_never_finishes() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.generating.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(!engine.suspend(50));
+        let dt = t.elapsed();
+        assert!(dt >= Duration::from_millis(50), "returned early: {:?}", dt);
+        assert!(dt < Duration::from_millis(1000), "took too long: {:?}", dt);
+        assert!(engine.cancel_pending(), "suspend cancels the running generation");
+        engine.generating.store(false, Ordering::SeqCst);
+        engine.resume();
+    }
+
+    #[test]
+    fn suspended_next_token_does_not_take_model_lock() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        engine.suspended.store(true, Ordering::SeqCst);
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _g = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let t = Instant::now();
+        let r = engine.next_token("hi".into());
+        let dt = t.elapsed();
+        let r2 = engine.complete("hi".into(), 4, 0.0);
+        let dt2 = t.elapsed();
+        h.join().unwrap();
+        assert!(matches!(r, Err(CrabInferError::Suspended)));
+        assert!(matches!(r2, Err(CrabInferError::Suspended)));
+        assert!(dt < Duration::from_millis(100), "next_token blocked on model mutex: {:?}", dt);
+        assert!(dt2 < Duration::from_millis(200), "complete blocked on model mutex: {:?}", dt2);
+    }
+
+    #[test]
+    fn reset_clears_cancel_and_stream_flags() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.stream_active.store(true, Ordering::SeqCst);
+        engine.cancel();
+        engine.reset();
+        assert!(!engine.cancel_pending());
+        assert!(!engine.stream_active.load(Ordering::SeqCst));
+    }
 
     fn test_config() -> EngineConfig {
         EngineConfig {

@@ -164,6 +164,8 @@ pub enum CrabInferError {
     IntegrityCheckFailed { reason: String },
     #[error("Storage error: {reason}. Ensure the directory exists, is writable, and has sufficient disk space.")]
     StorageError { reason: String },
+    #[error("Engine is suspended because the app is in the background. Call resume() when the app returns to the foreground.")]
+    Suspended,
 }
 
 // === Top-level functions exported to Swift ===
@@ -338,6 +340,40 @@ impl CrabInferEngine {
 
     pub fn is_model_loaded(&self) -> bool {
         self.inner.is_model_loaded()
+    }
+
+    /// Stop the running generation within at most a couple of tokens.
+    ///
+    /// Lock-free and safe to call from the main thread while a token is being
+    /// generated on another thread. The streaming loop then gets `None` from
+    /// `next_token` (and `complete` returns the text produced so far);
+    /// `last_stats` is set. A no-op when nothing is generating.
+    pub fn cancel(&self) {
+        self.inner.cancel()
+    }
+
+    /// Prepare for the app going to the background: cancel any generation,
+    /// wait up to `timeout_ms` for the in-flight forward pass to finish and
+    /// drain the Metal queue. Returns true if the engine went idle in time.
+    ///
+    /// Safe to call from the main thread while a token is being generated;
+    /// never blocks on the model lock. While suspended, `next_token`,
+    /// `complete` and `load_model` fail with `CrabInferError::Suspended`.
+    pub fn suspend(&self, timeout_ms: u32) -> bool {
+        self.inner.suspend(timeout_ms)
+    }
+
+    /// Lift the gate set by `suspend()` when the app returns to the
+    /// foreground. Safe to call from the main thread while a token is being
+    /// generated (it only flips atomic flags).
+    pub fn resume(&self) {
+        self.inner.resume()
+    }
+
+    /// Whether `suspend()` is in effect. Lock-free; safe to call from the
+    /// main thread while a token is being generated.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.is_suspended()
     }
 
     /// Register a listener for memory pressure changes.
