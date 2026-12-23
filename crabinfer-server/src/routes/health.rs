@@ -985,6 +985,22 @@ mod moe_metrics_tests {
         assert_eq!(ExecutorKind::ALL[5], ExecutorKind::IndexedGguf);
         assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"indexed_gguf\"} 0\n"));
     }
+
+    #[test]
+    fn moe_labels_cover_all_executors() {
+        assert_eq!(MOE_EXECUTOR_LABELS.len(), ExecutorKind::ALL.len());
+        // Every label is distinct, and the IndexedGguf slot carries "indexed_gguf".
+        let mut seen = std::collections::HashSet::new();
+        for l in MOE_EXECUTOR_LABELS {
+            assert!(seen.insert(l), "duplicate MoE executor label {l}");
+        }
+        let idx = crabinfer_core::serving::engine_loop::moe_kind_index(ExecutorKind::IndexedGguf);
+        assert_eq!(MOE_EXECUTOR_LABELS[idx], "indexed_gguf");
+        let mut m = MoeMetricsSnapshot::default();
+        m.executor_calls[idx] = 48;
+        let t = moe_metrics_text(&m);
+        assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"indexed_gguf\"} 48\n"));
+    }
 }
 
 #[cfg(test)]
