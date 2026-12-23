@@ -421,6 +421,8 @@ pub struct EngineHandle {
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
     /// Admissions that reused prefix-cached blocks (scheduler total).
     prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    /// Sequences preempted (blocks freed, recomputed on readmission; 20-03).
+    preemptions_total: Arc<std::sync::atomic::AtomicU64>,
     /// Admissions that reused nothing (scheduler total).
     prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     /// Prompt tokens served from the prefix cache (scheduler total).
@@ -619,6 +621,7 @@ impl Clone for EngineHandle {
             kv_blocks_total: self.kv_blocks_total.clone(),
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
             prefix_cache_hits: self.prefix_cache_hits.clone(),
+            preemptions_total: self.preemptions_total.clone(),
             prefix_cache_misses: self.prefix_cache_misses.clone(),
             prefix_cache_hit_tokens: self.prefix_cache_hit_tokens.clone(),
             cuda_graphs_enabled: self.cuda_graphs_enabled,
@@ -957,6 +960,7 @@ impl EngineHandle {
         let kv_blocks_total = Arc::new(std::sync::atomic::AtomicUsize::new(num_blocks));
         let prefix_cache_hit_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prefix_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let preemptions_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prefix_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prefix_cache_hit_tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let cuda_graphs_captured = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1138,6 +1142,7 @@ impl EngineHandle {
             num_waiting: num_waiting.clone(),
             prefix_cache_hit_rate_bps: prefix_cache_hit_rate_bps.clone(),
             prefix_cache_hits: prefix_cache_hits.clone(),
+            preemptions_total: preemptions_total.clone(),
             prefix_cache_misses: prefix_cache_misses.clone(),
             prefix_cache_hit_tokens: prefix_cache_hit_tokens.clone(),
             cuda_graphs_captured: cuda_graphs_captured.clone(),
@@ -1173,6 +1178,7 @@ impl EngineHandle {
             kv_blocks_total,
             prefix_cache_hit_rate_bps,
             prefix_cache_hits,
+            preemptions_total,
             prefix_cache_misses,
             prefix_cache_hit_tokens,
             cuda_graphs_enabled: graphs_enabled,
@@ -1234,6 +1240,7 @@ impl EngineHandle {
             kv_blocks_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prefix_cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preemptions_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prefix_cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prefix_cache_hit_tokens: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cuda_graphs_enabled: false,
@@ -1422,6 +1429,12 @@ impl EngineHandle {
     /// Admissions that reused prefix-cached KV blocks (monotonic).
     pub fn prefix_cache_hits(&self) -> u64 {
         self.prefix_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Sequences preempted by the scheduler (monotonic). Preemption frees the
+    /// sequence's KV blocks; the sequence is re-prefilled on readmission.
+    pub fn preemptions_total(&self) -> u64 {
+        self.preemptions_total.load(Ordering::Relaxed)
     }
 
     /// Admissions that reused no cached blocks (monotonic).
@@ -1825,6 +1838,8 @@ pub(crate) struct ServingEngineInner {
     prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
     prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     prefix_cache_hit_tokens: Arc<std::sync::atomic::AtomicU64>,
+    /// Preempted-sequence total (read by EngineHandle; 20-03).
+    preemptions_total: Arc<std::sync::atomic::AtomicU64>,
     /// Captured CUDA graph count (read by EngineHandle).
     cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
     /// Decode steps served by graph replay (read by EngineHandle).
@@ -2001,6 +2016,14 @@ impl ServingEngineInner {
         // Update block hash snapshot for cache-aware routing
         let active_hashes = self.scheduler.active_block_hashes();
         *self.block_hash_snapshot.lock().unwrap() = active_hashes;
+
+        // Count preemptions with speculation off too (the normal case): both
+        // the watermark and the out-of-blocks paths of Scheduler::schedule
+        // report here.
+        if !output.preempted.is_empty() {
+            self.preemptions_total
+                .fetch_add(output.preempted.len() as u64, Ordering::Relaxed);
+        }
 
         // Preempted sequences lose their KV; reset every draft source.
         if let Some(rt) = &mut self.spec_runtime {

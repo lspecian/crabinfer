@@ -9,6 +9,9 @@ pub mod gguf_real;
 pub mod tiny_qwen_moe;
 pub mod offload_fixtures;
 pub mod golden;
+/// Engine-level Metal tests (20-03 recompute preemption; 20-04 parity).
+#[cfg(test)]
+mod metal_engine;
 
 /// The single in-process lock for CUDA tests and for any test that asserts on the
 /// process-wide `PinnedAccountant::global()` gauge. `flock /tmp/crabinfer-gpu.lock`

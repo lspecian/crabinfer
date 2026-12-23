@@ -355,6 +355,27 @@ pub fn fa2_varlen_gauge_text(calls: u64) -> String {
     )
 }
 
+/// Prometheus text for `crabinfer_preemptions_total` (20-03).
+pub fn preemptions_metric_text(preemptions: u64) -> String {
+    format!(
+        "# HELP crabinfer_preemptions_total Sequences preempted (blocks freed, recomputed on readmission).\n\
+         # TYPE crabinfer_preemptions_total counter\n\
+         crabinfer_preemptions_total {preemptions}\n"
+    )
+}
+
+#[cfg(test)]
+mod preemption_metrics_tests {
+    #[test]
+    fn metrics_exposes_preemptions_total() {
+        let t = super::preemptions_metric_text(7);
+        assert!(t.contains("# HELP crabinfer_preemptions_total "));
+        assert!(t.contains("# TYPE crabinfer_preemptions_total counter\n"));
+        assert!(t.contains("crabinfer_preemptions_total 7\n"));
+        assert!(super::preemptions_metric_text(0).contains("crabinfer_preemptions_total 0\n"));
+    }
+}
+
 pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let m = &state.metrics;
     let requests_total = m.requests_total.load(Ordering::Relaxed);
@@ -497,6 +518,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                 &state.host_ram.snapshot(),
                 c.prompt_tokens_computed,
             ));
+            // Recompute preemptions (20-03; retired + live across unloads).
+            out.push_str(&preemptions_metric_text(c.preemptions));
             // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
             out.push_str(&fa2_varlen_gauge_text(
                 crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS

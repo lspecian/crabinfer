@@ -302,6 +302,11 @@ impl WorkerPool {
         self.workers.iter().map(|w| w.prefix_cache_hits()).sum()
     }
 
+    /// Sequences preempted across all workers (monotonic).
+    pub fn preemptions_total(&self) -> u64 {
+        self.workers.iter().map(|w| w.preemptions_total()).sum()
+    }
+
     /// Prefix cache misses summed across workers.
     pub fn prefix_cache_misses(&self) -> u64 {
         self.workers.iter().map(|w| w.prefix_cache_misses()).sum()
