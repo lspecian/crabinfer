@@ -2,6 +2,7 @@
 //! crabinfer-core directly; there is no Node/napi bridge.
 
 pub mod backend;
+pub mod notify;
 mod commands;
 pub mod settings;
 mod tray;

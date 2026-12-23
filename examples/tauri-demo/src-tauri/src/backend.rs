@@ -97,6 +97,16 @@ pub struct ResponseStats {
     pub model: String,
 }
 
+/// What `load_model` loaded and why it chose that backend. `backend` is
+/// exactly `"Metal"` or `"CPU"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadInfo {
+    pub backend: String,
+    pub architecture: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -177,6 +187,37 @@ fn apply_template(architecture: &str, messages: &[ChatMessage]) -> String {
 /// "llama" family used by SmolLM2, qwen3moe) fall back to CPU, as in Electron.
 /// Set `CRABINFER_FORCE_METAL=1` to override.
 const METAL_SAFE_ARCHS: &[&str] = &["qwen2", "qwen3"];
+
+/// Decide Metal vs CPU for a model architecture. Returns `(use_metal, reason)`.
+/// Order matters: without a Metal GPU nothing (not even the force flag) can
+/// select Metal.
+pub fn choose_backend(has_metal: bool, arch: &str, force_metal: bool) -> (bool, String) {
+    if !has_metal {
+        (false, "No Metal GPU detected".to_string())
+    } else if force_metal {
+        (true, "CRABINFER_FORCE_METAL=1".to_string())
+    } else if METAL_SAFE_ARCHS.contains(&arch) {
+        (true, format!("{arch} is Metal-validated"))
+    } else {
+        let name = if arch.is_empty() { "unknown architecture" } else { arch };
+        (false, format!("{name} runs on CPU (not on the Metal-validated list)"))
+    }
+}
+
+/// Short UI label for crabinfer-core's `compute_backend`, which is candle's
+/// `Device` Debug string: `Metal(MetalDevice(DeviceId(N)))` for Metal (pinned
+/// candle `metal_backend/device.rs`), `Cpu`, or `Cuda(...)`. engine.rs keeps
+/// the raw string because iOS/UniFFI consumers read it; only the Tauri layer
+/// normalises it.
+pub fn backend_label(raw: &str) -> &'static str {
+    if raw.starts_with("Metal") {
+        "Metal"
+    } else if raw.starts_with("Cuda") {
+        "CUDA"
+    } else {
+        "CPU"
+    }
+}
 
 // ─── Backend ────────────────────────────────────────────────────────────────
 
@@ -506,5 +547,62 @@ impl Backend {
             .iter()
             .map(|(k, v)| AgentFact { key: k.clone(), value: v.clone() })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_label_maps_candle_debug_strings() {
+        assert_eq!(backend_label("Metal(MetalDevice(DeviceId(1)))"), "Metal");
+        assert_eq!(backend_label("Metal(MetalDevice(DeviceId(7)))"), "Metal");
+        assert_eq!(backend_label("Cpu"), "CPU");
+        assert_eq!(backend_label("Cuda(CudaDevice(DeviceId(0)))"), "CUDA");
+        assert_eq!(backend_label(""), "CPU");
+    }
+
+    #[test]
+    fn choose_backend_matrix() {
+        let (m, r) = choose_backend(false, "qwen3", true);
+        assert!(!m, "no GPU must win over force: {r}");
+        assert_eq!(r, "No Metal GPU detected");
+
+        let (m, r) = choose_backend(true, "qwen3", false);
+        assert!(m, "{r}");
+        let (m, r) = choose_backend(true, "qwen2", false);
+        assert!(m, "{r}");
+
+        let (m, r) = choose_backend(true, "llama", false);
+        assert!(!m);
+        assert!(r.contains("llama"), "{r}");
+
+        let (m, r) = choose_backend(true, "qwen3moe", false);
+        assert!(!m);
+        assert!(r.contains("qwen3moe"), "{r}");
+
+        let (m, r) = choose_backend(true, "", false);
+        assert!(!m);
+        assert!(r.contains("unknown architecture"), "{r}");
+
+        let (m, r) = choose_backend(true, "llama", true);
+        assert!(m);
+        assert_eq!(r, "CRABINFER_FORCE_METAL=1");
+    }
+
+    #[test]
+    fn load_info_serializes_camel_case() {
+        let v = serde_json::to_value(LoadInfo {
+            backend: "Metal".into(),
+            architecture: "qwen3".into(),
+            reason: "qwen3 is Metal-validated".into(),
+        })
+        .unwrap();
+        let obj = v.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["architecture", "backend", "reason"]);
+        assert_eq!(obj["backend"], "Metal");
     }
 }
