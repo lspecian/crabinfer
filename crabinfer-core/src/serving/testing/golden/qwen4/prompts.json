@@ -54,6 +54,35 @@
       "n_tokens": 5,
       "ref": "simple_p2.txt",
       "n_predict": 64
+    },
+    {
+      "name": "long",
+      "text_file": "long_prompt.txt",
+      "text_sha256": "173752660953369b1477acc1b0ae54f7105ff58ccdb073a28cc531f0b18fbd56",
+      "n_tokens": 2704,
+      "ids_sha256": "195b171f336645c8dbf6181a978fbbfa9646a87e9501bded389e83a2609340f7",
+      "ids_head": [
+        33957,
+        14121,
+        364,
+        279,
+        710,
+        467,
+        3621,
+        4963
+      ],
+      "ids_tail": [
+        799,
+        3065,
+        494,
+        411,
+        11048,
+        11,
+        5909,
+        421
+      ],
+      "ref": "simple_long.txt",
+      "n_predict": 32
     }
   ]
 }

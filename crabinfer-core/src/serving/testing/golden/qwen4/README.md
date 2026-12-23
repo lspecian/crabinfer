@@ -29,6 +29,8 @@ The spike record is `docs/validation/qwen4-35b-a3b-spike.md`.
 | `simple_p0.txt` | "Write a short story about a lighthouse keeper." + 64 greedy tokens | `llama-simple -m $M -n 64 "$p"` (stdout; the prompt is echoed at the start) |
 | `simple_p1.txt` | "Explain how a hash map works, step by step." + 64 greedy tokens | same |
 | `simple_p2.txt` | "The capital of France is" + 64 greedy tokens | same |
+| `long_prompt.txt` | A 2,704-token technical manual written for the long-context test (plan 23-07; numbered sections on different subjects so QSA block scores separate). Past the dense QSA bound (2,051 tokens): 676 complete blocks > 512 selected | written by hand for this test |
+| `simple_long.txt` | `long_prompt.txt` + 32 greedy tokens. `prompts.json` entry `long` holds `n_tokens`, `ids_sha256` (sha256 of the ids joined with `,`), `text_sha256` (of the text without the trailing newline), and the first/last 8 ids | `MODE=regen ONLY=long bash scripts/qwen4-ref.sh` (`llama-simple -m $M -n 32 "$(cat long_prompt.txt)"`), 2026-12-23 23:02, 1-minute load average about 80 (timings in the log are not quiet-machine numbers) |
 | `chat_off.req.json` / `chat_off.json` | OpenAI chat request with `chat_template_kwargs.enable_thinking=false` and the llama-server response ("The capital of France is Paris.", 8 tokens) | `llama-server -m $M --mmproj $MM --jinja --temp 0`, `POST /v1/chat/completions` |
 | `chat_high.req.json` / `chat_high.json` | Same with `reasoning_effort=high`: `reasoning_content` plus the answer "17 × 23 = **391**" (135 tokens) | same |
 | `img_shapes.req.json` / `img_shapes.json` | `image_url` data-URL PNG (`docs/validation/assets/qwen4/shapes.png`, 512x384, synthetic) + "Describe this image.", thinking off; response describes a blue background, a red circle on the left and a yellow square on the right | same |
@@ -82,3 +84,4 @@ selects 2 of 12 blocks and `indexer_top_k-3` is `[2, 48]`). Regenerate with
   `llama_refused` and no nodes instead.
 - Printed values have 4 decimals: compare edges with a tolerance of about
   5e-5 and sums relative to their magnitude.
+Regenerate or check every llama.cpp reference here with `scripts/qwen4-ref.sh` (`MODE=check` is the default; `MODE=regen [ONLY=simple|long|evalcb]` reloads the 37 GB model).
