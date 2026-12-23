@@ -409,6 +409,8 @@ fn ctx<'a>(
             .scales
             .as_deref()
             .map(|scales| KvQuantView { mode: cache.mode, scales, k_smooth: &cache.k_smooth }),
+        seq_ids: None,
+        token_ids: None,
     }
 }
 

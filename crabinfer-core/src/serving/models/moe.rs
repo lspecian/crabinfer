@@ -1369,6 +1369,8 @@ pub(crate) fn with_cpu_ctx<R>(f: impl FnOnce(&ForwardContext) -> R) -> R {
         is_all_decode: false,
         backend: &backend,
         kv_quant: None,
+        seq_ids: None,
+        token_ids: None,
     };
     f(&ctx)
 }
@@ -1961,6 +1963,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         let got = b.forward(&xc, &ctx).unwrap().to_device(&Device::Cpu).unwrap();
         let want = reference_moe(&x, &dense(router_w), None, &cfg, &experts, None).unwrap();

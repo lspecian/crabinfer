@@ -970,6 +970,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         layer
             .forward(
@@ -1197,6 +1199,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         let got = layer
             .forward(

@@ -386,6 +386,8 @@ mod tests {
                 is_all_decode: n == 1 && start > 0,
                 backend: backend.as_ref(),
                 kv_quant: None,
+                seq_ids: None,
+                token_ids: None,
             };
             let ids_t = Tensor::new(ids, dev).unwrap();
             let logits = model.forward(&ids_t, &ctx).unwrap();

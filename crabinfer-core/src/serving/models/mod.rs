@@ -66,6 +66,15 @@ pub struct ForwardContext<'a> {
     /// `PagedAttentionLayer` does. Always None for draft-model forwards
     /// (the draft KV stays in the float serving dtype).
     pub kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>,
+    /// The engine sequence of each segment, in `query_start_loc` order (one
+    /// per row in all-decode batches). Hybrid recurrent models key their
+    /// per-sequence state by it. `None` for forwards not tied to engine
+    /// sequences (unit tests, draft-model forwards, kv_smooth calibration).
+    pub seq_ids: Option<&'a [crate::serving::sequence::SeqId]>,
+    /// Host copy of the flat `input_ids` (len = total tokens, same order),
+    /// so models can hash tokens without a device readback. `None` where
+    /// not available.
+    pub token_ids: Option<&'a [u32]>,
 }
 
 impl<'a> ForwardContext<'a> {
@@ -138,6 +147,17 @@ pub trait ModelRunner: Send + Sync {
     fn graph_capture(&self) -> GraphCapture {
         GraphCapture::Supported
     }
+
+    /// Whether the model keeps per-sequence recurrent state outside the paged
+    /// KV cache. Prefix cache, speculative decoding, quantized KV and swap
+    /// preemption are unsafe for it (QWN4-05). Default: false.
+    fn is_hybrid_recurrent(&self) -> bool {
+        false
+    }
+
+    /// The sequence finished, was aborted or was preempted for recompute:
+    /// drop any state kept for it. Must be idempotent. Default: no-op.
+    fn release_sequence(&self, _seq_id: crate::serving::sequence::SeqId) {}
 
     /// Batched forward pass with paged KV cache.
     ///

@@ -1726,6 +1726,11 @@ pub(crate) struct BatchInput {
     pub(crate) max_context_len: usize,
     /// Whether all sequences are in decode mode (1 token each).
     pub(crate) is_all_decode: bool,
+    /// Engine sequence per `query_start_loc` segment (empty when the batch
+    /// is not tied to engine sequences, e.g. draft-model forwards).
+    pub(crate) seq_ids: Vec<SeqId>,
+    /// Host copy of `input_ids`.
+    pub(crate) token_ids: Vec<u32>,
 }
 
 impl BatchInput {
@@ -1750,6 +1755,8 @@ impl BatchInput {
             is_all_decode: self.is_all_decode,
             backend,
             kv_quant: None,
+            seq_ids: (!self.seq_ids.is_empty()).then_some(&self.seq_ids[..]),
+            token_ids: Some(&self.token_ids),
         }
     }
 }
@@ -2827,6 +2834,8 @@ impl ServingEngineInner {
             is_all_decode: true,
             backend: self.backend.as_ref(),
             kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            seq_ids: None,
+            token_ids: None,
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
@@ -2909,6 +2918,8 @@ impl ServingEngineInner {
             is_all_decode: true,
             backend: self.backend.as_ref(),
             kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            seq_ids: None,
+            token_ids: None,
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
@@ -2975,6 +2986,7 @@ impl ServingEngineInner {
         let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
         let mut max_context_len: usize = 0;
         let mut is_all_decode = true;
+        let mut seq_ids: Vec<SeqId> = Vec::with_capacity(num_seqs);
 
         let kv_cache = self.scheduler.kv_cache();
 
@@ -3025,6 +3037,7 @@ impl ServingEngineInner {
             seq_lens.push(ctx_len);
             arena_context_lens[seq_idx] = ctx_len as u32;
             block_tables.push(table);
+            seq_ids.push(sched.seq_id);
 
             token_offset += sched.num_tokens;
             seq_idx += 1;
@@ -3045,7 +3058,8 @@ impl ServingEngineInner {
         // NOTE: These to_device() calls are outside the capture region and are fine —
         // data originates on CPU (arena slices). We create tensors from Rust Vecs,
         // then transfer to the model's device via H2D copy.
-        let ids_i64: Vec<i64> = arena_input_ids[..token_offset].iter().map(|&x| x as i64).collect();
+        let token_ids: Vec<u32> = arena_input_ids[..token_offset].to_vec();
+        let ids_i64: Vec<i64> = token_ids.iter().map(|&x| x as i64).collect();
         let input_ids = Tensor::new(ids_i64.as_slice(), &Device::Cpu)?.to_device(&self.device)?;
 
         let pos_i64: Vec<i64> = arena_positions[..token_offset].iter().map(|&x| x as i64).collect();
@@ -3072,6 +3086,8 @@ impl ServingEngineInner {
             seq_lens,
             max_context_len,
             is_all_decode,
+            seq_ids,
+            token_ids,
         })
     }
 
@@ -3887,6 +3903,8 @@ mod tests {
             seq_lens: vec![3],
             max_context_len: 3,
             is_all_decode: false,
+            seq_ids: Vec::new(),
+            token_ids: Vec::new(),
         };
 
         let kv_caches = allocate_kv_caches(1, 4, 8, 128, BLOCK_SIZE, DType::F32, &device).unwrap();
@@ -3923,6 +3941,8 @@ mod tests {
             seq_lens: vec![11, 6],
             max_context_len: 11,
             is_all_decode: true,
+            seq_ids: Vec::new(),
+            token_ids: Vec::new(),
         };
 
         let kv_caches = allocate_kv_caches(1, 4, 8, 128, BLOCK_SIZE, DType::F32, &device).unwrap();

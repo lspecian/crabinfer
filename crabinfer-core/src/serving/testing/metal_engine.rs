@@ -354,6 +354,8 @@ mod fwd {
             is_all_decode: n == 1 && start_pos > 0,
             backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         model.forward(&inp.ids, &ctx).unwrap()
     }

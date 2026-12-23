@@ -73,6 +73,8 @@ fn ctx<'a>(b: &'a Batch, kv: &'a [(Tensor, Tensor)], backend: &'a dyn KernelBack
         is_all_decode: b.all_decode,
         backend,
         kv_quant: None,
+        seq_ids: None,
+        token_ids: None,
     }
 }
 
