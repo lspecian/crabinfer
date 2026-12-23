@@ -1,6 +1,6 @@
 //! Metal kernel dispatch implementation.
 //!
-//! Compiles the paged attention, reshape_and_cache, and copy_blocks Metal
+//! Compiles the paged attention, reshape_and_cache, copy_blocks and gather_kv Metal
 //! shaders at first use, caches pipelines, and provides Rust dispatch functions.
 
 use candle_core::{DType, Device, Result, Tensor};
@@ -16,6 +16,7 @@ use super::{HeadSize, BLOCK_SIZE, NUM_THREADS, PARTITION_SIZE};
 const PAGED_ATTENTION_SOURCE: &str = include_str!("paged_attention.metal");
 const RESHAPE_AND_CACHE_SOURCE: &str = include_str!("reshape_and_cache.metal");
 const COPY_BLOCKS_SOURCE: &str = include_str!("copy_blocks.metal");
+const GATHER_KV_SOURCE: &str = include_str!("gather_kv.metal");
 
 // ─── Pipeline cache ──────────────────────────────────────────────────────
 
@@ -249,6 +250,136 @@ pub fn copy_blocks(
     );
 
     Ok(())
+}
+
+// ─── Gather KV ───────────────────────────────────────────────────────────
+
+/// Gather each sequence's cached context into contiguous `(K, V)` tensors,
+/// each `[sum(ctx_lens), num_kv_heads, head_size]` in `out_dtype`.
+///
+/// Same contract as `KernelBackend::gather_kv`. Only `tok_seq` / `tok_pos`
+/// are built on the host and uploaded; the block table is read on the GPU
+/// (no device sync / host readback).
+#[allow(clippy::too_many_arguments)]
+pub fn gather_kv(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    block_table: &Tensor,
+    ctx_lens: &[usize],
+    num_kv_heads: usize,
+    head_size: usize,
+    block_size: usize,
+    out_dtype: DType,
+) -> Result<(Tensor, Tensor)> {
+    let cache_dtype = key_cache.dtype();
+    if cache_dtype == DType::U8 {
+        candle_core::bail!("quantized cache passed to float kernel (metal); use the *_quant methods")
+    }
+    let kernel_name = match cache_dtype {
+        DType::F32 => "gather_kv_float",
+        DType::F16 => "gather_kv_half",
+        d => candle_core::bail!("gather_kv: unsupported cache dtype {d:?} on Metal (F32/F16 only)"),
+    };
+    if value_cache.dtype() != cache_dtype {
+        candle_core::bail!(
+            "gather_kv: key/value cache dtypes differ ({cache_dtype:?} vs {:?})",
+            value_cache.dtype()
+        );
+    }
+    if !key_cache.is_contiguous() || !value_cache.is_contiguous() {
+        candle_core::bail!("gather_kv: caches must be contiguous");
+    }
+    let device = get_metal_device(key_cache)?;
+    let dev = key_cache.device();
+    if !block_table.device().same_device(dev) || !value_cache.device().same_device(dev) {
+        candle_core::bail!("gather_kv: caches and block table must be on the same Metal device");
+    }
+    let total: usize = ctx_lens.iter().sum();
+    let k_out = Tensor::zeros((total, num_kv_heads, head_size), cache_dtype, dev)?;
+    let v_out = Tensor::zeros((total, num_kv_heads, head_size), cache_dtype, dev)?;
+    let n = num_kv_heads * head_size;
+    if total == 0 || n == 0 {
+        return Ok((k_out.to_dtype(out_dtype)?, v_out.to_dtype(out_dtype)?));
+    }
+
+    // Host-side token -> (seq, pos) map: tok_seq in [0, total), tok_pos in
+    // [total, 2 * total) of one small upload, no device sync.
+    //
+    // Uploaded into a fresh MTLBuffer rather than a candle tensor: candle's
+    // pool hands a dropped buffer to the next same-size upload and memcpys
+    // into it immediately, even while queued GPU work (this dispatch, which
+    // has not run yet when we return) still reads it. The command buffer
+    // retains a bound buffer until it completes, so dropping ours is safe.
+    let mut tok_map = Vec::with_capacity(2 * total);
+    for (s, &len) in ctx_lens.iter().enumerate() {
+        tok_map.extend(std::iter::repeat(s as i32).take(len));
+    }
+    for &len in ctx_lens {
+        tok_map.extend(0..len as i32);
+    }
+    let tok_buf = device
+        .metal_device()
+        .new_buffer_with_data(
+            tok_map.as_ptr().cast(),
+            std::mem::size_of_val(tok_map.as_slice()),
+            candle_metal_kernels::RESOURCE_OPTIONS,
+        )
+        .map_err(|e| candle_core::Error::Msg(format!("gather_kv: token map upload failed: {e}")))?;
+    // Stays on the device: never read the block table back to the host.
+    let block_table = if block_table.dtype() == DType::I32 {
+        block_table.contiguous()?
+    } else {
+        block_table.to_dtype(DType::I32)?.contiguous()?
+    };
+    let bt_stride = if block_table.rank() == 2 {
+        block_table.dims()[1]
+    } else {
+        block_table.elem_count()
+    };
+    let x = 16 / cache_dtype.size_in_bytes();
+
+    let pipeline = kernels().get_pipeline(device.metal_device(), GATHER_KV_SOURCE, kernel_name)?;
+    let threads_per_tg = n.min(256).min(pipeline.max_total_threads_per_threadgroup());
+
+    // `command_encoder()` returns a CommandsGuard holding the Commands mutex;
+    // keep it alive until the dispatch is encoded.
+    let guard = device.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = guard.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    {
+        let (ko_store, ko_layout) = k_out.storage_and_layout();
+        let (vo_store, vo_layout) = v_out.storage_and_layout();
+        let (kc_store, kc_layout) = key_cache.storage_and_layout();
+        let (vc_store, vc_layout) = value_cache.storage_and_layout();
+        let (bt_store, bt_layout) = block_table.storage_and_layout();
+
+        let ko_buf = match &*ko_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let vo_buf = match &*vo_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let kc_buf = match &*kc_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let vc_buf = match &*vc_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let bt_buf = match &*bt_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+
+        let es = cache_dtype.size_in_bytes();
+        encoder.set_output_buffer(0, Some(ko_buf), ko_layout.start_offset() * es);
+        encoder.set_output_buffer(1, Some(vo_buf), vo_layout.start_offset() * es);
+        encoder.set_input_buffer(2, Some(kc_buf), kc_layout.start_offset() * es);
+        encoder.set_input_buffer(3, Some(vc_buf), vc_layout.start_offset() * es);
+        encoder.set_input_buffer(4, Some(bt_buf), bt_layout.start_offset() * 4);
+        encoder.set_input_buffer(5, Some(&tok_buf), 0);
+        encoder.set_input_buffer(6, Some(&tok_buf), total * 4);
+        set_bytes(encoder, 7, &(bt_stride as i32));
+        set_bytes(encoder, 8, &(num_kv_heads as i32));
+        set_bytes(encoder, 9, &(head_size as i32));
+        set_bytes(encoder, 10, &(block_size as i32));
+        set_bytes(encoder, 11, &(x as i32));
+    }
+    encoder.dispatch_thread_groups(
+        MTLSize { width: total, height: 1, depth: 1 },
+        MTLSize { width: threads_per_tg, height: 1, depth: 1 },
+    );
+    drop(guard);
+
+    Ok((k_out.to_dtype(out_dtype)?, v_out.to_dtype(out_dtype)?))
 }
 
 // ─── Paged attention ─────────────────────────────────────────────────────

@@ -79,6 +79,29 @@ impl KernelBackend for MetalBackend {
         metal_dispatch::copy_blocks(key_cache, value_cache, block_mapping, numel_per_block)
     }
 
+    fn gather_kv(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        block_table: &Tensor,
+        ctx_lens: &[usize],
+        num_kv_heads: usize,
+        head_size: usize,
+        block_size: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        metal_dispatch::gather_kv(
+            key_cache,
+            value_cache,
+            block_table,
+            ctx_lens,
+            num_kv_heads,
+            head_size,
+            block_size,
+            out_dtype,
+        )
+    }
+
     fn allocate_kv_caches(
         &self,
         num_layers: usize,
