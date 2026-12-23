@@ -15,6 +15,9 @@
 //! `qmatmul_padding_*` runs everywhere CUDA is available. The SmolLM2 test
 //! needs the model on disk and is `#[ignore]`d:
 //! `cargo test -p crabinfer-core --lib gguf_real -- --ignored --nocapture`
+//!
+//! `gate_real` (Phase 21 gate, Metal) compares IndexedGguf with the Grouped
+//! reference on the real Qwen3-30B-A3B GGUF on Metal (`CRABINFER_TEST_MODEL`).
 
 #![cfg(test)]
 
@@ -222,5 +225,190 @@ mod cuda {
                 assert!(d < 1.5, "last chunk {s}: drift {d} beyond kernel-dispatch noise");
             }
         }
+    }
+}
+
+/// Phase 21 gate (21-05, MMOE-02): the real Qwen3-30B-A3B GGUF loaded twice on
+/// Metal, once with IndexedGguf and once with the Grouped reference (per-expert
+/// slices of the same stacked QTensors), decoded greedily in lockstep.
+///
+/// Neither the module nor the test name contains `metal_` on purpose:
+/// `scripts/metal-local.sh` filters `--ignored metal_` on the full test path
+/// and must never load the 30B model. Run it through `scripts/metal-moe-gate.sh MODE=gate`, or:
+/// `CRABINFER_TEST_MODEL=<gguf> cargo test -p crabinfer-core --release --features metal,providers --lib real_qwen3moe_30b_indexed_vs_grouped -- --ignored --nocapture`
+#[cfg(feature = "metal")]
+mod gate_real {
+    use candle_core::{DType, Device, Tensor};
+
+    use crate::serving::engine_loop::allocate_kv_caches;
+    use crate::serving::kernels::{detect_backend, KernelBackend, BLOCK_SIZE};
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::models::{ForwardContext, ModelRunner};
+    use crate::serving::testing::tiny_qwen_moe_gguf::load_tiny_qwen3moe_gguf;
+
+    const PROMPTS: [&str; 3] = [
+        "Write a short story about a lighthouse keeper.",
+        "Explain how a hash map works, step by step.",
+        "The capital of France is",
+    ];
+    const STEPS: usize = 64;
+    /// A divergence where the reference's top-2 gap is below this (nats) is a near tie.
+    const NEAR_TIE: f64 = 0.01;
+
+    /// One sequence with a fresh, contiguous paged KV cache.
+    struct Seq {
+        kv: Vec<(Tensor, Tensor)>,
+        nb: usize,
+        len: usize,
+    }
+
+    impl Seq {
+        fn new(model: &dyn ModelRunner, dev: &Device, max_len: usize) -> Self {
+            let cfg = model.config().clone();
+            let nb = max_len.div_ceil(BLOCK_SIZE) + 1;
+            let kv = allocate_kv_caches(cfg.num_layers, nb, cfg.num_kv_heads, cfg.head_size, BLOCK_SIZE, DType::F32, dev)
+                .unwrap();
+            Self { kv, nb, len: 0 }
+        }
+
+        /// Forward `ids` at the current position; returns the last row's logits (F32).
+        fn step(&mut self, model: &dyn ModelRunner, backend: &dyn KernelBackend, dev: &Device, ids: &[u32]) -> Vec<f32> {
+            let (start, n) = (self.len, ids.len());
+            let blocks: Vec<i32> = (0..self.nb as i32).collect();
+            let block_table = Tensor::new(blocks.as_slice(), dev).unwrap().reshape((1, self.nb)).unwrap();
+            let ids_t: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
+            let pos: Vec<i64> = (start..start + n).map(|p| p as i64).collect();
+            let slots: Vec<i32> = (start..start + n).map(|p| p as i32).collect();
+            let ids_t = Tensor::new(ids_t.as_slice(), dev).unwrap();
+            let positions = Tensor::new(pos.as_slice(), dev).unwrap();
+            let slot_mapping = Tensor::new(slots.as_slice(), dev).unwrap();
+            let context_lens = Tensor::new(&[(start + n) as i32], dev).unwrap();
+            let ctx = ForwardContext {
+                positions: &positions,
+                block_table: &block_table,
+                slot_mapping: &slot_mapping,
+                context_lens: &context_lens,
+                query_start_loc: &[0, n],
+                seq_lens: &[start + n],
+                kv_caches: &self.kv,
+                max_context_len: start + n,
+                is_all_decode: n == 1 && start > 0,
+                backend,
+                kv_quant: None,
+            };
+            let logits = model.forward(&ids_t, &ctx).unwrap();
+            self.len += n;
+            logits.get(n - 1).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap()
+        }
+    }
+
+    fn log_softmax(v: &[f32]) -> Vec<f64> {
+        let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = v.iter().map(|&x| ((x as f64) - m).exp()).sum::<f64>().ln() + m;
+        v.iter().map(|&x| x as f64 - lse).collect()
+    }
+
+    /// (argmax, top-2 gap) of log-probs.
+    fn top2(lp: &[f64]) -> (usize, f64) {
+        let (mut i1, mut v1, mut v2) = (0usize, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (i, &x) in lp.iter().enumerate() {
+            if x > v1 {
+                v2 = v1;
+                v1 = x;
+                i1 = i;
+            } else if x > v2 {
+                v2 = x;
+            }
+        }
+        (i1, v1 - v2)
+    }
+
+    #[test]
+    #[ignore = "local-only: needs CRABINFER_TEST_MODEL (Qwen3-30B-A3B GGUF, ~37 GB for two copies) and Metal"]
+    fn real_qwen3moe_30b_indexed_vs_grouped() {
+        let Ok(path) = std::env::var("CRABINFER_TEST_MODEL") else {
+            eprintln!("SKIP: CRABINFER_TEST_MODEL is not set");
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        let _g = super::super::gpu_test_lock();
+        let Some(dev) = super::super::metal_test_device() else {
+            eprintln!("SKIP: no Metal device");
+            return;
+        };
+        let tok = tokenizers::Tokenizer::from_file(path.with_file_name("tokenizer.json")).expect("tokenizer.json next to the model");
+        let backend = detect_backend(Some(&dev));
+
+        let t0 = std::time::Instant::now();
+        let a = load_tiny_qwen3moe_gguf(&path, &dev, ExecutorChoice::Force(ExecutorKind::IndexedGguf)).unwrap();
+        let b = load_tiny_qwen3moe_gguf(&path, &dev, ExecutorChoice::Force(ExecutorKind::Grouped)).unwrap();
+        let (ka, kb) = (a.moe_executor_kinds(), b.moe_executor_kinds());
+        eprintln!("loaded both arms in {:.1}s: {} layers", t0.elapsed().as_secs_f64(), ka.len());
+        assert!(!ka.is_empty() && ka.iter().all(|k| *k == ExecutorKind::IndexedGguf), "arm A kinds {ka:?}");
+        assert!(kb.iter().all(|k| *k == ExecutorKind::Grouped), "arm B kinds {kb:?}");
+        let _ = (a.take_moe_step_stats(), b.take_moe_step_stats());
+
+        let (mut agree, mut near_ties, mut diverged) = (0usize, 0usize, 0usize);
+        let (mut max_dlp, mut min_gap) = (0f64, f64::INFINITY);
+        let mut first_div = Vec::new();
+        let mut texts = Vec::new();
+        for (p, text) in PROMPTS.iter().enumerate() {
+            let ids = tok.encode(*text, false).unwrap().get_ids().to_vec();
+            eprintln!("prompt {p} ids={ids:?}");
+            let max_len = ids.len() + STEPS + 1;
+            let (mut sa, mut sb) = (Seq::new(a.as_ref(), &dev, max_len), Seq::new(b.as_ref(), &dev, max_len));
+            let (mut la, mut lb) = (sa.step(a.as_ref(), backend.as_ref(), &dev, &ids), sb.step(b.as_ref(), backend.as_ref(), &dev, &ids));
+            let mut out = Vec::new();
+            let mut div = None;
+            for s in 0..STEPS {
+                assert!(la.iter().all(|v| v.is_finite()) && lb.iter().all(|v| v.is_finite()), "prompt {p} step {s}: non-finite logits");
+                let (pa, pb) = (log_softmax(&la), log_softmax(&lb));
+                let (ta, _) = top2(&pa);
+                let (tb, gap) = top2(&pb);
+                max_dlp = max_dlp.max((pa[tb] - pb[tb]).abs());
+                min_gap = min_gap.min(gap);
+                if ta != tb {
+                    div = Some((s, gap, ta, tb));
+                    break;
+                }
+                agree += 1;
+                out.push(tb as u32);
+                if s + 1 < STEPS {
+                    la = sa.step(a.as_ref(), backend.as_ref(), &dev, &[tb as u32]);
+                    lb = sb.step(b.as_ref(), backend.as_ref(), &dev, &[tb as u32]);
+                }
+            }
+            let decoded = tok.decode(&out, false).unwrap_or_default();
+            eprintln!("prompt {p} tokens={out:?}");
+            eprintln!("prompt {p} text={decoded:?}");
+            texts.push(decoded);
+            match div {
+                Some((s, gap, ta, tb)) => {
+                    diverged += 1;
+                    if gap < NEAR_TIE {
+                        near_ties += 1;
+                    }
+                    eprintln!("prompt {p}: first divergence at step {s}: indexed={ta} grouped={tb} ref top-2 gap={gap:.5}");
+                    first_div.push(format!("{p}:{s}(gap={gap:.4})"));
+                }
+                None => first_div.push(format!("{p}:none")),
+            }
+        }
+        let sa = a.take_moe_step_stats().unwrap_or_default();
+        let sb = b.take_moe_step_stats().unwrap_or_default();
+        let total = PROMPTS.len() * STEPS;
+        println!("agree_ab_tokens={agree}/{total}");
+        println!("near_ties={near_ties}");
+        println!("diverged_prompts={diverged}");
+        println!("max_abs_dlogprob={max_dlp:.3e}");
+        println!("min_top2_gap={min_gap:.4}");
+        println!("first_div={}", first_div.join(","));
+        println!("ref_host_syncs_indexed={}", sa.host_syncs);
+        println!("ref_host_syncs_grouped={}", sb.host_syncs);
+        println!("ref_nonfinite={}", sa.nonfinite_tokens.len() + sb.nonfinite_tokens.len());
+        assert_eq!(sa.host_syncs, 0, "IndexedGguf arm synced to host");
+        assert!(sb.host_syncs > 0, "Grouped control did not sync");
+        let pass = diverged == 0 || (diverged == 1 && near_ties == 1);
+        assert!(pass, "IndexedGguf vs Grouped: {diverged} prompt(s) diverged, {near_ties} at near ties: {first_div:?}");
     }
 }
