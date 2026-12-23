@@ -463,20 +463,6 @@ pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// Free memory on `device` after a stream sync (CUDA only; `None` elsewhere).
-/// Queries the device's own context, so no extra context or handle is created.
-fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
-    #[cfg(feature = "cuda")]
-    if let candle_core::Device::Cuda(d) = device {
-        use candle_core::cuda_backend::cudarc::driver::result;
-        device.synchronize().ok()?;
-        d.cuda_stream().context().bind_to_thread().ok()?;
-        return result::mem_get_info().ok().map(|(free, _total)| free);
-    }
-    let _ = device;
-    None
-}
-
 /// Load the model and build the shared [`AppState`] without binding a socket.
 ///
 /// Used by [`run_server`] and by in-process HTTP tests (via `create_router`).
@@ -1061,7 +1047,7 @@ fn load_serving_pool(
 
     let mut profile_info: Option<ProfileLoad> = None;
     // Weight VRAM: free device memory just before the model load (12-08).
-    let vram_free_before_load = device_free_bytes(&device);
+    let vram_free_before_load = crabinfer_core::serving::gpu_memory::device_free_bytes(&device);
 
     // ── Load model + tokenizer + model info (branching on format) ──
     let mut gguf_chat_arch: Option<String> = None;
@@ -1278,7 +1264,7 @@ fn load_serving_pool(
     }
 
     // Weights only: measured before the draft model and the KV pool exist.
-    let weights_vram_bytes = match (vram_free_before_load, device_free_bytes(&device)) {
+    let weights_vram_bytes = match (vram_free_before_load, crabinfer_core::serving::gpu_memory::device_free_bytes(&device)) {
         (Some(before), Some(after)) => before.saturating_sub(after) as u64,
         _ => 0,
     };
@@ -1354,7 +1340,9 @@ fn load_serving_pool(
 
     // ── Calculate KV cache budget from measured memory (after weights loaded) ──
     // CUDA: total VRAM x --gpu-memory-utilization minus VRAM already used minus an
-    // activation reserve. Other devices: legacy RAM heuristic. The budget is split
+    // activation reserve. Metal: the GPU working-set limit instead of VRAM, the
+    // current GPU allocation as "used", and a demand cap (see kv_blocks_for).
+    // Other devices: legacy RAM heuristic. The budget is split
     // once across all workers (and the draft model share).
     let num_workers = config.workers.max(1);
     // Architecture name for error messages (config.json model_type for
@@ -1386,6 +1374,9 @@ fn load_serving_pool(
         config.gpu_memory_utilization,
         reserve,
     );
+    if budget.source == crabinfer_core::serving::gpu_memory::BudgetSource::MetalWorkingSet {
+        metal_weights_guard(&budget, config.gpu_memory_utilization, config.kv_cache_memory_bytes)?;
+    }
     if let Some(n) = config.kv_cache_memory_bytes {
         tracing::info!("KV budget pinned by --kv-cache-memory-bytes: {n} bytes (device-derived budget ignored)");
     }
@@ -1424,7 +1415,8 @@ fn load_serving_pool(
     };
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     tracing::info!(
-        "KV budget: total={:.2}GB fraction={:.2} used_now={:.2}GB reserve={:.2}GB kv={:.2}GB workers={} blocks_per_worker={} bytes_per_block={} kv_mode={}",
+        "KV budget: source={} total={:.2}GB fraction={:.2} used_now={:.2}GB reserve={:.2}GB kv={:.2}GB workers={} blocks_per_worker={} bytes_per_block={} kv_mode={}",
+        budget.source.label(),
         budget.total as f64 / GB,
         budget.fraction,
         budget.used_now as f64 / GB,
@@ -1463,6 +1455,13 @@ fn load_serving_pool(
         workers: num_workers as u64,
         kv_mode: kv_plan.kv_mode.clone(),
         weights_vram_bytes,
+        device_working_set_bytes: if budget.source
+            == crabinfer_core::serving::gpu_memory::BudgetSource::MetalWorkingSet
+        {
+            budget.total as u64
+        } else {
+            0
+        },
     };
 
     // ── host KV tier (16-05): size it after the model (and expert arena) load ──
@@ -2026,7 +2025,12 @@ pub fn kv_blocks_for(
         .with_kv_bytes_override(config.kv_cache_memory_bytes.map(|b| b as usize));
     // Expert offload (OFFL-03): KV is capped at max_batch full-length sequences
     // so the expert cache, sized last, gets the rest of VRAM.
-    let cap = config.expert_offload.then(|| {
+    // Metal (MTL-02): the same demand cap. On unified memory an unused KV pool
+    // is RAM taken from the OS and other apps, and a pool larger than every
+    // admitted sequence at full length (max_num_seqs x max_model_len) can
+    // never be used.
+    let metal = budget.source == crabinfer_core::serving::gpu_memory::BudgetSource::MetalWorkingSet;
+    let cap = (config.expert_offload || metal).then(|| {
         crabinfer_core::serving::gpu_memory::offload_kv_blocks(
             config.max_num_seqs,
             config.max_model_len.unwrap_or(model_config.max_seq_len),
@@ -2039,6 +2043,51 @@ pub fn kv_blocks_for(
         return Err(kv_floor_error(config, &split, bytes_per_block, &kv_mode, draft_frac));
     }
     Ok(KvBlockPlan { spec, bytes_per_block, kv_mode, split })
+}
+
+/// Metal weights guard (MTL-02). With a device-derived budget, refuses to
+/// start when the GPU allocation after the weight load already reaches
+/// `working_set x --gpu-memory-utilization` (no room for any KV cache), naming
+/// both sizes. With `--kv-cache-memory-bytes` pinned, only WARNs when the
+/// pinned size exceeds the working-set headroom (the user chose it).
+pub fn metal_weights_guard(
+    budget: &crabinfer_core::serving::gpu_memory::MemoryBudget,
+    gpu_memory_utilization: f64,
+    kv_cache_memory_bytes: Option<u64>,
+) -> Result<(), String> {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let allowed = (budget.total as f64 * budget.fraction) as usize;
+    match kv_cache_memory_bytes {
+        None => {
+            if budget.used_now >= allowed {
+                return Err(format!(
+                    "model needs {:.1} GiB of GPU memory but the Metal working-set budget is {:.1} GiB \
+                     (recommendedMaxWorkingSetSize {:.1} GiB x --gpu-memory-utilization {}); \
+                     use a smaller quantization or model",
+                    budget.used_now as f64 / GIB,
+                    allowed as f64 / GIB,
+                    budget.total as f64 / GIB,
+                    gpu_memory_utilization,
+                ));
+            }
+        }
+        Some(pinned) => {
+            let headroom = allowed.saturating_sub(budget.used_now).saturating_sub(budget.activation_reserve);
+            if pinned as usize > headroom {
+                tracing::warn!(
+                    "--kv-cache-memory-bytes {pinned} ({:.2} GiB) exceeds the Metal working-set headroom {:.2} GiB \
+                     (recommendedMaxWorkingSetSize {:.1} GiB x {} minus {:.2} GiB allocated minus {:.2} GiB reserve)",
+                    pinned as f64 / GIB,
+                    headroom as f64 / GIB,
+                    budget.total as f64 / GIB,
+                    budget.fraction,
+                    budget.used_now as f64 / GIB,
+                    budget.activation_reserve as f64 / GIB,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Startup error for a KV budget below the per-worker (or draft) block
@@ -2884,5 +2933,69 @@ mod tests {
         let err = super::kv_blocks_for(&mk(floor * 2, 1), &mc, 6, candle_core::DType::F16, &budget, Some(0.01))
             .unwrap_err();
         assert!(err.contains("draft"), "{err}");
+    }
+
+    /// MTL-02: a Metal working-set budget caps the KV pool at max_num_seqs
+    /// full-length sequences; a RAM-heuristic budget of the same size does not.
+    #[test]
+    fn kv_blocks_for_caps_metal_working_set() {
+        use crabinfer_core::serving::gpu_memory::{metal_budget, offload_kv_blocks, BudgetSource, MemoryBudget};
+        use crabinfer_core::serving::models::ModelConfig;
+        const GIB: usize = 1 << 30;
+        let mc = ModelConfig {
+            hidden_size: 512,
+            intermediate_size: 1024,
+            num_heads: 8,
+            num_kv_heads: 4,
+            num_layers: 6,
+            head_size: 64,
+            vocab_size: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_dim: 64,
+            max_seq_len: 1024,
+        };
+        let cfg = super::ServerConfig {
+            kv_cache_dtype: "fp16".to_string(),
+            max_num_seqs: 4,
+            max_model_len: Some(1000),
+            ..super::ServerConfig::default()
+        };
+        let metal = metal_budget(96 * GIB, 2 * GIB, 0.9, GIB);
+        let p = super::kv_blocks_for(&cfg, &mc, 6, candle_core::DType::F16, &metal, None).unwrap();
+        let budget_blocks = (metal.kv_bytes() / p.bytes_per_block).min(crabinfer_core::serving::gpu_memory::MAX_BLOCKS_PER_WORKER);
+        let demand = 4 * 1000usize.div_ceil(16);
+        assert_eq!(offload_kv_blocks(4, 1000, 16), demand);
+        assert_eq!(p.split.blocks_per_worker, budget_blocks.min(demand));
+        assert_eq!(p.split.blocks_per_worker, 252);
+
+        // Same numbers labelled as the RAM heuristic: no cap.
+        let ram = MemoryBudget { source: BudgetSource::RamHeuristic, ..metal.clone() };
+        let q = super::kv_blocks_for(&cfg, &mc, 6, candle_core::DType::F16, &ram, None).unwrap();
+        assert_eq!(q.split.blocks_per_worker, budget_blocks);
+        assert!(q.split.blocks_per_worker > p.split.blocks_per_worker);
+
+        // Without --max-model-len the model's max_seq_len (1024) is the length.
+        let cfg2 = super::ServerConfig { max_model_len: None, ..cfg.clone() };
+        let p2 = super::kv_blocks_for(&cfg2, &mc, 6, candle_core::DType::F16, &metal, None).unwrap();
+        assert_eq!(p2.split.blocks_per_worker, 4 * 64);
+    }
+
+    /// MTL-02 weights guard: refuse when the allocation after the load already
+    /// reaches working_set x fraction, naming both sizes; a pinned KV size only warns.
+    #[test]
+    fn metal_weights_guard_refuses_oversize_model() {
+        use crabinfer_core::serving::gpu_memory::metal_budget;
+        const GIB: usize = 1 << 30;
+        assert!(super::metal_weights_guard(&metal_budget(96 * GIB, 40 * GIB, 0.9, GIB), 0.9, None).is_ok());
+        let b = metal_budget(16 * GIB, 15 * GIB, 0.9, GIB);
+        let err = super::metal_weights_guard(&b, 0.9, None).unwrap_err();
+        assert!(err.contains("model needs 15.0 GiB"), "{err}");
+        assert!(err.contains("working-set budget is 14.4 GiB"), "{err}");
+        assert!(err.contains("recommendedMaxWorkingSetSize 16.0 GiB"), "{err}");
+        assert!(err.contains("--gpu-memory-utilization 0.9"), "{err}");
+        assert!(err.contains("smaller quantization or model"), "{err}");
+        // Pinned --kv-cache-memory-bytes: never refuses (WARN only).
+        assert!(super::metal_weights_guard(&b, 0.9, Some(1 << 30)).is_ok());
     }
 }

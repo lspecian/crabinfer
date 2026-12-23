@@ -177,6 +177,23 @@ pub fn pinned_gauge_text() -> String {
     )
 }
 
+/// GPU memory gauges: weights taken by the load (startup), the Metal
+/// working-set limit (startup; 0 off Metal) and the live GPU allocation
+/// (Metal `currentAllocatedSize`, read without a sync; 0 off Metal).
+pub fn gpu_memory_gauge_text(weights_vram_bytes: u64, working_set_bytes: u64, allocated_bytes: u64) -> String {
+    format!(
+        "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 on CPU).\n\
+         # TYPE crabinfer_model_weights_vram_bytes gauge\n\
+         crabinfer_model_weights_vram_bytes {weights_vram_bytes}\n\
+         # HELP crabinfer_gpu_working_set_bytes Metal recommendedMaxWorkingSetSize used for the KV budget (0 off Metal).\n\
+         # TYPE crabinfer_gpu_working_set_bytes gauge\n\
+         crabinfer_gpu_working_set_bytes {working_set_bytes}\n\
+         # HELP crabinfer_gpu_allocated_bytes Live Metal GPU allocation, currentAllocatedSize (0 off Metal).\n\
+         # TYPE crabinfer_gpu_allocated_bytes gauge\n\
+         crabinfer_gpu_allocated_bytes {allocated_bytes}\n"
+    )
+}
+
 /// KV mode and bytes-per-block gauges (from the startup KvBudgetReport).
 pub fn kv_mode_gauge_text(kv_mode: &str, bytes_per_block: u64) -> String {
     format!(
@@ -428,11 +445,12 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                     b.budget_bytes
                 ));
                 out.push_str(&kv_mode_gauge_text(&b.kv_mode, b.bytes_per_block));
-                out.push_str(&format!(
-                    "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 off CUDA).\n\
-                     # TYPE crabinfer_model_weights_vram_bytes gauge\n\
-                     crabinfer_model_weights_vram_bytes {}\n",
-                    b.weights_vram_bytes
+                let gpu_allocated = crabinfer_core::serving::gpu_memory::device_allocated_bytes(&loaded.device)
+                    .unwrap_or(0) as u64;
+                out.push_str(&gpu_memory_gauge_text(
+                    b.weights_vram_bytes,
+                    b.device_working_set_bytes,
+                    gpu_allocated,
                 ));
             }
             out.push_str(&format!(
@@ -965,6 +983,24 @@ mod kv_mode_tests {
         assert!(t.contains("crabinfer_kv_cache_dtype{dtype=\"int8\"} 1\n"), "{t}");
         assert!(t.contains("# TYPE crabinfer_kv_bytes_per_block gauge"));
         assert!(t.contains("crabinfer_kv_bytes_per_block 4352\n"), "{t}");
+    }
+
+    #[test]
+    fn metrics_exposes_gpu_memory_gauges() {
+        let t = gpu_memory_gauge_text(1 << 30, 96 << 30, 3 << 30);
+        for name in ["crabinfer_model_weights_vram_bytes", "crabinfer_gpu_working_set_bytes", "crabinfer_gpu_allocated_bytes"] {
+            assert!(t.contains(&format!("# HELP {name} ")), "{name}\n{t}");
+            assert!(t.contains(&format!("# TYPE {name} gauge\n")), "{name}\n{t}");
+        }
+        assert!(t.contains("crabinfer_model_weights_vram_bytes 1073741824\n"), "{t}");
+        assert!(t.contains("crabinfer_gpu_working_set_bytes 103079215104\n"), "{t}");
+        assert!(t.contains("crabinfer_gpu_allocated_bytes 3221225472\n"), "{t}");
+        assert!(t.contains("(0 on CPU)"), "{t}");
+        assert!(!t.contains("0 off CUDA"), "{t}");
+        // Off Metal both new series render as 0 (stable scrapes).
+        let cpu = gpu_memory_gauge_text(0, 0, 0);
+        assert!(cpu.contains("crabinfer_gpu_working_set_bytes 0\n"));
+        assert!(cpu.contains("crabinfer_gpu_allocated_bytes 0\n"));
     }
 }
 

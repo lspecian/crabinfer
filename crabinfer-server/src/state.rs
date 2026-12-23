@@ -138,8 +138,11 @@ pub struct KvBudgetReport {
     /// Resolved KV mode label (fp16, bf16, f32, int8, k8v4).
     pub kv_mode: String,
     /// GPU free-memory drop around the model load, before the draft model and
-    /// the KV pool (weights only; 0 off CUDA).
+    /// the KV pool (weights only; 0 on CPU).
     pub weights_vram_bytes: u64,
+    /// Metal `recommendedMaxWorkingSetSize` the KV budget was derived from
+    /// (0 off Metal).
+    pub device_working_set_bytes: u64,
 }
 
 // ─── Histogram ────────────────────────────────────────────────────────────
