@@ -355,6 +355,13 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // 23-08: a hybrid recurrent GGUF (qwen4exp) implies --serving; refused
+    // flags fail here, before any weight load.
+    if let Err(e) = crabinfer_server::resolve_hybrid_serving(&mut server_config) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+
     // global() is the process default; per-AppState accounting uses
     // AppState.host_ram. Set it from the flags here (never in build_state).
     crabinfer_server::apply_host_ram_flags_to_global(&server_config);

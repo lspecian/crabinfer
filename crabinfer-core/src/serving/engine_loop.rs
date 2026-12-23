@@ -747,7 +747,7 @@ impl EngineHandle {
         tokenizer: Tokenizer,
         eos_token_id: u32,
         device: Device,
-        config: ServingEngineConfig,
+        mut config: ServingEngineConfig,
         spec: Option<SpecSetup>,
     ) -> CandleResult<(ServingEngineInner, Self)> {
         // 20-03: on Metal the "host" KV tier would copy blocks within the same
@@ -758,6 +758,34 @@ impl EngineHandle {
                 "host KV tier is not supported on Metal (unified memory); preemption recomputes instead"
                     .into(),
             ));
+        }
+
+        // 23-08 (QWN4-05), defence in depth for callers other than the server:
+        // a hybrid recurrent model keeps state the KV blocks do not carry, so
+        // a prefix-cache hit, a draft rollback or a swapped/restored block
+        // would silently corrupt it. Speculation and the host tier are
+        // refused; the prefix cache is forced off (the default config has it on).
+        if model.is_hybrid_recurrent() {
+            if let Some(s) = spec.as_ref().filter(|s| s.config.mode != SpecMode::Off || s.draft.is_some()) {
+                return Err(candle_core::Error::Msg(format!(
+                    "speculative decoding is not supported for hybrid recurrent models (spec mode {:?}): draft rollback \
+                     needs recurrent-state snapshots (QWN4-09)",
+                    s.config.mode
+                )));
+            }
+            if config.host_kv.is_some() {
+                return Err(candle_core::Error::Msg(
+                    "the host KV tier is not supported for hybrid recurrent models: restored KV blocks would not \
+                     carry the recurrent state (QWN4-05)"
+                        .into(),
+                ));
+            }
+            if config.enable_prefix_cache {
+                tracing::warn!(
+                    "hybrid recurrent model: prefix cache forced off (the recurrent state is not cached with KV blocks, QWN4-09)"
+                );
+                config.enable_prefix_cache = false;
+            }
         }
 
         // Extract the embedding table before the model is moved into the
@@ -3637,6 +3665,13 @@ pub(crate) fn check_kv_quant_supported(
     kv_quant_device_rule(mode, kind)?;
     if !model.supports_quantized_kv() {
         let c = model.config();
+        if model.is_hybrid_recurrent() {
+            return Err(format!(
+                "--kv {mode} is not supported for this hybrid recurrent model (qwen4exp: recurrent state outside \
+                 the paged KV cache, {} attention KV layers; quantized KV not validated, QWN4-05); use --kv auto",
+                c.num_layers,
+            ));
+        }
         return Err(format!(
             "--kv {mode} is not supported for this model architecture ({} layers, {} kv heads, \
              head_size {}): this model does not route through PagedAttentionLayer quant dispatch \

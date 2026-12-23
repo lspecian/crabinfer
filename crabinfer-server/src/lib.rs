@@ -327,6 +327,289 @@ recomputed instead. Remove the flag or pass --host-kv-cache-mib 0"
     Ok(())
 }
 
+// ─── hybrid recurrent models (23-08, QWN4-05) ─────────────────────────────
+
+/// GGUF architectures whose models keep recurrent state outside the paged KV
+/// cache (model-owned, per sequence: Gated DeltaNet conv + delta state, PLE
+/// history, the QSA indexer pool). Reusing cached KV blocks, drafting and
+/// rolling back, swapping KV blocks out, or quantizing KV are all unsafe or
+/// unvalidated for them: the prefix cache and speculation are forced off,
+/// quantized KV and swap/host-tier preemption are refused (QWN4-05). Prefix
+/// reuse and spec rollback with state snapshots are QWN4-09.
+pub const HYBRID_RECURRENT_ARCHS: &[&str] = &["qwen4exp"];
+
+/// Whether `arch` (GGUF `general.architecture`) is in [`HYBRID_RECURRENT_ARCHS`].
+pub fn is_hybrid_arch(arch: &str) -> bool {
+    HYBRID_RECURRENT_ARCHS.contains(&arch)
+}
+
+/// `general.architecture` of a GGUF file, read from the header only (the
+/// key-value section is scanned until the key is found; no tensor info, no
+/// weights). `None` for non-GGUF files, GGUF v1, or a header without the key.
+pub fn gguf_architecture(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    fn u32_(r: &mut impl Read) -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+    fn u64_(r: &mut impl Read) -> Option<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+    fn skip(r: &mut impl Read, n: u64) -> Option<()> {
+        (std::io::copy(&mut r.take(n), &mut std::io::sink()).ok()? == n).then_some(())
+    }
+    fn string(r: &mut impl Read) -> Option<String> {
+        let n = u64_(r)?;
+        if n > 1 << 20 {
+            return None;
+        }
+        let mut b = vec![0u8; n as usize];
+        r.read_exact(&mut b).ok()?;
+        String::from_utf8(b).ok()
+    }
+    /// Skip one value of GGUF type `ty`.
+    fn skip_value(r: &mut impl Read, ty: u32, depth: u32) -> Option<()> {
+        match ty {
+            0 | 1 | 7 => skip(r, 1),
+            2 | 3 => skip(r, 2),
+            4 | 5 | 6 => skip(r, 4),
+            10 | 11 | 12 => skip(r, 8),
+            8 => {
+                let n = u64_(r)?;
+                skip(r, n)
+            }
+            9 if depth < 2 => {
+                let elem = u32_(r)?;
+                let n = u64_(r)?;
+                match elem {
+                    0 | 1 | 7 => skip(r, n),
+                    2 | 3 => skip(r, n.checked_mul(2)?),
+                    4 | 5 | 6 => skip(r, n.checked_mul(4)?),
+                    10 | 11 | 12 => skip(r, n.checked_mul(8)?),
+                    _ => (0..n).try_for_each(|_| skip_value(r, elem, depth + 1)),
+                }
+            }
+            _ => None,
+        }
+    }
+    let mut r = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    if u32_(&mut r)? != 0x4655_4747 {
+        return None; // "GGUF" little-endian
+    }
+    if !matches!(u32_(&mut r)?, 2 | 3) {
+        return None;
+    }
+    let _tensors = u64_(&mut r)?;
+    let kvs = u64_(&mut r)?;
+    for _ in 0..kvs {
+        let key = string(&mut r)?;
+        let ty = u32_(&mut r)?;
+        if key == "general.architecture" {
+            return (ty == 8).then(|| string(&mut r)).flatten();
+        }
+        skip_value(&mut r, ty, 0)?;
+    }
+    None
+}
+
+/// What [`check_hybrid_serving_flags`] forces for a hybrid recurrent model.
+/// `Default` (`hybrid = false`) changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HybridOverrides {
+    pub hybrid: bool,
+    /// The GGUF architecture (empty when not hybrid).
+    pub arch: String,
+    /// Prefix cache forced off (even when the user did not pass --disable-prefix-cache).
+    pub force_prefix_cache_off: bool,
+    /// Speculation resolved to off (`--spec` unset or `auto`).
+    pub spec_off: bool,
+    /// `--workers` forced to this value (Some(1) when more were asked for).
+    pub workers: Option<usize>,
+    /// `--max-num-seqs` clamped to this value (the state-pool capacity).
+    pub max_num_seqs: Option<usize>,
+    /// Recurrent state slots (`CRABINFER_QWEN4_STATE_SLOTS`, default 16).
+    pub state_slots: usize,
+    /// One line per forced decision, logged once at load (`info`).
+    pub notes: Vec<String>,
+    /// Forced decisions that override an explicit user value (`warn`).
+    pub warnings: Vec<String>,
+}
+
+impl HybridOverrides {
+    /// Write the forced values into `cfg` (no-op when not hybrid).
+    pub fn apply(&self, cfg: &mut ServerConfig) {
+        if !self.hybrid {
+            return;
+        }
+        if self.force_prefix_cache_off {
+            cfg.disable_prefix_cache = true;
+        }
+        if self.spec_off {
+            cfg.spec = Some("off".to_string());
+        }
+        if let Some(w) = self.workers {
+            cfg.workers = w;
+        }
+        if let Some(n) = self.max_num_seqs {
+            cfg.max_num_seqs = n;
+        }
+    }
+
+    /// Log every forced decision (call once per load).
+    pub fn log(&self) {
+        for n in &self.notes {
+            tracing::info!("{n}");
+        }
+        for w in &self.warnings {
+            tracing::warn!("{w}");
+        }
+    }
+}
+
+/// Recurrent state slots the hybrid model will allocate: the same
+/// `CRABINFER_QWEN4_STATE_SLOTS` rule the model applies at load.
+pub fn hybrid_state_slots() -> Result<usize, String> {
+    crabinfer_core::serving::models::qwen4_state::state_slots_from_env().map_err(|e| e.to_string())
+}
+
+/// QWN4-05 gate for hybrid recurrent models (see [`HYBRID_RECURRENT_ARCHS`]).
+/// Pure in `config` and `arch` apart from the state slot count read from the
+/// environment ([`hybrid_state_slots`]); see [`check_hybrid_serving_flags_with`].
+pub fn check_hybrid_serving_flags(config: &ServerConfig, arch: &str) -> Result<HybridOverrides, String> {
+    if !is_hybrid_arch(arch) {
+        return Ok(HybridOverrides::default());
+    }
+    check_hybrid_serving_flags_with(config, arch, hybrid_state_slots()?)
+}
+
+/// [`check_hybrid_serving_flags`] with an explicit slot count. For a hybrid
+/// `arch`:
+/// - `--spec` unset or `auto`: speculation off. An explicit `ngram|mtp|model`
+///   or any `--draft-model`: error (draft rollback needs state snapshots, QWN4-09).
+/// - `--kv int8|k8v4`: error; `auto` and float modes are fine.
+/// - `--swap-space > 0` or a requested host KV tier: error (preemption recomputes).
+/// - prefix cache: forced off, never an error.
+/// - `--workers > 1`: forced to 1 (one state pool per process). TP/PP > 1:
+///   error (the runner is single-device).
+/// - `--max-num-seqs` above the slot count: clamped to it.
+///
+/// A non-hybrid `arch` returns `HybridOverrides::default()`.
+pub fn check_hybrid_serving_flags_with(
+    config: &ServerConfig,
+    arch: &str,
+    state_slots: usize,
+) -> Result<HybridOverrides, String> {
+    use crabinfer_core::serving::draft::SpecMode;
+    use crabinfer_core::serving::quantization::KVCacheDType;
+    if !is_hybrid_arch(arch) {
+        return Ok(HybridOverrides::default());
+    }
+    let mut o = HybridOverrides { hybrid: true, arch: arch.to_string(), state_slots, ..Default::default() };
+
+    // Speculative decoding.
+    if config.draft_model_path.is_some() {
+        return Err(format!(
+            "speculative decoding is not supported for {arch}: draft rollback needs recurrent-state snapshots (QWN4-09); remove --spec/--draft-model"
+        ));
+    }
+    match config.resolve_spec_mode().map_err(|e| format!("Invalid --spec: {e}"))? {
+        SpecMode::Off => o.spec_off = true,
+        SpecMode::Auto => {
+            o.spec_off = true;
+            o.notes.push(format!(
+                "{arch}: speculative decoding off (--spec auto resolves to none; draft rollback needs recurrent-state snapshots, QWN4-09)"
+            ));
+        }
+        SpecMode::Fixed(_) => {
+            return Err(format!(
+                "speculative decoding is not supported for {arch}: draft rollback needs recurrent-state snapshots (QWN4-09); remove --spec/--draft-model"
+            ));
+        }
+    }
+
+    // KV cache mode.
+    let kv: KVCacheDType = config.kv_cache_dtype.parse().map_err(|e: String| format!("Invalid KV cache dtype: {e}"))?;
+    if matches!(kv, KVCacheDType::Int8 | KVCacheDType::K8V4) {
+        return Err(format!(
+            "quantized KV (--kv {}) is not supported for {arch} (hybrid recurrent model; not validated, QWN4-05); use --kv auto",
+            config.kv_cache_dtype.trim().to_lowercase()
+        ));
+    }
+
+    // Swap / host KV tier preemption.
+    let host_requested = match config.host_kv_cache_mib.as_deref() {
+        Some(h) => !matches!(config::parse_host_kv_cache_mib(h)?, HostKvSize::Mib(0)),
+        None => false,
+    };
+    if config.swap_space > 0.0 || host_requested {
+        return Err(format!(
+            "--swap-space / --host-kv-cache-mib are not supported for {arch}: swapped KV blocks would not carry the \
+             recurrent state, so preemption recomputes for hybrid models (QWN4-05; state snapshots are QWN4-09); \
+             remove the flag or pass --host-kv-cache-mib 0"
+        ));
+    }
+
+    // Parallelism.
+    if config.tensor_parallel_size > 1 || config.pipeline_parallel_stages > 1 {
+        return Err(format!(
+            "--tensor-parallel-size / --pipeline-parallel-stages > 1 are not supported for {arch} (single-device runner \
+             with a model-owned recurrent state pool)"
+        ));
+    }
+    if config.workers > 1 {
+        o.workers = Some(1);
+        o.warnings.push(format!(
+            "{arch}: --workers {} forced to 1 (one recurrent state pool of {state_slots} slots per process)",
+            config.workers
+        ));
+    }
+
+    // Prefix cache: always off.
+    o.force_prefix_cache_off = true;
+    o.notes.push(format!(
+        "{arch}: prefix cache disabled (recurrent state is not cached with KV blocks, QWN4-09)"
+    ));
+
+    // Concurrency: one state slot per running sequence.
+    if config.max_num_seqs > state_slots {
+        o.max_num_seqs = Some(state_slots);
+        o.notes.push(format!(
+            "{arch}: max_num_seqs {} clamped to {state_slots} recurrent state slots (CRABINFER_QWEN4_STATE_SLOTS)",
+            config.max_num_seqs
+        ));
+    }
+    Ok(o)
+}
+
+/// Serve auto-selection for hybrid models (shared by `crabinfer serve`, the
+/// `crabinfer-server` binary and [`run_server`]). Reads the GGUF arch of a
+/// local model file; for a hybrid arch sets `config.serving = true` (the
+/// legacy engine cannot load it) and runs [`check_hybrid_serving_flags`] so a
+/// refused flag fails before anything heavy. Returns the overrides (None:
+/// not a local GGUF file, or not hybrid). Does not apply them: the loader
+/// does, and logs them once.
+pub fn resolve_hybrid_serving(config: &mut ServerConfig) -> Result<Option<HybridOverrides>, String> {
+    if crabinfer_core::serving::hub_download::is_hf_repo_id(&config.model_path) {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(&config.model_path);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let Some(arch) = gguf_architecture(path) else { return Ok(None) };
+    if !is_hybrid_arch(&arch) {
+        return Ok(None);
+    }
+    if !config.serving {
+        tracing::info!("{arch} needs the serving engine; --serving implied");
+        config.serving = true;
+    }
+    check_hybrid_serving_flags(config, &arch).map(Some)
+}
+
 /// `auto` host KV budget: `min(8 GiB, 0.4 * (available - floor))` rounded
 /// down to 256 MiB; 0 when that is under 512 MiB.
 pub fn auto_host_kv_budget(available: u64, floor: u64) -> u64 {
@@ -404,6 +687,9 @@ pub fn apply_host_ram_flags_to_global(config: &ServerConfig) {
 /// compatible endpoints until a SIGINT is received.
 pub async fn run_server(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     config::apply_env_overrides(&mut config);
+    // 23-08: a hybrid recurrent GGUF (qwen4exp) implies the serving engine;
+    // refused flags fail here, before the load.
+    resolve_hybrid_serving(&mut config)?;
     // HF repo ids are downloaded here, on the server's runtime (no nested
     // runtime in the load path); the loader only sees local paths.
     if config.serving {
@@ -592,6 +878,12 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
         (None, Some(slot), meta)
         }
     } else {
+        if let Some(arch) = gguf_architecture(std::path::Path::new(&config.model_path)).filter(|a| is_hybrid_arch(a)) {
+            return Err(format!(
+                "{arch} needs the serving engine (set serving = true; resolve_hybrid_serving does this for the binaries)"
+            )
+            .into());
+        }
         let (engine, model_info, model_id) = load_legacy_engine(config)?;
         tracing::info!("Model loaded: {} ({}, {})", model_id, model_info.architecture, model_info.quantization);
         let meta = state::StaticModelMeta {
@@ -599,6 +891,8 @@ pub fn build_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::
             tokenizer: None,
             chat_template_arch: model_info.architecture.clone(),
             max_model_len: config.context_length as usize,
+            // Legacy engine: no prefix cache, no speculation.
+            features: state::ModelFeatures::default(),
         };
         (Some(engine), None, meta)
     };
@@ -1040,6 +1334,25 @@ fn load_serving_pool(
     let model_path = resolved_model_path.as_path();
     let is_safetensors = crabinfer_core::serving::safetensors_loader::is_safetensors_dir(model_path);
 
+    // ── 23-08 hybrid recurrent gate (QWN4-05), from the GGUF header before
+    // any weight load: refused flags fail here; prefix cache, speculation,
+    // workers and max_num_seqs are forced on a config copy every later step uses.
+    let gguf_arch = if is_safetensors { None } else { gguf_architecture(model_path) };
+    let hybrid = match gguf_arch.as_deref() {
+        Some(a) => check_hybrid_serving_flags(config, a)?,
+        None => HybridOverrides::default(),
+    };
+    let hybrid_config_storage;
+    let config = if hybrid.hybrid {
+        hybrid.log();
+        let mut c = config.clone();
+        hybrid.apply(&mut c);
+        hybrid_config_storage = c;
+        &hybrid_config_storage
+    } else {
+        config
+    };
+
     // ── Select device ──
     let device = if config.cpu {
         candle_core::Device::Cpu
@@ -1107,6 +1420,7 @@ fn load_serving_pool(
 
     // ── Load model + tokenizer + model info (branching on format) ──
     let mut gguf_chat_arch: Option<String> = None;
+    let mut hybrid_state: Option<HybridStateInfo> = None;
     let (model, mut model_info, model_id, tokenizer, eos_token_ids) = if is_safetensors {
         tracing::info!("Detected HuggingFace safetensors directory");
         tracing::info!("Loading paged-attention model from safetensors...");
@@ -1245,8 +1559,17 @@ fn load_serving_pool(
         }
         let mut file = std::fs::File::open(model_path)
             .map_err(|e| format!("Failed to open model file: {e}"))?;
-        let ct = gguf_file::Content::read(&mut file)
-            .map_err(|e| format!("Failed to read GGUF content: {e}"))?;
+        // qwen4exp: read through read_qwen4_gguf so IQ quants get the
+        // bartowski refusal message instead of candle's "unknown dtype".
+        let ct = if hybrid.hybrid {
+            crabinfer_core::serving::models::qwen4::read_qwen4_gguf(&mut file)
+                .map_err(|e| format!("Failed to read GGUF content: {e}"))?
+        } else {
+            gguf_file::Content::read(&mut file).map_err(|e| format!("Failed to read GGUF content: {e}"))?
+        };
+        if hybrid.hybrid {
+            hybrid_state = Some(HybridStateInfo::from_gguf(&ct)?);
+        }
 
         let model_info = extract_model_info(&ct, model_path)?;
         let gguf_template = gguf_chat_template(&ct);
@@ -1314,6 +1637,7 @@ fn load_serving_pool(
                     autofit: None,
                     offload: None,
                     host_kv: None,
+                    features: Default::default(),
                 });
             }
         }
@@ -1326,6 +1650,30 @@ fn load_serving_pool(
     };
     if weights_vram_bytes > 0 {
         tracing::info!("Model weights VRAM: {:.3} GiB", weights_vram_bytes as f64 / (1u64 << 30) as f64);
+    }
+    // 23-08: the loaded runner must agree with the arch list, so a hybrid
+    // model can never be served through a path that skipped the gate.
+    if model.is_hybrid_recurrent() != hybrid.hybrid {
+        return Err(format!(
+            "{}: the model {} recurrent state outside the paged KV cache but the hybrid gate classified the file as {} \
+             (HYBRID_RECURRENT_ARCHS = {HYBRID_RECURRENT_ARCHS:?})",
+            gguf_arch.as_deref().unwrap_or("model"),
+            if model.is_hybrid_recurrent() { "keeps" } else { "keeps no" },
+            if hybrid.hybrid { "hybrid" } else { "not hybrid" },
+        )
+        .into());
+    }
+    if let Some(hs) = hybrid_state.as_ref() {
+        // The PLE table is host-resident (mmap row gather): it is not part of
+        // the GPU allocation measured above (used for the Metal weights guard
+        // and the KV budget), but it does take host RAM.
+        const GIB: f64 = (1u64 << 30) as f64;
+        tracing::info!(
+            "{}: weights on the GPU {:.2} GiB (measured), host-resident PLE table {:.2} GiB (mmap, host RAM; not counted as GPU weights)",
+            hybrid.arch,
+            weights_vram_bytes as f64 / GIB,
+            hs.ple_host_bytes as f64 / GIB,
+        );
     }
 
     let model_config = model.config().clone();
@@ -1433,6 +1781,30 @@ fn load_serving_pool(
     if budget.source == crabinfer_core::serving::gpu_memory::BudgetSource::MetalWorkingSet {
         metal_weights_guard(&budget, config.gpu_memory_utilization, config.kv_cache_memory_bytes)?;
     }
+    // 23-08: reserve the recurrent state pool before sizing the KV pool. The
+    // pool allocates lazily, so it is not in `used_now` yet; every slot can
+    // hold a sequence of the effective max_model_len (the indexer pool grows
+    // with it), and at most max_num_seqs slots are live at once.
+    let budget = match hybrid_state.as_ref() {
+        Some(hs) => {
+            let max_len = config.max_model_len.unwrap_or(model_config.max_seq_len);
+            let live_slots = hybrid.state_slots.min(config.max_num_seqs.max(1));
+            let per_slot = hs.layout.bytes_per_slot(max_len);
+            let reserved = per_slot.saturating_mul(live_slots as u64);
+            const MB: f64 = 1e6;
+            tracing::info!(
+                "qwen4 state: {live_slots} slots x {:.1} MB = {:.1} MB reserved (max_model_len {max_len}, {} slots configured)",
+                per_slot as f64 / MB,
+                reserved as f64 / MB,
+                hybrid.state_slots,
+            );
+            crabinfer_core::serving::gpu_memory::MemoryBudget {
+                used_now: budget.used_now.saturating_add(reserved as usize),
+                ..budget
+            }
+        }
+        None => budget,
+    };
     if let Some(n) = config.kv_cache_memory_bytes {
         tracing::info!("KV budget pinned by --kv-cache-memory-bytes: {n} bytes (device-derived budget ignored)");
     }
@@ -1708,6 +2080,13 @@ fn load_serving_pool(
         spec_config.max_verify_rows
     );
 
+    // /metrics capability flags from the effective engine config (23-08).
+    let features = state::ModelFeatures {
+        hybrid_recurrent: hybrid.hybrid,
+        prefix_cache_enabled: engine_config.enable_prefix_cache,
+        spec_enabled: spec_config.mode != crabinfer_core::serving::draft::SpecMode::Off,
+    };
+
     let draft_state = match (draft_model, draft_info) {
         (Some(draft_model), Some(draft_blocks)) => {
             use crabinfer_core::serving::speculative::{SpeculativeConfig, SpeculativeState};
@@ -1848,7 +2227,33 @@ fn load_serving_pool(
         autofit: None,
         offload: offload_state,
         host_kv: Some(host_kv_report),
+        features,
     })
+}
+
+/// Recurrent state facts of a hybrid GGUF, read from its metadata before the
+/// weight load (23-08 memory sizing).
+struct HybridStateInfo {
+    /// Slot layout (the same one the model builds); `bytes_per_slot(max_len)`.
+    layout: crabinfer_core::serving::models::qwen4_state::StateLayout,
+    /// Bytes of the host-resident `per_layer_token_embd` table (0 if absent).
+    ple_host_bytes: u64,
+}
+
+impl HybridStateInfo {
+    fn from_gguf(ct: &candle_core::quantized::gguf_file::Content) -> Result<Self, String> {
+        let c = crabinfer_core::serving::models::qwen4::Qwen4Config::from_gguf(ct)
+            .map_err(|e| format!("qwen4exp config: {e}"))?;
+        let ple_host_bytes = ct
+            .tensor_infos
+            .get("per_layer_token_embd.weight")
+            .map(|t| {
+                let dt = t.ggml_dtype;
+                (t.shape.elem_count() / dt.block_size() * dt.type_size()) as u64
+            })
+            .unwrap_or(0);
+        Ok(Self { layout: crabinfer_core::serving::models::qwen4_state::StateLayout::new(&c), ple_host_bytes })
+    }
 }
 
 /// Outcome of the startup expert-profile lookup.
@@ -3145,5 +3550,282 @@ mod tests {
         assert!(err.contains("smaller quantization or model"), "{err}");
         // Pinned --kv-cache-memory-bytes: never refuses (WARN only).
         assert!(super::metal_weights_guard(&b, 0.9, Some(1 << 30)).is_ok());
+    }
+}
+
+/// 23-08 (QWN4-05): the hybrid recurrent gate, serve auto-selection and the
+/// load path on the tiny qwen4exp fixture.
+#[cfg(test)]
+mod hybrid_gate_tests {
+    use super::*;
+    use crabinfer_core::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
+
+    const SLOTS: usize = 16;
+
+    fn gate(c: &ServerConfig) -> Result<HybridOverrides, String> {
+        check_hybrid_serving_flags_with(c, "qwen4exp", SLOTS)
+    }
+
+    #[test]
+    fn hybrid_gate_default_config_forces_prefix_and_spec_off() {
+        let c = ServerConfig::default();
+        let o = gate(&c).expect("defaults are accepted");
+        assert!(o.hybrid && o.force_prefix_cache_off && o.spec_off, "{o:?}");
+        assert_eq!(o.workers, None);
+        // Default max_num_seqs 64 > 16 slots.
+        assert_eq!(o.max_num_seqs, Some(SLOTS));
+        assert!(o.notes.iter().any(|n| n.contains("prefix cache disabled") && n.contains("QWN4-09")), "{:?}", o.notes);
+        assert!(o.notes.iter().any(|n| n.contains("--spec auto resolves to none")), "{:?}", o.notes);
+        let mut eff = c.clone();
+        o.apply(&mut eff);
+        assert!(eff.disable_prefix_cache);
+        assert_eq!(eff.spec.as_deref(), Some("off"));
+        assert_eq!(eff.resolve_spec_mode().unwrap(), crabinfer_core::serving::draft::SpecMode::Off);
+        assert_eq!(eff.max_num_seqs, SLOTS);
+        let f = state::ModelFeatures::from_config(&eff, true);
+        assert_eq!(f, state::ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false });
+        // `--spec auto` explicitly and `--spec off` behave like the default.
+        for s in ["auto", "AUTO", "off"] {
+            let c = ServerConfig { spec: Some(s.into()), ..Default::default() };
+            assert!(gate(&c).unwrap().spec_off, "{s}");
+        }
+        // The user's own --disable-prefix-cache is fine too.
+        let c = ServerConfig { disable_prefix_cache: true, ..Default::default() };
+        assert!(gate(&c).unwrap().force_prefix_cache_off);
+    }
+
+    #[test]
+    fn hybrid_gate_explicit_spec_is_refused() {
+        for s in ["ngram", "mtp", "model"] {
+            let c = ServerConfig { spec: Some(s.into()), ..Default::default() };
+            let e = gate(&c).unwrap_err();
+            assert!(e.contains("QWN4-09") && e.contains("qwen4exp") && e.contains("--spec"), "{s}: {e}");
+        }
+        // An invalid value still reports the parse error.
+        let c = ServerConfig { spec: Some("bogus".into()), ..Default::default() };
+        assert!(gate(&c).unwrap_err().contains("Invalid --spec"));
+    }
+
+    #[test]
+    fn hybrid_gate_draft_model_is_refused() {
+        for spec in [None, Some("off"), Some("model")] {
+            let c = ServerConfig {
+                draft_model_path: Some("/tmp/draft.gguf".into()),
+                spec: spec.map(str::to_string),
+                ..Default::default()
+            };
+            let e = gate(&c).unwrap_err();
+            assert!(e.contains("QWN4-09") && e.contains("--draft-model"), "{spec:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn hybrid_gate_quantized_kv_is_refused() {
+        for kv in ["int8", "INT8", "k8v4"] {
+            let c = ServerConfig { kv_cache_dtype: kv.into(), ..Default::default() };
+            let e = gate(&c).unwrap_err();
+            assert!(e.contains("qwen4exp") && e.contains("QWN4-05") && e.contains("--kv auto"), "{kv}: {e}");
+        }
+    }
+
+    #[test]
+    fn hybrid_gate_kv_auto_and_float_are_accepted() {
+        for kv in ["auto", "fp16", "f16"] {
+            let c = ServerConfig { kv_cache_dtype: kv.into(), ..Default::default() };
+            assert!(gate(&c).is_ok(), "{kv}");
+        }
+    }
+
+    #[test]
+    fn hybrid_gate_swap_and_host_tier_are_refused() {
+        let c = ServerConfig { swap_space: 1.0, ..Default::default() };
+        let e = gate(&c).unwrap_err();
+        assert!(e.contains("qwen4exp") && e.contains("preemption recomputes for hybrid models"), "{e}");
+        for h in ["512", "auto"] {
+            let c = ServerConfig { host_kv_cache_mib: Some(h.into()), ..Default::default() };
+            assert!(gate(&c).unwrap_err().contains("recomputes"), "{h}");
+        }
+        let c = ServerConfig { host_kv_cache_mib: Some("0".into()), swap_space: 0.0, ..Default::default() };
+        assert!(gate(&c).is_ok());
+    }
+
+    #[test]
+    fn hybrid_gate_workers_forced_to_one() {
+        let c = ServerConfig { workers: 4, ..Default::default() };
+        let o = gate(&c).unwrap();
+        assert_eq!(o.workers, Some(1));
+        assert!(o.warnings.iter().any(|w| w.contains("--workers 4 forced to 1")), "{:?}", o.warnings);
+        let mut eff = c.clone();
+        o.apply(&mut eff);
+        assert_eq!(eff.workers, 1);
+        assert_eq!(gate(&ServerConfig { workers: 1, ..Default::default() }).unwrap().workers, None);
+        // TP / PP cannot work for the single-device runner: refused.
+        for c in [
+            ServerConfig { tensor_parallel_size: 2, ..Default::default() },
+            ServerConfig { pipeline_parallel_stages: 2, ..Default::default() },
+        ] {
+            assert!(gate(&c).unwrap_err().contains("not supported for qwen4exp"));
+        }
+    }
+
+    #[test]
+    fn hybrid_gate_max_num_seqs_clamped_to_slots() {
+        let c = ServerConfig { max_num_seqs: 256, ..Default::default() };
+        let o = gate(&c).unwrap();
+        assert_eq!(o.max_num_seqs, Some(SLOTS));
+        assert!(o.notes.iter().any(|n| n.contains("max_num_seqs 256 clamped to 16")), "{:?}", o.notes);
+        let mut eff = c.clone();
+        o.apply(&mut eff);
+        assert_eq!(eff.max_num_seqs, SLOTS);
+        // At or below the slot count: unchanged.
+        for n in [8, SLOTS] {
+            let o = gate(&ServerConfig { max_num_seqs: n, ..Default::default() }).unwrap();
+            assert_eq!(o.max_num_seqs, None, "{n}");
+        }
+        // A different slot count (CRABINFER_QWEN4_STATE_SLOTS) moves the clamp.
+        let o = check_hybrid_serving_flags_with(&c, "qwen4exp", 4).unwrap();
+        assert_eq!(o.max_num_seqs, Some(4));
+    }
+
+    #[test]
+    fn hybrid_gate_non_hybrid_arch_is_unchanged() {
+        let flagged = ServerConfig {
+            spec: Some("ngram".into()),
+            kv_cache_dtype: "int8".into(),
+            swap_space: 1.0,
+            workers: 4,
+            max_num_seqs: 256,
+            ..Default::default()
+        };
+        for arch in ["llama", "qwen3moe", "qwen35moe", ""] {
+            assert!(!is_hybrid_arch(arch));
+            for c in [ServerConfig::default(), flagged.clone()] {
+                let o = check_hybrid_serving_flags(&c, arch).unwrap();
+                assert_eq!(o, HybridOverrides::default(), "{arch}");
+                let mut eff = c.clone();
+                o.apply(&mut eff);
+                assert_eq!(eff.disable_prefix_cache, c.disable_prefix_cache);
+                assert_eq!(eff.spec, c.spec);
+                assert_eq!((eff.workers, eff.max_num_seqs), (c.workers, c.max_num_seqs));
+            }
+        }
+        assert!(is_hybrid_arch("qwen4exp"));
+    }
+
+    /// Serve auto-selection: a qwen4exp GGUF implies --serving; a qwen3moe
+    /// GGUF and a llama safetensors dir are left alone.
+    #[test]
+    fn hybrid_gate_serve_auto_selection() {
+        let q4 = tempfile::tempdir().unwrap();
+        let spec = write_tiny_qwen4_gguf(q4.path(), &TinyQwen4Params::dense_f32()).unwrap();
+        assert_eq!(gguf_architecture(&spec.gguf_path).as_deref(), Some("qwen4exp"));
+        let mut c = ServerConfig { model_path: spec.gguf_path.to_string_lossy().into_owned(), ..Default::default() };
+        assert!(!c.serving);
+        let o = resolve_hybrid_serving(&mut c).unwrap().expect("hybrid");
+        assert!(c.serving, "qwen4exp must imply --serving");
+        assert!(o.hybrid && o.force_prefix_cache_off && o.spec_off);
+        // Refused flags fail fast at this point (before any load).
+        let mut bad = ServerConfig { kv_cache_dtype: "int8".into(), ..c.clone() };
+        assert!(resolve_hybrid_serving(&mut bad).unwrap_err().contains("QWN4-05"));
+
+        let moe = tempfile::tempdir().unwrap();
+        let ms = crabinfer_core::serving::testing::tiny_qwen_moe_gguf::write_tiny_qwen3moe_gguf(
+            moe.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(gguf_architecture(&ms.gguf_path).as_deref(), Some("qwen3moe"));
+        let mut c = ServerConfig { model_path: ms.gguf_path.to_string_lossy().into_owned(), ..Default::default() };
+        assert!(resolve_hybrid_serving(&mut c).unwrap().is_none());
+        assert!(!c.serving);
+
+        let ll = tempfile::tempdir().unwrap();
+        crabinfer_core::serving::testing::tiny_llama::write_tiny_llama(ll.path()).unwrap();
+        let mut c = ServerConfig { model_path: ll.path().to_string_lossy().into_owned(), ..Default::default() };
+        assert!(resolve_hybrid_serving(&mut c).unwrap().is_none());
+        assert!(!c.serving);
+        // Not GGUF / missing / HF repo ids: no arch, no change.
+        assert_eq!(gguf_architecture(&ll.path().join("config.json")), None);
+        assert_eq!(gguf_architecture(&ll.path().join("missing.gguf")), None);
+        let mut c = ServerConfig { model_path: "org/repo".into(), ..Default::default() };
+        assert!(resolve_hybrid_serving(&mut c).unwrap().is_none());
+    }
+
+    fn fixture_cfg() -> (ServerConfig, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let spec = write_tiny_qwen4_gguf(d.path(), &TinyQwen4Params::dense_f32()).unwrap();
+        let c = ServerConfig {
+            model_path: spec.gguf_path.to_string_lossy().into_owned(),
+            serving: true,
+            cpu: true,
+            enforce_eager: true,
+            max_num_batched_tokens: 256,
+            max_model_len: Some(1024),
+            dtype: "f32".into(),
+            ..ServerConfig::default()
+        };
+        (c, d)
+    }
+
+    /// The real load path on CPU: defaults (prefix cache on, `--spec auto`,
+    /// max_num_seqs 64, workers 2) come out forced, the features report
+    /// 1/0/0, and the engine generates.
+    #[test]
+    fn hybrid_gate_load_applies_overrides() {
+        use engine_slot::EngineLoader;
+        let (mut c, _d) = fixture_cfg();
+        c.workers = 2;
+        let loaded = ServingLoader { host_ram: None }.load(&c).expect("qwen4exp fixture loads on the serving engine");
+        let slots = hybrid_state_slots().unwrap();
+        assert_eq!(
+            loaded.features,
+            state::ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false }
+        );
+        assert_eq!(loaded.static_meta().features, loaded.features);
+        let eff = &loaded.effective_config;
+        assert!(eff.disable_prefix_cache);
+        assert_eq!(eff.spec.as_deref(), Some("off"));
+        assert_eq!(eff.workers, 1);
+        assert_eq!(eff.max_num_seqs, 64.min(slots));
+        assert_eq!(loaded.pool.num_workers(), 1);
+        // Lazy static metadata agrees with the eager load.
+        assert_eq!(static_meta::resolve_static_meta(&c).unwrap().features, loaded.features);
+
+        let params = crabinfer_core::serving::sequence::SamplingParams {
+            temperature: 0.0,
+            max_tokens: 6,
+            ..Default::default()
+        };
+        let mut rx = loaded.pool.submit(vec![10, 20, 30, 40, 50], params).unwrap();
+        let mut n = 0;
+        while let Some(t) = rx.blocking_recv() {
+            assert_ne!(t.finish_reason, Some(crabinfer_core::serving::sequence::FinishReason::Error));
+            n += 1;
+            if t.finish_reason.is_some() {
+                break;
+            }
+        }
+        assert_eq!(n, 6);
+        assert_eq!(loaded.pool.prefix_cache_hits(), 0);
+        loaded.pool.shutdown_and_join(std::time::Duration::from_secs(30)).unwrap();
+    }
+
+    /// Refused flags fail the load with the hybrid message (before weights).
+    #[test]
+    fn hybrid_gate_load_refuses_flags() {
+        use engine_slot::EngineLoader;
+        let (c, _d) = fixture_cfg();
+        for (bad, want) in [
+            (ServerConfig { kv_cache_dtype: "int8".into(), ..c.clone() }, "QWN4-05"),
+            (ServerConfig { spec: Some("ngram".into()), ..c.clone() }, "QWN4-09"),
+            (ServerConfig { swap_space: 1.0, ..c.clone() }, "recomputes"),
+        ] {
+            let e = ServingLoader { host_ram: None }.load(&bad).err().expect("refused");
+            assert!(e.contains(want) && e.contains("qwen4exp"), "{want}: {e}");
+        }
+        // The legacy engine cannot load qwen4exp: build_state refuses it clearly.
+        let legacy = ServerConfig { serving: false, ..c.clone() };
+        let e = build_state(&legacy).err().expect("legacy refused").to_string();
+        assert!(e.contains("needs the serving engine"), "{e}");
     }
 }
