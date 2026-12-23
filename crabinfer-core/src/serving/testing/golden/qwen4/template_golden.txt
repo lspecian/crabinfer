@@ -1,0 +1,34 @@
+tokenizer class: TokenizersBackend vocab: 248077
+eos: <|im_end|> 248046 pad: <|endoftext|> 248044
+  '<|im_start|>' -> 248045
+  '<|im_end|>' -> 248046
+  '<|endoftext|>' -> 248044
+  '<think>' -> 248068
+  '</think>' -> 248069
+  '<|vision_start|>' -> 248053
+  '<|image_pad|>' -> 248056
+  '<|vision_end|>' -> 248054
+===== default_user
+"<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068]
+===== effort_off
+"<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068, 248069]
+===== enable_thinking_false
+"<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068, 248069]
+===== effort_low_with_system
+"<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 3238, 13, 248046, 198, 248045, 8678, 198, 2523, 513, 48834, 13, 248046, 198, 248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068]
+===== multi_turn
+"<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet</think>Hello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 12675, 248046, 198, 248045, 74455, 198, 248068, 70, 3617, 248069, 9419, 0, 248046, 198, 248045, 846, 198, 1311, 68, 248046, 198, 248045, 74455, 198, 248068]
+===== multi_turn_off
+"<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 12675, 248046, 198, 248045, 74455, 198, 248068, 248069, 9419, 0, 248046, 198, 248045, 846, 198, 1311, 68, 248046, 198, 248045, 74455, 198, 248068, 248069]
+===== image_off
+"<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe this image.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ids: [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 248053, 248056, 248054, 72240, 411, 2099, 13, 248046, 198, 248045, 74455, 198, 248068, 248069]
+raw "The capital of France is" [760, 6511, 314, 9338, 369]
+raw "Write a short story about a lighthouse keeper." [7734, 264, 2716, 3255, 883, 264, 324, 55965, 51624, 13]
+raw "Explain how a hash map works, step by step." [814, 20139, 1204, 264, 5010, 2336, 4138, 11, 2923, 539, 2923, 13]
