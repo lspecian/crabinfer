@@ -2,19 +2,20 @@
 
 **Safe, memory-aware LLM inference with smart routing, tool calling, and agent runtime.**
 
-CrabInfer is a full-stack AI SDK: local GGUF inference on Apple Silicon (Metal GPU), cloud provider routing (OpenAI, Anthropic, Google, Ollama, vLLM), an autonomous agent with tool calling and MCP, and persistent memory/knowledge. Ships as a Swift SDK (iOS/macOS), Node.js binding (Electron/desktop), Rust crate, CLI, and OpenAI-compatible server.
+CrabInfer is a full-stack AI SDK: local GGUF inference on Apple Silicon (Metal GPU), cloud provider routing (OpenAI, Anthropic, Google, Ollama, vLLM), an autonomous agent with tool calling and MCP, and persistent memory/knowledge. Ships as a Swift SDK (iOS 17+, simulator-validated), Node.js binding (Electron/desktop), Rust crate, CLI, and OpenAI-compatible server.
 
 ## Quick Start
 
-### Swift (iOS / macOS)
+### Swift (iOS)
+
+The Swift package is iOS-only and is built from source with `./build.sh`; see the [iOS quickstart](docs/guides/ios-quickstart.md). It has been validated on the iOS simulator only, not yet on a physical device.
 
 ```swift
 import CrabInfer
 
-// Detect device and load a model
-let device = CrabInfer.detectDevice()
+// Detect the device, then create an engine (a non-empty model path loads the model)
+let device = CrabInfer.getDevice()
 let engine = try CrabInfer.Engine(modelPath: "/path/to/qwen3-1.7b-q4_k_m.gguf")
-try await engine.loadModel()
 
 // Stream tokens
 for try await token in engine.stream("Explain quantum computing simply") {
@@ -24,7 +25,7 @@ for try await token in engine.stream("Explain quantum computing simply") {
 // Or use the smart router (local-first, cloud fallback)
 let router = try CrabInfer.Router(
     policy: .localFirst,
-    localConfig: engineConfig,
+    localConfig: CrabInfer.Config(modelPath: "/path/to/model.gguf"),
     cloudConfigs: [CrabInfer.cloudConfig(provider: "openai", apiKey: key, model: "gpt-4o")]
 )
 let response = try await router.complete(request)
@@ -197,6 +198,9 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
 # Xcode command line tools (macOS)
 xcode-select --install
+
+# Metal Toolchain (separate download since Xcode 26; needed by ./build.sh)
+xcodebuild -downloadComponent MetalToolchain
 ```
 
 ### Build from source
@@ -211,7 +215,8 @@ cargo build -p crabinfer-core --features "metal,providers"
 # Build Node.js binding
 cd crabinfer-node && npm run build
 
-# Build iOS XCFramework
+# Build the iOS SDK: CrabInferCore.xcframework (device + simulator slices),
+# Swift bindings and per-SDK metallibs
 ./build.sh
 
 # Run tests (195 unit tests + integration)

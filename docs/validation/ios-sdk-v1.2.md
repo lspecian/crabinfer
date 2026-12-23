@@ -5,6 +5,8 @@ Branch: v1.2-p19
 
 Everything below ran on the iOS simulator on an M4 Max host. Nothing was run on a physical iPhone or iPad (see "Not verified").
 
+> **Update (19-02c):** the candle pin moved to `91dc258305bed5fc26ea3ab1e61afed4532324e4`, which keeps GGUF token embeddings quantized. That lowers the memory estimates: Qwen3-0.6B Q4_K_M is now about 2.2-2.3 GB at ctx 2048, not the 2861 MB quoted below, and qwen3-1.7b is offered on 6 and 8 GB phones. `./build.sh`, `scripts/ios-swift-test.sh --skip-build` (9/9) and `scripts/ios-sim-smoke.sh` (pass) were rerun on that pin. The current device/model table is in [the iOS quickstart](../guides/ios-quickstart.md). The other numbers below are from the original b332035e runs.
+
 ## Pins
 | | Value | Notes |
 |---|---|---|
@@ -34,7 +36,7 @@ The model defaults to `~/Library/Application Support/CrabInfer/models/qwen3-0.6b
 | IOS-03 | Cancel stops within a few tokens | SDK `engine.cancel()`: 1 token after cancel; Swift Task cancel: 0 delivered, engine stopped at 6; demo Stop button path: `after_cancel=1` in every run | pass (simulator) |
 | IOS-04 | Memory pre-flight refuses a model that won't fit | 64 MB `memoryLimitBytes`: `OutOfMemory`, model not loaded, main engine unaffected (SDK test and demo) | pass via `memory_limit_bytes` only; the simulator has no per-app limit |
 | IOS-05 | Background stops GPU work, foreground resumes | demo backgrounded mid-generation by launching Settings: `suspend` reached idle, token counter frozen (e.g. 71 at suspend, 71 at foreground after 3 s), same pid, new reply streamed after resume, no crash report | pass (simulator) |
-| IOS-06 | Device/model table matches the ~6 GB ceiling | structural estimate and tiers (19-02b); quickstart table in 19-05 | not part of this record |
+| IOS-06 | Device/model table matches the ~6 GB ceiling | structural estimate and tiers (19-02b, 19-02c); quickstart table (19-05), every iPhone/iPad row marked not yet verified on a physical device | documented, not verified on a device |
 
 ### Simulator facts
 | Item | Value |
