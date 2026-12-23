@@ -190,9 +190,9 @@ pub fn detect_device() -> DeviceInfo {
 /// Reads only the GGUF header (fast, ~ms) and returns the estimated peak
 /// footprint in bytes (load + generation to `context_length`). This is the
 /// same number the iOS load pre-flight gates on. The estimate is built from
-/// the model's structure: quantized weights + the F32 token embedding the
-/// candle loaders keep + the dequantize transient + RoPE + KV cache at
-/// `context_length` + scratch + tokenizer + runtime (see `memory_estimate`).
+/// the model's structure: quantized weights (the token embedding stays
+/// quantized) + the load transient + RoPE + KV cache at `context_length` +
+/// scratch + tokenizer + runtime (see `memory_estimate`).
 /// Long-prompt prefill scratch is not included.
 #[uniffi::export]
 pub fn estimate_model_memory(model_path: String, context_length: u32) -> Result<u64, CrabInferError> {

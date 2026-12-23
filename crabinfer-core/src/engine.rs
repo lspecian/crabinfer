@@ -450,7 +450,7 @@ impl CrabInferEngine {
             // Not on iOS: the previous model stays resident until the new one
             // has loaded (os_proc_available_memory already excludes it),
             // buffers are only reused at exactly the same size, and the
-            // dequantize transient is allocated again. Use the full estimate.
+            // load transient is allocated again. Use the full estimate.
             let metal_mb = Self::metal_allocated_mb(&self.metal_device);
             let warm_reuse = !cfg!(target_os = "ios") && metal_mb >= file_size_mb;
             let estimated_need_mb = if warm_reuse {
@@ -461,17 +461,18 @@ impl CrabInferEngine {
                 150 // ~150 MB overhead for tokenizer + GGUF parsing + temps
             } else {
                 // Cold load: structural estimate from the GGUF header (~ms):
-                // weights + F32 embedding + dequantize transient + RoPE + KV
+                // weights (embedding kept quantized) + load transient + RoPE + KV
                 // at ctx + scratch + tokenizer + runtime. Gate on the peak.
                 match estimate_model_need(&model_path, self.config.context_length) {
                     Ok((need, Some(b))) => {
                         log_debug!(
-                            "[CrabInfer] Structural estimate: peak {} MB (weights {} + f32 embedding {} + load transient {} + kv {} + rope {} + scratch {} + tokenizer {} + runtime {}), steady {} MB, ctx {}",
+                            "[CrabInfer] Structural estimate: peak {} MB (weights {} + dense embedding {} + load transient {} + kv {} + decode transient {} + rope {} + scratch {} + tokenizer {} + runtime {}), steady {} MB, ctx {}",
                             need / (1024 * 1024),
                             b.weights / (1024 * 1024),
-                            b.embedding_f32 / (1024 * 1024),
+                            b.embedding_dense / (1024 * 1024),
                             b.load_transient / (1024 * 1024),
                             b.kv_cache / (1024 * 1024),
+                            b.decode_transient / (1024 * 1024),
                             b.rope / (1024 * 1024),
                             b.scratch / (1024 * 1024),
                             b.tokenizer / (1024 * 1024),

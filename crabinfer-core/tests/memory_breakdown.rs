@@ -3,8 +3,9 @@
 //! Replicates the engine's load sequence with candle directly and prints
 //! Metal `current_allocated_size` plus `phys_footprint` (current and
 //! lifetime max, the value jetsam enforces on iOS) after each stage:
-//! Metal device, tokenizer, GGUF header, weights (incl. the F32 embedding
-//! dequantize), warmup forward, short prefill + 64 decode tokens, and a
+//! Metal device, tokenizer, GGUF header, weights (the token embedding stays
+//! quantized since candle 91dc2583, 19-02c), warmup forward, short prefill +
+//! 64 decode tokens, and a
 //! long prefill near the configured context (KV cache at ctx + attention
 //! scratch).
 //!

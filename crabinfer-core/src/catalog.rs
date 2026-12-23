@@ -208,6 +208,15 @@ fn catalog_shape(entry: &CatalogEntry) -> Option<crate::memory_estimate::ModelSh
         ("Q6_K", _) | (_, true) => elems / 256 * 210,
         _ => elems / 256 * 144,
     };
+    // Largest single tensor: the embedding, an untied Q6_K output head, or
+    // one FFN matrix (Q6_K in the Q4_K_M ffn_down layers; Q8_0 files at 34/32).
+    let q6k = |n: u64| n / 256 * 210;
+    let ffn_bytes = match entry.quant.as_str() {
+        "Q8_0" => ffn as u64 * hidden as u64 / 32 * 34,
+        _ => q6k(ffn as u64 * hidden as u64),
+    };
+    let output_bytes = if tied { 0 } else if entry.quant == "Q8_0" { elems / 32 * 34 } else { q6k(elems) };
+    let largest_tensor_bytes = embedding_bytes.max(output_bytes).max(ffn_bytes);
     Some(crate::memory_estimate::ModelShape {
         arch: arch.to_string(),
         tensor_bytes: entry.size_bytes,
@@ -222,6 +231,8 @@ fn catalog_shape(entry: &CatalogEntry) -> Option<crate::memory_estimate::ModelSh
         rope_dim: head_dim as u64,
         embedding_bytes,
         tied_output: tied,
+        largest_tensor_bytes,
+        embedding_dense: false,
     })
 }
 
@@ -829,14 +840,15 @@ mod tests {
                 .map(|(_, n)| *n)
                 .collect();
             println!(
-                "IOS_TABLE {:<26} file {:>5} MB  peak {:>6} MB  (weights {} + f32 embd {} + transient {} + kv {} + rope {})  fits: {:?}",
+                "IOS_TABLE {:<26} file {:>5} MB  peak {:>6} MB  (weights {} + dense embd {} + transient {} + kv {} + decode {} + rope {})  fits: {:?}",
                 e.id,
                 e.size_bytes / 1_000_000,
                 b.peak() / (1024 * 1024),
                 b.weights / (1024 * 1024),
-                b.embedding_f32 / (1024 * 1024),
+                b.embedding_dense / (1024 * 1024),
                 b.load_transient / (1024 * 1024),
                 b.kv_cache / (1024 * 1024),
+                b.decode_transient / (1024 * 1024),
                 b.rope / (1024 * 1024),
                 fits
             );
@@ -879,6 +891,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 19-02c: with the token embedding kept quantized (candle 91dc2583),
+    /// qwen3-1.7b fits the 6 and 8 GB phone budgets; 4 GB phones keep SmolLM2.
+    #[test]
+    fn ios_quantized_embedding_admits_qwen3_1_7b_on_phones() {
+        let by_id = |id: &str| all().into_iter().find(|e| e.id == id).unwrap();
+        for gb in [6u64, 8] {
+            assert!(ios_fits(&by_id("qwen3-1.7b-q4km"), gb * GIB), "{gb} GB");
+            assert!(ios_fits(&by_id("qwen3-0.6b-q4km"), gb * GIB), "{gb} GB");
+            assert_eq!(crate::device::recommend_config_for(gb * GIB, true), ("Q4_K_M".to_string(), 2));
+        }
+        assert!(ios_fits(&by_id("smollm2-360m-q8"), 4 * GIB));
     }
 
     #[test]

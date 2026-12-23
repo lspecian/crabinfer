@@ -1,4 +1,4 @@
-//! Structural memory estimate for a GGUF load on candle (19-02b).
+//! Structural memory estimate for a GGUF load on candle (19-02b, 19-02c).
 //!
 //! Built from GGUF metadata (tensor shapes and dtypes plus the
 //! `<arch>.*` hyper-parameters) and the way the pinned candle loaders
@@ -7,19 +7,23 @@
 //! `phys_footprint` after each load stage):
 //!
 //! * **weights**: every quantized tensor stays on the GPU at its stored size.
-//! * **embedding_f32**: every candle quantized loader calls
-//!   `token_embd.weight.dequantize()`, so the token embedding is held as F32
-//!   (`vocab * hidden * 4`). For Qwen3-0.6B that is 594 MiB, more than the
-//!   whole 378 MiB file. When the output head is tied, a quantized copy of
-//!   the embedding is kept for the LM head, so the stored bytes stay in
-//!   `weights` as well.
-//! * **load_transient**: the Metal dequantize path makes a pow2-rounded blit
-//!   copy, two CPU copies of the quantized bytes, and a CPU `Vec<f32>` the
-//!   size of the F32 embedding. On top of that is the dropped original
-//!   quantized tensor, unless the llama loader reuses it as the tied head.
-//!   Freed pages stay in `phys_footprint` (malloc and the Metal driver keep
-//!   them; `malloc_zone_pressure_relief` returned 0), so this counts towards
-//!   the peak for the life of the load, not just for an instant.
+//!   Since the 19-02c candle pin (fork 91dc2583) the token embedding stays
+//!   quantized too: `quantized_nn::QuantizedEmbedding` gathers and
+//!   dequantizes only the looked-up rows per forward, and a tied output head
+//!   shares the same QTensor. So the weights are just the stored tensor bytes.
+//! * **embedding_dense**: zero unless the embedding dtype has no device gather
+//!   kernel (Q8_1 / Q8K). Then the loader falls back to a dense F32 table
+//!   (`vocab * hidden * 4`), as every loader did before 19-02c (594 MiB for
+//!   Qwen3-0.6B).
+//! * **load_transient**: each tensor is read into a CPU `Vec<u8>` and then
+//!   copied into a shared Metal buffer. Freed CPU pages stay in
+//!   `phys_footprint` and are reused by later reads, so the largest tensor's
+//!   read buffer stays. On top of that, about 5% of the uploaded bytes stay
+//!   as allocator/driver retention (fitted on five models, 0.4-16.5 GB).
+//!   The dense fallback adds the old dequantize transient (pow2 blit copy, two
+//!   CPU copies of the quantized bytes, a CPU `Vec<f32>`). Freed pages stay in
+//!   the footprint (`malloc_zone_pressure_relief` returned 0), so this
+//!   counts towards the peak for the life of the session.
 //! * **rope**: sin/cos tables built at the GGUF context length. Gemma3 builds
 //!   them per layer at 131072 positions (62 x 64 MiB on Gemma3-27B), and
 //!   llama uses a fixed 4096.
@@ -27,6 +31,17 @@
 //!   The caches are F32, and candle's Metal allocator rounds each buffer up
 //!   to a power of two. Phi3 preallocates the GGUF context length, not the
 //!   configured one.
+//! * **decode_transient**: what decoding up to the configured context adds
+//!   on top of the KV cache. The qwen2/qwen3/qwen3moe/phi3/gemma3 loaders
+//!   make contiguous `repeat_kv` copies of K and V at `heads` (not
+//!   `kv_heads`) for every layer, every step. When the cache crosses a
+//!   power of two, the new pow2 buckets are allocated while the old ones are
+//!   still in flight: `layers * 2 * pow2(heads * head_dim * ctx * 4)`
+//!   (measured 0.72x on Qwen3-0.6B and 0.92x on Qwen3-32B). The llama loader
+//!   uses fused `sdpa` (no copies), so it only has the `Tensor::cat`
+//!   reallocation: half the KV cache (measured 0.46x on SmolLM2-360M).
+//!   This was hidden before 19-02c, when the retained F32-dequantize pages
+//!   absorbed it.
 //! * **scratch**: attention scores for a short reference prompt (all layers
 //!   stay alive until the command buffer completes), FFN intermediates, and
 //!   the logits.
@@ -90,6 +105,12 @@ pub struct ModelShape {
     pub embedding_bytes: u64,
     /// `output.weight` absent: the LM head reuses the embedding.
     pub tied_output: bool,
+    /// Stored bytes of the largest single tensor (its CPU read buffer stays
+    /// in the footprint after the load).
+    pub largest_tensor_bytes: u64,
+    /// The embedding dtype has no device gather kernel (Q8_1, Q8K), so the
+    /// loader holds it as a dense F32 table.
+    pub embedding_dense: bool,
 }
 
 /// Bytes per term. See the module docs for what each term covers.
@@ -98,10 +119,13 @@ pub struct MemoryBreakdown {
     pub runtime: u64,
     pub tokenizer: u64,
     pub weights: u64,
-    pub embedding_f32: u64,
+    /// Dense F32 token table (only for the no-gather-kernel fallback).
+    pub embedding_dense: u64,
     pub rope: u64,
     pub load_transient: u64,
     pub kv_cache: u64,
+    /// Decode-time `repeat_kv` / concat copies at the configured context.
+    pub decode_transient: u64,
     pub scratch: u64,
 }
 
@@ -112,7 +136,7 @@ impl MemoryBreakdown {
         self.runtime
             + self.tokenizer
             + self.weights
-            + self.embedding_f32
+            + self.embedding_dense
             + self.rope
             + self.kv_cache
             + self.scratch
@@ -120,13 +144,18 @@ impl MemoryBreakdown {
 
     /// Footprint right after the load, before any KV.
     pub fn load_peak(&self) -> u64 {
-        self.runtime + self.tokenizer + self.weights + self.embedding_f32 + self.rope + self.load_transient
+        self.runtime
+            + self.tokenizer
+            + self.weights
+            + self.embedding_dense
+            + self.rope
+            + self.load_transient
     }
 
     /// Peak footprint over load + generation to the configured context.
     /// This is the value the iOS pre-flight gates on.
     pub fn peak(&self) -> u64 {
-        self.steady() + self.load_transient
+        self.steady() + self.load_transient + self.decode_transient
     }
 }
 
@@ -148,10 +177,26 @@ fn kv_positions(shape: &ModelShape, context_length: u64) -> u64 {
     }
 }
 
-/// The llama loader keeps the quantized embedding as the tied LM head
-/// (no second read); qwen3 and gemma3 read `token_embd.weight` again.
-fn reuses_embedding_for_head(shape: &ModelShape) -> bool {
-    shape.tied_output && !matches!(shape.arch.as_str(), "qwen3" | "qwen2" | "gemma3" | "gemma2" | "gemma" | "phi3" | "qwen3moe")
+/// Allocator/driver retention during the load, as a fraction of the
+/// uploaded bytes (1/20). Fitted on the host: Qwen3-0.6B, SmolLM2-360M,
+/// Phi-4 14B, Gemma3-27B, Qwen3-30B-A3B (after-load footprint minus Metal
+/// minus the largest tensor: 2-6% of the file for the large models; the
+/// small ones are covered together with the runtime constant).
+const LOAD_RETENTION_DIVISOR: u64 = 20;
+
+/// Embedding dtypes without a Metal/CUDA gather kernel: candle's
+/// `QuantizedEmbedding` holds these as a dense F32 table.
+pub fn embedding_needs_dense(dtype: GgmlDType) -> bool {
+    matches!(dtype, GgmlDType::Q8_1 | GgmlDType::Q8K)
+}
+
+/// Loaders whose Metal decode path materializes `repeat_kv` copies of the
+/// whole K/V history per layer (everything except quantized_llama's `sdpa`).
+fn uses_repeat_kv_copies(shape: &ModelShape) -> bool {
+    matches!(
+        shape.arch.as_str(),
+        "qwen3" | "qwen2" | "qwen3moe" | "phi3" | "gemma3" | "gemma2" | "gemma"
+    )
 }
 
 /// Structural estimate for `shape` loaded with `context_length`.
@@ -160,14 +205,17 @@ pub fn estimate(shape: &ModelShape, context_length: u32) -> MemoryBreakdown {
     let q = shape.embedding_bytes;
     let f32_embd = shape.vocab * shape.hidden * 4;
 
-    // Quantized weights resident on the GPU. The original embedding QTensor
-    // is dropped after the dequantize; a tied head keeps a quantized copy.
-    let weights = shape.tensor_bytes.saturating_sub(q) + if shape.tied_output { q } else { 0 };
+    // Every tensor resident on the GPU at its stored size. The embedding is
+    // kept quantized and a tied head shares it (no second copy).
+    let weights = shape.tensor_bytes;
+    let embedding_dense = if shape.embedding_dense { f32_embd } else { 0 };
 
-    // Dequantize: blit copy (pow2) + CPU read + CPU read_to_vec + CPU F32
-    // out + the dropped original (unless reused as the tied head).
-    let dropped_original = if reuses_embedding_for_head(shape) { 0 } else { q };
-    let load_transient = pow2(q) + 2 * q + f32_embd + dropped_original;
+    // Largest CPU read buffer + upload retention; the dense fallback adds the
+    // dequantize path: blit copy (pow2) + CPU read + CPU read_to_vec + CPU F32.
+    let dense_transient = if shape.embedding_dense { pow2(q) + 2 * q + f32_embd } else { 0 };
+    let load_transient = shape.largest_tensor_bytes
+        + shape.tensor_bytes / LOAD_RETENTION_DIVISOR
+        + dense_transient;
 
     // RoPE sin + cos tables (+ one table-sized transient for idx_theta).
     let half = (shape.rope_dim.max(2)) / 2;
@@ -181,6 +229,11 @@ pub fn estimate(shape: &ModelShape, context_length: u32) -> MemoryBreakdown {
 
     let per_layer_kv = pow2(shape.kv_heads * shape.head_dim * kv_positions(shape, ctx) * ACT_BYTES);
     let kv_cache = shape.layers * 2 * per_layer_kv;
+    let decode_transient = if uses_repeat_kv_copies(shape) {
+        shape.layers * 2 * pow2(shape.heads * shape.head_dim * ctx * ACT_BYTES)
+    } else {
+        kv_cache / 2
+    };
 
     let p = REFERENCE_PROMPT_TOKENS.min(ctx);
     let scratch = prefill_scratch_bytes(shape, p)
@@ -191,10 +244,11 @@ pub fn estimate(shape: &ModelShape, context_length: u32) -> MemoryBreakdown {
         runtime: RUNTIME_OVERHEAD_BYTES,
         tokenizer: shape.vocab * TOKENIZER_BYTES_PER_TOKEN,
         weights,
-        embedding_f32: f32_embd,
+        embedding_dense,
         rope,
         load_transient,
         kv_cache,
+        decode_transient,
         scratch,
     }
 }
@@ -259,6 +313,10 @@ pub fn shape_from_gguf(content: &gguf_file::Content) -> Option<ModelShape> {
     let embedding_bytes = tensor_stored_bytes(embd);
     let tied_output = !content.tensor_infos.contains_key("output.weight");
     let tensor_bytes = content.tensor_infos.values().map(tensor_stored_bytes).sum();
+    let largest_tensor_bytes =
+        content.tensor_infos.values().map(tensor_stored_bytes).max().unwrap_or(0);
+    let embedding_dense = embedding_needs_dense(embd.ggml_dtype)
+        || !(dims.last().copied().unwrap_or(0) as u64).is_multiple_of(embd.ggml_dtype.block_size().max(1) as u64);
 
     Some(ModelShape {
         arch,
@@ -274,6 +332,8 @@ pub fn shape_from_gguf(content: &gguf_file::Content) -> Option<ModelShape> {
         rope_dim,
         embedding_bytes,
         tied_output,
+        largest_tensor_bytes,
+        embedding_dense,
     })
 }
 
@@ -305,7 +365,7 @@ mod tests {
         embd: GgmlDType,
         output: Option<GgmlDType>,
         /// Stored bytes of everything except token_embd/output (the
-        /// per-layer weights), emitted as one synthetic Q4K tensor.
+        /// per-layer weights), emitted as one synthetic Q4K tensor per layer.
         rest_bytes: u64,
     }
 
@@ -337,9 +397,11 @@ mod tests {
         if let Some(o) = f.output {
             ti.insert("output.weight".to_string(), ti_of(o, vec![f.vocab, f.hidden as usize]));
         }
-        // Q4K: 144 bytes per 256 elements.
-        let rest_elems = (f.rest_bytes / 144 * 256) as usize;
-        ti.insert("blk.rest".to_string(), ti_of(GgmlDType::Q4K, vec![rest_elems]));
+        // Q4K: 144 bytes per 256 elements, split evenly across the layers.
+        let per_layer_elems = (f.rest_bytes / f.layers as u64 / 144 * 256) as usize;
+        for l in 0..f.layers {
+            ti.insert(format!("blk.{l}.rest"), ti_of(GgmlDType::Q4K, vec![per_layer_elems]));
+        }
         gguf_file::Content {
             magic: gguf_file::VersionedMagic::GgufV3,
             metadata: md,
@@ -432,52 +494,118 @@ mod tests {
         .is_none());
     }
 
+    fn qwen3_32b() -> gguf_file::Content {
+        let embd = 151_936u64 * 5120 / 256 * 144;
+        let out = 151_936u64 * 5120 / 256 * 210;
+        fixture(&Fx {
+            arch: "qwen3",
+            layers: 64,
+            hidden: 5120,
+            heads: 64,
+            kv_heads: 8,
+            key_length: Some(128),
+            ffn: 25600,
+            ctx: 40960,
+            vocab: 151_936,
+            embd: GgmlDType::Q4K,
+            output: Some(GgmlDType::Q6K),
+            rest_bytes: 19_762_150_048 - embd - out - 10_000_000,
+        })
+    }
+
+    fn gemma3_27b() -> gguf_file::Content {
+        let embd = 262_208u64 * 5376 / 256 * 210;
+        fixture(&Fx {
+            arch: "gemma3",
+            layers: 62,
+            hidden: 5376,
+            heads: 32,
+            kv_heads: 16,
+            key_length: Some(128),
+            ffn: 21504,
+            ctx: 131072,
+            vocab: 262_208,
+            embd: GgmlDType::Q6K,
+            output: None,
+            rest_bytes: 16_546_688_736 - embd - 10_000_000,
+        })
+    }
+
     #[test]
     fn qwen3_terms_match_measured_breakdown() {
         let s = shape_from_gguf(&qwen3_06b()).unwrap();
+        assert!(!s.embedding_dense, "Q6_K has a gather kernel");
+        assert_eq!(s.largest_tensor_bytes, s.embedding_bytes);
         let e = estimate(&s, 2048);
-        // Measured: F32 embedding 594 MiB, Metal after load 983 MiB,
-        // KV at ctx 2048 +456 MiB Metal.
-        assert!((mb(e.embedding_f32) - 594.0).abs() < 2.0, "{}", mb(e.embedding_f32));
-        let metal_after_load = mb(e.weights + e.embedding_f32 + e.rope);
-        assert!((metal_after_load - 983.0).abs() / 983.0 < 0.05, "{metal_after_load}");
+        // Measured (pin 91dc2583): no dense embedding, Metal after load 389 MiB
+        // (was 983 with the F32 table), KV at ctx 2048 +457 MiB Metal.
+        assert_eq!(e.embedding_dense, 0);
+        assert_eq!(e.weights, s.tensor_bytes, "tied head shares the embedding");
+        let metal_after_load = mb(e.weights + e.embedding_dense + e.rope);
+        assert!((metal_after_load - 389.0).abs() / 389.0 < 0.10, "{metal_after_load}");
         assert!((mb(e.kv_cache) - 448.0).abs() < 1.0, "{}", mb(e.kv_cache));
+        // repeat_kv copies at 16 heads: 28 * 2 * pow2(16*128*2048*4 = 16 MiB)
+        assert_eq!(e.decode_transient, 28 * 2 * 16 * 1024 * 1024);
     }
 
-    /// The 19-02b validation: estimate vs measured `ri_lifetime_max_phys_footprint`
-    /// on the M4 Max host. Window: -10%..+30%.
+    /// Estimate vs measured `ri_lifetime_max_phys_footprint` on the M4 Max
+    /// host with candle 91dc2583 (quantized embedding). Window: -10%..+30%.
     #[test]
     fn validation_against_host_measurements() {
-        let cases: &[(&str, gguf_file::Content, u32, f64)] = &[
-            // 19-02 PEAK scenario: ctx 2048 engine, prompt + 64 tokens (KV ~72 positions).
-            ("qwen3 64 tok", qwen3_06b(), 72, 2180.0),
-            ("smollm2 64 tok", smollm2_360m(), 72, 1009.0),
-            // decode_to_ctx_peak: KV filled to 2048.
-            // SmolLM2 has two runs (freed-page retention varies run to run).
-            ("qwen3 ctx 2048", qwen3_06b(), 2048, 2410.0),
-            ("smollm2 ctx 2048 run 1", smollm2_360m(), 2048, 1227.0),
-            ("smollm2 ctx 2048 run 2", smollm2_360m(), 2048, 1414.0),
-            // phi3 preallocates its 32768 GGUF context; engine PEAK run.
-            ("phi4-14b ctx 2048", phi4_14b(), 2048, 34230.0),
+        // (name, header, KV positions, measured MB, compare load_peak only)
+        let cases: &[(&str, gguf_file::Content, u32, f64, bool)] = &[
+            // ios_engine_e2e PEAK: ctx 2048 engine, prompt + 64 tokens (KV ~72).
+            ("qwen3 64 tok", qwen3_06b(), 72, 881.0, false),
+            ("smollm2 64 tok", smollm2_360m(), 72, 663.0, false),
+            // decode_to_ctx_peak: KV filled to 2048 (5 and 4 runs; worst kept).
+            ("qwen3 ctx 2048", qwen3_06b(), 2048, 1980.0, false),
+            ("smollm2 ctx 2048", smollm2_360m(), 2048, 1027.0, false),
+            ("qwen3-32b ctx 2048", qwen3_32b(), 2048, 29170.0, false),
+            // load_and_decode64 (no tokenizer loaded): 8-token prompt + 64.
+            // phi3 preallocates its 32768 GGUF context.
+            ("phi4-14b 64 tok", phi4_14b(), 72, 30212.0, false),
+            ("gemma3-27b 64 tok", gemma3_27b(), 72, 21554.0, false),
+            // Footprint right after the load (no tokenizer).
+            ("phi4-14b load", phi4_14b(), 72, 9689.0, true),
+            ("gemma3-27b load", gemma3_27b(), 72, 21265.0, true),
         ];
-        for (name, c, ctx, measured) in cases {
+        for (name, c, ctx, measured, load_only) in cases {
             let s = shape_from_gguf(c).unwrap();
             let e = estimate(&s, *ctx);
-            let d = within(e.peak(), *measured);
-            println!("VALIDATE {name}: estimate {:.0} MB measured {measured:.0} MB ({d:+.1}%)", mb(e.peak()));
+            let est = if *load_only { e.load_peak() } else { e.peak() };
+            let d = within(est, *measured);
+            println!("VALIDATE {name}: estimate {:.0} MB measured {measured:.0} MB ({d:+.1}%)", mb(est));
             assert!((-10.0..=30.0).contains(&d), "{name}: {d:+.1}% ({e:?})");
         }
     }
 
     /// Gating at the configured context is never below the measured
-    /// short-run peak (the 19-02 PEAK numbers at ctx 2048, 64 tokens).
+    /// short-run peak (ios_engine_e2e PEAK at ctx 2048, 64 tokens).
     #[test]
     fn ctx_2048_estimate_covers_short_run_peak() {
-        for (c, measured) in [(qwen3_06b(), 2182.0), (smollm2_360m(), 1012.0)] {
+        for (c, measured) in [(qwen3_06b(), 881.0), (smollm2_360m(), 663.0)] {
             let e = estimate(&shape_from_gguf(&c).unwrap(), 2048);
             let d = within(e.peak(), measured);
             assert!(d >= 0.0, "{d:+.1}%");
         }
+    }
+
+    #[test]
+    fn dense_fallback_for_dtypes_without_gather_kernel() {
+        let mut s = shape_from_gguf(&qwen3_06b()).unwrap();
+        let quantized = estimate(&s, 2048);
+        s.embedding_dense = true;
+        let dense = estimate(&s, 2048);
+        assert_eq!(dense.embedding_dense, 151_936 * 1024 * 4);
+        assert!(dense.load_transient > quantized.load_transient + dense.embedding_dense);
+        assert!(embedding_needs_dense(GgmlDType::Q8K) && embedding_needs_dense(GgmlDType::Q8_1));
+        assert!(!embedding_needs_dense(GgmlDType::Q4K) && !embedding_needs_dense(GgmlDType::F16));
+    }
+
+    #[test]
+    fn llama_decode_transient_is_half_kv() {
+        let e = estimate(&shape_from_gguf(&smollm2_360m()).unwrap(), 2048);
+        assert_eq!(e.decode_transient, e.kv_cache / 2);
     }
 
     #[test]
@@ -491,42 +619,30 @@ mod tests {
     }
 
     #[test]
-    fn untied_drops_quantized_embedding_from_weights() {
+    fn untied_keeps_embedding_and_head_quantized() {
         let p = shape_from_gguf(&phi4_14b()).unwrap();
         assert!(!p.tied_output);
+        // The Q6_K output head is the largest tensor.
+        assert_eq!(p.largest_tensor_bytes, 100_352 * 5120 / 256 * 210);
         let e = estimate(&p, 2048);
-        assert_eq!(e.weights, p.tensor_bytes - p.embedding_bytes);
+        assert_eq!(e.weights, p.tensor_bytes);
+        assert_eq!(e.embedding_dense, 0);
     }
 
     #[test]
     fn gemma3_rope_is_per_layer() {
         // Gemma3-27B: 62 layers, key_length 128; measured Metal after load
-        // 25,123 MiB = weights + F32 embedding + 62 x 64 MiB RoPE.
-        let embd = 262_208u64 * 5376 / 256 * 210;
-        let c = fixture(&Fx {
-            arch: "gemma3",
-            layers: 62,
-            hidden: 5376,
-            heads: 32,
-            kv_heads: 16,
-            key_length: Some(128),
-            ffn: 21504,
-            ctx: 131072,
-            vocab: 262_208,
-            embd: GgmlDType::Q6K,
-            output: None,
-            rest_bytes: 16_546_688_736 - embd - 10_000_000,
-        });
-        let e = estimate(&shape_from_gguf(&c).unwrap(), 2048);
+        // 19,746 MiB = weights + 62 x 64 MiB RoPE (25,123 with the F32 table).
+        let e = estimate(&shape_from_gguf(&gemma3_27b()).unwrap(), 2048);
         assert_eq!(e.rope, 62 * 2 * 32 * 1024 * 1024 + 32 * 1024 * 1024);
-        let metal = mb(e.weights + e.embedding_f32 + e.rope);
-        assert!((metal - 25123.0).abs() / 25123.0 < 0.03, "{metal}");
+        let metal = mb(e.weights + e.embedding_dense + e.rope);
+        assert!((metal - 19746.0).abs() / 19746.0 < 0.03, "{metal}");
     }
 
     #[test]
     fn peak_is_steady_plus_transient() {
         let e = estimate(&shape_from_gguf(&smollm2_360m()).unwrap(), 2048);
-        assert_eq!(e.peak(), e.steady() + e.load_transient);
+        assert_eq!(e.peak(), e.steady() + e.load_transient + e.decode_transient);
         assert!(e.load_peak() < e.peak());
     }
 
