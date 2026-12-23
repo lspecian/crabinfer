@@ -68,9 +68,17 @@ fn row_bytes(dtype: GgmlDType, dim: usize) -> Result<usize> {
 impl PleTable {
     /// Map `file` (the GGUF `ct` was read from) and locate the table.
     pub fn open(file: &File, ct: &gguf_file::Content) -> Result<Self> {
-        let info = ct.tensor_infos.get(PLE_TABLE_TENSOR).ok_or_else(|| fail(format!("no tensor {PLE_TABLE_TENSOR}")))?;
-        let (rows, dim) = info.shape.dims2().map_err(|e| fail(format!("{PLE_TABLE_TENSOR}: {e}")))?;
-        let rb = row_bytes(info.ggml_dtype, dim)?;
+        Self::open_tensor(file, ct, PLE_TABLE_TENSOR)
+    }
+
+    /// Any 2-D `[rows, dim]` tensor of a host-readable type (Q5_0, Q8_0,
+    /// F16, F32) as a host row table. 23-04 uses it for `token_embd` too
+    /// (Q8_0 in the real file), so embedding rows are dequantized on the
+    /// host from the mmap like llama.cpp's CPU `get_rows`.
+    pub fn open_tensor(file: &File, ct: &gguf_file::Content, name: &str) -> Result<Self> {
+        let info = ct.tensor_infos.get(name).ok_or_else(|| fail(format!("no tensor {name}")))?;
+        let (rows, dim) = info.shape.dims2().map_err(|e| fail(format!("{name}: {e}")))?;
+        let rb = row_bytes(info.ggml_dtype, dim).map_err(|e| fail(format!("{name}: {e}")))?;
         // SAFETY: read-only map of a model file; like every mmap-based model
         // loader this assumes the file is not truncated while mapped.
         let mmap = unsafe { memmap2::Mmap::map(file) }.map_err(|e| fail(format!("mmap: {e}")))?;
@@ -80,6 +88,11 @@ impl PleTable {
             return Err(fail(format!("table needs bytes {start}..{need}, file has {}", mmap.len())));
         }
         Ok(Self { mmap: Arc::new(mmap), start, dtype: info.ggml_dtype, rows, dim, row_bytes: rb })
+    }
+
+    /// Whether [`Self::open_tensor`] can read a tensor of `dtype`.
+    pub fn host_readable(dtype: GgmlDType) -> bool {
+        matches!(dtype, GgmlDType::Q5_0 | GgmlDType::Q8_0 | GgmlDType::F16 | GgmlDType::F32)
     }
 
     pub fn rows(&self) -> usize {
