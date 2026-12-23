@@ -2886,6 +2886,62 @@ mod int8_metal_tests {
         assert!(calls >= verify * NUM_LAYERS as u64, "verify did not use the quant attention path ({calls})");
     }
 
+    /// Rewrites the fixture's weights in `dtype` (from `src`'s weights) into a new dir.
+    fn recast_fixture(src: &std::path::Path, dtype: DType) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let w = candle_core::safetensors::load(src.join("model.safetensors"), &Device::Cpu).unwrap();
+        let w: std::collections::HashMap<String, Tensor> =
+            w.into_iter().map(|(k, t)| (k, t.to_dtype(dtype).unwrap())).collect();
+        candle_core::safetensors::save(&w, d.path().join("model.safetensors")).unwrap();
+        for f in ["config.json", "tokenizer.json"] {
+            std::fs::copy(src.join(f), d.path().join(f)).unwrap();
+        }
+        d
+    }
+
+    /// 22-04 / MTL-03: a BF16 checkpoint served at F16 on Metal computes in F16
+    /// (the loader casts BF16 weights to F16), so "Serving dtype: F16" is true.
+    /// BF16 -> F16 is exact here, so the BF16 checkpoint must give bit-identical
+    /// logits to the same values stored as F16, and differ from real BF16 compute.
+    /// Covers the Qwen2-style QKV biases (k_bias fixture) and int8 KV.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_bf16_checkpoint_serves_f16() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        let base = tempfile::tempdir().unwrap();
+        super::write_tiny_llama_k_bias(base.path()).unwrap();
+        let bf16 = recast_fixture(base.path(), DType::BF16);
+        // F16 file holding exactly the BF16-rounded values.
+        let f16 = recast_fixture(bf16.path(), DType::F16);
+        let backend = detect_backend(Some(&dev));
+        let ids = prompt(40, 7, 3);
+        let run = |dir: &std::path::Path, act: DType, kv: KVCacheDType| -> Vec<Vec<f32>> {
+            let m = crate::serving::safetensors_loader::load_model_from_safetensors(
+                dir,
+                &dev,
+                crate::serving::quantization::QuantizationMethod::None,
+                act,
+            )
+            .unwrap();
+            let c = alloc(m.as_ref(), kv, act, &dev);
+            let mut rows = prefill(m.as_ref(), backend.as_ref(), &c, &ids, 16, &dev);
+            rows.extend(step(m.as_ref(), backend.as_ref(), &c, &[5], ids.len(), &dev));
+            rows
+        };
+        for kv in [KVCacheDType::F16, KVCacheDType::Int8] {
+            let a = run(bf16.path(), DType::F16, kv);
+            let b = run(f16.path(), DType::F16, kv);
+            let bits = a.iter().flatten().zip(b.iter().flatten()).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            assert_eq!(bits, 0, "{kv:?}: BF16 checkpoint at F16 differs from the F16 checkpoint ({bits} logits)");
+            assert!(a.iter().flatten().all(|x| x.is_finite()), "{kv:?}: non-finite logits");
+            let real_bf16 = run(bf16.path(), DType::BF16, KVCacheDType::F16);
+            let diff = a.iter().flatten().zip(real_bf16.iter().flatten()).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            eprintln!("metal bf16 checkpoint {kv:?}: F16 == F16 file (0 diffs), {diff} logits differ from BF16 compute");
+            assert!(diff > 0, "test does not discriminate F16 from BF16 compute");
+        }
+    }
+
     /// k8v4 has no Metal kernels: the engine refuses it naming Metal.
     #[test]
     #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
