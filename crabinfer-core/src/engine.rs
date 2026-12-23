@@ -1390,7 +1390,7 @@ pub(crate) fn ios_memory_budget(
     }
 }
 
-/// Refuse a load whose calibrated estimate exceeds the budget.
+/// Refuse a load whose structural peak estimate exceeds the budget.
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) fn preflight_memory_check(
     need_mb: u64,

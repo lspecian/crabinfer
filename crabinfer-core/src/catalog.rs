@@ -122,16 +122,18 @@ pub fn recommended(device: &DeviceInfo) -> Vec<CatalogEntry> {
 
 /// Check if a model fits on a device using the calibrated memory estimator.
 ///
-/// Uses the same `estimate_model_memory_moe` function as the engine's
-/// pre-flight check, with a platform-appropriate memory budget.
+/// macOS/Linux: the parameter-count estimator against 60% of RAM
+/// (unchanged). iOS: see [`ios_fits`].
 fn fits_device(entry: &CatalogEntry, device: &DeviceInfo) -> bool {
     fits_device_for(entry, device, cfg!(target_os = "ios"))
 }
 
 /// Pure form of [`fits_device`] so the iOS budget is testable on the host.
 fn fits_device_for(entry: &CatalogEntry, device: &DeviceInfo, is_ios: bool) -> bool {
-    let usable_fraction: f64 = if is_ios { 0.55 } else { 0.60 };
-    let budget = (device.total_memory_bytes as f64 * usable_fraction) as u64;
+    if is_ios {
+        return ios_fits(entry, device.total_memory_bytes);
+    }
+    let budget = (device.total_memory_bytes as f64 * 0.60) as u64;
 
     let estimated = MemoryPressureManager::estimate_model_memory_moe(
         entry.param_count_b,
@@ -141,6 +143,86 @@ fn fits_device_for(entry: &CatalogEntry, device: &DeviceInfo, is_ios: bool) -> b
     );
 
     estimated <= budget
+}
+
+/// Context length the iOS catalog is evaluated at: the Swift SDK's default
+/// `EngineConfig.contextLength` and the iOS `recommended_context_length`.
+pub(crate) const IOS_CATALOG_CONTEXT: u32 = 2048;
+
+/// iOS fit (19-02b): the file must pass the device's file-size tier, and
+/// the structural peak estimate at [`IOS_CATALOG_CONTEXT`] must fit
+/// [`crate::device::ios_app_memory_budget`] (55% of RAM capped at the
+/// ~6 GB per-app ceiling). These are the same checks `load_model` makes,
+/// so the catalog never offers a model the engine refuses. The budget is at
+/// most what `os_proc_available_memory` reports to a freshly launched app.
+/// Entries without a known shape are not offered on iOS.
+pub(crate) fn ios_fits(entry: &CatalogEntry, total_memory_bytes: u64) -> bool {
+    let total_mb = total_memory_bytes / (1024 * 1024);
+    if entry.size_bytes > crate::device::ios_max_model_file_size(total_mb) {
+        return false;
+    }
+    match ios_peak_estimate(entry) {
+        Some(peak) => peak <= crate::device::ios_app_memory_budget(total_memory_bytes),
+        None => false,
+    }
+}
+
+/// Structural peak estimate (bytes) for a catalog entry at
+/// [`IOS_CATALOG_CONTEXT`], or `None` if its shape is not recorded.
+pub(crate) fn ios_peak_estimate(entry: &CatalogEntry) -> Option<u64> {
+    catalog_shape(entry)
+        .map(|s| crate::memory_estimate::estimate(&s, IOS_CATALOG_CONTEXT).peak())
+}
+
+/// Published architecture of the catalog models small enough to matter on
+/// iOS (file <= the 4 GB tier, plus the 7B/8B entries so tests can show
+/// they are refused). Values are from the models' config.json and GGUF
+/// headers. `tensor_bytes` is the catalog file size. In Q4_K_M files the
+/// token embedding is Q6_K when tied and Q4_K when not; Q6_K and Q8_0 files
+/// use their own type.
+fn catalog_shape(entry: &CatalogEntry) -> Option<crate::memory_estimate::ModelShape> {
+    // (arch, layers, hidden, heads, kv_heads, head_dim, ffn, gguf_ctx, vocab, tied)
+    let (arch, layers, hidden, heads, kv_heads, head_dim, ffn, gguf_ctx, vocab, tied) =
+        match entry.id.as_str() {
+            "smollm2-360m-q8" => ("llama", 32, 960, 15, 5, 64, 2560, 8192, 49_152, true),
+            "qwen3-0.6b-q4km" => ("qwen3", 28, 1024, 16, 8, 128, 3072, 40960, 151_936, true),
+            "qwen3-1.7b-q4km" => ("qwen3", 28, 2048, 16, 8, 128, 6144, 40960, 151_936, true),
+            "qwen3-4b-q4km" => ("qwen3", 36, 2560, 32, 8, 128, 9728, 40960, 151_936, true),
+            "qwen3-8b-q4km" => ("qwen3", 36, 4096, 32, 8, 128, 12288, 40960, 151_936, false),
+            "deepseek-r1-0528-8b-q4km" => {
+                ("qwen3", 36, 4096, 32, 8, 128, 12288, 131072, 151_936, false)
+            }
+            "phi4-mini-q4km" | "phi4-mini-reasoning-q4km" => {
+                ("phi3", 32, 3072, 24, 8, 128, 8192, 131072, 200_064, true)
+            }
+            "gemma3-4b-q4km" => ("gemma3", 34, 2560, 8, 4, 256, 10240, 131072, 262_208, true),
+            "qwen25-coder-7b-q4km" => {
+                ("qwen2", 28, 3584, 28, 4, 128, 18944, 32768, 152_064, false)
+            }
+            "mistral-7b-q6k" => ("llama", 32, 4096, 32, 8, 128, 14336, 32768, 32_768, false),
+            _ => return None,
+        };
+    let elems = vocab as u64 * hidden as u64;
+    let embedding_bytes = match (entry.quant.as_str(), tied) {
+        ("Q8_0", _) => elems / 32 * 34,
+        ("Q6_K", _) | (_, true) => elems / 256 * 210,
+        _ => elems / 256 * 144,
+    };
+    Some(crate::memory_estimate::ModelShape {
+        arch: arch.to_string(),
+        tensor_bytes: entry.size_bytes,
+        vocab: vocab as u64,
+        hidden: hidden as u64,
+        layers: layers as u64,
+        heads: heads as u64,
+        kv_heads: kv_heads as u64,
+        head_dim: head_dim as u64,
+        ffn: ffn as u64,
+        gguf_context: gguf_ctx as u64,
+        rope_dim: head_dim as u64,
+        embedding_bytes,
+        tied_output: tied,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +788,106 @@ mod tests {
                 m.id,
                 m.param_count_b
             );
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// Every catalog entry that can pass an iOS file-size tier has a shape,
+    /// so `ios_fits` never silently drops a small model.
+    #[test]
+    fn ios_shapes_cover_small_entries() {
+        let max_tier = crate::device::ios_max_model_file_size(16 * 1024);
+        for e in all() {
+            if e.size_bytes <= max_tier {
+                assert!(ios_peak_estimate(&e).is_some(), "{} has no shape", e.id);
+            }
+        }
+    }
+
+    /// Print the iOS estimate table (for the 19-02b summary) and check
+    /// that the tiers are consistent with the estimate: on every RAM class,
+    /// whatever the estimate admits also passes the file tier, so the
+    /// tier never contradicts the estimate.
+    #[test]
+    fn ios_estimate_table_and_tier_consistency() {
+        let ram_classes: &[(u64, &str)] = &[
+            (3900, "4 GB"),
+            (5800, "6 GB"),
+            (7680, "8 GB"),
+            (11_500, "12 GB"),
+            (15_800, "16 GB"),
+        ];
+        let mut rows: Vec<CatalogEntry> = all().into_iter().filter(|e| catalog_shape(e).is_some()).collect();
+        rows.sort_by_key(|e| e.size_bytes);
+        for e in &rows {
+            let s = catalog_shape(e).unwrap();
+            let b = crate::memory_estimate::estimate(&s, IOS_CATALOG_CONTEXT);
+            let fits: Vec<&str> = ram_classes
+                .iter()
+                .filter(|(mb, _)| ios_fits(e, mb * 1024 * 1024))
+                .map(|(_, n)| *n)
+                .collect();
+            println!(
+                "IOS_TABLE {:<26} file {:>5} MB  peak {:>6} MB  (weights {} + f32 embd {} + transient {} + kv {} + rope {})  fits: {:?}",
+                e.id,
+                e.size_bytes / 1_000_000,
+                b.peak() / (1024 * 1024),
+                b.weights / (1024 * 1024),
+                b.embedding_f32 / (1024 * 1024),
+                b.load_transient / (1024 * 1024),
+                b.kv_cache / (1024 * 1024),
+                b.rope / (1024 * 1024),
+                fits
+            );
+        }
+        for &(mb, name) in ram_classes {
+            let total = mb * 1024 * 1024;
+            let budget = crate::device::ios_app_memory_budget(total);
+            let tier = crate::device::ios_max_model_file_size(mb);
+            println!("IOS_BUDGET {name}: budget {} MB, file tier {} MB", budget / (1024 * 1024), tier / (1024 * 1024));
+            assert!(budget <= 6 * GIB, "{name}: budget above the ~6 GB per-app ceiling");
+            assert!(tier < budget, "{name}: file tier must be below the memory budget");
+            for e in &rows {
+                let est_ok = ios_peak_estimate(e).unwrap() <= budget;
+                if est_ok {
+                    assert!(
+                        e.size_bytes <= tier,
+                        "{name}: {} passes the estimate but the file tier refuses it",
+                        e.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Recommendations never include a model that the tier or the
+    /// pre-flight (same estimate, same budget) would refuse.
+    #[test]
+    fn ios_recommendations_pass_tier_and_preflight() {
+        for gb in [4u64, 6, 8, 12, 16] {
+            let device = mock_device(gb, IOS_CATALOG_CONTEXT);
+            let total_mb = gb * 1024;
+            for e in all().into_iter().filter(|e| fits_device_for(e, &device, true)) {
+                assert!(e.size_bytes <= crate::device::ios_max_model_file_size(total_mb), "{}", e.id);
+                let need_mb = ios_peak_estimate(&e).unwrap() / (1024 * 1024);
+                let budget_mb = crate::device::ios_app_memory_budget(gb * GIB) / (1024 * 1024);
+                assert!(
+                    crate::engine::preflight_memory_check(need_mb, budget_mb, "test").is_ok(),
+                    "{gb} GB: {} recommended but the pre-flight refuses {need_mb} > {budget_mb}",
+                    e.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ios_12_and_16gb_ipads_get_no_8b() {
+        for gb in [12u64, 16] {
+            let device = mock_device(gb, IOS_CATALOG_CONTEXT);
+            for e in all().into_iter().filter(|e| fits_device_for(e, &device, true)) {
+                assert!(e.param_count_b < 7.0, "{gb} GB iPad offered {}", e.id);
+            }
         }
     }
 
