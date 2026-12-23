@@ -14,8 +14,8 @@
 #     (Pitfall 4): A then B with a >= 64-token common system prompt; restart; B alone:
 #     same text, and crabinfer_prefix_cache_hits_total stays 0.
 #  6. Decode speed (recorded, no gate): warm streamed chat (thinking off) of GEN_TOKENS
-#     tokens, timed from SSE content deltas, ITL histogram cross-check; short prompt and a
-#     ~4k-token prompt (QSA selection active). loadavg_1m at start/end; contended=1 > LOAD_MAX.
+#     tokens, timed from SSE content deltas, ITL histogram cross-check; short prompt, a
+#     ~1.9k-token prompt (last dense QSA context) and a ~4k one (QSA selection active). loadavg_1m at start/end; contended=1 > LOAD_MAX.
 #  7. CLI: `run` (raw completion) contains "Paris"; `chat --reasoning-effort off` answers 4.
 #  8. Regression: `run` on a small non-qwen4 GGUF still goes through engine.rs.
 #
@@ -251,6 +251,29 @@ echo "chat_high_content=$(echo "$C" | tr '\n' ' ' | cut -c1-200)"
 echo "chat_high_reasoning_chars=${#RC} finish=$(echo "$R" | jq -r '.choices[0].finish_reason') usage=$(echo "$R" | jq -c '.usage')"
 if [ -n "$RC" ] && echo "$C" | grep -q "391"; then kv chat_high ok; else kv chat_high fail; fail "chat_high: reasoning ${#RC} chars, content: $C"; fi
 
+DIV_PY='
+import json, sys, threading, urllib.request
+base, model, prompts = sys.argv[1], sys.argv[2], sys.argv[3:]
+def req(p):
+    b = {"model": model, "temperature": 0, "max_tokens": 64, "logprobs": True, "top_logprobs": 2,
+         "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": p}]}
+    r = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(b).encode(),
+                               headers={"content-type": "application/json"})
+    return json.load(urllib.request.urlopen(r, timeout=1800))["choices"][0]["logprobs"]["content"]
+seq = [req(p) for p in prompts]
+conc = [None] * len(prompts)
+def go(i): conc[i] = req(prompts[i])
+ts = [threading.Thread(target=go, args=(i,)) for i in range(len(prompts))]
+[t.start() for t in ts]; [t.join() for t in ts]
+for i, (a, b) in enumerate(zip(seq, conc)):
+    k = next((k for k, (x, y) in enumerate(zip(a, b)) if x["token"] != y["token"]), None)
+    if k is None:
+        print(f"concurrent_div_p{i+1}=none")
+        continue
+    t = a[k]["top_logprobs"]
+    ta, tb, gap = a[k]["token"], b[k]["token"], t[0]["logprob"] - t[1]["logprob"]
+    print(f"concurrent_div_p{i+1}=step {k}: sequential {ta!r} (top-2 gap {gap:.4f}), concurrent {tb!r}")
+'
 # 5. concurrency --------------------------------------------------------------------------------
 P1="Name three primary colors and explain in a few sentences why they are called primary."
 P2="Write a short paragraph about why the sky looks blue during the day."
@@ -261,7 +284,13 @@ wait "$c1" || true; wait "$c2" || true
 S1=$(post_chat "$B1" | content_of); S2=$(post_chat "$B2" | content_of)
 K1=$(content_of < "$OUT/conc1.json"); K2=$(content_of < "$OUT/conc2.json")
 if [ -n "$S1" ] && [ "$K1" = "$S1" ] && [ "$K2" = "$S2" ]; then kv concurrent_equal ok
-else kv concurrent_equal fail; fail "concurrent != sequential: [$K1] vs [$S1] / [$K2] vs [$S2]"; fi
+else
+  kv concurrent_equal fail; fail "concurrent != sequential (see concurrent_div_*)"
+  printf 'concurrent_text_p1=%s\nsequential_text_p1=%s\n' "$(echo "$K1" | tr '\n' ' ')" "$(echo "$S1" | tr '\n' ' ')"
+  # Diagnosis only (the check above is the gate): first divergent step and the
+  # sequential run's top-2 logprob gap there (a near tie points at batch-shape numerics).
+  python3 -I -c "$DIV_PY" "$BASE" "$MODEL_ID" "$P1" "$P2" || true
+fi
 
 SYS="You are a careful assistant for a small public library. Answer every question in one or two plain sentences. \
 The library opens at nine in the morning and closes at six in the evening on weekdays, opens at ten on Saturdays, \
@@ -285,6 +314,16 @@ chat_body "" "$STORY" 32 > "$OUT/warm.body.json"
 python3 -I -c "$STREAM_PY" "$BASE" "$OUT/warm.body.json" >/dev/null || true
 chat_body "" "$STORY" "$GEN_TOKENS" > "$OUT/short.body.json"
 timed short "$OUT/short.body.json"
+# ~1.9k-token prompt: the last context on the dense QSA path (bound 2,051 tokens).
+python3 -I - "$GOLDEN/long_prompt.txt" "$OUT/long2k.txt" <<'PY'
+import sys
+w = open(sys.argv[1], encoding="utf-8").read().split()
+open(sys.argv[2], "w", encoding="utf-8").write(" ".join(w[: int(len(w) * 0.7)]) + "\n\nContinue the story above in several long paragraphs.")
+PY
+jq -nc --arg m "$MODEL_ID" --rawfile u "$OUT/long2k.txt" --argjson n 128 \
+  '{model:$m, temperature:0, max_tokens:$n, chat_template_kwargs:{enable_thinking:false}, messages:[{role:"user",content:$u}]}' \
+  > "$OUT/2k.body.json"
+timed 2k "$OUT/2k.body.json"
 # ~4k-token prompt from the 2,704-token long prompt (QSA selection path past 2,051 tokens).
 python3 -I - "$GOLDEN/long_prompt.txt" "$OUT/long4k.txt" <<'PY'
 import sys
