@@ -275,3 +275,270 @@ fn metal_indexed_gguf_smoke() {
         assert!(diff <= 1e-3 * scale.max(1.0), "T={t}: max_abs_diff {diff} (max|ref| {scale})");
     }
 }
+
+// ─── 21-03: Metal parity sweep and >1024-slot routing ──────────────────────
+
+/// `f` with a minimal Metal `ForwardContext` (the executors only use
+/// `ctx.backend`).
+#[cfg(feature = "metal")]
+fn with_metal_ctx<R>(dev: &Device, f: impl FnOnce(&super::super::ForwardContext) -> R) -> R {
+    let backend = crate::serving::kernels::detect_backend(Some(dev));
+    let z = Tensor::zeros(1, DType::U32, dev).unwrap();
+    let ctx = super::super::ForwardContext {
+        positions: &z,
+        block_table: &z,
+        slot_mapping: &z,
+        context_lens: &z,
+        query_start_loc: &[0, 1],
+        seq_lens: &[1],
+        kv_caches: &[],
+        max_context_len: 1,
+        is_all_decode: false,
+        backend: backend.as_ref(),
+        kv_quant: None,
+    };
+    f(&ctx)
+}
+
+/// The same stacked QTensor rebuilt on `dev` from its GGML bytes.
+#[cfg(feature = "metal")]
+fn qtensor_on(q: &QTensor, dev: &Device) -> Arc<QTensor> {
+    use candle_core::quantized::ggml_file::qtensor_from_ggml;
+    let dims = q.shape().dims().to_vec();
+    Arc::new(qtensor_from_ggml(q.dtype(), &q.data().unwrap(), dims, dev).unwrap())
+}
+
+#[cfg(feature = "metal")]
+fn host_vec(t: &Tensor) -> Vec<f32> {
+    t.to_device(&Device::Cpu).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+}
+
+#[cfg(feature = "metal")]
+fn host_u32(t: &Tensor) -> Vec<u32> {
+    t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+}
+
+#[cfg(feature = "metal")]
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()))
+}
+
+/// Router logits without ties: random values plus a distinct per-element
+/// offset (well below the random spread, far above float rounding).
+#[cfg(feature = "metal")]
+fn tie_free_logits(rng: &mut Rng, t: usize, e: usize) -> Tensor {
+    let v: Vec<f32> = (0..t * e).map(|i| rng.next() * 2.0 + (i % e) as f32 * 1e-4).collect();
+    Tensor::from_vec(v, (t, e), &Device::Cpu).unwrap()
+}
+
+/// Sanity bound for CPU Grouped over quantized slices: candle's CPU QMatMul
+/// quantizes the activations (Q8_0 / Q8K) before its vec-dot, the Metal
+/// kernels use F32 activations, so this arm differs by activation rounding.
+#[cfg(feature = "metal")]
+const CPU_Q8_ACT_BOUND: f32 = 5e-2;
+
+/// Bound (relative to max(1, max|ref|)) for quantized experts (the plan's
+/// 1e-3). The Metal matrix-matrix kernels (`mul_mm` for `QMatMul` over
+/// several rows, i.e. Grouped; the routed `mul_mm` that `indexed_moe_forward`
+/// uses above 8 tokens) stage activations and weights as half in threadgroup
+/// memory, which costs ~3e-4 here; the matrix-vector kernels keep F32
+/// (~1e-6). Q4_K needed the candle `cc239bac` fix (Metal dequant computed
+/// d/16 in half, subnormal for typical Q4_K scales: up to 3.7e-3 here).
+#[cfg(feature = "metal")]
+const QUANT_BOUND: f32 = 1e-3;
+
+/// IndexedGguf on Metal vs Grouped on Metal (per-expert slices) vs Grouped on
+/// CPU over identical routes (`RoutePlan::from_parts`), for every T, k and
+/// quant mix; IndexedGguf is bit-identical over 3 runs and never syncs.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+fn metal_indexed_gguf_matches_grouped() {
+    use super::super::moe::{ExpertExecutor, GroupedExecutor};
+    let Some(dev) = crate::serving::testing::metal_test_device() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let (h, i) = (256usize, 768usize);
+    let mixes: [(&str, [GgmlDType; 3]); 4] = [
+        ("Q4K/Q4K/Q6K", [GgmlDType::Q4K, GgmlDType::Q4K, GgmlDType::Q6K]),
+        ("Q4K/Q4K/Q4K", [GgmlDType::Q4K, GgmlDType::Q4K, GgmlDType::Q4K]),
+        ("Q8_0/Q8_0/Q8_0", [GgmlDType::Q8_0, GgmlDType::Q8_0, GgmlDType::Q8_0]),
+        ("F32/F32/F32", [GgmlDType::F32, GgmlDType::F32, GgmlDType::F32]),
+    ];
+    // (mix index, E, k values)
+    let mut cases: Vec<(usize, usize, Vec<usize>)> = (0..mixes.len()).map(|m| (m, 16, vec![2, 8])).collect();
+    cases.push((0, 128, vec![8]));
+    let ts = [1usize, 7, 8, 9, 64, 300];
+    let mut worst_q = 0f32;
+    let mut worst_f = 0f32;
+    let mut worst_cpu_q = 0f32;
+    for (mix, e, ks) in cases {
+        let (name, [gt, ut, dt]) = mixes[mix];
+        let mut rng = Rng(0x2103 + (mix as u64) * 131 + e as u64);
+        let (g, u, d) = (stacked(&mut rng, e, i, h, gt), stacked(&mut rng, e, i, h, ut), stacked(&mut rng, e, h, i, dt));
+        let w_metal = ExpertWeights::gguf_stacked(qtensor_on(&g, &dev), qtensor_on(&u, &dev), qtensor_on(&d, &dev)).unwrap();
+        // CPU arms: Grouped over the dequantized values as F32 (the strict
+        // reference: same weights, exact activations, like the Metal kernels)
+        // and Grouped over the quantized slices (report + sanity bound: CPU
+        // QMatMul quantizes activations to Q8 for its vec-dot).
+        let deq = |q: &QTensor| Arc::new(QTensor::quantize(&q.dequantize(&Device::Cpu).unwrap(), GgmlDType::F32).unwrap());
+        let w_deq = ExpertWeights::gguf_stacked(deq(&g), deq(&u), deq(&d)).unwrap();
+        let w_cpu = ExpertWeights::gguf_stacked(Arc::new(g), Arc::new(u), Arc::new(d)).unwrap();
+        let grouped_metal = GroupedExecutor::new(w_metal.clone(), &dev).unwrap();
+        let grouped_cpu = GroupedExecutor::new(w_deq, &Device::Cpu).unwrap();
+        let grouped_cpu_q = GroupedExecutor::new(w_cpu, &Device::Cpu).unwrap();
+        let quantized = gt != GgmlDType::F32;
+        for &k in &ks {
+            let cfg = RouterConfig::softmax_greedy(e, k, true);
+            let indexed = try_build(&w_metal, &cfg, &dev).expect("IndexedGguf builds on Metal");
+            for &t in &ts {
+                let logits = tie_free_logits(&mut rng, t, e);
+                let route = route_logits(&logits, None, &cfg, MoeStats::new()).unwrap();
+                let x_cpu = rng.tensor(&[t, h], 1.0);
+                let x = x_cpu.to_device(&dev).unwrap();
+                let (ids, wts) = (route.topk_ids.to_device(&dev).unwrap(), route.topk_w.to_device(&dev).unwrap());
+                let plan_on = |dev_ids: &Tensor, dev_w: &Tensor, stats: &Arc<MoeStats>| {
+                    RoutePlan::from_parts(dev_ids.clone(), dev_w.clone(), e, Arc::clone(stats)).unwrap()
+                };
+
+                let s_idx = MoeStats::new();
+                let runs: Vec<Vec<f32>> = (0..3)
+                    .map(|_| {
+                        let p = plan_on(&ids, &wts, &s_idx);
+                        with_metal_ctx(&dev, |ctx| host_vec(&indexed.run(0, &x, &p, ctx).unwrap()))
+                    })
+                    .collect();
+                assert_eq!(s_idx.host_syncs(), 0, "{name} E={e} k={k} T={t}: IndexedGguf synced");
+                for (r, v) in runs.iter().enumerate().skip(1) {
+                    assert!(
+                        v.iter().zip(&runs[0]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{name} E={e} k={k} T={t}: IndexedGguf run {r} differs from run 0"
+                    );
+                }
+                let got = &runs[0];
+                assert!(got.iter().all(|v| v.is_finite()), "{name} E={e} k={k} T={t}: non-finite");
+
+                let s_gm = MoeStats::new();
+                let p = plan_on(&ids, &wts, &s_gm);
+                let gm = with_metal_ctx(&dev, |ctx| host_vec(&grouped_metal.run(0, &x, &p, ctx).unwrap()));
+                assert!(s_gm.host_syncs() > 0, "Grouped (Metal) must read the routes on the host");
+                let s_gc = MoeStats::new();
+                let p = RoutePlan::from_parts(route.topk_ids.clone(), route.topk_w.clone(), e, Arc::clone(&s_gc)).unwrap();
+                let gc = with_cpu_ctx(|ctx| host_vec(&grouped_cpu.run(0, &x_cpu, &p, ctx).unwrap()));
+                assert!(s_gc.host_syncs() > 0, "Grouped (CPU) must read the routes on the host");
+                let p = RoutePlan::from_parts(route.topk_ids.clone(), route.topk_w.clone(), e, MoeStats::new()).unwrap();
+                let gq = with_cpu_ctx(|ctx| host_vec(&grouped_cpu_q.run(0, &x_cpu, &p, ctx).unwrap()));
+
+                let scale = gm.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+                let (d_gm, d_gc, d_gq) = (max_abs_diff(got, &gm), max_abs_diff(got, &gc), max_abs_diff(got, &gq));
+                let (r_gm, r_gc, r_gq) = (d_gm / scale, d_gc / scale, d_gq / scale);
+                eprintln!(
+                    "metal_indexed_gguf_matches_grouped: {name} E={e} k={k} T={t}: \
+                     vs Grouped(Metal) {d_gm:.3e}, vs Grouped(CPU, dequantized) {d_gc:.3e}, \
+                     vs Grouped(CPU, quantized) {d_gq:.3e}; max(1,max|ref|) {scale:.3}"
+                );
+                // F32 experts: 1e-4 on the matrix-vector path (T <= 8, F32
+                // throughout); above 8 tokens the routed mul_mm stages the
+                // F32 weights as half too, so the quantized bound applies.
+                let tol = if quantized || t > 8 { QUANT_BOUND } else { 1e-4 };
+                if quantized {
+                    worst_q = worst_q.max(r_gm.max(r_gc));
+                } else {
+                    worst_f = worst_f.max(r_gm.max(r_gc));
+                }
+                worst_cpu_q = worst_cpu_q.max(r_gq);
+                assert!(r_gm <= tol, "{name} E={e} k={k} T={t}: vs Grouped(Metal) rel {r_gm:e} > {tol:e}");
+                assert!(r_gc <= tol, "{name} E={e} k={k} T={t}: vs Grouped(CPU) rel {r_gc:e} > {tol:e}");
+                // Sanity only: a wrong expert or weight gives O(1) diffs.
+                assert!(r_gq <= CPU_Q8_ACT_BOUND, "{name} E={e} k={k} T={t}: vs Grouped(CPU, quantized) rel {r_gq:e}");
+            }
+        }
+    }
+    eprintln!(
+        "metal_indexed_gguf_matches_grouped: worst rel quantized {worst_q:.3e}, F32 {worst_f:.3e}; \
+         CPU quantized-activation arm (report) {worst_cpu_q:.3e}"
+    );
+}
+
+/// Metal routing with T*k > 1024 slots (2400 and 8192) gives the CPU ids and
+/// sorted expert ids (the 21-02 arg_sort fix), and a 300-token k=8
+/// `MoeBlock::forward` (3 Metal chunks of 128 tokens) matches CPU.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+fn metal_route_sort_over_1024_slots() {
+    use super::super::moe::max_slots_per_chunk;
+    let Some(dev) = crate::serving::testing::metal_test_device() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let (e, k) = (128usize, 8usize);
+    let cfg = RouterConfig::softmax_greedy(e, k, true);
+    let mut rng = Rng(0x1024);
+    for t in [300usize, 1024] {
+        let logits = tie_free_logits(&mut rng, t, e);
+        let cpu = route_logits(&logits, None, &cfg, MoeStats::new()).unwrap();
+        let gpu = route_logits(&logits.to_device(&dev).unwrap(), None, &cfg, MoeStats::new()).unwrap();
+        let (ci, gi) = (host_u32(&cpu.topk_ids), host_u32(&gpu.topk_ids));
+        assert_eq!(gi.len(), t * k);
+        assert_eq!(gi, ci, "T={t}: Metal topk_ids differ from CPU");
+        let (cs, gs) = (host_u32(&cpu.sorted_expert_ids), host_u32(&gpu.sorted_expert_ids));
+        assert_eq!(gs, cs, "T={t}: Metal sorted_expert_ids differ from CPU ({} slots)", t * k);
+        assert!(gs.windows(2).all(|w| w[0] <= w[1]), "T={t}: not ascending");
+        let slots = host_u32(&gpu.sorted_slots);
+        let mut seen = vec![false; t * k];
+        for (j, &s) in slots.iter().enumerate() {
+            assert!(!std::mem::replace(&mut seen[s as usize], true), "T={t}: slot {s} repeated");
+            assert_eq!(gi[s as usize], gs[j], "T={t}: topk_ids[sorted_slots[{j}]] != sorted_expert_ids[{j}]");
+        }
+        let (cw, gw) = (host_vec(&cpu.topk_w), host_vec(&gpu.topk_w));
+        let dw = max_abs_diff(&cw, &gw);
+        eprintln!("metal_route_sort_over_1024_slots: T={t} ({} slots) ids equal, sorted ids equal, max|dw| {dw:.3e}", t * k);
+        assert!(dw <= 1e-5, "T={t}: routing weights differ by {dw}");
+    }
+
+    // MoeBlock twins over the same F32 stacked experts: CPU Grouped vs Metal
+    // IndexedGguf (Auto), 300 tokens.
+    let (h, i, t) = (256usize, 256usize, 300usize);
+    assert_eq!(t.div_ceil(max_slots_per_chunk(&dev) / k), 3, "300 tokens x k=8 must be 3 Metal chunks");
+    assert_eq!(t.div_ceil(max_slots_per_chunk(&Device::Cpu) / k), 1);
+    let (g, u, d) = (
+        stacked(&mut rng, e, i, h, GgmlDType::F32),
+        stacked(&mut rng, e, i, h, GgmlDType::F32),
+        stacked(&mut rng, e, h, i, GgmlDType::F32),
+    );
+    let w_metal = ExpertWeights::gguf_stacked(qtensor_on(&g, &dev), qtensor_on(&u, &dev), qtensor_on(&d, &dev)).unwrap();
+    let w_cpu = ExpertWeights::gguf_stacked(Arc::new(g), Arc::new(u), Arc::new(d)).unwrap();
+    let router_w = rng.tensor(&[e, h], 0.5);
+    let router = |dev: &Device| MaybeQuantizedLinear::QMatMul(QMatMul::Tensor(router_w.to_device(dev).unwrap()));
+    let (s_cpu, s_gpu) = (MoeStats::new(), MoeStats::new());
+    let b_cpu = MoeBlock::new(0, router(&Device::Cpu), None, cfg.clone(), w_cpu, None, Arc::clone(&s_cpu), ExecutorChoice::Auto, &Device::Cpu)
+        .unwrap();
+    let b_gpu = MoeBlock::new(0, router(&dev), None, cfg.clone(), w_metal, None, Arc::clone(&s_gpu), ExecutorChoice::Auto, &dev).unwrap();
+    assert_eq!(b_cpu.executor_kind(), ExecutorKind::Grouped);
+    assert_eq!(b_gpu.executor_kind(), ExecutorKind::IndexedGguf);
+    let x_cpu = rng.tensor(&[t, h], 1.0);
+    let x = x_cpu.to_device(&dev).unwrap();
+    // Same routes on both devices (else the outputs cannot match).
+    let (rc, rg) = (b_cpu.route(&x_cpu).unwrap(), b_gpu.route(&x).unwrap());
+    let mismatched = host_u32(&rc.topk_ids).iter().zip(host_u32(&rg.topk_ids)).filter(|(a, b)| **a != *b).count();
+    assert_eq!(mismatched, 0, "router picks differ between CPU and Metal on {mismatched} slots");
+    let y_cpu = with_cpu_ctx(|ctx| host_vec(&b_cpu.forward(&x_cpu, ctx).unwrap()));
+    let y_gpu = with_metal_ctx(&dev, |ctx| host_vec(&b_gpu.forward(&x, ctx).unwrap()));
+    let scale = y_cpu.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+    let diff = max_abs_diff(&y_cpu, &y_gpu);
+    let (st_cpu, st_gpu) = (s_cpu.take_step().unwrap().unwrap(), s_gpu.take_step().unwrap().unwrap());
+    eprintln!(
+        "metal_route_sort_over_1024_slots: MoeBlock T={t} k={k}: max_abs {diff:.3e} (rel {:.3e}), distinct CPU {} Metal {}, host syncs Metal {}",
+        diff / scale,
+        st_cpu.distinct_experts_sum,
+        st_gpu.distinct_experts_sum,
+        st_gpu.host_syncs
+    );
+    assert!(diff / scale <= 1e-3, "MoeBlock Metal vs CPU rel diff {}", diff / scale);
+    assert_eq!(st_gpu.distinct_experts_sum, st_cpu.distinct_experts_sum, "distinct expert counts differ");
+    assert_eq!(st_gpu.host_syncs, 0, "Metal IndexedGguf MoeBlock synced");
+    assert_eq!(st_gpu.moe_layers, 1);
+}
