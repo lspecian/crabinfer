@@ -926,7 +926,10 @@ mod offload_metrics_tests {
     }
 }
 
-const MOE_EXECUTOR_LABELS: [&str; 5] = ["per_token", "grouped", "fused_half", "indexed_w4a16", "offloaded"];
+/// One label per `ExecutorKind::ALL` entry, in the same order (the array
+/// length is checked at compile time).
+const MOE_EXECUTOR_LABELS: [&str; crabinfer_core::serving::models::moe::ExecutorKind::ALL.len()] =
+    ["per_token", "grouped", "fused_half", "indexed_w4a16", "offloaded", "indexed_gguf"];
 
 /// Prometheus text for the MoE counters (12-06, MOE-07).
 fn moe_metrics_text(m: &crabinfer_core::serving::engine_loop::MoeMetricsSnapshot) -> String {
@@ -979,6 +982,8 @@ mod moe_metrics_tests {
         // Labels line up with ExecutorKind::ALL.
         assert_eq!(ExecutorKind::ALL[1], ExecutorKind::Grouped);
         assert_eq!(ExecutorKind::ALL[3], ExecutorKind::IndexedW4A16);
+        assert_eq!(ExecutorKind::ALL[5], ExecutorKind::IndexedGguf);
+        assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"indexed_gguf\"} 0\n"));
     }
 }
 
