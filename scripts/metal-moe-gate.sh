@@ -126,7 +126,8 @@ cleanup() {
     [ -n "$p" ] && wait "$p" 2>/dev/null || true
   done
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'echo "metal-moe-gate: interrupted"; exit 130' INT TERM
 
 # --- quiet machine check (pgrep only) -------------------------------------------------------
 BUSY_RE='cargo (test|build|bench|run)|metal-local\.sh|crabinfer serve|crabinfer-server|llama-(bench|cli|simple|server)|mlx_lm|kv_quality|target/(debug|release)/deps/crabinfer|xcodebuild'
@@ -158,15 +159,17 @@ busy_list() {
   done || true
 }
 
-quiet_check() { # quiet_check <label>: wait until quiet or QUIET_WAIT; sets CONTENDED=1 if still busy
-  local label="$1" waited=0 busy
+quiet_check() { # quiet_check <label>: wait until quiet or QUIET_WAIT; sets CONTENDED=1 if still busy.
+  # Once a check has given up (CONTENDED=1) the run is contended anyway: later checks only record.
+  local label="$1" waited=0 busy limit="$QUIET_WAIT"
+  [ "$CONTENDED" = "1" ] && limit=0
   while :; do
     busy=$(busy_list)
     if [ -z "$busy" ]; then
       [ "$waited" -gt 0 ] && echo "[quiet:$label] quiet after ${waited}s"
       return 0
     fi
-    if [ "$waited" -ge "$QUIET_WAIT" ]; then
+    if [ "$waited" -ge "$limit" ]; then
       echo "[quiet:$label] still busy after ${waited}s, marking contended:"
       echo "$busy" | sed 's/^/    /'
       CONTENDED=1
