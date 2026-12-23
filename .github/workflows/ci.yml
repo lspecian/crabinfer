@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - platform: macOS-ARM64
-            os: macos-latest
+            os: macos-26
             features: "metal,providers"
             node_features: "metal,providers"
             build_node: true
@@ -32,6 +32,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Lint macOS runner labels
+        if: runner.os == 'Linux'
+        run: bash scripts/check-runner-labels.sh
 
       - name: Check candle pin (single rev, no duplicate candle crates)
         run: bash scripts/check-candle-pin.sh
@@ -56,13 +60,40 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
 
+      - name: Metal probe
+        if: runner.os == 'macOS'
+        run: |
+          set -o pipefail
+          echo "| Check | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          cargo test --locked -p crabinfer-core --features metal,providers --test metal_probe -- --nocapture | tee probe.log
+
+      - name: Local-only Metal tests (not run here)
+        if: runner.os == 'macOS'
+        run: |
+          N=$(cargo test --locked -p crabinfer-core --features metal,providers --tests -- --list --ignored 2>/dev/null | grep -cE '(^|::)metal_[A-Za-z0-9_]*: test$' || true)
+          MSG="$N Metal GPU tests are local-only and were NOT run on this runner (scripts/metal-local.sh)"
+          echo "$MSG"
+          echo "$MSG" >> "$GITHUB_STEP_SUMMARY"
+          test "$N" -gt 0
+
+      - name: Metal GPU tests (advisory, paravirtual GPU)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          if grep -q "compute_ok=true" probe.log; then
+            CRABINFER_REQUIRE_METAL=1 cargo test --locked -p crabinfer-core --features metal,providers --tests -- --ignored metal_
+          else
+            echo "Metal compute not usable on this runner; skipping"
+          fi
+
       - name: Build crabinfer-node binding
         if: matrix.build_node
         run: cargo build --locked -p crabinfer-node ${{ matrix.feature_flags }} --features ${{ matrix.node_features }}
 
   tauri-demo:
     name: Check Tauri Demo App
-    runs-on: macos-latest
+    runs-on: macos-26
     defaults:
       run:
         working-directory: examples/tauri-demo
@@ -99,3 +130,42 @@ jobs:
       - name: Build Rust backend and tests
         working-directory: examples/tauri-demo/src-tauri
         run: cargo test --locked --no-run
+
+  cuda-check:
+    name: CUDA compile check (no GPU)
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    env:
+      CUDA_COMPUTE_CAP: "80"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install system packages
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git curl build-essential pkg-config libssl-dev ca-certificates
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cuda-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check candle pin
+        run: bash scripts/check-candle-pin.sh
+
+      - name: cargo check crabinfer-core (cuda)
+        run: cargo check --locked -p crabinfer-core --no-default-features --features cuda,providers
+
+      - name: cargo check crabinfer-server (cuda)
+        run: cargo check --locked -p crabinfer-server --no-default-features --features cuda
+
+      - name: flash-attn compile (advisory, heavy)
+        continue-on-error: true
+        run: cargo check --locked -p crabinfer-core --no-default-features --features flash-attn,providers

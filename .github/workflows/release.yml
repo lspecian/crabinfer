@@ -32,11 +32,11 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-26
             features: "metal"
             artifact: crabinfer-darwin-arm64
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-26
             features: "metal"
             artifact: crabinfer-darwin-x64
           - target: x86_64-unknown-linux-gnu
@@ -99,10 +99,10 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-26
             features: "metal,providers"
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-26
             features: "metal,providers"
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -155,7 +155,7 @@ jobs:
   # ─── XCFramework (iOS + macOS) ─────────────────────────────────
   build-xcframework:
     name: XCFramework
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
