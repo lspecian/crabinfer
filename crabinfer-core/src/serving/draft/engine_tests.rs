@@ -1586,3 +1586,172 @@ mod cuda_graph_tests {
         }
     }
 }
+
+// ─── Metal (22-03) ───────────────────────────────────────────────────────
+
+/// Named Metal tests for the speculative path (MSPEC-01). All are
+/// `#[ignore]` (need an Apple GPU) and run from scripts/metal-local.sh.
+#[cfg(feature = "metal")]
+mod metal_spec_tests {
+    use super::*;
+    use crate::serving::testing::metal_test_device;
+
+    /// Verify-vs-decode drift for one device at F32 (tiny Llama, head 16).
+    /// Returns (per-R max |logit(M=R) - logit(M=1)|, per-chunk max
+    /// |logit(mixed) - logit(decode alone)|).
+    fn f32_verify_vs_decode_drift(dev: &Device) -> (Vec<(usize, f32)>, Vec<(usize, f32)>) {
+        use crate::serving::engine_loop::allocate_kv_caches;
+        use crate::serving::kernels::BLOCK_SIZE;
+        let fx = fixture();
+        let dt = DType::F32;
+        let model = load_model_from_safetensors(&fx.dir, dev, QuantizationMethod::None, dt).unwrap();
+        let backend = detect_backend(Some(dev));
+        let kv = allocate_kv_caches(
+            tiny_llama::NUM_LAYERS, 8, tiny_llama::NUM_KV_HEADS, tiny_llama::HEAD_SIZE, BLOCK_SIZE, dt, dev,
+        )
+        .unwrap();
+        let table: Vec<u32> = vec![0, 1, 2];
+        let table_b: Vec<u32> = vec![3, 4, 5];
+        let prompt: Vec<u32> = (10..31).collect();
+        let mut pre = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+        let slots: Vec<u32> = (0..prompt.len() as u32).collect();
+        pre.push_chunk(&prompt, 0, &slots, table.clone());
+        let b = pre.upload(dev).unwrap();
+        model.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+        let p = prompt.len();
+        // Deep copy. `Tensor::copy()` on Metal shares the buffer (candle's
+        // MetalStorage::try_clone clones the Arc), so the in-place KV
+        // writes of one forward would leak into every "copy"; round-trip
+        // through the host instead.
+        let copy = |kv: &[(Tensor, Tensor)]| -> Vec<(Tensor, Tensor)> {
+            // (`to_device` to the same device is a no-op, so CPU uses copy().)
+            let deep = |t: &Tensor| match dev {
+                Device::Cpu => t.copy().unwrap(),
+                _ => t.to_device(&Device::Cpu).unwrap().to_device(dev).unwrap(),
+            };
+            kv.iter().map(|(k, v)| (deep(k), deep(v))).collect()
+        };
+        let to_rows = |l: Tensor, n: usize| -> Vec<Vec<f32>> { l.narrow(0, 0, n).unwrap().to_vec2().unwrap() };
+        let d = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+            a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+        };
+        let mut verify = Vec::new();
+        for r in [2usize, 4, 6, 8] {
+            let mut meta = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+            for j in 0..r {
+                meta.push_decode_row(40 + j as u32, p + j, (p + j) as u32, table.clone());
+            }
+            let snap = |kv: &[(Tensor, Tensor)]| -> Vec<f32> {
+                kv.iter().flat_map(|(k, v)| [k.flatten_all().unwrap().to_vec1::<f32>().unwrap(), v.flatten_all().unwrap().to_vec1::<f32>().unwrap()]).flatten().collect()
+            };
+            let before = snap(&kv);
+            let kv_seq = copy(&kv);
+            let mut seq_rows = Vec::new();
+            for j in 0..r {
+                let b = meta.subset(&[j]).upload(dev).unwrap();
+                let l = model.forward(&b.input_ids, &b.forward_context(&kv_seq, backend.as_ref())).unwrap();
+                seq_rows.extend(to_rows(l, 1));
+            }
+            let (after, seqs) = (snap(&kv), snap(&kv_seq));
+            assert_eq!(before, after, "{dev:?}: a forward on a KV copy changed the original");
+            assert!(after != seqs, "{dev:?}: the sequential decodes wrote nothing into their KV copy");
+            let kv_exp = copy(&kv);
+            let b = meta.upload(dev).unwrap();
+            let exp = to_rows(model.forward(&b.input_ids, &b.forward_context(&kv_exp, backend.as_ref())).unwrap(), r);
+            verify.push((r, d(&exp, &seq_rows)));
+            if r == 8 {
+                // Localization: K/V each forward wrote for the R rows, per
+                // layer. Layer 0's K/V depend only on embedding, RMSNorm,
+                // the k/v projection matmuls and RoPE (all row-local except
+                // the matmul's M), so a layer-0 difference implicates the
+                // matmul; attention can only affect layers >= 1.
+                for l in 0..tiny_llama::NUM_LAYERS {
+                    let flat = |kv: &[(Tensor, Tensor)]| -> Vec<f32> {
+                        let (k, v) = &kv[l];
+                        [k.flatten_all().unwrap().to_vec1::<f32>().unwrap(), v.flatten_all().unwrap().to_vec1::<f32>().unwrap()]
+                            .concat()
+                    };
+                    let (a, b, base) = (flat(&kv_exp), flat(&kv_seq), flat(&kv));
+                    let x = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                    // Sanity: the forwards wrote into their own copies.
+                    let w = a.iter().zip(&base).filter(|(x, y)| x != y).count();
+                    assert!(w > 0, "verify forward wrote nothing into its KV copy");
+                    eprintln!("{dev:?} F32 R=8 layer {l}: max|K/V written by M=R - by M=1| = {x:e} ({w} values written)");
+                }
+            }
+        }
+        let mut mixed = Vec::new();
+        for chunk in [8usize, 24] {
+            let kv_m = copy(&kv);
+            let mut m = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+            let toks_b: Vec<u32> = (60..60 + chunk as u32).collect();
+            let slots_b: Vec<u32> = (48..48 + chunk as u32).collect();
+            m.push_chunk(&toks_b, 0, &slots_b, table_b.clone());
+            m.push_chunk(&[40], p, &[p as u32], table.clone());
+            m.is_all_decode = false;
+            let b = m.upload(dev).unwrap();
+            let l = model.forward(&b.input_ids, &b.forward_context(&kv_m, backend.as_ref())).unwrap();
+            let got: Vec<f32> = l.get(chunk).unwrap().to_vec1().unwrap();
+            let kv_d = copy(&kv);
+            let mut one = RowsMeta { is_all_decode: true, query_start_loc: vec![0], ..Default::default() };
+            one.push_decode_row(40, p, p as u32, table.clone());
+            let b = one.upload(dev).unwrap();
+            let l = model.forward(&b.input_ids, &b.forward_context(&kv_d, backend.as_ref())).unwrap();
+            let want: Vec<f32> = l.get(0).unwrap().to_vec1().unwrap();
+            mixed.push((chunk, got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)));
+        }
+        (verify, mixed)
+    }
+
+    /// Plain F32 matmul `x[R, in] @ w^T` (the unquantized Linear) vs the
+    /// same rows one at a time (M = 1), shapes of tiny Llama's projections.
+    fn f32_matmul_m_drift(dev: &Device) -> Vec<(usize, usize, usize, f32)> {
+        let mut out = Vec::new();
+        for (inp, outp) in [(64usize, 64usize), (64, 128), (128, 64), (64, tiny_llama::VOCAB)] {
+            let w = Tensor::randn(0f32, 1.0, (outp, inp), &Device::Cpu).unwrap().to_device(dev).unwrap();
+            for r in [2usize, 8] {
+                let x = Tensor::randn(0f32, 1.0, (r, inp), &Device::Cpu).unwrap().to_device(dev).unwrap();
+                let full: Vec<Vec<f32>> = x.matmul(&w.t().unwrap()).unwrap().to_vec2().unwrap();
+                let mut worst = 0f32;
+                for (i, row) in full.iter().enumerate() {
+                    let one: Vec<f32> =
+                        x.narrow(0, i, 1).unwrap().matmul(&w.t().unwrap()).unwrap().get(0).unwrap().to_vec1().unwrap();
+                    worst = row.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(worst, f32::max);
+                }
+                out.push((inp, outp, r, worst));
+            }
+        }
+        out
+    }
+
+    /// Pitfall 6 on Metal, F32 (22-03 step 0): R expanded verify rows in
+    /// one forward vs R sequential 1-row decodes, and a decode row inside a
+    /// mixed chunked-prefill batch vs alone, plus per-layer K/V and plain
+    /// matmul M-dependence for localization. CPU is the reference.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_f32_verify_vs_decode_logit_drift() {
+        let Some(metal) = metal_test_device() else { return };
+        for (name, dev) in [("cpu", Device::Cpu), ("metal", metal)] {
+            let (verify, mixed) = f32_verify_vs_decode_drift(&dev);
+            for (r, x) in &verify {
+                eprintln!("{name} F32 R={r}: max|logit(M=R) - logit(M=1)| = {x:e}");
+            }
+            for (c, x) in &mixed {
+                eprintln!("{name} F32 mixed (prefill chunk {c} + 1 decode row): max|logit - logit(decode M=1)| = {x:e}");
+            }
+            for (i, o, r, x) in f32_matmul_m_drift(&dev) {
+                eprintln!("{name} F32 matmul [{r},{i}]x[{i},{o}]: max|row(M={r}) - row(M=1)| = {x:e}");
+            }
+            // Measured 2026-12-23 (M4 Max): Metal verify <= 3.8e-6, mixed
+            // <= 2.6e-6; CPU verify <= 3.6e-6, mixed <= 1.9e-6. NOT exactly
+            // zero on either device: the F32 matmul result depends on M
+            // (layer-0 K/V already differ), so spec-on == spec-off is exact
+            // only away from near-ties (gap > drift). Bound: 1e-4, the
+            // CUDA F32 figure, 250x below GAP_TOL (1e-3 nats).
+            let worst = verify.iter().chain(&mixed).map(|(_, x)| *x).fold(0f32, f32::max);
+            eprintln!("{name} F32 worst drift {worst:e} exact={}", worst == 0.0);
+            assert!(worst < 1e-4, "{name} F32 verify/mixed drift: verify {verify:?} mixed {mixed:?}");
+        }
+    }
+}
