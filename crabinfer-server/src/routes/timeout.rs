@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::response::sse::Event;
 use serde_json::json;
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 
 use crate::error::timeout_message;
 
@@ -37,11 +37,29 @@ impl Deadline {
     }
 
     /// Next item of `rx`, or [`TimedOut`] once the deadline has passed.
-    pub async fn recv<T>(&self, rx: &mut Receiver<T>) -> Result<Option<T>, TimedOut> {
+    pub async fn recv<T, R: RecvNext<T>>(&self, rx: &mut R) -> Result<Option<T>, TimedOut> {
         match self.at {
-            Some(at) => tokio::time::timeout_at(at, rx.recv()).await.map_err(|_| TimedOut),
-            None => Ok(rx.recv().await),
+            Some(at) => tokio::time::timeout_at(at, rx.recv_next()).await.map_err(|_| TimedOut),
+            None => Ok(rx.recv_next().await),
         }
+    }
+}
+
+/// A tokio mpsc receiver, bounded or unbounded (the engine's token stream
+/// is unbounded: `crabinfer_core::serving::engine_loop::TokenReceiver`).
+pub trait RecvNext<T> {
+    fn recv_next(&mut self) -> impl std::future::Future<Output = Option<T>> + Send + '_;
+}
+
+impl<T: Send> RecvNext<T> for Receiver<T> {
+    fn recv_next(&mut self) -> impl std::future::Future<Output = Option<T>> + Send + '_ {
+        self.recv()
+    }
+}
+
+impl<T: Send> RecvNext<T> for UnboundedReceiver<T> {
+    fn recv_next(&mut self) -> impl std::future::Future<Output = Option<T>> + Send + '_ {
+        self.recv()
     }
 }
 

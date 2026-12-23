@@ -1315,6 +1315,127 @@ mod cuda_tests {
     }
 }
 
+/// A slow token consumer must not lose tokens (20-04, deferred item 4).
+///
+/// The per-request channel used to be bounded at 32 with a dropping
+/// `try_send`: a reader that fell 32 tokens behind lost the rest, including
+/// the final token carrying `finish_reason`. Now the engine queues without
+/// limit (bounded by max_tokens) and never waits on a client.
+#[cfg(test)]
+mod slow_consumer_tests {
+    use super::*;
+    use crate::serving::engine_loop::{EngineHandle, ServingEngineConfig, TokenReceiver};
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use crate::serving::sequence::{FinishReason, SamplingParams};
+    use candle_core::DType;
+    use std::time::{Duration, Instant};
+    use tokenizers::Tokenizer;
+
+    const MAX_TOKENS: usize = 240;
+    /// Outside the vocab: greedy decoding never stops early on EOS, so every
+    /// stream runs to MAX_TOKENS.
+    const NO_EOS: u32 = 10_000;
+
+    fn start() -> (tempfile::TempDir, EngineHandle) {
+        let dev = Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let handle = EngineHandle::start(
+            model,
+            tok,
+            NO_EOS,
+            dev,
+            ServingEngineConfig {
+                max_num_seqs: 4,
+                max_num_batched_tokens: 256,
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: false,
+                enforce_eager: true,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        (d, handle)
+    }
+
+    async fn drain(mut rx: TokenReceiver) -> (Vec<u32>, Option<FinishReason>) {
+        let mut v = Vec::new();
+        while let Some(t) = rx.recv().await {
+            v.push(t.token_id);
+            if t.finish_reason.is_some() {
+                return (v, t.finish_reason);
+            }
+        }
+        (v, None)
+    }
+
+    fn prompts() -> [Vec<u32>; 2] {
+        [(1..=8).collect(), (20..=31).collect()]
+    }
+
+    /// Request A is read as tokens arrive; request B is not read at all
+    /// until the engine has finished BOTH (so B's reader is far more than 32
+    /// tokens behind, and the engine must not have waited for it), then B
+    /// is drained slowly. B gets all 240 tokens and a real finish reason,
+    /// and both streams equal a run where both readers are fast.
+    #[test]
+    fn slow_consumer_receives_every_token() {
+        let params = SamplingParams { temperature: 0.0, max_tokens: MAX_TOKENS, ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let [pa, pb] = prompts();
+
+        let (_d, handle) = start();
+        let fast = rt.block_on(async {
+            let ra = handle.submit(pa.clone(), params.clone()).unwrap();
+            let rb = handle.submit(pb.clone(), params.clone()).unwrap();
+            let ta = tokio::spawn(drain(ra));
+            let tb = tokio::spawn(drain(rb));
+            (ta.await.unwrap(), tb.await.unwrap())
+        });
+        handle.shutdown();
+
+        let (_d, handle) = start();
+        let (a, b) = rt.block_on(async {
+            let ra = handle.submit(pa.clone(), params.clone()).unwrap();
+            let mut rb = handle.submit(pb.clone(), params.clone()).unwrap();
+            let a = drain(ra).await;
+            // B: nothing read yet. Wait until the engine retired both requests.
+            let t0 = Instant::now();
+            while handle.in_flight_count() > 0 {
+                assert!(t0.elapsed() < Duration::from_secs(120), "engine stalled behind the unread stream");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(rb.len() > 32, "B's queue should hold the whole stream, has {}", rb.len());
+            // Slow drain: a pause between reads.
+            let mut v = Vec::new();
+            let mut finish = None;
+            while let Some(t) = rb.recv().await {
+                v.push(t.token_id);
+                if t.finish_reason.is_some() {
+                    finish = t.finish_reason;
+                    break;
+                }
+                if v.len() % 16 == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            (a, (v, finish))
+        });
+        handle.shutdown();
+
+        for (name, (v, finish)) in [("fast A", &fast.0), ("fast B", &fast.1), ("A", &a), ("slow B", &b)] {
+            assert_eq!(*finish, Some(FinishReason::MaxTokens), "{name}: stream ended with {finish:?} after {}", v.len());
+            assert_eq!(v.len(), MAX_TOKENS, "{name}: {} tokens", v.len());
+        }
+        assert_eq!(a, fast.0, "fast reader's tokens changed");
+        assert_eq!(b, fast.1, "slow reader's tokens differ from a fast read");
+    }
+}
+
 /// Chunked prefill continuation on CPU (runs in every build).
 #[cfg(test)]
 mod chunked_tests {
@@ -1495,7 +1616,7 @@ mod chunked_tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (a, b) = rt.block_on(async {
             async fn collect(
-                rx: &mut tokio::sync::mpsc::Receiver<crate::serving::engine_loop::GeneratedToken>,
+                rx: &mut crate::serving::engine_loop::TokenReceiver,
                 first: Option<u32>,
             ) -> Vec<u32> {
                 let mut v: Vec<u32> = first.into_iter().collect();

@@ -60,6 +60,20 @@ pub struct GeneratedToken {
     pub top_logprobs: Option<Vec<TokenLogprob>>,
 }
 
+/// Receiver of one request's token stream ([`EngineHandle::submit`]).
+///
+/// Unbounded on purpose: the engine loop is one thread stepping every
+/// sequence, so it must never wait on a client (backpressure from one slow
+/// reader would stall the whole batch), and it must never drop a token
+/// (a full bounded channel used to discard tokens, including the final one
+/// carrying `finish_reason`). This is vLLM's model: per-request output
+/// queues the engine core never blocks on. The queue is bounded per request
+/// anyway: at most `max_tokens` tokens (clamped to `max_model_len - prompt`)
+/// plus one terminal error token, and `max_in_flight` bounds the requests.
+/// Dropping the receiver still cancels the sequence on the next step.
+pub type TokenReceiver = tokio::sync::mpsc::UnboundedReceiver<GeneratedToken>;
+type TokenSender = tokio::sync::mpsc::UnboundedSender<GeneratedToken>;
+
 /// Configuration for the serving engine.
 #[derive(Debug, Clone)]
 pub struct ServingEngineConfig {
@@ -1284,7 +1298,7 @@ impl EngineHandle {
         &self,
         prompt_tokens: Vec<u32>,
         mut sampling_params: SamplingParams,
-    ) -> Result<tokio::sync::mpsc::Receiver<GeneratedToken>, EngineError> {
+    ) -> Result<TokenReceiver, EngineError> {
         if prompt_tokens.len() >= self.max_model_len {
             return Err(EngineError::PromptTooLong {
                 prompt_tokens: prompt_tokens.len(),
@@ -1302,7 +1316,8 @@ impl EngineHandle {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
 
         let in_flight = self.in_flight.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        // Unbounded: see `TokenReceiver` (never block the engine, never drop).
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let request = EngineRequest {
             prompt_tokens,
             sampling_params,
@@ -1666,7 +1681,7 @@ impl EngineHandle {
 struct EngineRequest {
     prompt_tokens: Vec<u32>,
     sampling_params: SamplingParams,
-    token_sender: tokio::sync::mpsc::Sender<GeneratedToken>,
+    token_sender: TokenSender,
     /// Shared counter to decrement when this request completes.
     in_flight_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -1753,7 +1768,7 @@ pub(crate) fn guided_stop_suppressed(
 
 /// Per-request tracking: sender channel + optional in-flight counter.
 struct RequestState {
-    sender: tokio::sync::mpsc::Sender<GeneratedToken>,
+    sender: TokenSender,
     in_flight_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
@@ -2088,7 +2103,7 @@ impl ServingEngineInner {
                 self.scheduler
                     .finish_sequence(sched.seq_id, FinishReason::Cancelled);
                 if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
-                    let _ = rs.sender.try_send(GeneratedToken {
+                    let _ = rs.sender.send(GeneratedToken {
                         token_id: 0,
                         finish_reason: Some(FinishReason::Error),
                         logprob: None,
@@ -2279,9 +2294,9 @@ impl ServingEngineInner {
         }
         if let Some(rs) = self.token_senders.get(&seq_id) {
             let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
-            if rs.sender.try_send(token).is_err() {
-                // Client disconnected — check_cancellations will handle cleanup
-            }
+            // Fails only when the client is gone (receiver dropped):
+            // check_cancellations cleans up. The channel never fills.
+            let _ = rs.sender.send(token);
         }
 
         if let Some(reason) = finish_reason {
@@ -3177,7 +3192,7 @@ impl ServingEngineInner {
         self.moe_metrics.nonfinite_total.fetch_add(1, Ordering::Relaxed);
         self.scheduler.finish_sequence(seq_id, FinishReason::Error);
         if let Some(rs) = self.token_senders.remove(&seq_id) {
-            let _ = rs.sender.try_send(GeneratedToken {
+            let _ = rs.sender.send(GeneratedToken {
                 token_id: 0,
                 finish_reason: Some(FinishReason::Error),
                 logprob: None,

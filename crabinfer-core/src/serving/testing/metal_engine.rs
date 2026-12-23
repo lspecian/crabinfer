@@ -131,7 +131,7 @@ fn run_batch(handle: &EngineHandle, prompts: &[Vec<u32>], o: Opts) -> Vec<Vec<u3
     let params = SamplingParams { temperature: 0.0, max_tokens: o.max_tokens, ..Default::default() };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let drain = |mut rx: tokio::sync::mpsc::Receiver<crate::serving::engine_loop::GeneratedToken>| async move {
+        let drain = |mut rx: crate::serving::engine_loop::TokenReceiver| async move {
             let mut v = Vec::new();
             let mut finish = None;
             while let Some(t) = rx.recv().await {

@@ -10,7 +10,7 @@ use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::common::ChatMessage;
 use crate::types::openai::{FunctionCall, ResponseFormat, ToolCall, ToolChoice, ToolDefinition};
-use crabinfer_core::serving::engine_loop::GeneratedToken;
+use crabinfer_core::serving::engine_loop::{GeneratedToken, TokenReceiver};
 use crabinfer_core::serving::guided::GuidedConstraint;
 use crabinfer_core::serving::sequence::{FinishReason, SamplingParams};
 use crabinfer_core::serving::worker_pool::WorkerPool;
@@ -92,7 +92,7 @@ pub(crate) enum CollectError {
 /// deadline. `on_token` sees every token (the error sentinel included) before
 /// it is checked, in arrival order.
 pub(crate) async fn collect(
-    rx: &mut tokio::sync::mpsc::Receiver<GeneratedToken>,
+    rx: &mut TokenReceiver,
     deadline: &Deadline,
     mut on_token: impl FnMut(&GeneratedToken),
 ) -> Result<Collected, CollectError> {

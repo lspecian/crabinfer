@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crabinfer_core::serving::engine_loop::{EngineError, GeneratedToken};
+use crabinfer_core::serving::engine_loop::{EngineError, TokenReceiver};
 use crabinfer_core::serving::guided::GuidedConstraint;
 use crabinfer_core::serving::sequence::FinishReason;
 
@@ -219,7 +219,7 @@ impl Fail {
 }
 
 struct Submitted {
-    rx: mpsc::Receiver<GeneratedToken>,
+    rx: TokenReceiver,
     prompt_tokens: u32,
 }
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokenizers::Tokenizer;
 
 use super::block::BlockHash;
-use super::engine_loop::{EngineError, EngineHandle, GeneratedToken};
+use super::engine_loop::{EngineError, EngineHandle, TokenReceiver};
 use super::sequence::SamplingParams;
 use super::tokenizer_cache::CachedTokenizer;
 
@@ -191,7 +191,7 @@ impl WorkerPool {
         &self,
         prompt_tokens: Vec<u32>,
         sampling_params: SamplingParams,
-    ) -> Result<tokio::sync::mpsc::Receiver<GeneratedToken>, EngineError> {
+    ) -> Result<TokenReceiver, EngineError> {
         let idx = match self.routing_policy {
             RoutingPolicy::RoundRobin => {
                 self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
