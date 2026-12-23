@@ -3,6 +3,7 @@ use crate::engine_slot::{EngineLease, EngineSlot, LeasedStream, SseBody};
 use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::openai::*;
+use crabinfer_core::chat_template::ReasoningEffort;
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -119,6 +120,7 @@ pub async fn chat_completions(
                 role: "assistant".to_string(),
                 content: Some(result),
                 tool_calls: None,
+                reasoning_content: None,
             },
             finish_reason: "stop".to_string(),
             logprobs: None,
@@ -142,7 +144,8 @@ async fn serving_chat_completions(
     use crabinfer_core::serving::sequence::SamplingParams;
 
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
-    let built = generation::build_prompt(state, engine, &messages)?;
+    let thinking = request_thinking(state, engine, req)?;
+    let built = generation::build_prompt_with(state, engine, &messages, thinking.effort)?;
     let prompt = &built.text;
     tracing::debug!("Chat prompt ({} chars): {:?}", prompt.len(), &prompt[..prompt.len().min(200)]);
     let prompt_tokens = built.tokens;
@@ -221,7 +224,15 @@ async fn serving_chat_completions(
         .unwrap_or_else(|| "stop".to_string());
     let generated_ids = collected.ids;
 
-    let completion_text = engine.decode(&generated_ids).unwrap_or_default();
+    // A thinking prompt: text before </think> is reasoning_content.
+    let (completion_text, reasoning_content) = if thinking.open_think {
+        let split = generation::split_reasoning(&generated_ids, thinking.end_id, |ids| {
+            engine.decode(ids).unwrap_or_default()
+        });
+        (split.content, Some(split.reasoning).filter(|r| !r.is_empty()))
+    } else {
+        (engine.decode(&generated_ids).unwrap_or_default(), None)
+    };
     let completion_tokens = generated_ids.len() as u32;
 
     state.metrics.inc_success();
@@ -272,6 +283,7 @@ async fn serving_chat_completions(
                 role: "assistant".to_string(),
                 content,
                 tool_calls,
+                reasoning_content,
             },
             finish_reason: final_finish_reason,
             logprobs: logprobs_obj,
@@ -340,6 +352,7 @@ async fn chat_completions_stream(
                     role: Some("assistant".to_string()),
                     content: None,
                     tool_calls: None,
+                    reasoning_content: None,
                 },
                 finish_reason: None,
                 logprobs: None,
@@ -383,6 +396,7 @@ async fn chat_completions_stream(
                                 role: None,
                                 content: Some(tok.text),
                                 tool_calls: None,
+                                reasoning_content: None,
                             },
                             finish_reason: None,
                             logprobs: None,
@@ -412,6 +426,7 @@ async fn chat_completions_stream(
                     role: None,
                     content: None,
                     tool_calls: None,
+                    reasoning_content: None,
                 },
                 finish_reason: Some("stop".to_string()),
                 logprobs: None,
@@ -441,7 +456,8 @@ async fn serving_chat_completions_stream(
 
     let engine = &lease.pool;
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
-    let built = generation::build_prompt(&state, engine, &messages)?;
+    let thinking = request_thinking(&state, engine, &req)?;
+    let built = generation::build_prompt_with(&state, engine, &messages, thinking.effort)?;
     let model_id = state.model_id();
 
     let prompt_tokens = built.tokens;
@@ -497,6 +513,7 @@ async fn serving_chat_completions_stream(
                     role: Some("assistant".to_string()),
                     content: None,
                     tool_calls: None,
+                    reasoning_content: None,
                 },
                 finish_reason: None,
                 logprobs: None,
@@ -507,6 +524,8 @@ async fn serving_chat_completions_stream(
             let _ = tx.send(Ok(Event::default().data(json))).await;
         }
 
+        // Thinking prompt: deltas go to reasoning_content until </think>.
+        let mut splitter = thinking.open_think.then(|| generation::ReasoningStream::new(thinking.end_id));
         // Stream tokens with timeout
         let deadline = Deadline::start(state.request_timeout);
         let mut timed_out = false;
@@ -563,7 +582,16 @@ async fn serving_chat_completions_stream(
                         None
                     };
 
-                    if !text.is_empty() || chunk_logprobs.is_some() {
+                    let mut split = match splitter.as_mut() {
+                        Some(sp) => sp.push(tok.token_id, &text),
+                        None => generation::ReasoningDelta { reasoning: None, content: Some(text).filter(|t| !t.is_empty()) },
+                    };
+                    if is_done {
+                        if let Some(r) = splitter.as_mut().and_then(|sp| sp.finish().reasoning) {
+                            split.reasoning = Some(split.reasoning.unwrap_or_default() + &r);
+                        }
+                    }
+                    if split.reasoning.is_some() || split.content.is_some() || chunk_logprobs.is_some() {
                         let chunk = ChatCompletionChunk {
                             id: chunk_id.clone(),
                             object: "chat.completion.chunk".to_string(),
@@ -573,8 +601,9 @@ async fn serving_chat_completions_stream(
                                 index: 0,
                                 delta: Delta {
                                     role: None,
-                                    content: if text.is_empty() { None } else { Some(text) },
+                                    content: split.content,
                                     tool_calls: None,
+                                    reasoning_content: split.reasoning,
                                 },
                                 finish_reason: None,
                                 logprobs: chunk_logprobs,
@@ -634,6 +663,7 @@ async fn serving_chat_completions_stream(
                     role: None,
                     content: None,
                     tool_calls: None,
+                    reasoning_content: None,
                 },
                 finish_reason: Some(finish_reason_str.unwrap_or_else(|| "stop".to_string())),
                 logprobs: None,
@@ -816,6 +846,76 @@ pub fn finish_reason_to_openai(reason: crabinfer_core::serving::sequence::Finish
         FinishReason::Cancelled => "stop",
         FinishReason::Preempted => "stop",
         FinishReason::Error => "error",
+    }
+}
+
+/// Reasoning settings of one chat request.
+pub(crate) struct Thinking {
+    /// Effort the prompt is rendered with (qwen4 family only).
+    pub effort: ReasoningEffort,
+    /// The prompt ends with an open `<think>`: split the reply.
+    pub open_think: bool,
+    /// Id of the `</think>` token, if the vocab has one.
+    pub end_id: Option<u32>,
+}
+
+/// [`resolve_reasoning`] for the qwen4 family; other families get the default
+/// effort (unused by their templates) and no split, and never a 400.
+fn request_thinking(
+    state: &AppState,
+    engine: &crabinfer_core::serving::worker_pool::WorkerPool,
+    req: &ChatCompletionRequest,
+) -> Result<Thinking, ServerError> {
+    if !crate::chat_template::is_qwen4(&resolve_architecture(state)) {
+        return Ok(Thinking { effort: ReasoningEffort::default(), open_think: false, end_id: None });
+    }
+    let effort = resolve_reasoning(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref()).map_err(|e| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+        e
+    })?;
+    Ok(Thinking {
+        effort,
+        open_think: effort.thinks(),
+        end_id: engine.tokenizer().token_to_id(generation::THINK_END),
+    })
+}
+
+/// Reasoning effort of a request (qwen4 family). Precedence: an explicit
+/// `reasoning_effort` wins, then `chat_template_kwargs.reasoning_effort`, then
+/// `chat_template_kwargs.enable_thinking` (false = off, true = high), else
+/// high. Unlike the official template, conflicting settings (llama-server
+/// sends `enable_thinking=true` by default) are not an error: the effort wins.
+/// An unknown effort or a non-boolean `enable_thinking` is a 400.
+pub(crate) fn resolve_reasoning(
+    reasoning_effort: Option<&str>,
+    chat_template_kwargs: Option<&serde_json::Value>,
+) -> Result<ReasoningEffort, ServerError> {
+    let parse = |field: &str, v: &str| {
+        ReasoningEffort::parse(v).ok_or_else(|| {
+            ServerError::bad_request(format!("unsupported {field} {v:?}; accepted values: {}", ReasoningEffort::ACCEPTED))
+        })
+    };
+    if let Some(v) = reasoning_effort {
+        return parse("reasoning_effort", v);
+    }
+    let kwargs = chat_template_kwargs.and_then(|k| k.as_object());
+    match kwargs.and_then(|k| k.get("reasoning_effort")) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(v)) => return parse("chat_template_kwargs.reasoning_effort", v),
+        Some(other) => {
+            return Err(ServerError::bad_request(format!(
+                "chat_template_kwargs.reasoning_effort must be a string, got {other}"
+            )))
+        }
+    }
+    match kwargs.and_then(|k| k.get("enable_thinking")) {
+        None | Some(serde_json::Value::Null) => Ok(ReasoningEffort::default()),
+        Some(serde_json::Value::Bool(false)) => Ok(ReasoningEffort::Off),
+        Some(serde_json::Value::Bool(true)) => Ok(ReasoningEffort::default()),
+        Some(other) => Err(ServerError::bad_request(format!(
+            "chat_template_kwargs.enable_thinking must be true, false or null, got {other}"
+        ))),
     }
 }
 
@@ -1306,5 +1406,267 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(params.cache_salt.as_deref(), Some("test-salt"));
+    }
+}
+
+/// 23-09 (QWN4-04): reasoning effort resolution and the reasoning/content split.
+#[cfg(test)]
+mod qwen4_reasoning_tests {
+    use super::*;
+    use crate::routes::generation::{split_reasoning, ReasoningDelta, ReasoningSplit, ReasoningStream};
+    use serde_json::{json, Value};
+    use ReasoningEffort::{High, Low, Off, XHigh};
+
+    fn resolve(effort: Option<&str>, kwargs: Value) -> Result<ReasoningEffort, ServerError> {
+        resolve_reasoning(effort, Some(&kwargs).filter(|k| !k.is_null()))
+    }
+
+    #[test]
+    fn qwen4_reasoning_precedence() {
+        // (reasoning_effort, enable_thinking) -> effort; explicit effort always wins.
+        let table: [(Option<&str>, Value, ReasoningEffort); 12] = [
+            (None, Value::Null, High),
+            (None, json!({"enable_thinking": true}), High),
+            (None, json!({"enable_thinking": false}), Off),
+            (Some("high"), Value::Null, High),
+            (Some("high"), json!({"enable_thinking": true}), High),
+            (Some("high"), json!({"enable_thinking": false}), High),
+            (Some("low"), Value::Null, Low),
+            (Some("low"), json!({"enable_thinking": true}), Low),
+            (Some("low"), json!({"enable_thinking": false}), Low),
+            (Some("off"), Value::Null, Off),
+            // The official template raises here (llama-server's default); crabinfer must not.
+            (Some("off"), json!({"enable_thinking": true}), Off),
+            (Some("off"), json!({"enable_thinking": false}), Off),
+        ];
+        for (effort, kwargs, want) in table {
+            let got = resolve(effort, kwargs.clone()).unwrap_or_else(|e| panic!("{effort:?} {kwargs}: {}", e.message));
+            assert_eq!(got, want, "{effort:?} {kwargs}");
+        }
+        assert_eq!(resolve(Some("xhigh"), Value::Null).unwrap(), XHigh);
+        assert_eq!(resolve(Some("none"), Value::Null).unwrap(), Off);
+        assert_eq!(resolve(Some("LOW"), Value::Null).unwrap(), Low);
+        // chat_template_kwargs.reasoning_effort sits between the two.
+        assert_eq!(resolve(None, json!({"reasoning_effort": "low", "enable_thinking": false})).unwrap(), Low);
+        assert_eq!(resolve(Some("high"), json!({"reasoning_effort": "off"})).unwrap(), High);
+        assert_eq!(resolve(None, json!({"enable_thinking": null})).unwrap(), High);
+        assert_eq!(resolve(None, json!("not an object")).unwrap(), High);
+        // Unknown values are a 400 that lists the accepted ones.
+        for (effort, kwargs) in [
+            (Some("medium"), Value::Null),
+            (None, json!({"reasoning_effort": "max"})),
+            (None, json!({"reasoning_effort": 3})),
+            (None, json!({"enable_thinking": "yes"})),
+        ] {
+            let e = resolve(effort, kwargs.clone()).expect_err("rejected");
+            assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST, "{effort:?} {kwargs}");
+        }
+        let e = resolve(Some("medium"), Value::Null).unwrap_err();
+        assert!(e.message.contains("xhigh, high, low, off"), "{}", e.message);
+    }
+
+    /// Token ids are bytes; 999 is `</think>` (special: decode skips it).
+    const END: u32 = 999;
+    fn ids(s: &str) -> Vec<u32> {
+        s.bytes().map(u32::from).collect()
+    }
+    fn decode(ids: &[u32]) -> String {
+        ids.iter().filter(|&&i| i != END).map(|&i| i as u8 as char).collect()
+    }
+    fn tokens(reasoning: &str, content: Option<&str>) -> Vec<u32> {
+        let mut v = ids(reasoning);
+        if let Some(c) = content {
+            v.push(END);
+            v.extend(ids(c));
+        }
+        v
+    }
+
+    /// Feed (id, text) pairs through the stream splitter; concatenated fields.
+    fn stream(pairs: &[(u32, String)], end_id: Option<u32>) -> (String, String, Vec<ReasoningDelta>) {
+        let mut sp = ReasoningStream::new(end_id);
+        let mut deltas: Vec<ReasoningDelta> = pairs.iter().map(|(id, t)| sp.push(*id, t)).collect();
+        deltas.push(sp.finish());
+        let r = deltas.iter().filter_map(|d| d.reasoning.clone()).collect();
+        let c = deltas.iter().filter_map(|d| d.content.clone()).collect();
+        (r, c, deltas)
+    }
+    fn per_token(v: &[u32]) -> Vec<(u32, String)> {
+        v.iter().map(|&i| (i, decode(&[i]))).collect()
+    }
+
+    #[test]
+    fn qwen4_reasoning_split_complete() {
+        let v = tokens("\nLet me add: 2+2=4.\n", Some("\n\nThe answer is **4**."));
+        let s = split_reasoning(&v, Some(END), decode);
+        assert_eq!(
+            s,
+            ReasoningSplit { reasoning: "Let me add: 2+2=4.".into(), content: "The answer is **4**.".into(), closed: true }
+        );
+        // The stream yields the same fields, reasoning strictly before content.
+        let (r, c, deltas) = stream(&per_token(&v), Some(END));
+        assert_eq!((r.as_str(), c.as_str()), (s.reasoning.as_str(), s.content.as_str()));
+        let first_content = deltas.iter().position(|d| d.content.is_some()).unwrap();
+        assert!(deltas[first_content..].iter().all(|d| d.reasoning.is_none()));
+        // Only the first </think> splits.
+        let v = tokens("a", Some("b</think>c"));
+        assert_eq!(split_reasoning(&v, Some(END), decode).content, "b</think>c");
+    }
+
+    #[test]
+    fn qwen4_reasoning_split_missing_end() {
+        // max_tokens hit while thinking: everything is reasoning, content "".
+        let v = tokens("still thinking about it ", None);
+        let s = split_reasoning(&v, Some(END), decode);
+        assert_eq!(s, ReasoningSplit { reasoning: "still thinking about it".into(), content: String::new(), closed: false });
+        let (r, c, _) = stream(&per_token(&v), Some(END));
+        assert_eq!((r.as_str(), c.as_str()), ("still thinking about it", ""));
+        // A partial tag at the very end is reasoning text.
+        let (r, _, _) = stream(&[(1, "x </th".into())], Some(END));
+        assert_eq!(r, "x </th");
+    }
+
+    #[test]
+    fn qwen4_reasoning_split_text_tag_across_chunks() {
+        // A tokenizer where </think> decodes as text, split over detokenizer chunks.
+        let chunks = ["Hmm", " ok\n</", "thi", "nk>\n\nDo", "ne", " </think> x"];
+        let pairs: Vec<(u32, String)> = chunks.iter().map(|c| (1, c.to_string())).collect();
+        let (r, c, deltas) = stream(&pairs, Some(END));
+        assert_eq!((r.as_str(), c.as_str()), ("Hmm ok", "Done </think> x"));
+        // Nothing of the tag leaks into reasoning, and it is not held past the tag.
+        assert!(deltas.iter().all(|d| !d.reasoning.as_deref().unwrap_or("").contains('<')));
+        let text: String = chunks.concat();
+        let s = split_reasoning(&ids(&text), None, decode);
+        assert_eq!((s.reasoning.as_str(), s.content.as_str()), ("Hmm ok", "Done </think> x"));
+        // A prefix that turns out not to be the tag is released as reasoning.
+        let (r, c, _) = stream(&[(1, "a </thi".into()), (1, "s is".into()), (END, String::new()), (2, "b".into())], Some(END));
+        assert_eq!((r.as_str(), c.as_str()), ("a </this is", "b"));
+        // The id splits even when the held text is a tag prefix.
+        let (r, c, _) = stream(&[(1, "z </".into()), (END, String::new()), (2, " y".into())], Some(END));
+        assert_eq!((r.as_str(), c.as_str()), ("z </", "y"));
+    }
+
+    // ── end to end on the tiny qwen4exp fixture (byte-level vocab, CPU) ──
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn fixture_state(dir: &std::path::Path) -> Arc<AppState> {
+        use crabinfer_core::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
+        let spec = write_tiny_qwen4_gguf(dir, &TinyQwen4Params::dense_f32()).unwrap();
+        let c = crate::ServerConfig {
+            model_path: spec.gguf_path.to_string_lossy().into_owned(),
+            serving: true,
+            cpu: true,
+            enforce_eager: true,
+            max_num_batched_tokens: 256,
+            max_model_len: Some(1024),
+            dtype: "f32".into(),
+            ..crate::ServerConfig::default()
+        };
+        let mut c = c;
+        crate::resolve_hybrid_serving(&mut c).unwrap();
+        crate::build_state(&c).unwrap()
+    }
+
+    async fn post(state: &Arc<AppState>, body: Value) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = crate::routes::create_router(state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 24).await.unwrap()).into_owned())
+    }
+
+    fn chat(extra: Value) -> Value {
+        let mut b = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8, "temperature": 0.0});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    }
+
+    /// (reasoning_content, content) of the streamed deltas.
+    fn stream_fields(sse: &str) -> (Option<String>, String) {
+        let (mut r, mut c) = (None::<String>, String::new());
+        for line in sse.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]") {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let Some(d) = v["choices"].get(0).map(|ch| &ch["delta"]) else { continue };
+            if let Some(t) = d["reasoning_content"].as_str() {
+                r.get_or_insert_with(String::new).push_str(t);
+            }
+            if let Some(t) = d["content"].as_str() {
+                c.push_str(t);
+            }
+        }
+        (r, c)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen4_reasoning_fixture_requests() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fixture_state(d.path());
+        assert_eq!(state.chat_arch(), "qwen4");
+        let usage = |b: &str| -> Value { serde_json::from_str::<Value>(b).unwrap()["usage"].clone() };
+
+        // Prompt lengths (byte vocab): off = low + the </think> token; enable_thinking=false = off.
+        let (s, low) = post(&state, chat(json!({"reasoning_effort": "low"}))).await;
+        assert_eq!(s, StatusCode::OK, "{low}");
+        let (s, off) = post(&state, chat(json!({"reasoning_effort": "off"}))).await;
+        assert_eq!(s, StatusCode::OK, "{off}");
+        let (_, et_false) = post(&state, chat(json!({"chat_template_kwargs": {"enable_thinking": false}}))).await;
+        let p = |b: &str| usage(b)["prompt_tokens"].as_u64().unwrap();
+        assert_eq!(p(&off), p(&low) + 1);
+        assert_eq!(p(&et_false), p(&off));
+        // Thinking off: never reasoning_content.
+        for b in [&off, &et_false] {
+            let v: Value = serde_json::from_str(b).unwrap();
+            assert!(v["choices"][0]["message"].get("reasoning_content").is_none(), "{b}");
+        }
+        // Conflicting settings are not an error (effort wins).
+        let (s, conflict) = post(&state, chat(json!({"reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": true}}))).await;
+        assert_eq!(s, StatusCode::OK, "{conflict}");
+        assert_eq!(p(&conflict), p(&off));
+        // Unknown effort: 400.
+        let (s, bad) = post(&state, chat(json!({"reasoning_effort": "medium"}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+
+        // Default (high): streamed fields equal the non-streaming message.
+        let (_, ns) = post(&state, chat(json!({}))).await;
+        let msg = serde_json::from_str::<Value>(&ns).unwrap()["choices"][0]["message"].clone();
+        let (s, sse) = post(&state, chat(json!({"stream": true}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (r, c) = stream_fields(&sse);
+        assert_eq!(r.as_deref(), msg["reasoning_content"].as_str(), "{ns}\n{sse}");
+        assert_eq!(c, msg["content"].as_str().unwrap_or(""), "{ns}\n{sse}");
+        eprintln!("qwen4_reasoning_fixture: high reply {msg}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen4_reasoning_other_families_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        crabinfer_core::serving::testing::tiny_llama::write_tiny_llama(d.path()).unwrap();
+        let c = crate::ServerConfig {
+            model_path: d.path().to_string_lossy().into_owned(),
+            serving: true,
+            cpu: true,
+            enforce_eager: true,
+            max_num_batched_tokens: 256,
+            ..crate::ServerConfig::default()
+        };
+        let state = crate::build_state(&c).unwrap();
+        assert_ne!(state.chat_arch(), "qwen4");
+        // Fields a qwen4 request would use (even invalid ones) are ignored, never 400.
+        let extra = json!({"reasoning_effort": "medium", "chat_template_kwargs": {"enable_thinking": "x"}});
+        let (s, b) = post(&state, chat(extra.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(!b.contains("reasoning_content"), "{b}");
+        let mut st = extra;
+        st["stream"] = json!(true);
+        let (s, sse) = post(&state, chat(st)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!sse.contains("reasoning_content"), "{sse}");
     }
 }

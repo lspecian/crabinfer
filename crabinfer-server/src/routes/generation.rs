@@ -188,6 +188,127 @@ impl IncrementalDecoder {
 }
 
 // ---------------------------------------------------------------------------
+// Reasoning / content split (thinking models, qwen4 family)
+// ---------------------------------------------------------------------------
+
+/// End-of-reasoning tag. In the Qwen4 vocab it is a special token, which
+/// `decode` skips, so the split goes by token id; the text match covers
+/// tokenizers where the tag decodes as text.
+pub(crate) const THINK_END: &str = "</think>";
+
+/// A finished reply split at the first `</think>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReasoningSplit {
+    /// Text before `</think>`, trimmed (all of the output if it never closed).
+    pub reasoning: String,
+    /// Text after `</think>`, leading whitespace removed ("" if it never closed).
+    pub content: String,
+    /// Whether `</think>` appeared.
+    pub closed: bool,
+}
+
+/// Split generated `ids` (of a prompt that ended with an open `<think>`) at
+/// the first `end_id` token, else at the first `</think>` in the decoded text.
+pub(crate) fn split_reasoning(ids: &[u32], end_id: Option<u32>, decode: impl Fn(&[u32]) -> String) -> ReasoningSplit {
+    let (reasoning, content, closed) = match end_id.and_then(|e| ids.iter().position(|&i| i == e)) {
+        Some(k) => (decode(&ids[..k]), decode(&ids[k + 1..]), true),
+        None => {
+            let text = decode(ids);
+            match text.find(THINK_END) {
+                Some(i) => (text[..i].to_string(), text[i + THINK_END.len()..].to_string(), true),
+                None => (text, String::new(), false),
+            }
+        }
+    };
+    ReasoningSplit { reasoning: reasoning.trim().to_string(), content: content.trim_start().to_string(), closed }
+}
+
+/// What one streamed token adds to each field (None = nothing).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ReasoningDelta {
+    pub reasoning: Option<String>,
+    pub content: Option<String>,
+}
+
+/// Streaming counterpart of [`split_reasoning`]: text goes to reasoning until
+/// the `</think>` token (or text, even when split across chunks) and to
+/// content after it. Leading whitespace of both fields and the reasoning's
+/// trailing whitespace are dropped, so the concatenated deltas equal the
+/// non-streaming split.
+#[derive(Debug)]
+pub(crate) struct ReasoningStream {
+    end_id: Option<u32>,
+    in_reasoning: bool,
+    /// Reasoning text held back: trailing whitespace and/or a `</think>` prefix.
+    pending: String,
+    reasoning_started: bool,
+    content_started: bool,
+}
+
+impl ReasoningStream {
+    pub fn new(end_id: Option<u32>) -> Self {
+        Self { end_id, in_reasoning: true, pending: String::new(), reasoning_started: false, content_started: false }
+    }
+
+    pub fn push(&mut self, token_id: u32, text: &str) -> ReasoningDelta {
+        let mut out = ReasoningDelta::default();
+        if !self.in_reasoning {
+            out.content = self.content(text);
+            return out;
+        }
+        if Some(token_id) == self.end_id {
+            // The held text is real reasoning (a partial tag that never completed).
+            let held = std::mem::take(&mut self.pending);
+            out.reasoning = self.reasoning(held.trim_end());
+            self.in_reasoning = false;
+            out.content = self.content(text.strip_prefix(THINK_END).unwrap_or(text));
+            return out;
+        }
+        let buf = std::mem::take(&mut self.pending) + text;
+        if let Some(i) = buf.find(THINK_END) {
+            out.reasoning = self.reasoning(buf[..i].trim_end());
+            self.in_reasoning = false;
+            out.content = self.content(&buf[i + THINK_END.len()..]);
+            return out;
+        }
+        // Hold a suffix that may start `</think>`, and the whitespace before it.
+        let tag_hold = (1..THINK_END.len())
+            .rev()
+            .find(|&n| buf.len() >= n && buf.is_char_boundary(buf.len() - n) && THINK_END.starts_with(&buf[buf.len() - n..]))
+            .unwrap_or(0);
+        let body = &buf[..buf.len() - tag_hold];
+        let emit = body.trim_end();
+        self.pending = buf[emit.len()..].to_string();
+        out.reasoning = self.reasoning(emit);
+        out
+    }
+
+    /// Flush at the end of the stream (held reasoning, if `</think>` never came).
+    pub fn finish(&mut self) -> ReasoningDelta {
+        let held = std::mem::take(&mut self.pending);
+        ReasoningDelta { reasoning: if self.in_reasoning { self.reasoning(held.trim_end()) } else { None }, content: None }
+    }
+
+    fn reasoning(&mut self, s: &str) -> Option<String> {
+        let s = if self.reasoning_started { s } else { s.trim_start() };
+        if s.is_empty() {
+            return None;
+        }
+        self.reasoning_started = true;
+        Some(s.to_string())
+    }
+
+    fn content(&mut self, s: &str) -> Option<String> {
+        let s = if self.content_started { s } else { s.trim_start() };
+        if s.is_empty() {
+            return None;
+        }
+        self.content_started = true;
+        Some(s.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Message preparation (tool & response_format injection)
 // ---------------------------------------------------------------------------
 

@@ -50,6 +50,15 @@ pub struct ChatCompletionRequest {
     /// - `{"type": "text"}` (default) — no constraint
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
+    /// Reasoning effort for thinking models (qwen4 family): `xhigh`, `high`
+    /// (the default), `low` or `off` (`none` = off). Wins over
+    /// `chat_template_kwargs.enable_thinking`. Ignored by other families.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Template variables (vLLM / llama-server style). The qwen4 family reads
+    /// `enable_thinking` (false = effort off) and `reasoning_effort`.
+    #[serde(default)]
+    pub chat_template_kwargs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,6 +327,9 @@ pub struct ChoiceMessage {
     /// Tool calls produced by the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// Text a thinking model produced before `</think>` (qwen4 family).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// A tool call in the response.
@@ -376,6 +388,9 @@ pub struct Delta {
     /// Tool calls in streaming (each chunk may contain partial tool call data).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<DeltaToolCall>>,
+    /// Reasoning text of a thinking model (qwen4 family), before any `content`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// A tool call delta in streaming responses.
