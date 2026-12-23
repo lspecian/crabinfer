@@ -1,11 +1,13 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
+// iOS only: CrabInferCore.xcframework (built by ../build.sh) ships an
+// ios-arm64 device slice and an ios-arm64-simulator slice, no macOS slice.
+// Build and test with xcodebuild against an iOS simulator, not `swift build`.
 let package = Package(
     name: "CrabInfer",
     platforms: [
         .iOS(.v16),
-        .macOS(.v13),
     ],
     products: [
         .library(
@@ -27,7 +29,10 @@ let package = Package(
         ),
         .testTarget(
             name: "CrabInferTests",
-            dependencies: ["CrabInfer"]
+            dependencies: ["CrabInfer"],
+            path: "Tests/CrabInferTests"
         ),
-    ]
+    ],
+    // UniFFI 0.28 output is not Swift 6 strict-concurrency clean
+    swiftLanguageVersions: [.v5]
 )

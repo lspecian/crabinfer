@@ -543,13 +543,27 @@ extension CrabInfer {
     /// Get recommended models (best per category) for the current device.
     public static func recommendedModels() -> [CatalogModel] {
         let device = detectDevice()
-        return crabinfer_core.recommendedModels(device: device).map(CatalogModel.init)
+        return coreRecommendedModels(device: device).map(CatalogModel.init)
     }
 
     /// Look up a catalog model by ID.
     public static func catalogModel(id: String) -> CatalogModel? {
         catalogEntry(id: id).map(CatalogModel.init)
     }
+}
+
+/// Forwards to the generated top-level `recommendedModels(device:)`.
+/// The generated bindings compile into this module, and `CrabInfer.` resolves
+/// to the enum (whose static `recommendedModels()` shadows the free function),
+/// so the free function is reached from file scope.
+private func coreRecommendedModels(device: DeviceInfo) -> [CatalogEntry] {
+    recommendedModels(device: device)
+}
+
+/// Forwards to the generated top-level `configuredProviders()`, which
+/// `CrabInfer.Credentials.configuredProviders()` shadows (see above).
+private func coreConfiguredProviders() -> [String] {
+    configuredProviders()
 }
 
 // MARK: - Downloads
@@ -782,7 +796,7 @@ extension CrabInfer {
 
         /// List provider names that have stored keys.
         public static func configuredProviders() -> [String] {
-            crabinfer.configuredProviders()
+            coreConfiguredProviders()
         }
 
         /// Validate a stored API key by making a lightweight API call.
