@@ -38,7 +38,7 @@ BT=$(job_block build-tauri)
 if [ -z "$BT" ]; then
   fail "job 'build-tauri:' missing in $WF"
 else
-  for needle in 'runs-on: macos-26' 'tauri build' '--bundles dmg' 'Signature=adhoc' 'name: desktop-dmg'; do
+  for needle in 'runs-on: macos-26' 'tauri build' '--bundles app,dmg' 'Signature=adhoc' 'name: desktop-dmg'; do
     has "$BT" "$needle" || fail "build-tauri job lacks '$needle'"
   done
 fi

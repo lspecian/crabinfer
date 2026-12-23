@@ -297,7 +297,9 @@ jobs:
           APPVER: ${{ steps.ver.outputs.appver }}
         run: |
           for i in 1 2 3; do
-            if npx tauri build --ci --bundles dmg --config "{\"version\":\"$APPVER\"}" -- --locked; then
+            # app,dmg: with dmg alone the bundler deletes bundle/macos/CrabInfer.app
+            # after making the image, and the verify step below needs it.
+            if npx tauri build --ci --bundles app,dmg --config "{\"version\":\"$APPVER\"}" -- --locked; then
               break
             fi
             if [ "$i" = 3 ]; then
