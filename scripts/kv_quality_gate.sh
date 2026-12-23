@@ -40,6 +40,9 @@
 #                     (the device run is kept as harness-<model>-<N>.metal.json). A failed or
 #                     missing NF run makes the cell BLOCKED (no NF), never NF = 0.
 #                     Required with KVQ_DEVICE=metal when the harness step runs.
+#                     KVQ_NF_MODEL_<NAME> overrides the model path of the CPU NF run only (e.g.
+#                     an F16 copy of a BF16 checkpoint: the CPU keeps BF16 weights as BF16, while
+#                     Metal casts them to F16, so the copy gives the CPU the same activations).
 #                     A valid NF JSON from an earlier run is reused when its .meta (model,
 #                     dtype, N, corpus sha) matches; the commit that measured it is kept in
 #                     the JSON and in gate-result.json's noise_floor_source (an NF is CPU
@@ -238,8 +241,12 @@ cand_modes() {
   case "$MODE" in fp16) echo "bf16,fp16";; bf16) echo "bf16";; *) echo "bf16,$MODE";; esac
 }
 # ── 2a. CPU noise floor (KVQ_NF_SOURCE=cpu): one background job, sequential cells ──
+nf_model_path() {  # KVQ_NF_MODEL_<NAME> or the gate model
+  local key; key="KVQ_NF_MODEL_$(echo "$1" | tr 'a-z.-' 'A-Z__')"
+  if [[ -n "${!key:-}" ]]; then echo "${!key}"; else model_path "$1"; fi
+}
 nf_meta() {  # model n -> identity of an NF measurement (the measuring commit is in the JSON)
-  echo "model=$(model_path "$1") dtype=$(model_dtype "$1") n=$2 corpus=$(cat "$OUT_DIR/corpus.sha256")"
+  echo "model=$(nf_model_path "$1") dtype=$(model_dtype "$1") n=$2 corpus=$(cat "$OUT_DIR/corpus.sha256")"
 }
 nf_cells() {  # prints "model n" for every harness cell
   for m in "${MODEL_LIST[@]}"; do
@@ -256,7 +263,7 @@ nf_run_all() {
     fi
     rm -f "$out" "$out.meta"
     echo "== nf (cpu): $m N=$n dtype=$(model_dtype "$m") start $(date '+%H:%M:%S')"
-    if "$HARNESS" --model "$(model_path "$m")" --device cpu --dtype "$(model_dtype "$m")" \
+    if "$HARNESS" --model "$(nf_model_path "$m")" --device cpu --dtype "$(model_dtype "$m")" \
         --ref fp16 --modes bf16 --n "$n" --corpus "$CORPUS" --out "$out" \
         >/dev/null 2>"$OUT_DIR/logs/harness-nf-$m-$n.log"; then
       echo "$meta" > "$out.meta"
@@ -425,9 +432,9 @@ if want harness && [[ "$NF_SOURCE" == cpu ]]; then
   fi
   while read -r m n; do
     python3 - "$OUT_DIR/harness-$m-$n.$DEVICE.json" "$OUT_DIR/harness-nf-$m-$n.json" \
-        "$OUT_DIR/harness-$m-$n.json" "$(model_dtype "$m")" "$n" "$(cat "$OUT_DIR/corpus.sha256")" <<'EOF'
+        "$OUT_DIR/harness-$m-$n.json" "$(model_dtype "$m")" "$n" "$(cat "$OUT_DIR/corpus.sha256")" "$(nf_model_path "$m")" <<'EOF'
 import json, sys
-dev_path, nf_path, out, dtype, n, sha = sys.argv[1:7]
+dev_path, nf_path, out, dtype, n, sha, nf_model = sys.argv[1:8]
 def load(p):
     try:
         return json.load(open(p))
@@ -444,7 +451,7 @@ if "error" not in h:
     else:
         h["modes"]["bf16"] = bf
         h["noise_floor_source"] = (f"cpu harness bf16 vs fp16, dtype {dtype}, N {n}, corpus {sha}, "
-                                   f"commit {nf.get('git_commit')}, file {nf_path.rsplit('/', 1)[-1]}")
+                                   f"commit {nf.get('git_commit')}, file {nf_path.rsplit('/', 1)[-1]}, model {nf_model.rstrip('/').rsplit('/', 1)[-1]}")
         h["noise_floor_ref_ppl_cpu"] = nf["ref"]["ppl"]
 json.dump(h, open(out, "w"), indent=2)
 print(f"   nf merge {out.rsplit('/', 1)[-1]}: {h.get('noise_floor_source') or h.get('nf_error') or h.get('error')}")
