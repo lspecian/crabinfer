@@ -34,6 +34,23 @@ mod lock_tests {
         let _g2 = super::gpu_test_lock();
     }
 }
+/// The Metal device for in-crate `metal_*` tests, or `None` when there is no
+/// Apple GPU. Panics instead of returning `None` when
+/// `CRABINFER_REQUIRE_METAL=1` (same contract as `tests/common/metal.rs::require_metal`).
+#[cfg(all(test, feature = "metal"))]
+pub(crate) fn metal_test_device() -> Option<candle_core::Device> {
+    let required = std::env::var("CRABINFER_REQUIRE_METAL").is_ok_and(|v| v == "1");
+    match candle_core::Device::new_metal(0) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            if required {
+                panic!("CRABINFER_REQUIRE_METAL=1 but no Metal device: {e:?}");
+            }
+            None
+        }
+    }
+}
+
 /// Device and dtype for the engine-level speculative suites (`draft::`).
 ///
 /// CPU F32 unless `CRABINFER_TEST_DEVICE=cuda` (15-06), which re-runs the

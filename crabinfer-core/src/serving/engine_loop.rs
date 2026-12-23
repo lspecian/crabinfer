@@ -782,6 +782,8 @@ impl EngineHandle {
         )
         .map_err(candle_core::Error::Msg)?;
         check_kv_quant_supported(&kv_spec, model.as_ref(), &device).map_err(candle_core::Error::Msg)?;
+        super::quantization::check_kv_dtype_for_device(kv_spec.data_dtype, &device)
+            .map_err(candle_core::Error::Msg)?;
         let kv_dtype = kv_spec.data_dtype;
         let kv_dtype_bytes = kv_dtype.size_in_bytes();
         let bytes_per_block = kv_spec.bytes_per_block();
@@ -815,7 +817,8 @@ impl EngineHandle {
                     weight_dtype_bytes,
                 );
                 tracing::info!(
-                    "GPU memory profile: total={:.1}GB, weights={:.1}GB, activations={:.1}MB, kv_available={:.1}GB, blocks={}",
+                    "GPU memory profile: {}={:.1}GB, weights={:.1}GB, activations={:.1}MB, kv_available={:.1}GB, blocks={}",
+                    if device.is_metal() { "working_set" } else { "total" },
                     profile.total_memory as f64 / 1e9,
                     profile.weights_memory as f64 / 1e9,
                     profile.activation_memory as f64 / 1e6,
