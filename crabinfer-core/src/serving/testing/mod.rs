@@ -14,6 +14,9 @@ pub mod golden;
 /// Engine-level Metal tests (20-03 recompute preemption; 20-04 parity).
 #[cfg(test)]
 mod metal_engine;
+/// Real Qwen4-35B-A3B on Metal vs llama.cpp (23-07; `#[ignore]`d, `real_qwen4_*`).
+#[cfg(all(test, feature = "metal"))]
+mod qwen4_real;
 
 /// The single in-process lock for CUDA tests and for any test that asserts on the
 /// process-wide `PinnedAccountant::global()` gauge. `flock /tmp/crabinfer-gpu.lock`
