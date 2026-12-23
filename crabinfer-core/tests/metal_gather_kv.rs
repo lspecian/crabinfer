@@ -62,10 +62,10 @@ fn run(
         }
     }
     let num_tokens = slots.len();
-    // Uploads stay alive until the end of `run` (after the host readback).
-    // candle's Metal pool hands a dropped buffer to the next same-size
-    // upload and memcpys into it at once, even if queued GPU work still
-    // reads it (see 20-01 SUMMARY).
+    // Uploads are dropped while the queued reshape_and_cache still reads
+    // them, then same-size uploads follow (the bt / token map below): the
+    // candle fork must not refill those pooled buffers while work is pending
+    // (fixed in lspecian/candle d6bfeb0b; 20-01 saw zeros here before).
     let mut _keep = Vec::new();
     if num_tokens > 0 {
         let shape = (num_tokens, NUM_KV_HEADS, head_size);
@@ -78,7 +78,7 @@ fn run(
             .to_device(dev)?;
         let slot_mapping = Tensor::new(slots.as_slice(), &Device::Cpu)?.to_device(dev)?;
         backend.reshape_and_cache(&key, &value, kc, vc, &slot_mapping)?;
-        _keep.extend([key, value, slot_mapping]);
+        drop((key, value, slot_mapping));
     }
 
     let bt = Tensor::from_vec(block_table, (num_seqs, blocks_per_seq), &Device::Cpu)?.to_device(dev)?;

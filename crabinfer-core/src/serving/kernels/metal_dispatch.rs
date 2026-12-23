@@ -303,13 +303,9 @@ pub fn gather_kv(
     }
 
     // Host-side token -> (seq, pos) map: tok_seq in [0, total), tok_pos in
-    // [total, 2 * total) of one small upload, no device sync.
-    //
-    // Uploaded into a fresh MTLBuffer rather than a candle tensor: candle's
-    // pool hands a dropped buffer to the next same-size upload and memcpys
-    // into it immediately, even while queued GPU work (this dispatch, which
-    // has not run yet when we return) still reads it. The command buffer
-    // retains a bound buffer until it completes, so dropping ours is safe.
+    // [total, 2 * total) of one small upload, no device sync. Dropping the
+    // tensor before this dispatch runs is safe: the candle fork (d6bfeb0b)
+    // only refills a pooled upload buffer when no GPU work is pending.
     let mut tok_map = Vec::with_capacity(2 * total);
     for (s, &len) in ctx_lens.iter().enumerate() {
         tok_map.extend(std::iter::repeat(s as i32).take(len));
@@ -317,14 +313,7 @@ pub fn gather_kv(
     for &len in ctx_lens {
         tok_map.extend(0..len as i32);
     }
-    let tok_buf = device
-        .metal_device()
-        .new_buffer_with_data(
-            tok_map.as_ptr().cast(),
-            std::mem::size_of_val(tok_map.as_slice()),
-            candle_metal_kernels::RESOURCE_OPTIONS,
-        )
-        .map_err(|e| candle_core::Error::Msg(format!("gather_kv: token map upload failed: {e}")))?;
+    let tok_map = Tensor::from_vec(tok_map, 2 * total, dev)?;
     // Stays on the device: never read the block table back to the host.
     let block_table = if block_table.dtype() == DType::I32 {
         block_table.contiguous()?
@@ -352,12 +341,14 @@ pub fn gather_kv(
         let (kc_store, kc_layout) = key_cache.storage_and_layout();
         let (vc_store, vc_layout) = value_cache.storage_and_layout();
         let (bt_store, bt_layout) = block_table.storage_and_layout();
+        let (tok_store, _) = tok_map.storage_and_layout();
 
         let ko_buf = match &*ko_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
         let vo_buf = match &*vo_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
         let kc_buf = match &*kc_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
         let vc_buf = match &*vc_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
         let bt_buf = match &*bt_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let tok_buf = match &*tok_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
 
         let es = cache_dtype.size_in_bytes();
         encoder.set_output_buffer(0, Some(ko_buf), ko_layout.start_offset() * es);
@@ -365,8 +356,8 @@ pub fn gather_kv(
         encoder.set_input_buffer(2, Some(kc_buf), kc_layout.start_offset() * es);
         encoder.set_input_buffer(3, Some(vc_buf), vc_layout.start_offset() * es);
         encoder.set_input_buffer(4, Some(bt_buf), bt_layout.start_offset() * 4);
-        encoder.set_input_buffer(5, Some(&tok_buf), 0);
-        encoder.set_input_buffer(6, Some(&tok_buf), total * 4);
+        encoder.set_input_buffer(5, Some(tok_buf), 0);
+        encoder.set_input_buffer(6, Some(tok_buf), total * 4);
         set_bytes(encoder, 7, &(bt_stride as i32));
         set_bytes(encoder, 8, &(num_kv_heads as i32));
         set_bytes(encoder, 9, &(head_size as i32));
