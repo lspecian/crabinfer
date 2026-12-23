@@ -35,6 +35,9 @@
 #      HEALTH_TIMEOUT (300 s).
 # Requires: curl, python3 (stdlib only). Wrap GPU runs in
 #   flock /tmp/crabinfer-gpu.lock scripts/verify_spec.sh ...
+# Portable to macOS (Metal, 22-03): no /proc, nvidia-smi or GNU date needed.
+# --bin/--model are word-split into the server command (and by ab_bench's
+# shlex), so use paths without spaces (symlink the model if needed).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -341,7 +344,15 @@ DRAFT_ARGS=""
 [[ -n "$DRAFT" ]] && DRAFT_ARGS="--draft-model $DRAFT"
 BASE_CMD="$BIN --model $MODEL --serving $EXTRA"
 
-load() { echo "load=$(cut -d' ' -f1-3 /proc/loadavg) gpu_util=$(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')"; }
+# Portable (22-03): macOS has no /proc or nvidia-smi; Linux output unchanged.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  load() { echo "load=$(sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1, $2, $3}') gpu_util=n/a"; }
+else
+  load() { echo "load=$(cut -d' ' -f1-3 /proc/loadavg) gpu_util=$(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')"; }
+fi
+# Wall clock in seconds with sub-second precision (BSD date has no
+# nanoseconds format).
+now() { python3 -c 'import time; print(time.time())'; }
 
 start_server() { # $1 = name, rest = extra args
   local name="$1"; shift
@@ -373,9 +384,9 @@ echo "commit=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo ?) 
 # 1. Reference: --spec off, with logprobs (top 2).
 start_server off --spec off || exit 1
 curl -sf "http://127.0.0.1:$PORT/metrics" >"$OUT/off_metrics_before.txt"
-T0=$(date +%s.%N)
+T0=$(now)
 py collect "$PORT" "$NPROMPTS" "$MAXTOK" 1 "$OUT/off.json"
-T1=$(date +%s.%N)
+T1=$(now)
 curl -sf "http://127.0.0.1:$PORT/metrics" >"$OUT/off_metrics_after.txt"
 stop_server
 
@@ -386,9 +397,9 @@ if [[ -n "$DRAFT" ]]; then
   grep -aE "draft|Draft" "$OUT/server_$SPEC.log" | grep -aiE "load|vocab|reject" | head -3 || true
 fi
 curl -sf "http://127.0.0.1:$PORT/metrics" >"$OUT/spec_metrics_before.txt"
-T2=$(date +%s.%N)
+T2=$(now)
 py collect "$PORT" "$NPROMPTS" "$MAXTOK" 0 "$OUT/spec.json"
-T3=$(date +%s.%N)
+T3=$(now)
 curl -sf "http://127.0.0.1:$PORT/metrics" >"$OUT/spec_metrics_after.txt"
 stop_server
 echo "wall: off(logprobs)=$(python3 -c "print(round($T1 - $T0, 2))")s spec=$(python3 -c "print(round($T3 - $T2, 2))")s (sequential, prefill included)"
@@ -409,7 +420,8 @@ if [[ $AB -eq 1 ]]; then
   AB_ARGS=(--arm-a "$BASE_CMD --port {port} --spec $SPEC $DRAFT_ARGS"
            --arm-b "$BASE_CMD --port {port} --spec off"
            --noise-arm --rounds "$AB_ROUNDS" --requests "$AB_REQUESTS" --max-tokens "$MAXTOK"
-           --port "$((PORT + 1))" --ram-tol-mib "$AB_RAM_TOL_MIB" --json-out "$OUT/ab.json"
+           --port "$((PORT + 1))" --ram-tol-mib "$AB_RAM_TOL_MIB" --health-timeout "$HEALTH_TIMEOUT"
+           --json-out "$OUT/ab.json"
            --metrics crabinfer_cuda_graph_replays_total,crabinfer_spec_verify_steps_total)
   if [[ -n "$AB_SET" ]]; then
     AB_PROMPTS="$OUT/ab_prompts_$AB_SET.jsonl"
