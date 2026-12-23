@@ -19,6 +19,9 @@ pub(crate) mod metal_dispatch;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
 
+#[cfg(feature = "metal")]
+pub(crate) mod metal_kv_quant;
+
 #[cfg(feature = "cuda")]
 pub mod cuda_backend;
 

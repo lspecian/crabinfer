@@ -5,8 +5,9 @@
 
 use candle_core::{DType, Device, Result, Tensor};
 
-use super::backend::{KernelBackend, PagedAttentionConfig};
+use super::backend::{KernelBackend, KvQuantLayer, PagedAttentionConfig};
 use super::metal_dispatch;
+use super::metal_kv_quant;
 use super::HeadSize;
 
 /// Metal GPU backend for Apple Silicon.
@@ -100,6 +101,55 @@ impl KernelBackend for MetalBackend {
             block_size,
             out_dtype,
         )
+    }
+
+    // ─── Quantized KV cache (Phase 22: int8 only) ───────────────────────
+
+    fn reshape_and_cache_quant(
+        &self,
+        key: &Tensor,
+        value: &Tensor,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        slot_mapping: &Tensor,
+    ) -> Result<()> {
+        metal_kv_quant::reshape_and_cache_int8(key, value, key_cache, value_cache, q, slot_mapping)
+    }
+
+    fn gather_kv_quant(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_table: &Tensor,
+        ctx_lens: &[usize],
+        num_kv_heads: usize,
+        head_size: usize,
+        block_size: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        metal_kv_quant::gather_kv_int8(
+            key_cache,
+            value_cache,
+            q,
+            block_table,
+            ctx_lens,
+            num_kv_heads,
+            head_size,
+            block_size,
+            out_dtype,
+        )
+    }
+
+    fn copy_blocks_quant(
+        &self,
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        q: &KvQuantLayer,
+        block_mapping: &Tensor,
+    ) -> Result<()> {
+        metal_kv_quant::copy_blocks_quant(key_cache, value_cache, q, block_mapping)
     }
 
     fn allocate_kv_caches(
