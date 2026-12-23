@@ -125,11 +125,12 @@ pub fn recommended(device: &DeviceInfo) -> Vec<CatalogEntry> {
 /// Uses the same `estimate_model_memory_moe` function as the engine's
 /// pre-flight check, with a platform-appropriate memory budget.
 fn fits_device(entry: &CatalogEntry, device: &DeviceInfo) -> bool {
-    let usable_fraction: f64 = if cfg!(target_os = "ios") {
-        0.55
-    } else {
-        0.60
-    };
+    fits_device_for(entry, device, cfg!(target_os = "ios"))
+}
+
+/// Pure form of [`fits_device`] so the iOS budget is testable on the host.
+fn fits_device_for(entry: &CatalogEntry, device: &DeviceInfo, is_ios: bool) -> bool {
+    let usable_fraction: f64 = if is_ios { 0.55 } else { 0.60 };
     let budget = (device.total_memory_bytes as f64 * usable_fraction) as u64;
 
     let estimated = MemoryPressureManager::estimate_model_memory_moe(
@@ -704,6 +705,24 @@ mod tests {
                 gen.param_count_b,
                 m.id,
                 m.param_count_b
+            );
+        }
+    }
+
+    #[test]
+    fn ios_8gb_excludes_7b_and_larger() {
+        let device = mock_device(8, 4096);
+        let fitting: Vec<CatalogEntry> = catalog_data()
+            .into_iter()
+            .filter(|e| fits_device_for(e, &device, true))
+            .collect();
+        assert!(!fitting.is_empty(), "something must fit on an 8 GB iPhone");
+        for e in &fitting {
+            assert!(
+                e.param_count_b < 7.0,
+                "{} ({}B) must not be offered on an 8 GB iOS device",
+                e.id,
+                e.param_count_b
             );
         }
     }

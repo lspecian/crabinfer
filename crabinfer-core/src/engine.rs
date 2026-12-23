@@ -411,17 +411,36 @@ impl CrabInferEngine {
         // then use the calibrated multi-component estimator (weights + KV cache
         // + activations + embedding overhead × 1.35 safety) instead of the old
         // crude file_size × 1.2 heuristic.
-        let available_mb = {
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
-            {
-                extern "C" { fn os_proc_available_memory() -> u64; }
-                (unsafe { os_proc_available_memory() }) / (1024 * 1024)
-            }
-            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-            { 0u64 } // Skip check on other platforms
+        //
+        // iOS (device and simulator): budget = min(os_proc_available_memory,
+        // memory_limit_bytes) with a device-available fallback, see
+        // `ios_memory_budget`. macOS: unchanged, only os_proc_available_memory
+        // (memory_limit_bytes is NOT a hard ceiling there; the Tauri demo
+        // passes the device's available memory).
+        #[cfg(target_os = "ios")]
+        let ios_os_avail: u64 = {
+            extern "C" { fn os_proc_available_memory() -> u64; }
+            unsafe { os_proc_available_memory() }
         };
+        #[cfg(target_os = "ios")]
+        let budget: Option<(u64, &'static str)> = {
+            let device_avail = crate::device::detect_device().available_memory_bytes;
+            let b = ios_memory_budget(ios_os_avail, self.config.memory_limit_bytes, device_avail);
+            if b.is_none() {
+                log_debug!("[CrabInfer] iOS memory budget: no source available, skipping pre-flight");
+            }
+            b
+        };
+        #[cfg(target_os = "macos")]
+        let budget: Option<(u64, &'static str)> = {
+            extern "C" { fn os_proc_available_memory() -> u64; }
+            let mb = (unsafe { os_proc_available_memory() }) / (1024 * 1024);
+            (mb > 0).then_some((mb, "os_proc_available_memory"))
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let budget: Option<(u64, &'static str)> = None; // Skip check on other platforms
 
-        if available_mb > 0 {
+        if let Some((available_mb, budget_source)) = budget {
             // If Metal buffers already hold data >= model size, we can expect
             // buffer reuse (memcpy into existing Metal allocations). Only need
             // overhead for tokenizer + GGUF parsing + temporaries.
@@ -464,9 +483,25 @@ impl CrabInferEngine {
                 }
             };
             log_debug!(
-                "[CrabInfer] Memory check: available={} MB, estimated need={} MB",
-                available_mb, estimated_need_mb
+                "[CrabInfer] Memory check: available={} MB ({}), estimated need={} MB",
+                available_mb, budget_source, estimated_need_mb
             );
+            #[cfg(target_os = "ios")]
+            {
+                log_debug!(
+                    "[CrabInfer] iOS memory budget: os_proc_available={} MB, memory_limit={} MB, using {} MB ({}), need {} MB",
+                    ios_os_avail / (1024 * 1024),
+                    self.config.memory_limit_bytes / (1024 * 1024),
+                    available_mb,
+                    budget_source,
+                    estimated_need_mb
+                );
+                if let Err(e) = preflight_memory_check(estimated_need_mb, available_mb, budget_source) {
+                    log_debug!("[CrabInfer] REFUSING to load: {}", e);
+                    return Err(e);
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
             if estimated_need_mb > available_mb {
                 let reason = format!(
                     "Model needs ~{} MB but only {} MB available. Use a smaller model or quantization.",
@@ -1293,6 +1328,61 @@ impl CrabInferEngine {
             log_debug!("[CrabInfer] malloc_zone_pressure_relief freed {} bytes", freed);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// iOS memory pre-flight (pure, unit-tested on the host)
+// ---------------------------------------------------------------------------
+
+/// Memory budget (MB) and its source for the iOS load pre-flight.
+///
+/// Returns the minimum of the non-zero values among
+/// `os_proc_available_memory()` ("iOS per-app limit (os_proc_available_memory)")
+/// and `EngineConfig.memory_limit_bytes` ("EngineConfig.memory_limit_bytes").
+/// If both are 0, falls back to `device_available_bytes`
+/// ("device available memory"); `None` if all three are 0.
+///
+/// The fallback exists for the simulator: there `os_proc_available_memory()`
+/// may return 0, and without the fallback a simulator run with
+/// `memory_limit_bytes == 0` would skip the check entirely. On a device the
+/// os value is always non-zero, so the fallback never applies there. Setting
+/// `memory_limit_bytes` on the simulator lets tests emulate a phone's limit.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn ios_memory_budget(
+    os_available_bytes: u64,
+    memory_limit_bytes: u64,
+    device_available_bytes: u64,
+) -> Option<(u64, &'static str)> {
+    const MB: u64 = 1024 * 1024;
+    const OS: &str = "iOS per-app limit (os_proc_available_memory)";
+    const LIMIT: &str = "EngineConfig.memory_limit_bytes";
+    const DEVICE: &str = "device available memory";
+    match (os_available_bytes, memory_limit_bytes) {
+        (0, 0) if device_available_bytes == 0 => None,
+        (0, 0) => Some((device_available_bytes / MB, DEVICE)),
+        (os, 0) => Some((os / MB, OS)),
+        (0, lim) => Some((lim / MB, LIMIT)),
+        (os, lim) if lim < os => Some((lim / MB, LIMIT)),
+        (os, _) => Some((os / MB, OS)),
+    }
+}
+
+/// Refuse a load whose calibrated estimate exceeds the budget.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn preflight_memory_check(
+    need_mb: u64,
+    budget_mb: u64,
+    source: &str,
+) -> Result<(), CrabInferError> {
+    if need_mb > budget_mb {
+        return Err(CrabInferError::OutOfMemory {
+            reason: format!(
+                "Model needs about {} MB but only {} MB is available to this app ({}). Choose a smaller model or quantization; see the iOS quickstart device table.",
+                need_mb, budget_mb, source
+            ),
+        });
+    }
+    Ok(())
 }
 
 // Stress test lives in a separate file for clarity.
@@ -2159,6 +2249,52 @@ mod tests {
         engine.reset();
         assert!(!engine.cancel_pending());
         assert!(!engine.stream_active.load(Ordering::SeqCst));
+    }
+
+    // ---- iOS memory pre-flight (19-02) ----
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn ios_budget_limit_smaller_than_os_wins() {
+        let (mb, src) = ios_memory_budget(3000 * MIB, 1000 * MIB, 8000 * MIB).unwrap();
+        assert_eq!(mb, 1000);
+        assert!(src.contains("memory_limit_bytes"));
+        let (mb, src) = ios_memory_budget(1000 * MIB, 3000 * MIB, 8000 * MIB).unwrap();
+        assert_eq!(mb, 1000);
+        assert!(src.contains("os_proc_available_memory"));
+    }
+
+    #[test]
+    fn ios_budget_simulator_zero_os_uses_limit() {
+        let (mb, src) = ios_memory_budget(0, 256 * MIB, 8000 * MIB).unwrap();
+        assert_eq!(mb, 256);
+        assert!(src.contains("memory_limit_bytes"));
+    }
+
+    #[test]
+    fn ios_budget_falls_back_to_device_then_none() {
+        let (mb, src) = ios_memory_budget(0, 0, 4096 * MIB).unwrap();
+        assert_eq!(mb, 4096);
+        assert_eq!(src, "device available memory");
+        assert!(ios_memory_budget(0, 0, 0).is_none());
+        let (mb, _) = ios_memory_budget(2048 * MIB, 0, 0).unwrap();
+        assert_eq!(mb, 2048);
+    }
+
+    #[test]
+    fn preflight_refuses_when_need_exceeds_budget() {
+        match preflight_memory_check(900, 256, "EngineConfig.memory_limit_bytes") {
+            Err(CrabInferError::OutOfMemory { reason }) => {
+                assert!(reason.contains("900"), "{reason}");
+                assert!(reason.contains("256"), "{reason}");
+                assert!(reason.contains("MB"), "{reason}");
+                assert!(reason.contains("EngineConfig.memory_limit_bytes"), "{reason}");
+            }
+            other => panic!("expected OutOfMemory, got {:?}", other),
+        }
+        assert!(preflight_memory_check(256, 256, "x").is_ok());
+        assert!(preflight_memory_check(100, 256, "x").is_ok());
     }
 
     fn test_config() -> EngineConfig {

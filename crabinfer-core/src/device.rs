@@ -30,11 +30,12 @@ pub fn detect_device() -> DeviceInfo {
 
 /// Returns the maximum safe model file size (in bytes) for this device.
 ///
-/// iOS device-tier table (constrained by ~2 GB jetsam limit):
-///   4 GB RAM (iPhone 12/13)         -> 200 MB max file
-///   6 GB RAM (iPhone 14/15)         -> 400 MB max file
-///   8 GB RAM (iPhone 15 Pro/16 Pro) -> 600 MB max file
-///  16 GB RAM (iPad Pro M4)          -> 2 GB max file
+/// iOS device tiers: see [`ios_max_model_file_size`] (sized for the reported
+/// ~6 GB per-app ceiling on 8 GB phones; not verified on a physical device):
+///   4 GB RAM (iPhone 12/13, borderline) -> 1.2 GB max file (~1.7B Q4)
+///   6 GB RAM (iPhone 14/15)             -> 2.0 GB max file (~3B Q4)
+///   8 GB RAM (iPhone 15 Pro/16/17), 12 GB iPads -> 2.8 GB max file (~4B Q4)
+///  16 GB RAM (M-series iPad Pro)        -> 4.0 GB max file
 ///
 /// macOS tiers (no jetsam, ~60% of RAM is safe for model loading):
 ///  16 GB RAM (MacBook Air M1/M2)    -> 8 GB max file
@@ -42,20 +43,16 @@ pub fn detect_device() -> DeviceInfo {
 ///  64 GB RAM (Mac Studio M2 Ultra)  -> 32 GB max file
 /// 128+ GB RAM (Mac Pro, Mac Studio) -> 64 GB max file
 ///
-/// iOS limits account for the ~2.25x Metal expansion ratio
-/// (weights + KV cache + computation buffers) and the jetsam kill threshold.
-/// macOS limits are more generous since there's no jetsam and swap is available.
+/// The iOS tier is a coarse first filter; the runtime pre-flight in
+/// `load_model` (calibrated estimate vs `os_proc_available_memory`) is the
+/// real guard. macOS limits are more generous since there's no jetsam and
+/// swap is available.
 pub fn max_safe_model_file_size() -> u64 {
     let total_mb = get_total_memory() / (1024 * 1024);
 
     #[cfg(target_os = "ios")]
     {
-        match total_mb {
-            0..=4500 => 200 * 1024 * 1024,          // 4 GB devices: 200 MB
-            4501..=6500 => 400 * 1024 * 1024,        // 6 GB devices: 400 MB
-            6501..=12000 => 600 * 1024 * 1024,       // 8 GB devices: 600 MB
-            _ => 2 * 1024 * 1024 * 1024,             // 16+ GB: 2 GB
-        }
+        ios_max_model_file_size(total_mb)
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -72,6 +69,39 @@ pub fn max_safe_model_file_size() -> u64 {
     }
 }
 
+/// iOS model-file cap (bytes) for a device with `total_mb` of RAM.
+///
+/// Sized for the reported ~6 GB per-app memory ceiling on 8 GB iPhones
+/// (without the `com.apple.developer.kernel.increased-memory-limit`
+/// entitlement). NOT verified on a physical device. The file-size to
+/// footprint ratio behind these numbers was measured on the macOS host
+/// (see 19-02 SUMMARY), not on a phone.
+///
+/// | RAM            | Devices                     | Max file | Fits      |
+/// |----------------|-----------------------------|----------|-----------|
+/// | <= 4500 MB     | 4 GB phones (borderline)    | 1.2 GB   | ~1.7B Q4  |
+/// | <= 6500 MB     | 6 GB phones                 | 2.0 GB   | ~3B Q4    |
+/// | <= 12000 MB    | 8 GB phones, 12 GB iPads    | 2.8 GB   | ~4B Q4    |
+/// | larger         | 16 GB M-series iPads        | 4.0 GB   | ~4B-6B Q4 |
+///
+/// The 4 GB tier is borderline: 1.2 GB of weights against a roughly
+/// 2-2.5 GB per-app limit leaves little headroom. 7B/8B Q4 files
+/// (4.4-5 GB) are refused on 8 GB phones. The 16 GB tier stops at 4 GB
+/// because the per-app ceiling without the increased-memory-limit
+/// entitlement is not known to exceed ~6 GB even on 16 GB iPads; larger
+/// models there need that entitlement, which the SDK and demo do not request
+/// (not in v1.2).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn ios_max_model_file_size(total_mb: u64) -> u64 {
+    const MB: u64 = 1024 * 1024;
+    match total_mb {
+        0..=4500 => 1200 * MB,
+        4501..=6500 => 2000 * MB,
+        6501..=12000 => 2800 * MB,
+        _ => 4096 * MB,
+    }
+}
+
 /// Recommend quantization and max model size based on the calibrated
 /// memory estimator rather than a hardcoded lookup table.
 ///
@@ -79,8 +109,13 @@ pub fn max_safe_model_file_size() -> u64 {
 /// using the same formula as load_model's pre-flight check. Pick the best
 /// quant that allows the largest practical model to fit in the usable budget.
 fn recommend_config(total_memory: u64, _has_metal: bool) -> (String, u32) {
+    recommend_config_for(total_memory, cfg!(target_os = "ios"))
+}
+
+/// Pure form of [`recommend_config`] so the iOS branch is testable on the host.
+pub(crate) fn recommend_config_for(total_memory: u64, is_ios: bool) -> (String, u32) {
     // Usable memory: iOS gets ~55% (jetsam headroom), macOS gets ~60% (swap OK)
-    let usable_fraction: f64 = if cfg!(target_os = "ios") { 0.55 } else { 0.60 };
+    let usable_fraction: f64 = if is_ios { 0.55 } else { 0.60 };
     let budget = (total_memory as f64 * usable_fraction) as u64;
 
     // Default context length for recommendations (conservative)
@@ -406,7 +441,10 @@ mod tests {
         let valid_sizes: Vec<u64> = vec![
             200 * 1024 * 1024,
             400 * 1024 * 1024,
-            600 * 1024 * 1024,
+            1200 * 1024 * 1024,
+            2000 * 1024 * 1024,
+            2800 * 1024 * 1024,
+            4096 * 1024 * 1024,
             2_u64 * 1024 * 1024 * 1024,
             8_u64 * 1024 * 1024 * 1024,
             16_u64 * 1024 * 1024 * 1024,
@@ -439,5 +477,34 @@ mod tests {
         assert_eq!(recommended_context_length(32 * 1024 * 1024 * 1024), 16384);
         assert_eq!(recommended_context_length(64 * 1024 * 1024 * 1024), 32768);
         assert_eq!(recommended_context_length(128 * 1024 * 1024 * 1024), 32768);
+    }
+
+    #[test]
+    fn ios_tier_refuses_7b_q4_on_8gb_phone() {
+        let cap = ios_max_model_file_size(8192);
+        assert!(cap < 4_400_000_000, "7B Q4_K_M (~4.37 GB) must be refused, cap {cap}");
+        assert!(cap >= 2_600_000_000, "qwen3-4b Q4_K_M (~2.5 GB) must be allowed, cap {cap}");
+        // Real iPhones report slightly under 8 GiB.
+        assert_eq!(ios_max_model_file_size(7680), cap);
+    }
+
+    #[test]
+    fn ios_tiers_monotonic_and_bounded() {
+        let t4 = ios_max_model_file_size(3800);
+        let t6 = ios_max_model_file_size(5900);
+        let t8 = ios_max_model_file_size(7900);
+        let t16 = ios_max_model_file_size(16384);
+        assert!(t4 < t6 && t6 < t8 && t8 < t16);
+        assert_eq!(t4, 1200 * 1024 * 1024);
+        assert_eq!(t6, 2000 * 1024 * 1024);
+        assert_eq!(t8, 2800 * 1024 * 1024);
+        assert_eq!(t16, 4096 * 1024 * 1024);
+    }
+
+    #[test]
+    fn ios_recommendation_below_7b_on_8gb() {
+        let (_, max_b) = recommend_config_for(8 * 1024 * 1024 * 1024, true);
+        assert!(max_b < 7, "8 GB iOS device must not be recommended 7B+, got {max_b}B");
+        assert!(max_b >= 1);
     }
 }
