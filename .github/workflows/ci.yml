@@ -7,7 +7,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CANDLE_REV: f1bc1bba
 
 jobs:
   build-and-test:
@@ -34,12 +33,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Cargo.toml patches candle to ../candle (the lspecian/candle fork).
-      # Pin the fork commit this branch was validated with.
-      - name: Checkout candle fork
-        run: |
-          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
-          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
+      - name: Check candle pin (single rev, no duplicate candle crates)
+        run: bash scripts/check-candle-pin.sh
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,19 +46,19 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
       - name: Build workspace
-        run: cargo build --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
+        run: cargo build --locked --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
 
       - name: Run tests
-        run: cargo test --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
+        run: cargo test --locked --workspace ${{ matrix.feature_flags }} --features ${{ matrix.features }}
 
       - name: Build crabinfer-node binding
         if: matrix.build_node
-        run: cargo build -p crabinfer-node ${{ matrix.feature_flags }} --features ${{ matrix.node_features }}
+        run: cargo build --locked -p crabinfer-node ${{ matrix.feature_flags }} --features ${{ matrix.node_features }}
 
   tauri-demo:
     name: Check Tauri Demo App
@@ -74,12 +69,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Checkout candle fork
-        working-directory: .
-        run: |
-          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
-          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -96,7 +85,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             examples/tauri-demo/src-tauri/target
-          key: ${{ runner.os }}-tauri-cargo-${{ hashFiles('examples/tauri-demo/src-tauri/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
+          key: ${{ runner.os }}-tauri-cargo-${{ hashFiles('examples/tauri-demo/src-tauri/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-tauri-cargo-
 
@@ -109,4 +98,4 @@ jobs:
 
       - name: Build Rust backend and tests
         working-directory: examples/tauri-demo/src-tauri
-        run: cargo test --no-run
+        run: cargo test --locked --no-run

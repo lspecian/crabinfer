@@ -12,9 +12,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Cargo.toml patches candle to ../candle (the lspecian/candle fork).
-  # Pin the fork commit this release was validated with (same as ci.yml).
-  CANDLE_REV: f1bc1bba
+  # candle is pinned by rev in the root Cargo.toml [workspace.dependencies];
+  # scripts/check-candle-pin.sh guards it (no ../candle checkout in CI).
 
 # Registry publishing (Docker Hub, npm, crates.io) is opt-in through repository
 # variables, so a release without those credentials still ships its binaries:
@@ -52,11 +51,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout candle fork
-        run: |
-          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
-          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
-
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -69,13 +63,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
+          key: release-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             release-${{ matrix.target }}-cargo-
 
       - name: Build CLI + Server
         run: |
-          cargo build --release --target ${{ matrix.target }} \
+          cargo build --locked --release --target ${{ matrix.target }} \
             -p crabinfer-cli -p crabinfer-server \
             --no-default-features --features "${{ matrix.features }}"
 
@@ -120,12 +114,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout candle fork
-        working-directory: .
-        run: |
-          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
-          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
-
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -144,7 +132,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-node-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
+          key: release-node-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             release-node-${{ matrix.target }}-cargo-
 
@@ -155,7 +143,7 @@ jobs:
         run: |
           npx napi build --platform --release \
             --target ${{ matrix.target }} \
-            --cargo-flags="--no-default-features" \
+            --cargo-flags="--locked --no-default-features" \
             --features ${{ matrix.features }}
 
       - name: Upload artifact
@@ -171,11 +159,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout candle fork
-        run: |
-          git clone --filter=blob:none --branch ios-metal-fix https://github.com/lspecian/candle.git ../candle
-          git -C ../candle checkout --detach ${{ env.CANDLE_REV }}
-
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -188,31 +171,31 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-xcframework-cargo-${{ hashFiles('**/Cargo.lock') }}-candle-${{ env.CANDLE_REV }}
+          key: release-xcframework-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             release-xcframework-cargo-
 
       - name: Build for iOS device (arm64)
         run: |
-          cargo build --release -p crabinfer-core \
+          cargo build --locked --release -p crabinfer-core \
             --target aarch64-apple-ios \
             --no-default-features --features "metal,providers"
 
       - name: Build for iOS simulator (arm64)
         run: |
-          cargo build --release -p crabinfer-core \
+          cargo build --locked --release -p crabinfer-core \
             --target aarch64-apple-ios-sim \
             --no-default-features --features "metal,providers"
 
       - name: Build for macOS (arm64)
         run: |
-          cargo build --release -p crabinfer-core \
+          cargo build --locked --release -p crabinfer-core \
             --target aarch64-apple-darwin \
             --no-default-features --features "metal,providers"
 
       - name: Generate UniFFI Swift bindings
         run: |
-          cargo run --release -p crabinfer-core --bin uniffi-bindgen \
+          cargo run --locked --release -p crabinfer-core --bin uniffi-bindgen \
             --no-default-features --features "metal,providers" -- \
             generate crabinfer-core/src/crabinfer.udl \
             --language swift \
