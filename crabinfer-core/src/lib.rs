@@ -288,6 +288,15 @@ pub struct CrabInferEngine {
     inner: engine::CrabInferEngine,
 }
 
+// Not exported over FFI.
+impl CrabInferEngine {
+    /// Whether a cancel is pending (test/diagnostic aid, not part of the Swift API).
+    #[doc(hidden)]
+    pub fn cancel_pending(&self) -> bool {
+        self.inner.cancel_pending()
+    }
+}
+
 #[uniffi::export]
 impl CrabInferEngine {
     #[uniffi::constructor]
