@@ -191,3 +191,47 @@ fn metal_paged_attention_v1_threadgroup_guard() -> Result<()> {
     }
     Ok(())
 }
+
+/// Stress for the V2 reduce (20-04 item A). The reduce kernel broadcast the
+/// global max logit through `scratch[0]` and then let simdgroup 0 overwrite
+/// `scratch[0]` with its partial exp-sum (inside `threadgroup_sum`) with no
+/// barrier in between, so a lagging simdgroup could read the partial sum as
+/// the max and scale its head dims by exp(max - sum). Seen as an intermittent
+/// max |diff| ~0.5 at (520, 4) [9000] on a shared GPU. Every iteration must
+/// match CPU and be bit-identical to the first Metal run.
+/// `CRABINFER_METAL_STRESS_ITERS` sets the iteration count (default 20).
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_paged_attention_v2_reduce_stress() -> Result<()> {
+    let Some(metal) = common::metal::require_metal() else {
+        return Ok(());
+    };
+    let iters: usize = std::env::var("CRABINFER_METAL_STRESS_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    // (head size, (q heads, kv heads), context lens)
+    let cases: [(usize, (usize, usize), &[usize]); 2] = [
+        (64, (520, 4), &[9000]),     // the deferred-item-3 failure (V2, 18 partitions)
+        (128, (4, 2), &[600, 700]),  // two-sequence V2 (metal_engine_long_context_v2 shape)
+    ];
+    for (head_size, heads, lens) in cases {
+        let tag = format!("hs{head_size} {heads:?} {lens:?}");
+        let (o_cpu, _, _) = run(&CpuBackend::new(), &Device::Cpu, DType::F32, head_size, heads, lens)?;
+        let mut first: Option<Vec<f32>> = None;
+        let mut failures = Vec::new();
+        let mut worst = 0f32;
+        for i in 0..iters {
+            let (o_gpu, _, _) = run(&MetalBackend::new(), &metal, DType::F32, head_size, heads, lens)?;
+            let d = max_diff(&o_cpu, &o_gpu);
+            worst = worst.max(d);
+            let same = first.as_ref().map_or(true, |f| f == &o_gpu);
+            if d >= 1e-4 || !same {
+                failures.push((i, d, same));
+            }
+            if first.is_none() {
+                first = Some(o_gpu);
+            }
+        }
+        println!("{tag}: {iters} iterations, {} failures, worst max |diff| {worst:e}", failures.len());
+        assert!(failures.is_empty(), "{tag}: failures (iteration, max |diff|, identical to run 0): {failures:?}");
+    }
+    Ok(())
+}

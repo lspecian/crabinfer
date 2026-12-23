@@ -377,6 +377,13 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS>
     if (simd_group == 0 && simd_lane == 0) scratch[0] = global_max;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     global_max = scratch[0];
+    // Every simdgroup must have read the broadcast max before
+    // threadgroup_sum reuses scratch: its first write is simdgroup 0's
+    // partial sum into scratch[0]. Without this barrier a lagging simdgroup
+    // could read that partial sum as the global max (20-04: intermittent
+    // max |diff| ~0.5 at 520 heads / 9000 tokens; reproduced every time by
+    // delaying the read in simdgroups != 0).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Rescale exp_sums
     float global_exp_sum = 0.0f;
