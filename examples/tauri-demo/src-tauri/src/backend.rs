@@ -15,6 +15,8 @@ use crabinfer_core::engine::{peek_model_metadata, CrabInferEngine};
 use crabinfer_core::provider::ChatMessage as CoreChatMessage;
 use serde::{Deserialize, Serialize};
 
+use crate::notify::StreamEnd;
+
 pub type Result<T> = std::result::Result<T, String>;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -224,6 +226,7 @@ pub fn backend_label(raw: &str) -> &'static str {
 struct Loaded {
     engine: Arc<CrabInferEngine>,
     architecture: String,
+    info: LoadInfo,
 }
 
 #[derive(Default)]
@@ -333,8 +336,13 @@ impl Backend {
 
     // Inference -------------------------------------------------------------
 
-    /// Blocking model load (call from a worker thread).
-    pub fn load_model(&self, model_path: &str) -> Result<()> {
+    /// Blocking model load (call from a worker thread). Returns what was
+    /// loaded and why that backend was chosen.
+    ///
+    /// The previous model is unloaded before the new one loads (to free
+    /// memory), so on Err no model is loaded, even if one was before; the UI
+    /// must re-query `is_loaded`.
+    pub fn load_model(&self, model_path: &str) -> Result<LoadInfo> {
         let device = crabinfer_core::detect_device();
         let ctx_len = if device.recommended_context_length > 0 {
             device.recommended_context_length
@@ -350,8 +358,7 @@ impl Backend {
             }
         };
         let force_metal = std::env::var("CRABINFER_FORCE_METAL").map_or(false, |v| v == "1");
-        let use_metal =
-            device.has_metal_gpu && (force_metal || METAL_SAFE_ARCHS.contains(&arch.as_str()));
+        let (use_metal, reason) = choose_backend(device.has_metal_gpu, &arch, force_metal);
 
         // model_path stays empty and the explicit load_model() below keeps error
         // mapping in one place. (load_model is idempotent since CORE-01, so a
@@ -373,12 +380,24 @@ impl Backend {
         engine.load_model(model_path.to_string()).map_err(err)?;
 
         let architecture = engine.model_info().map(|i| i.architecture).unwrap_or(arch);
+        let info = LoadInfo {
+            backend: if use_metal { "Metal" } else { "CPU" }.into(),
+            architecture: architecture.clone(),
+            reason,
+        };
         eprintln!(
-            "[tauri-demo] Model loaded: arch={architecture}, backend={}",
-            if use_metal { "Metal" } else { "CPU" }
+            "[tauri-demo] Model loaded: arch={architecture}, backend={} ({})",
+            info.backend, info.reason
         );
-        *self.loaded.lock().unwrap() = Some(Loaded { engine: Arc::new(engine), architecture });
-        Ok(())
+        *self.loaded.lock().unwrap() =
+            Some(Loaded { engine: Arc::new(engine), architecture, info: info.clone() });
+        Ok(info)
+    }
+
+    /// What the current model loaded as, or None. Reads the Backend mutex
+    /// only, never the engine's model mutex (same reasoning as `is_loaded`).
+    pub fn load_info(&self) -> Option<LoadInfo> {
+        self.loaded.lock().unwrap().as_ref().map(|l| l.info.clone())
     }
 
     pub fn unload(&self) {
@@ -420,33 +439,50 @@ impl Backend {
     /// every token and exactly once with `done = true` at the end (EOS, stop,
     /// max tokens, or error). The engine lock is not held across tokens, so
     /// `stop()` / `is_loaded()` stay responsive.
+    ///
+    /// Returns why the stream ended (`Eos`, `MaxTokens` or `Stopped`) and the
+    /// full streamed text. An engine error is returned as `Err`; the command
+    /// layer maps that to `StreamEnd::Error`.
     pub fn stream(
         &self,
         messages: &[ChatMessage],
         max_tokens: u32,
         mut on_token: impl FnMut(&str, bool),
-    ) -> Result<()> {
+    ) -> Result<(StreamEnd, String)> {
         let (engine, arch) = self.current()?;
         let prompt = apply_template(&arch, messages);
         self.stop_requested.store(false, Ordering::SeqCst);
 
         engine.reset();
-        let mut result = Ok(());
+        let mut text = String::new();
+        let mut end = StreamEnd::MaxTokens;
+        let mut failure: Option<String> = None;
         for i in 0..max_tokens {
             if self.stop_requested.load(Ordering::SeqCst) {
+                end = StreamEnd::Stopped;
                 break;
             }
             // Prompt is only consumed on the first call (prefill).
             let p = if i == 0 { prompt.clone() } else { String::new() };
             match engine.next_token(p) {
-                Ok(Some(tok)) if !tok.is_end_of_sequence => on_token(&tok.text, false),
-                Ok(_) => break,
+                Ok(Some(tok)) if !tok.is_end_of_sequence => {
+                    text.push_str(&tok.text);
+                    on_token(&tok.text, false);
+                }
+                Ok(_) => {
+                    end = StreamEnd::Eos;
+                    break;
+                }
                 Err(e) => {
-                    result = Err(err(e));
+                    failure = Some(err(e));
                     break;
                 }
             }
         }
+        let result = match failure {
+            Some(e) => Err(e),
+            None => Ok((end, text)),
+        };
         // reset() records streaming stats for runs that ended by stop/max_tokens
         // and clears the KV cache for the next turn.
         engine.reset();
@@ -464,7 +500,7 @@ impl Backend {
             time_to_first_token_ms: s.time_to_first_token_ms,
             total_time_ms: s.total_time_ms,
             peak_memory_bytes: s.peak_memory_bytes,
-            backend: s.compute_backend,
+            backend: backend_label(&s.compute_backend).to_string(),
             provider: "local".into(),
             model: if arch.is_empty() { "loaded".into() } else { arch },
         })
@@ -589,6 +625,31 @@ mod tests {
         let (m, r) = choose_backend(true, "llama", true);
         assert!(m);
         assert_eq!(r, "CRABINFER_FORCE_METAL=1");
+    }
+
+    #[test]
+    fn load_error_leaves_unloaded() {
+        let b = Backend::new();
+        let r = b.load_model("/nonexistent/crabinfer-test.gguf");
+        assert!(r.is_err());
+        assert!(!r.unwrap_err().is_empty());
+        assert!(!b.is_loaded());
+        assert!(b.load_info().is_none());
+    }
+
+    #[test]
+    fn load_garbage_gguf_errors() {
+        let path = std::env::temp_dir()
+            .join(format!("crabinfer-test-{}-garbage.gguf", std::process::id()));
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let b = Backend::new();
+        let r = b.load_model(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_err());
+        assert!(!r.unwrap_err().is_empty());
+        assert!(!b.is_loaded());
+        assert!(b.load_info().is_none());
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub async fn models_download(app: AppHandle, b: B<'_>, catalog_id: String) -> R<
 #[tauri::command]
 pub async fn inference_load(app: AppHandle, b: B<'_>, model_path: String) -> R<()> {
     let b = b.inner().clone();
-    blocking(move || b.load_model(&model_path)).await?;
+    blocking(move || b.load_model(&model_path).map(|_| ())).await?;
     crate::tray::refresh(&app);
     Ok(())
 }
@@ -127,6 +127,7 @@ pub async fn inference_stream_start(
         b.stream(&messages, max_tokens, |text, done| {
             let _ = app.emit("inference:stream-token", StreamToken { text, done });
         })
+        .map(|_| ())
     })
     .await
 }
