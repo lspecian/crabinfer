@@ -8,6 +8,7 @@
 //!
 //! Tests are #[ignore]d by default so they don't run in CI.
 //! Use: cargo test --ignored --test provider_integration -- --nocapture
+#![cfg(feature = "providers")]
 
 use crabinfer_core::provider::{ChatMessage, CompletionRequest, Provider, ProviderConfig};
 use crabinfer_core::router::{Router, RouterConfig, RoutingPolicy, ProviderTier};
