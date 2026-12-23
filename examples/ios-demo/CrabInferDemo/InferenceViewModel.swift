@@ -63,7 +63,7 @@ struct ModelEntry: Identifiable, Hashable {
 /// NOTE: All tokenizer URLs must be ungated (no HuggingFace login required).
 /// Google Gemma models are gated and their tokenizer.json returns 401 without auth,
 /// so we only include models with fully public tokenizers.
-let modelCatalog: [ModelEntry] = [
+let demoModelCatalog: [ModelEntry] = [
     ModelEntry(
         id: "smollm2-360m-q8",
         name: "SmolLM2 360M (Q8_0)",
@@ -100,7 +100,7 @@ let modelCatalog: [ModelEntry] = [
 
 // MARK: - Chat message model
 
-struct ChatMessage: Identifiable {
+struct DemoChatMessage: Identifiable {
     let id = UUID()
     let role: Role
     var content: String
@@ -110,6 +110,38 @@ struct ChatMessage: Identifiable {
     enum Role {
         case user
         case assistant
+    }
+}
+
+// MARK: - Helpers
+
+/// Tokens produced by the inference thread. Written there, read on main.
+final class TokenCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.lock(); defer { lock.unlock() }
+        return count
+    }
+
+    func increment() {
+        lock.lock(); count += 1; lock.unlock()
+    }
+}
+
+/// The engine's own message for a CrabInferError (shown verbatim in the UI).
+func errorText(_ error: Error) -> String {
+    guard let e = error as? CrabInferError else { return error.localizedDescription }
+    switch e {
+    case .ModelNotFound(let m), .ModelLoadFailed(let m), .OutOfMemory(let m),
+         .MetalNotAvailable(let m), .TokenizationFailed(let m), .InferenceFailed(let m),
+         .ContextOverflow(let m), .InvalidConfig(let m), .DeviceNotSupported(let m),
+         .ModelTooLarge(let m), .NetworkError(let m), .ApiError(let m),
+         .AuthenticationFailed(let m), .RateLimited(let m), .ProviderNotAvailable(let m),
+         .DownloadFailed(let m), .IntegrityCheckFailed(let m), .StorageError(let m),
+         .Suspended(let m):
+        return m
     }
 }
 
@@ -129,7 +161,7 @@ class InferenceViewModel: ObservableObject {
     @Published var pressureLabel = "Normal"
 
     // Chat state
-    @Published var messages: [ChatMessage] = []
+    @Published var messages: [DemoChatMessage] = []
 
     // Download state
     @Published var isDownloading = false
@@ -137,12 +169,24 @@ class InferenceViewModel: ObservableObject {
     @Published var downloadStatus = ""
 
     // Model selection
-    @Published var selectedModelId: String = modelCatalog[0].id
+    @Published var selectedModelId: String = demoModelCatalog[0].id
     @Published var downloadedModelIds: [String] = []
     @Published var activeModelId: String? = nil
     @Published var activeModelName: String? = nil
 
     private var engine: CrabInferEngine?
+
+    /// Set while the scene is in the background and the engine is suspended.
+    private(set) var isSuspendedForBackground = false
+
+    /// Tokens produced by the engine across all generations (smoke checks).
+    let producedTokens = TokenCounter()
+
+    /// Smoke-test driver, set only when CRABINFER_SMOKE_MODEL_ID is present.
+    var smoke: SmokeRunner?
+
+    /// Verbatim text of the last load failure, nil after a successful load.
+    private(set) var lastLoadError: String?
 
     /// Persistent Metal-inference thread.
     /// Lazy so the semaphore wait in InferenceThread.init() doesn't block
@@ -188,7 +232,7 @@ class InferenceViewModel: ObservableObject {
     /// Scan the models directory to find which models have been downloaded.
     func refreshDownloadedModels() {
         var found: [String] = []
-        for entry in modelCatalog {
+        for entry in demoModelCatalog {
             let dir = modelDir(for: entry.id)
             let modelFile = dir.appendingPathComponent("model.gguf")
             let tokFile = dir.appendingPathComponent("tokenizer.json")
@@ -215,7 +259,7 @@ class InferenceViewModel: ObservableObject {
 
     /// The catalog entry for the currently selected model.
     var selectedModel: ModelEntry {
-        modelCatalog.first(where: { $0.id == selectedModelId }) ?? modelCatalog[0]
+        demoModelCatalog.first(where: { $0.id == selectedModelId }) ?? demoModelCatalog[0]
     }
 
     /// Short summary for the device info bar
@@ -375,7 +419,7 @@ class InferenceViewModel: ObservableObject {
                     maxTokens: 512,
                     temperature: 0.7,
                     topP: 0.9,
-                    contextLength: 4096,
+                    contextLength: 2048,
                     useMetal: true,
                     memoryLimitBytes: 0,
                     metallibPath: metallibDir
@@ -390,7 +434,7 @@ class InferenceViewModel: ObservableObject {
             engine = eng
             isModelLoaded = true
             activeModelId = id
-            activeModelName = modelCatalog.first(where: { $0.id == id })?.name
+            activeModelName = demoModelCatalog.first(where: { $0.id == id })?.name
             let mb = info.fileSizeBytes / (1024 * 1024)
             let backend = info.architecture
             modelStatus = """
@@ -398,9 +442,12 @@ class InferenceViewModel: ObservableObject {
             \(backend) | \(info.quantization) | \(mb) MB
             \(info.parameterCount / 1_000_000)M params | ctx \(info.contextLength)
             """
+            lastLoadError = nil
             updatePressure()
         } catch {
-            modelStatus = "Load failed:\n\(error.localizedDescription)"
+            let text = errorText(error)
+            lastLoadError = text
+            modelStatus = "Load failed:\n\(text)"
         }
 
         isLoading = false
@@ -425,7 +472,7 @@ class InferenceViewModel: ObservableObject {
     /// Wrap raw user text in the correct instruct/chat template for the loaded model.
     private func chatPrompt(_ userText: String) -> String {
         guard let id = activeModelId,
-              let entry = modelCatalog.first(where: { $0.id == id }) else {
+              let entry = demoModelCatalog.first(where: { $0.id == id }) else {
             return "<|im_start|>system\n\(systemPrompt)<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n"
         }
 
@@ -454,7 +501,7 @@ class InferenceViewModel: ObservableObject {
         var sequences: [String] = []
 
         if let id = activeModelId,
-           let entry = modelCatalog.first(where: { $0.id == id }) {
+           let entry = demoModelCatalog.first(where: { $0.id == id }) {
             switch entry.architecture {
             case "qwen3", "qwen2":
                 sequences += ["<|im_end|>", "<|im_start|>"]
@@ -530,17 +577,17 @@ class InferenceViewModel: ObservableObject {
 
     // MARK: - Chat generation
 
-    func sendMessage(_ text: String) async {
+    func sendMessage(_ text: String, maxTokens: Int = 512) async {
         guard engine != nil else {
-            messages.append(ChatMessage(role: .assistant, content: "Please load a model first.", isError: true))
+            messages.append(DemoChatMessage(role: .assistant, content: "Please load a model first.", isError: true))
             return
         }
 
         // Add user message
-        messages.append(ChatMessage(role: .user, content: text))
+        messages.append(DemoChatMessage(role: .user, content: text))
 
         // Add empty assistant message that we'll stream into
-        messages.append(ChatMessage(role: .assistant, content: ""))
+        messages.append(DemoChatMessage(role: .assistant, content: ""))
         let assistantIndex = messages.count - 1
 
         isGenerating = true
@@ -548,13 +595,21 @@ class InferenceViewModel: ObservableObject {
 
         let eng = engine!
         let promptText = chatPrompt(text)
+        let counter = producedTokens
 
+        // Ends on nil (stream closed, e.g. after cancel()), end of sequence,
+        // or CrabInferError.Suspended (the app went to the background).
         let stream = inferenceThread.stream { yieldToken in
-            for _ in 0..<UInt32(512) {
+            for _ in 0..<maxTokens {
                 do {
                     guard let tok = try eng.nextToken(prompt: promptText) else { break }
                     if tok.isEndOfSequence { break }
+                    counter.increment()
                     if !yieldToken(tok.text) { break }
+                } catch CrabInferError.Suspended {
+                    NSLog("[CrabInfer-Swift] Generation paused: engine suspended")
+                    _ = yieldToken("\n[Paused: app went to background]")
+                    break
                 } catch {
                     NSLog("[CrabInfer-Swift] Token generation error: %@", "\(error)")
                     _ = yieldToken("\n[Generation stopped due to an error]")
@@ -574,6 +629,8 @@ class InferenceViewModel: ObservableObject {
             if let truncated = truncateAtStopSequence(rawContent) {
                 rawContent = truncated
                 hitStop = true
+                // Close the Rust stream so the producer stops at its next call.
+                eng.cancel()
                 messages[assistantIndex].content = stripThinkBlocks(rawContent)
                 break
             }
@@ -592,14 +649,40 @@ class InferenceViewModel: ObservableObject {
         messages[assistantIndex].content = stripThinkBlocks(rawContent)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // The producer loop has exited (or will after one call), so reset()
+        // does not wait behind a long decode.
         engine?.reset()
         messages[assistantIndex].stats = engine?.lastStats()
         isGenerating = false
     }
 
+    /// Lock-free: the in-flight token finishes, then nextToken returns nil.
+    /// No reset() here; sendMessage resets after the loop has exited.
     func stopGenerating() {
-        // Engine reset will cause nextToken to return nil on next call
-        engine?.reset()
+        engine?.cancel()
+    }
+
+    // MARK: - Scene phase
+
+    /// Called on .background only. Idempotent per background period.
+    func appDidEnterBackground() {
+        guard !isSuspendedForBackground else { return }
+        isSuspendedForBackground = true
+        let wasGenerating = isGenerating
+        let idle = engine?.suspend(timeoutMs: 1500) ?? true
+        NSLog("[CrabInfer-Swift] Background: suspend idle=%@", idle ? "true" : "false")
+        smoke?.didSuspend(idle: idle, generating: wasGenerating, tokens: producedTokens.value)
+    }
+
+    /// Called on .active. Does nothing unless a background suspend happened.
+    func appDidBecomeActive() {
+        guard isSuspendedForBackground else { return }
+        isSuspendedForBackground = false
+        // Read the counter before resume() so nothing can have been produced.
+        let tokensAfter = producedTokens.value
+        engine?.resume()
+        NSLog("[CrabInfer-Swift] Foreground: engine resumed")
+        smoke?.didResume(tokensAfter: tokensAfter)
     }
 
     private func updatePressure() {
