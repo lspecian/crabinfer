@@ -35,14 +35,20 @@ pub enum ReasoningEffort {
 
 impl ReasoningEffort {
     /// Values accepted by [`ReasoningEffort::parse`] (`none` is an alias of `off`).
-    pub const ACCEPTED: &'static str = "xhigh, high, low, off (none = off)";
+    pub const ACCEPTED: &'static str = "xhigh, high, low, off (none = off, medium = high)";
 
-    /// Case-insensitive; `none` maps to `off` (the OpenAI spelling). Anything
-    /// else (e.g. `medium`, which the Qwen4 template rejects) is `None`.
+    /// Case-insensitive; `none` maps to `off` (the OpenAI spelling). `medium`
+    /// (the OpenAI SDKs' common default, which the Qwen4 template rejects)
+    /// maps to `high`, the template's default, with a debug log. Anything
+    /// else is `None`.
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "xhigh" => Some(Self::XHigh),
             "high" => Some(Self::High),
+            "medium" => {
+                tracing::debug!("reasoning effort \"medium\" is not a Qwen4 template value; using \"high\"");
+                Some(Self::High)
+            }
             "low" => Some(Self::Low),
             "off" | "none" => Some(Self::Off),
             _ => None,
@@ -450,7 +456,8 @@ mod tests {
         assert_eq!(ReasoningEffort::parse("HIGH"), Some(ReasoningEffort::High));
         assert_eq!(ReasoningEffort::parse("none"), Some(ReasoningEffort::Off));
         assert_eq!(ReasoningEffort::parse("xhigh"), Some(ReasoningEffort::XHigh));
-        assert_eq!(ReasoningEffort::parse("medium"), None);
+        assert_eq!(ReasoningEffort::parse("medium"), Some(ReasoningEffort::High));
+        assert_eq!(ReasoningEffort::parse("max"), None);
         // Other families are untouched by the qwen4 arm.
         assert!(apply_chat_template("chatml", &[cm("user", "Hello")]).ends_with("<|im_start|>assistant\n"));
     }

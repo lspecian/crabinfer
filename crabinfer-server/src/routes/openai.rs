@@ -1453,7 +1453,7 @@ mod qwen4_reasoning_tests {
         assert_eq!(resolve(None, json!("not an object")).unwrap(), High);
         // Unknown values are a 400 that lists the accepted ones.
         for (effort, kwargs) in [
-            (Some("medium"), Value::Null),
+            (Some("max"), Value::Null),
             (None, json!({"reasoning_effort": "max"})),
             (None, json!({"reasoning_effort": 3})),
             (None, json!({"enable_thinking": "yes"})),
@@ -1461,8 +1461,11 @@ mod qwen4_reasoning_tests {
             let e = resolve(effort, kwargs.clone()).expect_err("rejected");
             assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST, "{effort:?} {kwargs}");
         }
-        let e = resolve(Some("medium"), Value::Null).unwrap_err();
+        let e = resolve(Some("max"), Value::Null).unwrap_err();
         assert!(e.message.contains("xhigh, high, low, off"), "{}", e.message);
+        // medium (the OpenAI SDK default) maps to high instead of a 400.
+        assert_eq!(resolve(Some("medium"), Value::Null).unwrap(), High);
+        assert_eq!(resolve(None, json!({"reasoning_effort": "Medium"})).unwrap(), High);
     }
 
     /// Token ids are bytes; 999 is `</think>` (special: decode skips it).
@@ -1630,8 +1633,13 @@ mod qwen4_reasoning_tests {
         assert_eq!(s, StatusCode::OK, "{conflict}");
         assert_eq!(p(&conflict), p(&off));
         // Unknown effort: 400.
-        let (s, bad) = post(&state, chat(json!({"reasoning_effort": "medium"}))).await;
+        let (s, bad) = post(&state, chat(json!({"reasoning_effort": "max"}))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        // medium is served as high (same prompt), not a 400.
+        let (s, medium) = post(&state, chat(json!({"reasoning_effort": "medium"}))).await;
+        assert_eq!(s, StatusCode::OK, "{medium}");
+        let (_, high) = post(&state, chat(json!({"reasoning_effort": "high"}))).await;
+        assert_eq!(p(&medium), p(&high));
 
         // Default (high): streamed fields equal the non-streaming message.
         let (_, ns) = post(&state, chat(json!({}))).await;
