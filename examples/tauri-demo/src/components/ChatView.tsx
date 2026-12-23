@@ -1,16 +1,24 @@
 import React, { useState, useRef, useEffect } from 'react'
-import type { ChatMessage } from '../types'
+import type { ChatMessage, LoadInfo } from '../types'
 import { MessageBubble } from './MessageBubble'
 
 interface Props {
   messages: ChatMessage[]
   isStreaming: boolean
   modelLoaded: boolean
+  loadInfo: LoadInfo | null
   onSendMessage: (content: string) => void
   onStop: () => void
 }
 
-export function ChatView({ messages, isStreaming, modelLoaded, onSendMessage, onStop }: Props) {
+export function ChatView({
+  messages,
+  isStreaming,
+  modelLoaded,
+  loadInfo,
+  onSendMessage,
+  onStop,
+}: Props) {
   const [input, setInput] = useState('')
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -39,7 +47,24 @@ export function ChatView({ messages, isStreaming, modelLoaded, onSendMessage, on
   return (
     <div className="flex flex-col h-full">
       {/* Drag region — clears macOS traffic light buttons */}
-      <div className="h-8 shrink-0" style={{ WebkitAppRegion: 'drag' } as React.CSSProperties} />
+      <div
+        className="h-8 shrink-0 flex items-center justify-end px-4"
+        style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
+      >
+        {loadInfo && modelLoaded && (
+          <span
+            title={loadInfo.reason}
+            className={`text-xs rounded-full px-2 py-0.5 cursor-default ${
+              loadInfo.backend === 'Metal'
+                ? 'bg-green-900/30 text-green-300 border border-green-700/50'
+                : 'bg-surface-lighter text-gray-400 border border-gray-700'
+            }`}
+            style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+          >
+            {loadInfo.architecture} · {loadInfo.backend}
+          </span>
+        )}
+      </div>
       {/* Messages */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 pb-4 space-y-2">
         {messages.length === 0 && (

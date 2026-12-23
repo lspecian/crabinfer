@@ -13,10 +13,19 @@ export interface ResponseStats {
   tokensPerSecond: number
   timeToFirstTokenMs: number
   totalTimeMs: number
+  tokensGenerated: number
+  /** Peak RSS of the app process since launch (not per reply). */
   peakMemoryBytes: number
   backend: string
   provider: string
   model: string
+}
+
+/** Backend chosen for the loaded model ("Metal" | "CPU") and why. */
+export interface LoadInfo {
+  backend: string
+  architecture: string
+  reason: string
 }
 
 /** Device info from @crabinfer/node */
@@ -116,9 +125,10 @@ export interface CrabInferAPI {
   getModelPath(catalogId: string): Promise<string | null>
 
   // Inference
-  loadModel(modelPath: string): Promise<void>
+  loadModel(modelPath: string): Promise<LoadInfo>
   unloadModel(): Promise<void>
   isModelLoaded(): Promise<boolean>
+  getBackend(): Promise<LoadInfo | null>
   complete(messages: { role: string; content: string }[], maxTokens: number): Promise<string>
   streamStart(messages: { role: string; content: string }[], maxTokens: number): Promise<void>
   onStreamToken(callback: (token: string, done: boolean) => void): () => void

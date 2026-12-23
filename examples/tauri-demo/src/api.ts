@@ -52,6 +52,7 @@ const api: CrabInferAPI = {
   loadModel: (modelPath: string) => invoke('inference_load', { modelPath }),
   unloadModel: () => invoke('inference_unload'),
   isModelLoaded: () => invoke('inference_is_loaded'),
+  getBackend: () => invoke('inference_backend'),
   complete: (messages: Msg[], maxTokens: number) =>
     invoke('inference_complete', { messages, maxTokens }),
   streamStart: (messages: Msg[], maxTokens: number) =>

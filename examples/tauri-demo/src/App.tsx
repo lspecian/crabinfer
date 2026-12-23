@@ -11,8 +11,17 @@ import { SettingsPanel } from './components/SettingsPanel'
 export default function App() {
   const { device } = useDevice()
   const { models, downloading, downloadModel } = useModels()
-  const { messages, isStreaming, modelLoaded, sendMessage, clearMessages, loadModel, unloadModel, stopInference } =
-    useChat()
+  const {
+    messages,
+    isStreaming,
+    modelLoaded,
+    loadInfo,
+    sendMessage,
+    clearMessages,
+    loadModel,
+    unloadModel,
+    stopInference,
+  } = useChat()
   const { settings, updateSettings } = useSettings()
   const { status: agentStatus, facts: agentFacts, removeFact } = useAgent()
   const [version, setVersion] = useState('0.1.0')
@@ -44,6 +53,7 @@ export default function App() {
           messages={messages}
           isStreaming={isStreaming}
           modelLoaded={modelLoaded}
+          loadInfo={loadInfo}
           onSendMessage={sendMessage}
           onStop={stopInference}
         />
