@@ -334,6 +334,18 @@ fn decode_to_ctx_peak() {
         }
     }
     stage("ctx_full", Some(&dev));
+    let (_, lifetime_max) = phys_footprint();
+    let est = crabinfer_core::estimate_model_memory(path.clone(), CTX as u32).unwrap();
+    let d = (est as f64 - lifetime_max as f64) / lifetime_max as f64 * 100.0;
+    println!(
+        "VALIDATE estimate_mb={:.0} lifetime_max_mb={:.0} delta={d:+.1}%",
+        est as f64 / MB,
+        lifetime_max as f64 / MB
+    );
+    assert!(
+        (-10.0..=30.0).contains(&d),
+        "structural estimate {d:+.1}% off the measured peak (window -10%..+30%)"
+    );
 }
 
 /// Print the GGUF fields the estimator uses (no weights loaded).

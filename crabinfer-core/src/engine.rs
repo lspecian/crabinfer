@@ -407,16 +407,18 @@ impl CrabInferEngine {
             });
         }
 
-        // Pre-flight memory check: read GGUF header to get model metadata,
-        // then use the calibrated multi-component estimator (weights + KV cache
-        // + activations + embedding overhead × 1.35 safety) instead of the old
-        // crude file_size × 1.2 heuristic.
+        // Pre-flight memory check: read the GGUF header and compute the
+        // structural peak estimate (`estimate_model_need`, 19-02b). Peak, not
+        // steady state: jetsam kills on the peak footprint, and the dequantize
+        // transient stays in the footprint after the load.
         //
         // iOS (device and simulator): budget = min(os_proc_available_memory,
         // memory_limit_bytes) with a device-available fallback, see
         // `ios_memory_budget`. macOS: unchanged, only os_proc_available_memory
         // (memory_limit_bytes is NOT a hard ceiling there; the Tauri demo
-        // passes the device's available memory).
+        // passes the device's available memory). os_proc_available_memory
+        // returns 0 for ordinary macOS processes, so the check is skipped
+        // there and the new estimate adds no macOS refusals.
         #[cfg(target_os = "ios")]
         let ios_os_avail: u64 = {
             extern "C" { fn os_proc_available_memory() -> u64; }
@@ -444,41 +446,53 @@ impl CrabInferEngine {
             // If Metal buffers already hold data >= model size, we can expect
             // buffer reuse (memcpy into existing Metal allocations). Only need
             // overhead for tokenizer + GGUF parsing + temporaries.
+            //
+            // Not on iOS: the previous model stays resident until the new one
+            // has loaded (os_proc_available_memory already excludes it),
+            // buffers are only reused at exactly the same size, and the
+            // dequantize transient is allocated again. Use the full estimate.
             let metal_mb = Self::metal_allocated_mb(&self.metal_device);
-            let estimated_need_mb = if metal_mb >= file_size_mb {
+            let warm_reuse = !cfg!(target_os = "ios") && metal_mb >= file_size_mb;
+            let estimated_need_mb = if warm_reuse {
                 log_debug!(
                     "[CrabInfer] Warm reload: Metal already has {} MB (>= model {} MB), expecting buffer reuse",
                     metal_mb, file_size_mb
                 );
                 150 // ~150 MB overhead for tokenizer + GGUF parsing + temps
             } else {
-                // Cold load: use proper estimator with actual model metadata.
-                // peek_model_metadata reads only the GGUF header (~ms).
-                match peek_model_metadata(&model_path, self.config.context_length) {
-                    Ok((info, emb_overhead)) => {
-                        let total_b = info.parameter_count as f64 / 1e9;
-                        let active_b = info.active_parameter_count as f64 / 1e9;
-                        let estimated = MemoryPressureManager::estimate_model_memory_corrected(
-                            total_b as f32,
-                            active_b as f32,
-                            &info.quantization,
-                            self.config.context_length,
-                            emb_overhead,
-                        );
+                // Cold load: structural estimate from the GGUF header (~ms):
+                // weights + F32 embedding + dequantize transient + RoPE + KV
+                // at ctx + scratch + tokenizer + runtime. Gate on the peak.
+                match estimate_model_need(&model_path, self.config.context_length) {
+                    Ok((need, Some(b))) => {
                         log_debug!(
-                            "[CrabInfer] Calibrated estimate: {} MB ({}B params, {}, ctx {}, emb overhead {} MB)",
-                            estimated / (1024 * 1024),
-                            total_b,
-                            info.quantization,
+                            "[CrabInfer] Structural estimate: peak {} MB (weights {} + f32 embedding {} + load transient {} + kv {} + rope {} + scratch {} + tokenizer {} + runtime {}), steady {} MB, ctx {}",
+                            need / (1024 * 1024),
+                            b.weights / (1024 * 1024),
+                            b.embedding_f32 / (1024 * 1024),
+                            b.load_transient / (1024 * 1024),
+                            b.kv_cache / (1024 * 1024),
+                            b.rope / (1024 * 1024),
+                            b.scratch / (1024 * 1024),
+                            b.tokenizer / (1024 * 1024),
+                            b.runtime / (1024 * 1024),
+                            b.steady() / (1024 * 1024),
                             self.config.context_length,
-                            emb_overhead / (1024 * 1024),
                         );
-                        (estimated / (1024 * 1024)) as u64
+                        need / (1024 * 1024)
+                    }
+                    Ok((need, None)) => {
+                        log_debug!(
+                            "[CrabInfer] GGUF header lacks shape metadata, parameter-count estimate: {} MB",
+                            need / (1024 * 1024)
+                        );
+                        need / (1024 * 1024)
                     }
                     Err(_) => {
-                        // Fallback if GGUF header can't be read (shouldn't happen
-                        // since we already checked the file exists and size).
-                        (file_size_mb as f64 * 1.3) as u64
+                        // Header unreadable (shouldn't happen: the file exists
+                        // and passed the size check). Small models measured at
+                        // 2.7-5.8x the file size, so do not use a small factor.
+                        (file_size_mb as f64 * 3.0) as u64
                     }
                 }
             };
@@ -1882,6 +1896,40 @@ pub fn peek_model_metadata(
     let info = extract_model_info(&content, model_path, file_size, default_context_length);
     let emb_overhead = compute_embedding_overhead(&content.tensor_infos, &info.quantization);
     Ok((info, emb_overhead))
+}
+
+/// Peak memory need (bytes) for loading `model_path` with `context_length`,
+/// from the GGUF header only.
+///
+/// Uses the structural estimate ([`crate::memory_estimate`]) and returns its
+/// breakdown. If the header lacks the shape metadata, falls back to the
+/// parameter-count estimator (`estimate_model_memory_corrected`) and
+/// returns `None` for the breakdown.
+pub fn estimate_model_need(
+    model_path: &str,
+    context_length: u32,
+) -> Result<(u64, Option<crate::memory_estimate::MemoryBreakdown>), CrabInferError> {
+    let mut file = std::fs::File::open(model_path).map_err(|e| CrabInferError::ModelLoadFailed {
+        reason: format!("cannot open: {}", e),
+    })?;
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let content = gguf_file::Content::read(&mut file).map_err(|e| CrabInferError::ModelLoadFailed {
+        reason: format!("invalid GGUF: {}", e),
+    })?;
+    if let Some(shape) = crate::memory_estimate::shape_from_gguf(&content) {
+        let b = crate::memory_estimate::estimate(&shape, context_length);
+        return Ok((b.peak(), Some(b)));
+    }
+    let info = extract_model_info(&content, model_path, file_size, context_length);
+    let emb_overhead = compute_embedding_overhead(&content.tensor_infos, &info.quantization);
+    let need = MemoryPressureManager::estimate_model_memory_corrected(
+        info.parameter_count as f32 / 1e9,
+        info.active_parameter_count as f32 / 1e9,
+        &info.quantization,
+        context_length,
+        emb_overhead,
+    );
+    Ok((need, None))
 }
 
 // ---------------------------------------------------------------------------

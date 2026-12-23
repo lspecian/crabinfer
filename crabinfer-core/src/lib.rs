@@ -185,17 +185,16 @@ pub fn detect_device() -> DeviceInfo {
 
 /// Estimate peak memory usage for a GGUF model before loading.
 ///
-/// Reads only the GGUF header (fast, ~ms) and returns estimated peak
-/// memory in bytes using the calibrated multi-component model
-/// (weights + KV cache + activations + embedding inflation × 1.35 safety).
+/// Reads only the GGUF header (fast, ~ms) and returns the estimated peak
+/// footprint in bytes (load + generation to `context_length`). This is the
+/// same number the iOS load pre-flight gates on. The estimate is built from
+/// the model's structure: quantized weights + the F32 token embedding the
+/// candle loaders keep + the dequantize transient + RoPE + KV cache at
+/// `context_length` + scratch + tokenizer + runtime (see `memory_estimate`).
+/// Long-prompt prefill scratch is not included.
 #[uniffi::export]
 pub fn estimate_model_memory(model_path: String, context_length: u32) -> Result<u64, CrabInferError> {
-    let (info, emb_overhead) = engine::peek_model_metadata(&model_path, context_length)?;
-    let total_b = info.parameter_count as f32 / 1e9;
-    let active_b = info.active_parameter_count as f32 / 1e9;
-    Ok(memory_pressure::MemoryPressureManager::estimate_model_memory_corrected(
-        total_b, active_b, &info.quantization, context_length, emb_overhead,
-    ))
+    engine::estimate_model_need(&model_path, context_length).map(|(need, _)| need)
 }
 
 // === Model catalog functions exported to Swift ===

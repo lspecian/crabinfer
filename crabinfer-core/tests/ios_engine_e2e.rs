@@ -296,6 +296,11 @@ fn measure_peak(path: &str) {
         out.len()
     );
     assert!(now > 0, "phys_footprint unavailable");
+    // 19-02b: the structural estimate (at ctx 2048) must not undershoot the
+    // measured peak by more than 10% (it also covers KV up to 2048).
+    let under = (estimate as f64 - lifetime_max as f64) / lifetime_max as f64 * 100.0;
+    println!("PEAK estimate_vs_lifetime_max={under:+.1}%");
+    assert!(under >= -10.0, "estimate {under:+.1}% below the measured peak");
     engine.unload_model();
 }
 
