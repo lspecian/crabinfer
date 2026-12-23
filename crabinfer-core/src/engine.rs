@@ -702,6 +702,11 @@ impl CrabInferEngine {
         };
         let mut logits_processor = LogitsProcessor::from_sampling(42, sampling);
 
+        // complete() always prefills at position 0. Qwen3's ConcatKvCache only
+        // appends, so clear it first or a second call fails with a mask shape
+        // mismatch (other architectures reset on index_pos == 0 anyway).
+        loaded.weights.clear_kv_cache();
+
         // Process prompt (prefill)
         let input = Tensor::new(prompt_tokens, &loaded.device)
             .map_err(|_| CrabInferError::InferenceFailed)?
@@ -929,6 +934,10 @@ impl CrabInferEngine {
             let logits_processor = LogitsProcessor::from_sampling(42, sampling);
 
             let start_time = Instant::now();
+
+            // New stream prefills at position 0: drop any KV left by an
+            // earlier stream that ended without reset() (Qwen3 only appends).
+            loaded.weights.clear_kv_cache();
 
             log_debug!("[CrabInfer] Starting prefill forward pass...");
             let input = Tensor::new(prompt_tokens.as_slice(), &loaded.device)
