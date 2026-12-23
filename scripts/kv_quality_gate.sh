@@ -41,7 +41,9 @@
 #                     missing NF run makes the cell BLOCKED (no NF), never NF = 0.
 #                     Required with KVQ_DEVICE=metal when the harness step runs.
 #                     A valid NF JSON from an earlier run is reused when its .meta (model,
-#                     dtype, N, corpus sha, harness commit) matches.
+#                     dtype, N, corpus sha) matches; the commit that measured it is kept in
+#                     the JSON and in gate-result.json's noise_floor_source (an NF is CPU
+#                     work, so a later Metal-only fix does not invalidate it).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -236,8 +238,8 @@ cand_modes() {
   case "$MODE" in fp16) echo "bf16,fp16";; bf16) echo "bf16";; *) echo "bf16,$MODE";; esac
 }
 # ── 2a. CPU noise floor (KVQ_NF_SOURCE=cpu): one background job, sequential cells ──
-nf_meta() {  # model n -> identity of an NF measurement
-  echo "model=$(model_path "$1") dtype=$(model_dtype "$1") n=$2 corpus=$(cat "$OUT_DIR/corpus.sha256") commit=$KVQ_GIT_COMMIT"
+nf_meta() {  # model n -> identity of an NF measurement (the measuring commit is in the JSON)
+  echo "model=$(model_path "$1") dtype=$(model_dtype "$1") n=$2 corpus=$(cat "$OUT_DIR/corpus.sha256")"
 }
 nf_cells() {  # prints "model n" for every harness cell
   for m in "${MODEL_LIST[@]}"; do
@@ -249,7 +251,7 @@ nf_run_all() {
   local m n out meta
   while read -r m n; do
     out="$OUT_DIR/harness-nf-$m-$n.json"; meta=$(nf_meta "$m" "$n")
-    if [[ -f "$out.meta" && "$(cat "$out.meta")" == "$meta" ]] && python3 -c 'import json,sys; sys.exit(0 if "bf16" in json.load(open(sys.argv[1])).get("modes", {}) else 1)' "$out" 2>/dev/null; then
+    if [[ -f "$out.meta" && "$(sed 's/ commit=.*//' "$out.meta")" == "$meta" ]] && python3 -c 'import json,sys; sys.exit(0 if "bf16" in json.load(open(sys.argv[1])).get("modes", {}) else 1)' "$out" 2>/dev/null; then
       echo "== nf (cpu): $m N=$n reused ($out)"; continue
     fi
     rm -f "$out" "$out.meta"
