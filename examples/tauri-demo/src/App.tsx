@@ -10,12 +10,14 @@ import { SettingsPanel } from './components/SettingsPanel'
 
 export default function App() {
   const { device } = useDevice()
-  const { models, downloading, downloadModel } = useModels()
+  const { models, downloading, downloadErrors, downloadModel, dismissDownloadError } = useModels()
   const {
     messages,
     isStreaming,
     modelLoaded,
     loadInfo,
+    loadError,
+    clearLoadError,
     sendMessage,
     clearMessages,
     loadModel,
@@ -41,6 +43,10 @@ export default function App() {
         version={version}
         agentStatus={agentStatus}
         agentFacts={agentFacts}
+        loadError={loadError}
+        onDismissLoadError={clearLoadError}
+        downloadErrors={downloadErrors}
+        onDismissDownloadError={dismissDownloadError}
         onDownload={downloadModel}
         onLoad={loadModel}
         onUnload={unloadModel}

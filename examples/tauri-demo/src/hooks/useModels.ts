@@ -4,6 +4,7 @@ import type { CatalogModel, DownloadProgress } from '../types'
 export function useModels() {
   const [models, setModels] = useState<CatalogModel[]>([])
   const [downloading, setDownloading] = useState<Record<string, DownloadProgress>>({})
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
 
   const refresh = useCallback(async () => {
@@ -36,16 +37,37 @@ export function useModels() {
     return unsub
   }, [refresh])
 
+  const dismissDownloadError = useCallback((catalogId: string) => {
+    setDownloadErrors((prev) => {
+      const next = { ...prev }
+      delete next[catalogId]
+      return next
+    })
+  }, [])
+
   const downloadModel = useCallback(
     async (catalogId: string) => {
+      dismissDownloadError(catalogId)
       setDownloading((prev) => ({
         ...prev,
         [catalogId]: { catalogId, bytesDownloaded: 0, bytesTotal: 0, phase: 'starting' },
       }))
-      await window.crabinfer.downloadModel(catalogId)
+      try {
+        await window.crabinfer.downloadModel(catalogId)
+      } catch (err) {
+        // The core reports failures only by rejecting (no error progress phase).
+        // Drop the row's progress so it is clickable again, and keep the message.
+        const msg = err instanceof Error ? err.message : String(err)
+        setDownloading((prev) => {
+          const next = { ...prev }
+          delete next[catalogId]
+          return next
+        })
+        setDownloadErrors((prev) => ({ ...prev, [catalogId]: msg }))
+      }
     },
-    []
+    [dismissDownloadError]
   )
 
-  return { models, downloading, loading, downloadModel, refresh }
+  return { models, downloading, downloadErrors, loading, downloadModel, dismissDownloadError, refresh }
 }
