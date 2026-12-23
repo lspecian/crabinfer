@@ -655,3 +655,366 @@ pub(crate) fn brute_force_reference(cfg: &QsaConfig, inp: &BruteForceInput<'_>) 
     }
     BruteForceOutput { scores, blocks, tokens, out }
 }
+
+#[cfg(test)]
+mod tests {
+    use candle_core::{DType, Device, Tensor};
+
+    use super::*;
+    use crate::serving::engine_loop::allocate_kv_caches;
+    use crate::serving::kernels::{detect_backend, KernelBackend, BLOCK_SIZE};
+    use crate::serving::models::attention::{precompute_rope, PagedAttentionLayer};
+
+    // Real Qwen4-35B-A3B dims of an attention layer (the hidden size only
+    // feeds the indexer projections, so a small one keeps the test fast).
+    const HIDDEN: usize = 64;
+    const IDX_HEADS: usize = 4;
+    const D_IDX: usize = 128;
+    const TOP_K: usize = 2048;
+    const RATIO: usize = 4;
+    const HEADS: usize = 16;
+    const KV_HEADS: usize = 2;
+    const HEAD_DIM: usize = 256;
+    const ROPE_DIM: usize = 64;
+    const MAX_POS: usize = 4096;
+
+    /// splitmix64 + Box-Muller (no rand dependency, stable across platforms).
+    struct Rng(u64);
+    impl Rng {
+        fn u(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn n(&mut self) -> f32 {
+            let (a, b) = (self.u().max(1e-300), self.u());
+            ((-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()) as f32
+        }
+        fn vec(&mut self, n: usize, s: f32) -> Vec<f32> {
+            (0..n).map(|_| self.n() * s).collect()
+        }
+    }
+
+    /// Host data of one synthetic sequence of `ctx` tokens.
+    struct Synth {
+        ctx: usize,
+        x: Vec<f32>,
+        q_proj: Vec<f32>,
+        k_proj: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        /// main queries of the last `Q_ROWS` positions `[Q_ROWS, H, D]`
+        q: Vec<f32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+        /// logical block -> physical block (shuffled)
+        table: Vec<i32>,
+    }
+
+    /// Query rows generated (the decode row is the last of them).
+    const Q_ROWS: usize = 7;
+
+    impl Synth {
+        fn new(ctx: usize, seed: u64) -> Self {
+            let mut r = Rng(seed);
+            let hs = 1.0 / (HIDDEN as f32).sqrt();
+            let n_phys = ctx.div_ceil(BLOCK_SIZE) + 29;
+            let mut table: Vec<i32> = (0..n_phys as i32).collect();
+            for i in (1..table.len()).rev() {
+                let j = (r.u() * (i + 1) as f64) as usize % (i + 1);
+                table.swap(i, j);
+            }
+            Self {
+                ctx,
+                x: r.vec(ctx * HIDDEN, 1.0),
+                q_proj: r.vec(IDX_HEADS * D_IDX * HIDDEN, hs),
+                k_proj: r.vec(D_IDX * HIDDEN, hs),
+                q_norm: (0..D_IDX).map(|_| 1.0 + 0.1 * r.n()).collect(),
+                k_norm: (0..D_IDX).map(|_| 1.0 + 0.1 * r.n()).collect(),
+                q: r.vec(Q_ROWS * HEADS * HEAD_DIM, 1.0),
+                k: r.vec(ctx * KV_HEADS * HEAD_DIM, 1.0),
+                v: r.vec(ctx * KV_HEADS * HEAD_DIM, 1.0),
+                table,
+            }
+        }
+    }
+
+    fn qsa_config(dev: &Device) -> QsaConfig {
+        let (cos, sin) = precompute_rope(ROPE_DIM, 1e7, MAX_POS, dev).unwrap();
+        QsaConfig {
+            n_idx_heads: IDX_HEADS,
+            d_idx: D_IDX,
+            top_k: TOP_K,
+            compress_ratio: RATIO,
+            scale: 1.0 / (D_IDX as f32).sqrt(),
+            rms_eps: 1e-6,
+            rope_dim: ROPE_DIM,
+            rope_theta: 1e7,
+            cos,
+            sin,
+        }
+    }
+
+    /// The synthetic sequence on `dev`: weights, indexer state (keys
+    /// appended in two chunks: `ctx - Q_ROWS`, then the query rows), the
+    /// paged cache filled through the backend at the shuffled slots.
+    struct Setup {
+        cfg: QsaConfig,
+        w: IndexerWeights,
+        x: Tensor,
+        q: Tensor,
+        state: IndexerLayerState,
+        kv: Vec<(Tensor, Tensor)>,
+        table: Tensor,
+        backend: Box<dyn KernelBackend>,
+        dev: Device,
+    }
+
+    impl Setup {
+        fn new(s: &Synth, dev: &Device) -> Self {
+            let cfg = qsa_config(dev);
+            let w = IndexerWeights {
+                q_proj: Tensor::from_slice(&s.q_proj, (IDX_HEADS * D_IDX, HIDDEN), dev).unwrap(),
+                k_proj: Tensor::from_slice(&s.k_proj, (D_IDX, HIDDEN), dev).unwrap(),
+                q_norm: Tensor::from_slice(&s.q_norm, D_IDX, dev).unwrap(),
+                k_norm: Tensor::from_slice(&s.k_norm, D_IDX, dev).unwrap(),
+            };
+            let x = Tensor::from_slice(&s.x, (s.ctx, HIDDEN), dev).unwrap();
+            let mut state = IndexerLayerState::default();
+            let split = s.ctx - Q_ROWS;
+            let pos: Vec<usize> = (0..s.ctx).collect();
+            append_indexer_keys(&cfg, &w, &x.narrow(0, 0, split).unwrap(), RopePositions::Linear(&pos[..split]), &mut state).unwrap();
+            append_indexer_keys(&cfg, &w, &x.narrow(0, split, Q_ROWS).unwrap(), RopePositions::Linear(&pos[split..]), &mut state).unwrap();
+            assert_eq!(state.n_tokens, s.ctx);
+            assert_eq!(state.n_blocks(), s.ctx / RATIO);
+
+            let backend = detect_backend(Some(dev));
+            let kv = allocate_kv_caches(1, s.table.len(), KV_HEADS, HEAD_DIM, BLOCK_SIZE, DType::F32, dev).unwrap();
+            let slots: Vec<i32> = (0..s.ctx).map(|p| s.table[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32).collect();
+            let k = Tensor::from_slice(&s.k, (s.ctx, KV_HEADS, HEAD_DIM), dev).unwrap();
+            let v = Tensor::from_slice(&s.v, (s.ctx, KV_HEADS, HEAD_DIM), dev).unwrap();
+            let sm = Tensor::from_slice(&slots, s.ctx, dev).unwrap();
+            backend.reshape_and_cache(&k, &v, &kv[0].0, &kv[0].1, &sm).unwrap();
+            let table = Tensor::from_slice(&s.table, (1, s.table.len()), dev).unwrap();
+            let q = Tensor::from_slice(&s.q, (Q_ROWS, HEADS, HEAD_DIM), dev).unwrap();
+            Self { cfg, w, x, q, state, kv, table, backend, dev: dev.clone() }
+        }
+
+        /// `select_and_attend` for the last `rows` positions (1 = decode).
+        /// Returns (selected blocks per row from the trace, output host).
+        fn run(&mut self, ctx_len: usize, rows: usize) -> (Vec<Vec<u32>>, Vec<f32>) {
+            let pos: Vec<usize> = (ctx_len - rows..ctx_len).collect();
+            let pos_i: Vec<i64> = pos.iter().map(|&p| p as i64).collect();
+            let positions = Tensor::from_slice(&pos_i, rows, &self.dev).unwrap();
+            let slots = Tensor::zeros(rows, DType::I32, &self.dev).unwrap();
+            let cl = Tensor::from_slice(&[ctx_len as i32], 1, &self.dev).unwrap();
+            let seq_lens = [ctx_len];
+            let qsl = [0, rows];
+            let ctx = ForwardContext {
+                positions: &positions,
+                block_table: &self.table,
+                slot_mapping: &slots,
+                context_lens: &cl,
+                query_start_loc: &qsl,
+                seq_lens: &seq_lens,
+                kv_caches: &self.kv,
+                max_context_len: ctx_len,
+                is_all_decode: rows == 1,
+                backend: self.backend.as_ref(),
+                kv_quant: None,
+                seq_ids: None,
+                token_ids: None,
+            };
+            let x = self.x.narrow(0, ctx_len - rows, rows).unwrap();
+            let q = self.q.narrow(0, Q_ROWS - rows, rows).unwrap();
+            trace::start();
+            let out = select_and_attend(&self.cfg, &self.w, &x, &q, RopePositions::Linear(&pos), &mut self.state, &ctx, 0, 0).unwrap();
+            let tr = trace::take();
+            assert_eq!(out.dims(), &[rows, HEADS, HEAD_DIM]);
+            let out: Vec<f32> = out.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            (tr.into_iter().next().unwrap().blocks, out)
+        }
+
+        fn cos_sin_host(&self) -> (Vec<f32>, Vec<f32>) {
+            let h = |t: &Tensor| t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            (h(&self.cfg.cos), h(&self.cfg.sin))
+        }
+
+        fn pooled_host(&self) -> Vec<f32> {
+            self.state.pooled.as_ref().unwrap().to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+        }
+    }
+
+    fn brute(setup: &Setup, s: &Synth, rows: usize) -> BruteForceOutput {
+        let (cos, sin) = setup.cos_sin_host();
+        let pooled = setup.pooled_host();
+        let pos: Vec<usize> = (s.ctx - rows..s.ctx).collect();
+        let qh = HEADS * HEAD_DIM;
+        brute_force_reference(
+            &setup.cfg,
+            &BruteForceInput {
+                x_rows: &s.x[(s.ctx - rows) * HIDDEN..],
+                hidden: HIDDEN,
+                q_proj: &s.q_proj,
+                q_norm: &s.q_norm,
+                pooled: &pooled,
+                cos: &cos,
+                sin: &sin,
+                positions: &pos,
+                q: &s.q[(Q_ROWS - rows) * qh..],
+                k: &s.k,
+                v: &s.v,
+                heads: HEADS,
+                kv_heads: KV_HEADS,
+                head_dim: HEAD_DIM,
+            },
+        )
+    }
+
+    fn max_abs(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    fn sorted(v: &[u32]) -> Vec<usize> {
+        let mut v: Vec<usize> = v.iter().map(|&b| b as usize).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Smallest gap at the top-k boundary over the rows (inf when a row
+    /// selects every visible block).
+    fn boundary_gap(b: &BruteForceOutput, kmax: usize) -> f32 {
+        b.scores
+            .iter()
+            .map(|row| {
+                let mut s: Vec<f32> = row.iter().copied().filter(|v| v.is_finite()).collect();
+                if s.len() <= kmax {
+                    return f32::INFINITY;
+                }
+                s.sort_by(|a, b| b.total_cmp(a));
+                s[kmax - 1] - s[kmax]
+            })
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// The first seed (from 1) whose 2,600-token data has no near-tie at
+    /// the top-k boundary, so the selection is well defined in f32.
+    fn separated_synth(ctx: usize) -> Synth {
+        for seed in 1..32u64 {
+            let s = Synth::new(ctx, seed);
+            let setup = Setup::new(&s, &Device::Cpu);
+            let b = brute(&setup, &s, Q_ROWS);
+            if boundary_gap(&b, setup.cfg.max_blocks()) > 1e-3 {
+                return s;
+            }
+        }
+        panic!("no well-separated seed");
+    }
+
+    const CTX_SPARSE: usize = 2600;
+
+    /// 2,600 tokens (650 blocks > 512) at real dims, paged with a shuffled
+    /// block table: a decode row and a 7-row prefill chunk select the same
+    /// blocks as the brute-force reference and agree to < 1e-4.
+    #[test]
+    fn qwen4_qsa_selection_matches_bruteforce() {
+        let s = separated_synth(CTX_SPARSE);
+        let mut setup = Setup::new(&s, &Device::Cpu);
+        let kmax = setup.cfg.max_blocks();
+        assert_eq!(kmax, 512);
+        assert!(!dense_ok(CTX_SPARSE, &setup.cfg));
+        let b = brute(&setup, &s, Q_ROWS);
+        for rows in [1, Q_ROWS] {
+            let (blocks, out) = setup.run(CTX_SPARSE, rows);
+            let off = Q_ROWS - rows;
+            for (i, got) in blocks.iter().enumerate() {
+                assert_eq!(got.len(), kmax, "row {i}: a full top-k");
+                assert_eq!(sorted(got), b.blocks[off + i], "rows={rows} row {i}: selected blocks");
+            }
+            let want = &b.out[off * HEADS * HEAD_DIM..];
+            let d = max_abs(&out, want);
+            assert!(d < 1e-4, "rows={rows}: max |d| {d:e} vs brute force");
+            eprintln!("qwen4_qsa_selection_matches_bruteforce: rows={rows} max |d| {d:.2e}");
+        }
+        // the selection is sparse: 650 - 512 blocks dropped per row, and the
+        // last row (p = 2599 closes block 649) has no tail
+        assert_eq!(b.tokens[Q_ROWS - 1].len(), kmax * RATIO);
+        assert_eq!(b.tokens[Q_ROWS - 2].len(), kmax * RATIO + 3, "p = 2598: 649 visible blocks, 3-token tail");
+    }
+
+    /// At exactly the dense bound (2051 tokens: 512 complete blocks + a
+    /// 3-token tail) the selection path equals dense paged attention, for a
+    /// decode row and a 7-row chunk; one token more is past the bound.
+    #[test]
+    fn qwen4_qsa_dense_bound_is_exact() {
+        let s = Synth::new(2051, 7);
+        let mut setup = Setup::new(&s, &Device::Cpu);
+        let cfg = setup.cfg.clone();
+        assert_eq!(cfg.dense_bound(), 2051);
+        assert!(dense_ok(2051, &cfg) && !dense_ok(2052, &cfg));
+        assert_eq!(setup.state.n_blocks(), cfg.max_blocks());
+        let paged = PagedAttentionLayer::with_rope(HEADS, KV_HEADS, HEAD_DIM, cfg.cos.clone(), cfg.sin.clone(), RopeStyle::Neox);
+        for rows in [1, Q_ROWS] {
+            let (blocks, out) = setup.run(2051, rows);
+            assert!(blocks.iter().zip(2051 - rows..).all(|(b, p)| b.len() == visible_blocks(p, RATIO, 512)));
+            // dense reference: the paged layer over the same cache (it
+            // rewrites the chunk's K/V with the same values)
+            let pos: Vec<i64> = (2051 - rows..2051).map(|p| p as i64).collect();
+            let slots: Vec<i32> = (2051 - rows..2051).map(|p| s.table[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32).collect();
+            let positions = Tensor::from_slice(&pos, rows, &Device::Cpu).unwrap();
+            let sm = Tensor::from_slice(&slots, rows, &Device::Cpu).unwrap();
+            let cl = Tensor::from_slice(&[2051i32], 1, &Device::Cpu).unwrap();
+            let kvr = |src: &[f32]| Tensor::from_slice(&src[(2051 - rows) * KV_HEADS * HEAD_DIM..], (rows, KV_HEADS, HEAD_DIM), &Device::Cpu).unwrap();
+            let ctx = ForwardContext {
+                positions: &positions,
+                block_table: &setup.table,
+                slot_mapping: &sm,
+                context_lens: &cl,
+                query_start_loc: &[0, rows],
+                seq_lens: &[2051],
+                kv_caches: &setup.kv,
+                max_context_len: 2051,
+                is_all_decode: rows == 1,
+                backend: setup.backend.as_ref(),
+                kv_quant: None,
+                seq_ids: None,
+                token_ids: None,
+            };
+            let q = setup.q.narrow(0, Q_ROWS - rows, rows).unwrap();
+            let dense = paged.forward_roped(&q, &kvr(&s.k), &kvr(&s.v), &ctx, 0).unwrap();
+            let dense: Vec<f32> = dense.flatten_all().unwrap().to_vec1().unwrap();
+            let d = max_abs(&out, &dense);
+            assert!(d < 1e-4, "rows={rows}: selection vs dense max |d| {d:e}");
+            eprintln!("qwen4_qsa_dense_bound_is_exact: rows={rows} max |d| {d:.2e}");
+        }
+    }
+
+    /// The brute-force data on Metal vs CPU: same selected blocks, output
+    /// within 1e-3 (f32).
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+    fn metal_qsa_selection_matches_cpu() {
+        let Some(metal) = crate::serving::testing::metal_test_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let _g = crate::serving::testing::gpu_test_lock();
+        let s = separated_synth(CTX_SPARSE);
+        let mut cpu = Setup::new(&s, &Device::Cpu);
+        let mut gpu = Setup::new(&s, &metal);
+        for rows in [1, Q_ROWS] {
+            let (bc, oc) = cpu.run(CTX_SPARSE, rows);
+            let (bg, og) = gpu.run(CTX_SPARSE, rows);
+            for (i, (a, b)) in bc.iter().zip(&bg).enumerate() {
+                assert_eq!(sorted(a), sorted(b), "rows={rows} row {i}: Metal vs CPU selection");
+            }
+            let d = max_abs(&oc, &og);
+            assert!(d < 1e-3, "rows={rows}: Metal vs CPU max |d| {d:e}");
+            eprintln!("metal_qsa_selection_matches_cpu: rows={rows} max |d| {d:.2e}");
+        }
+    }
+}

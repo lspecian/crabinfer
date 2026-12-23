@@ -349,9 +349,27 @@ const SUM_REL: f64 = 1e-4;
 /// Edge-value tolerance (plan: abs 1e-4; the golden prints 4 decimals).
 const EDGE_ABS: f64 = 1e-4;
 
+/// Tolerances of [`compare_node_tol`].
+#[derive(Clone, Copy)]
+struct NodeTol {
+    sum_rel: f64,
+    /// Sum floor per sqrt(numel) (random-walk drift of the elements).
+    sum_walk: f64,
+    edge: f64,
+    /// Edge tolerance relative to |golden| (whichever of the two is larger).
+    edge_rel: f64,
+}
+
+/// The dense golden's tolerances (plan 23-04).
+const TOL_DENSE: NodeTol = NodeTol { sum_rel: SUM_REL, sum_walk: SUM_REL * 0.01, edge: EDGE_ABS, edge_rel: 0.0 };
+
 /// One node's agreement: `Err(reason)` on a mismatch, else (sum |d|, sum
 /// tolerance, worst edge |d|).
 fn compare_node(node: &serde_json::Value, st: &NodeStat) -> Result<(f64, f64, f64), String> {
+    compare_node_tol(node, st, TOL_DENSE)
+}
+
+fn compare_node_tol(node: &serde_json::Value, st: &NodeStat, tl: NodeTol) -> Result<(f64, f64, f64), String> {
     let gshape: Vec<usize> = node["shape"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
     if squeeze(&gshape) != squeeze(&st.shape) {
         return Err(format!("shape {:?} vs golden {gshape:?}", st.shape));
@@ -361,8 +379,7 @@ fn compare_node(node: &serde_json::Value, st: &NodeStat) -> Result<(f64, f64, f6
     // with sqrt(numel) (sums of many O(1) values with cancellation; the
     // golden is accumulated in f32 by ggml, ours in f64).
     let gsum = node["sum"].as_f64().unwrap();
-    let floor = 0.01 * (numel as f64).sqrt();
-    let tol = SUM_REL * gsum.abs().max(floor);
+    let tol = (tl.sum_rel * gsum.abs()).max(tl.sum_walk * (numel as f64).sqrt());
     let dsum = (st.sum - gsum).abs();
     if dsum > tol {
         return Err(format!("sum {} vs golden {gsum} (|d| {dsum:e} > {tol:e})", st.sum));
@@ -384,7 +401,7 @@ fn compare_node(node: &serde_json::Value, st: &NodeStat) -> Result<(f64, f64, f6
         for (k, g) in pairs {
             let d = (ours[k] as f64 - g).abs();
             worst = worst.max(d);
-            if d > EDGE_ABS {
+            if d > tl.edge.max(tl.edge_rel * g.abs()) {
                 return Err(format!("value [{ix:?}][{k}] {} vs golden {g} (|d| {d:e})", ours[k]));
             }
         }
@@ -457,6 +474,187 @@ fn qwen4_fixture_greedy_matches_llamacpp() {
     let (_, toks2) = h.generate(2, 1, &g.prompt_ids, &[7, 9], want.len() - 1);
     assert_eq!(toks2, want, "greedy ids after chunked prefill");
     eprintln!("qwen4_fixture_greedy_matches_llamacpp: {} ids agree", want.len());
+}
+
+/// Edge values of a golden node `[ne0, ne1, ..]` as `(ne1 index, ne0 index,
+/// value)` (`-inf` printed as the string "-inf").
+fn golden_edges(node: &serde_json::Value) -> Vec<(usize, usize, f64)> {
+    let ne0 = node["shape"][0].as_u64().unwrap() as usize;
+    let num = |v: &serde_json::Value| v.as_f64().unwrap_or_else(|| if v.as_str() == Some("-inf") { f64::NEG_INFINITY } else { panic!("{v}") });
+    let mut out = Vec::new();
+    for (row, ix) in node["rows"].as_array().unwrap().iter().zip(node["row_index"].as_array().unwrap()) {
+        let i1 = ix[2].as_u64().unwrap() as usize;
+        let parts = row.as_array().unwrap();
+        let head = parts[0].as_array().unwrap();
+        let tail = parts[1].as_array().unwrap();
+        out.extend(head.iter().enumerate().map(|(k, v)| (i1, k, num(v))));
+        out.extend(tail.iter().enumerate().map(|(k, v)| (i1, ne0 - tail.len() + k, num(v))));
+    }
+    out
+}
+
+fn golden_node<'a>(g: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    g.iter().find(|n| n["name"] == name && n["occurrence"] == 0).unwrap_or_else(|| panic!("golden has no {name}"))
+}
+
+/// Tolerances on the 48-token qsa golden. llama.cpp's own layers 0-2 (GDN,
+/// untouched by QSA) differ from ours by up to 3.2e-4 abs (up to 2.6e-4
+/// relative on the large `gate-N` values) on this prompt (e.g.
+/// `gate-0` row 0: -1.7570 vs -1.75726, a function of the matched
+/// `hc_mixed-0` row and F32 weights only), while the same weights agree to
+/// 5e-5 on the 24-token dense golden: ggml takes a different matmul path for
+/// batches of >= 32 rows (about 5e-4 abs on a dot product, which
+/// `gate = softplus(alpha) * ssm_a` scales by |ssm_a|: gate-1 [7] is -3.0347
+/// vs -3.03391). So edges get 4e-4 abs or 4e-4 relative and sums a
+/// 1e-4-per-element random-walk floor; the QSA-specific checks below are
+/// exact (sets, masks) or discriminating (dense attention misses the golden
+/// by far more).
+/// Extra relative tolerance of the pooled keys and block scores: llama.cpp
+/// pools F16-cached raw keys, we pool F32 ones (see the pooled-key check).
+const POOL_REL: f64 = 1e-3;
+
+const TOL_QSA: NodeTol = NodeTol { sum_rel: 5e-4, sum_walk: 1e-4, edge: 4e-4, edge_rel: 4e-4 };
+
+/// The qsa fixture (`indexer.top_k` 8, compress 4: dense only up to 11
+/// tokens) on its 48-token golden prompt, through the QSA selection path:
+/// - every captured node llama.cpp printed agrees ([`TOL_QSA`]:
+///   attn_output-3, l_last-3, result_output, ...), and the dense attention
+///   output of the same weights does NOT (the selection is what matches);
+/// - from the selection trace: `indexer_q-3` (full node), the pooled keys
+///   (`indexer_k-3` / `indexer_pool_k_new-3` printed rows of the real blocks;
+///   llama.cpp pads the pool), `indexer_score-3` printed values (incl. -inf),
+///   `indexer_top_k-3` as sets of the live (visible) blocks, and the
+///   `kq_mask_qsa-3` printed cells;
+/// - 16 greedy ids equal llama.cpp's, after one-shot and after a chunked
+///   prefill that starts dense (11 tokens) and crosses the bound.
+#[test]
+fn qwen4_fixture_qsa_matches_llamacpp() {
+    use super::qwen4_qsa::trace;
+    let g = load_qwen4_fixture_golden("fixture_qsa.json").unwrap();
+    assert!(g.llama_refused.is_none(), "golden was refused by llama.cpp: {:?}", g.llama_refused);
+    let h = Harness::new(&TinyQwen4Params::qsa());
+    let n = g.prompt_ids.len();
+    assert!(n > 11);
+    h.model.set_capture(Some(Vec::new()));
+    trace::start();
+    let logits = h.try_step_rows(&[Chunk { seq: 1, row: 0, start: 0, ids: g.prompt_ids.clone() }], Some(&[n - 1])).unwrap();
+    let traces = trace::take();
+    let stats = h.model.take_capture();
+    h.model.set_capture(None);
+    assert_eq!(argmax(&logits[0]), g.greedy_ids[0]);
+
+    // 1. ordinary captured nodes
+    let ours: std::collections::HashMap<(String, usize), &NodeStat> =
+        stats.iter().map(|s| ((s.name.clone(), s.occurrence), s)).collect();
+    let mut compared = std::collections::HashSet::new();
+    let mut failures = Vec::new();
+    for (gi, node) in g.nodes.iter().enumerate() {
+        let name = node["name"].as_str().unwrap().to_string();
+        let occ = node["occurrence"].as_u64().unwrap() as usize;
+        let Some(st) = ours.get(&(name.clone(), occ)) else { continue };
+        compared.insert((name.clone(), occ));
+        if let Err(e) = compare_node_tol(node, st, TOL_QSA) {
+            eprintln!("  FAIL #{gi:3} {name}[{occ}]: {e}");
+            failures.push(format!("#{gi} {name}[{occ}]: {e}"));
+        }
+    }
+    for k in ["indexer_k_raw-3", "attn_output-3", "l_last-3", "result_norm", "result_output"] {
+        assert!(compared.contains(&(k.to_string(), 0)), "{k} not compared");
+    }
+    assert!(failures.is_empty(), "{} of {} nodes diverge; first: {}", failures.len(), compared.len(), failures[0]);
+
+    // the same weights with dense attention (top_k 2048) miss attn_output-3
+    let dense = Harness::new(&TinyQwen4Params::dense_f32());
+    dense.model.set_capture(Some(vec!["attn_output-3".into()]));
+    dense.try_step_rows(&[Chunk { seq: 1, row: 0, start: 0, ids: g.prompt_ids.clone() }], Some(&[n - 1])).unwrap();
+    let dstat = dense.model.take_capture().pop().unwrap();
+    let attn_node = golden_node(&g.nodes, "attn_output-3");
+    let dense_err = compare_node_tol(attn_node, &dstat, NodeTol { sum_rel: 0.0, sum_walk: f64::INFINITY, edge: 1e-2, edge_rel: 0.0 });
+    assert!(dense_err.is_err(), "dense attention also matches attn_output-3 within 1e-2: the test does not exercise QSA");
+    let (_, _, ours_edge) = compare_node_tol(attn_node, ours[&("attn_output-3".to_string(), 0)], TOL_QSA).unwrap();
+    eprintln!("  attn_output-3: QSA worst edge |d| {ours_edge:.2e}; dense: {}", dense_err.unwrap_err());
+
+    // 2. the selection trace (one attention layer, one sequence)
+    assert_eq!(traces.len(), 1, "one QSA call (layer 3)");
+    let tr = &traces[0];
+    assert_eq!(tr.positions, (0..n).collect::<Vec<_>>());
+    let (qd, qv) = tr.q_idx.clone().expect("indexer q traced");
+    let mut cap = super::qwen4_layers::NodeCapture::new(None);
+    cap.record("indexer_q-3", &Tensor::from_vec(qv, qd.as_slice(), &CPU).unwrap()).unwrap();
+    compare_node_tol(golden_node(&g.nodes, "indexer_q-3"), &cap.stats[0], TOL_QSA).unwrap_or_else(|e| panic!("indexer_q-3: {e}"));
+
+    let pooled = tr.pooled.as_ref().expect("pooled keys traced");
+    let nb = pooled.len();
+    assert_eq!(nb, n / 4);
+    let mut checked = 0;
+    for name in ["indexer_k-3", "indexer_pool_k_new-3"] {
+        let node = golden_node(&g.nodes, name);
+        // ne1 of indexer_k is 1 (shape [32, 1, 64]): its block index is ne2
+        let block_dim = if node["shape"][1].as_u64() == Some(1) { 1 } else { 2 };
+        for (row, ix) in node["rows"].as_array().unwrap().iter().zip(node["row_index"].as_array().unwrap()) {
+            let b = ix[block_dim].as_u64().unwrap() as usize;
+            if b >= nb {
+                continue; // llama.cpp's padded pool rows
+            }
+            let parts = row.as_array().unwrap();
+            let (head, tail) = (parts[0].as_array().unwrap(), parts[1].as_array().unwrap());
+            let d = pooled[b].len();
+            // llama.cpp keeps the indexer cache in F16: it pools the
+            // F16-stored raw keys (the RMSNorm then scales their rounding up)
+            // and indexer_k is read back from it (1.6729 = f16 1.67285).
+            // Allow POOL_REL relative on top of TOL_QSA.
+            let f16_half_ulp = POOL_REL;
+            for (k, v) in head.iter().enumerate().chain(tail.iter().enumerate().map(|(k, v)| (d - tail.len() + k, v))) {
+                let gv = v.as_f64().unwrap();
+                let dv = (pooled[b][k] as f64 - gv).abs();
+                assert!(dv <= TOL_QSA.edge.max(TOL_QSA.edge_rel * gv.abs()) + f16_half_ulp * gv.abs(), "{name} block {b} [{k}]: {} vs {v} (|d| {dv:e})", pooled[b][k]);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 36, "pooled key values compared: {checked}");
+
+    let scores = tr.scores.as_ref().expect("scores traced");
+    for (t, b, gv) in golden_edges(golden_node(&g.nodes, "indexer_score-3")) {
+        if b >= nb {
+            assert_eq!(gv, f64::NEG_INFINITY, "padded pool {b} of row {t} must be -inf");
+            continue;
+        }
+        let ov = scores[t][b] as f64;
+        if gv == f64::NEG_INFINITY {
+            assert_eq!(ov, f64::NEG_INFINITY, "score[{t}][{b}] {ov} vs golden -inf");
+        } else {
+            assert!((ov - gv).abs() <= TOL_QSA.edge.max(POOL_REL * gv.abs()), "score[{t}][{b}] {ov} vs golden {gv}");
+        }
+    }
+
+    let top = golden_node(&g.nodes, "indexer_top_k-3");
+    let mut top_rows = 0;
+    for (row, ix) in top["rows"].as_array().unwrap().iter().zip(top["row_index"].as_array().unwrap()) {
+        let t = ix[2].as_u64().unwrap() as usize;
+        let visible = (t + 1) / 4;
+        let mut want: Vec<u32> =
+            row[0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as u32).filter(|&b| (b as usize) < visible).collect();
+        want.sort_unstable();
+        let mut got = tr.blocks[t].clone();
+        got.sort_unstable();
+        assert_eq!(got, want, "indexer_top_k row {t} (live picks)");
+        top_rows += 1;
+    }
+    assert_eq!(top_rows, 6);
+
+    for (t, cell, gv) in golden_edges(golden_node(&g.nodes, "kq_mask_qsa-3")) {
+        let sel = tr.tokens[t].contains(&cell);
+        assert_eq!(sel, gv == 0.0, "kq_mask_qsa row {t} cell {cell}: golden {gv}, ours selected={sel}");
+    }
+
+    // 3. greedy decode (crosses more blocks), one-shot and chunked
+    let want = &g.greedy_ids[..g.greedy_ids.len().min(16)];
+    let (_, toks) = h.generate(2, 1, &g.prompt_ids, &[], want.len() - 1);
+    assert_eq!(toks, want, "greedy ids vs llama.cpp");
+    let (_, toks2) = h.generate(3, 2, &g.prompt_ids, &[11, 9], want.len() - 1);
+    assert_eq!(toks2, want, "greedy ids after a dense-then-sparse chunked prefill");
+    eprintln!("qwen4_fixture_qsa_matches_llamacpp: {} nodes + selection trace agree, {} greedy ids", compared.len(), want.len());
 }
 
 /// Capture off: nothing is recorded and the logits are bit-identical to a
