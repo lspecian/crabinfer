@@ -106,7 +106,7 @@ print(response.choices[0].message.content)
 - **vLLM**: Self-hosted with metrics, health checks, guided decoding
 
 ### Platform Support
-- **Swift SDK** (iOS 16+, macOS 13+) via UniFFI
+- **Swift SDK** (iOS 17+) via UniFFI
 - **Node.js binding** via napi-rs (macOS arm64/x64, Linux x64/arm64)
 - **Rust crate** (`crabinfer-core`)
 - **CLI** (`crabinfer`)

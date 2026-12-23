@@ -24,8 +24,10 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="$PROJECT_DIR/generated/metallibs"
 
-# Minimum deployment target (must match build.sh and Package.swift)
-DEPLOYMENT_TARGET="16.0"
+# Minimum deployment target (must match build.sh and Package.swift).
+# 17.0 because gemv (on the decode path), mlx_sort and
+# scaled_dot_product_attention need metal3.1, which iOS 16 cannot load.
+DEPLOYMENT_TARGET="17.0"
 # Fallback minimum for shaders that need a newer Metal language version
 METAL31_DEPLOYMENT_TARGET="17.0"
 
@@ -178,7 +180,7 @@ for sdk in "${SDKS[@]}"; do
                 METAL31_USED+=("$sdk/$shader")
             fi
         fi
-        # Attempt 3: metal3.1 rejected at iOS 16, compile with an iOS 17 minimum
+        # Attempt 3: metal3.1 rejected at the deployment target, retry with the fallback minimum
         if [[ $ok -eq 0 ]]; then
             minver="$METAL31_DEPLOYMENT_TARGET"
             if compile_one "$sdk" "$shader" "$std" "$minver"; then

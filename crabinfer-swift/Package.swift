@@ -4,10 +4,12 @@ import PackageDescription
 // iOS only: CrabInferCore.xcframework (built by ../build.sh) ships an
 // ios-arm64 device slice and an ios-arm64-simulator slice, no macOS slice.
 // Build and test with xcodebuild against an iOS simulator, not `swift build`.
+// iOS 17 minimum: candle's gemv kernel (used on every decode step) and the
+// sort/SDPA kernels are metal3.1, which iOS 16 cannot load.
 let package = Package(
     name: "CrabInfer",
     platforms: [
-        .iOS(.v16),
+        .iOS(.v17),
     ],
     products: [
         .library(

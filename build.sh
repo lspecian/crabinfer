@@ -21,8 +21,12 @@ HEADER_DIR="$OUT_DIR/include"
 XCFRAMEWORK_DIR="$PROJECT_DIR/CrabInferCore.xcframework"
 FEATURES="metal,providers"
 
-# Minimum iOS deployment target (matches Package.swift and the demo project)
-export IPHONEOS_DEPLOYMENT_TARGET=16.0
+# Minimum iOS deployment target (matches Package.swift and the demo project).
+# iOS 17: gemv, mlx_sort and scaled_dot_product_attention are metal3.1
+# shaders, and candle loads gemv on every decode step (call_mlx_gemm with
+# m == 1 or n == 1 dispatches to call_mlx_gemv), so iOS 16 cannot run the
+# engine's normal path.
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
 SKIP_METALLIBS=0
 for arg in "$@"; do
