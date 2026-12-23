@@ -132,7 +132,10 @@ pub fn reshape_and_cache(
         kernel_name,
     )?;
 
-    let encoder = device.command_encoder()?;
+    // `command_encoder()` returns a CommandsGuard holding the Commands mutex;
+    // keep it alive until the dispatch is encoded.
+    let guard = device.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = guard.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
     // Bind buffers — we need to access raw buffers within storage guard scope
@@ -155,19 +158,19 @@ pub fn reshape_and_cache(
         let vc_off = vc_layout.start_offset() * dtype.size_in_bytes();
         let sm_off = sm_layout.start_offset() * slot_mapping.dtype().size_in_bytes();
 
-        encoder.set_buffer(0, Some(k_buf), k_off);
-        encoder.set_buffer(1, Some(v_buf), v_off);
-        encoder.set_buffer(2, Some(kc_buf), kc_off);
-        encoder.set_buffer(3, Some(vc_buf), vc_off);
-        encoder.set_buffer(4, Some(sm_buf), sm_off);
+        encoder.set_input_buffer(0, Some(k_buf), k_off);
+        encoder.set_input_buffer(1, Some(v_buf), v_off);
+        encoder.set_output_buffer(2, Some(kc_buf), kc_off);
+        encoder.set_output_buffer(3, Some(vc_buf), vc_off);
+        encoder.set_input_buffer(4, Some(sm_buf), sm_off);
 
         // Inline scalars
-        set_bytes(&encoder, 5, &key_stride);
-        set_bytes(&encoder, 6, &value_stride);
-        set_bytes(&encoder, 7, &(num_heads as i32));
-        set_bytes(&encoder, 8, &(head_size as i32));
-        set_bytes(&encoder, 9, &block_size);
-        set_bytes(&encoder, 10, &x);
+        set_bytes(encoder, 5, &key_stride);
+        set_bytes(encoder, 6, &value_stride);
+        set_bytes(encoder, 7, &(num_heads as i32));
+        set_bytes(encoder, 8, &(head_size as i32));
+        set_bytes(encoder, 9, &block_size);
+        set_bytes(encoder, 10, &x);
     }
 
     let threads_per_tg = (num_heads * head_size).min(512);
@@ -214,7 +217,10 @@ pub fn copy_blocks(
         kernel_name,
     )?;
 
-    let encoder = device.command_encoder()?;
+    // `command_encoder()` returns a CommandsGuard holding the Commands mutex;
+    // keep it alive until the dispatch is encoded.
+    let guard = device.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = guard.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
     {
@@ -230,10 +236,10 @@ pub fn copy_blocks(
         let vc_off = vc_layout.start_offset() * dtype.size_in_bytes();
         let bm_off = bm_layout.start_offset() * block_mapping.dtype().size_in_bytes();
 
-        encoder.set_buffer(0, Some(kc_buf), kc_off);
-        encoder.set_buffer(1, Some(vc_buf), vc_off);
-        encoder.set_buffer(2, Some(bm_buf), bm_off);
-        set_bytes(&encoder, 3, &(numel_per_block as i32));
+        encoder.set_output_buffer(0, Some(kc_buf), kc_off);
+        encoder.set_output_buffer(1, Some(vc_buf), vc_off);
+        encoder.set_input_buffer(2, Some(bm_buf), bm_off);
+        set_bytes(encoder, 3, &(numel_per_block as i32));
     }
 
     let threads_per_tg = numel_per_block.min(1024);
@@ -340,7 +346,10 @@ fn dispatch_paged_attention_v1(
         &kernel_name,
     )?;
 
-    let encoder = device.command_encoder()?;
+    // `command_encoder()` returns a CommandsGuard holding the Commands mutex;
+    // keep it alive until the dispatch is encoded.
+    let guard = device.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = guard.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
     // Compute strides
@@ -376,30 +385,30 @@ fn dispatch_paged_attention_v1(
         let cl_buf = match &*cl_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
 
         // buffer(0) = output
-        encoder.set_buffer(0, Some(o_buf), o_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_output_buffer(0, Some(o_buf), o_layout.start_offset() * dtype.size_in_bytes());
         // buffer(1) = query
-        encoder.set_buffer(1, Some(q_buf), q_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(1, Some(q_buf), q_layout.start_offset() * dtype.size_in_bytes());
         // buffer(2) = key_cache
-        encoder.set_buffer(2, Some(kc_buf), kc_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(2, Some(kc_buf), kc_layout.start_offset() * dtype.size_in_bytes());
         // buffer(3) = value_cache
-        encoder.set_buffer(3, Some(vc_buf), vc_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(3, Some(vc_buf), vc_layout.start_offset() * dtype.size_in_bytes());
         // buffer(4) = block_tables (u32)
-        encoder.set_buffer(4, Some(bt_buf), bt_layout.start_offset() * block_tables.dtype().size_in_bytes());
+        encoder.set_input_buffer(4, Some(bt_buf), bt_layout.start_offset() * block_tables.dtype().size_in_bytes());
         // buffer(5) = context_lens (u32)
-        encoder.set_buffer(5, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
+        encoder.set_input_buffer(5, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
 
         // Inline scalars
-        set_bytes(&encoder, 6, &(config.num_kv_heads as i32));
-        set_bytes(&encoder, 7, &config.scale);
-        set_bytes(&encoder, 8, &(max_blocks_per_seq as i32));
-        set_bytes(&encoder, 9, &q_stride);
-        set_bytes(&encoder, 10, &kv_block_stride);
-        set_bytes(&encoder, 11, &kv_head_stride);
+        set_bytes(encoder, 6, &(config.num_kv_heads as i32));
+        set_bytes(encoder, 7, &config.scale);
+        set_bytes(encoder, 8, &(max_blocks_per_seq as i32));
+        set_bytes(encoder, 9, &q_stride);
+        set_bytes(encoder, 10, &kv_block_stride);
+        set_bytes(encoder, 11, &kv_head_stride);
 
         // V1: exp_sums and max_logits are not used but must be bound
         // Bind dummy (same as output, will be unused due to PARTITION_SIZE=0)
-        encoder.set_buffer(12, Some(o_buf), 0);
-        encoder.set_buffer(13, Some(o_buf), 0);
+        encoder.set_output_buffer(12, Some(o_buf), 0);
+        encoder.set_output_buffer(13, Some(o_buf), 0);
     }
 
     // Threadgroup memory
@@ -460,7 +469,10 @@ fn dispatch_paged_attention_v2(
         &kernel_name,
     )?;
 
-    let encoder = device.command_encoder()?;
+    // `command_encoder()` returns a CommandsGuard holding the Commands mutex;
+    // keep it alive until the dispatch is encoded.
+    let guard = device.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = guard.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
     let q_stride = (num_heads * head_size) as i32;
@@ -494,20 +506,20 @@ fn dispatch_paged_attention_v2(
         let ml_buf = match &*ml_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
 
         // V2 pass 1 writes to tmp_output, with exp_sums and max_logits
-        encoder.set_buffer(0, Some(to_buf), to_layout.start_offset() * dtype.size_in_bytes());
-        encoder.set_buffer(1, Some(q_buf), q_layout.start_offset() * dtype.size_in_bytes());
-        encoder.set_buffer(2, Some(kc_buf), kc_layout.start_offset() * dtype.size_in_bytes());
-        encoder.set_buffer(3, Some(vc_buf), vc_layout.start_offset() * dtype.size_in_bytes());
-        encoder.set_buffer(4, Some(bt_buf), bt_layout.start_offset() * block_tables.dtype().size_in_bytes());
-        encoder.set_buffer(5, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
-        set_bytes(&encoder, 6, &(config.num_kv_heads as i32));
-        set_bytes(&encoder, 7, &config.scale);
-        set_bytes(&encoder, 8, &(max_blocks_per_seq as i32));
-        set_bytes(&encoder, 9, &q_stride);
-        set_bytes(&encoder, 10, &kv_block_stride);
-        set_bytes(&encoder, 11, &kv_head_stride);
-        encoder.set_buffer(12, Some(es_buf), es_layout.start_offset() * exp_sums.dtype().size_in_bytes());
-        encoder.set_buffer(13, Some(ml_buf), ml_layout.start_offset() * max_logits.dtype().size_in_bytes());
+        encoder.set_output_buffer(0, Some(to_buf), to_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(1, Some(q_buf), q_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(2, Some(kc_buf), kc_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(3, Some(vc_buf), vc_layout.start_offset() * dtype.size_in_bytes());
+        encoder.set_input_buffer(4, Some(bt_buf), bt_layout.start_offset() * block_tables.dtype().size_in_bytes());
+        encoder.set_input_buffer(5, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
+        set_bytes(encoder, 6, &(config.num_kv_heads as i32));
+        set_bytes(encoder, 7, &config.scale);
+        set_bytes(encoder, 8, &(max_blocks_per_seq as i32));
+        set_bytes(encoder, 9, &q_stride);
+        set_bytes(encoder, 10, &kv_block_stride);
+        set_bytes(encoder, 11, &kv_head_stride);
+        encoder.set_output_buffer(12, Some(es_buf), es_layout.start_offset() * exp_sums.dtype().size_in_bytes());
+        encoder.set_output_buffer(13, Some(ml_buf), ml_layout.start_offset() * max_logits.dtype().size_in_bytes());
     }
 
     encoder.set_threadgroup_memory_length(0, shared_mem_size);
@@ -520,6 +532,11 @@ fn dispatch_paged_attention_v2(
         MTLSize { width: NUM_THREADS, height: 1, depth: 1 },
     );
 
+    // Release the Commands mutex before taking it again for pass 2
+    // (`command_encoder()` would otherwise deadlock). Pass 2 reads the
+    // buffers pass 1 declared as outputs, so candle inserts the barrier.
+    drop(guard);
+
     // Pass 2: reduce partitions
     let reduce_name = format!(
         "paged_attention_v2_reduce_{dtype_str}_hs{head_size}"
@@ -530,7 +547,8 @@ fn dispatch_paged_attention_v2(
         &reduce_name,
     )?;
 
-    let encoder2 = device.command_encoder()?;
+    let guard2 = device.command_encoder()?;
+    let encoder2: &ComputeCommandEncoder = guard2.as_ref();
     encoder2.set_compute_pipeline_state(&reduce_pipeline);
 
     {
@@ -546,12 +564,12 @@ fn dispatch_paged_attention_v2(
         let to_buf = match &*to_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
         let cl_buf = match &*cl_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
 
-        encoder2.set_buffer(0, Some(o_buf), o_layout.start_offset() * dtype.size_in_bytes());
-        encoder2.set_buffer(1, Some(es_buf), 0);
-        encoder2.set_buffer(2, Some(ml_buf), 0);
-        encoder2.set_buffer(3, Some(to_buf), 0);
-        encoder2.set_buffer(4, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
-        set_bytes(&encoder2, 5, &(max_num_partitions as i32));
+        encoder2.set_output_buffer(0, Some(o_buf), o_layout.start_offset() * dtype.size_in_bytes());
+        encoder2.set_input_buffer(1, Some(es_buf), 0);
+        encoder2.set_input_buffer(2, Some(ml_buf), 0);
+        encoder2.set_input_buffer(3, Some(to_buf), 0);
+        encoder2.set_input_buffer(4, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
+        set_bytes(encoder2, 5, &(max_num_partitions as i32));
     }
 
     let reduce_shared = 2 * max_num_partitions * 4;
