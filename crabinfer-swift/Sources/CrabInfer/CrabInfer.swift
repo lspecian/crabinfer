@@ -31,7 +31,9 @@ public enum CrabInfer {
 
     /// Estimate peak memory usage for a model before loading (bytes).
     /// Reads only the GGUF header — fast (~ms).
-    public static func estimateMemory(modelPath: String, contextLength: UInt32 = 4096) throws -> UInt64 {
+    /// The default context (2048) matches `Engine.Config` and the iOS
+    /// catalog, so the number equals what the load pre-flight checks.
+    public static func estimateMemory(modelPath: String, contextLength: UInt32 = 2048) throws -> UInt64 {
         try estimateModelMemory(modelPath: modelPath, contextLength: contextLength)
     }
 
