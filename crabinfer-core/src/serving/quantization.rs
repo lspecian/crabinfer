@@ -577,9 +577,10 @@ pub fn metal_serving_dtype(requested: ServingDType) -> Result<DType> {
 
 /// Refuse KV-cache data dtypes the device's kernels cannot handle.
 ///
-/// On Metal a BF16 KV cache is refused (F32/F16 kernels). Quantized (U8) KV
-/// data dtypes are refused on Metal by `check_kv_quant_supported`; this only
-/// covers the float modes. Everything else is accepted unchanged.
+/// On Metal a BF16 KV cache is refused (F32/F16 kernels). Quantized (U8) int8
+/// KV is allowed on Metal since 22-02 (22-01 kernels); k8v4 on Metal is
+/// refused by `engine_loop::kv_quant_device_rule`. This only covers the float
+/// modes. Everything else is accepted unchanged.
 pub fn check_kv_dtype_for_device(
     kv_data_dtype: DType,
     device: &Device,
