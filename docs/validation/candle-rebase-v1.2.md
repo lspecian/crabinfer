@@ -165,5 +165,28 @@ lspecian/candle `38147e97a12040ce12dbfe2ff4a37408170e1a77` is 5 commits on top o
   - Every run: 48/48 IndexedGguf, `host_syncs_total=0`, `nonfinite=0`, `llama_prefix_match_chars=151`.
 - Rollback: `git revert ca41e8d db2d7f5 9270020` restores the `91dc2583` pin.
 
+## Follow-up pin: cc239bac (Metal Q4_0/Q4_1/Q4_K dequant scale in float)
+lspecian/candle `cc239bac21d30d26ca300a145390cce8b8d8f592` is one commit on top of `38147e97` (v1.2-rebase, pushed fast-forward). Phase 21-03.
+
+**Bug.** The Metal `mul_mm` dequant routines (`dequantize_q4_0`, `dequantize_q4_1`, `dequantize_q4_K` in `candle-metal-kernels/src/metal_src/quantized.metal`) computed the high-nibble scale as `xb->d / 16.h`, in half. For typical Q4_K super-block scales (`d` around 1e-4), `d / 16` is below half's smallest normal (6.1e-5), so the high-nibble values lost about 1% precision. Only the matrix-matrix kernels use these routines: standard `QMatMul` over more than one row (prefill) and the routed `mul_mm` behind `indexed_moe_forward` above 8 tokens. The matrix-vector kernels (decode) were exact.
+- Found by 21-03's `metal_indexed_gguf_matches_grouped`. IndexedGguf vs the dequantized F32 CPU reference reached 3.7e-3 for Q4_K mixes at T >= 9, against 3e-4 for Q8_0.
+- A scratch check of one `QMatMul` ([768, 256], weights 0.1, 16 and 64 rows): Q4_K error was 4.2e-3 and 7.0e-3 before and 4.5e-4 and 5.2e-4 after. Q8_0, Q6_K and F32 stayed at 4-6e-4 throughout, which is the half staging of activations and weights in threadgroup memory, matching an F16-rounding emulation.
+
+**Fix.** `(float)xb->d / 16.f`, as `dequantize_q5_K` already did. Q4_0/Q4_1 get the same change; their `d` is normally large enough, but the pattern is identical.
+
+**Fork test.** `candle-core/tests/metal_q4_mm_precision.rs` compares Metal `QMatMul` against CPU dequantized F32 for Q4_0, Q4_1, Q4_K, Q8_0 and Q6_K, at 1/16/64 rows and weight scales 0.1 and 0.02. The bound is relative error <= 1e-3.
+- Before the fix, Q4_K failed with 2.3e-3.
+- After the fix the worst case is 2.6e-4.
+- The same run passes `--test quantized_tests` (83 passed, 1 ignored) and `--test metal_indexed_moe` (5 passed).
+
+**crabinfer.**
+- `bash scripts/check-candle-pin.sh`: OK. The lockfile candle source lines were rewritten in place.
+- 21-03 Metal tests: see `.planning` 21-03-SUMMARY (sweep worst 3.2e-4 quantized).
+- Real model (Qwen3-Coder-30B-A3B Q4_K_M, `metal-moe-gate.sh` MODE=bench, RUNS=1, contended=1):
+  - 48/48 IndexedGguf, `host_syncs_total=0`, `nonfinite=0`;
+  - `llama_prefix_match_chars=151`, unchanged from `38147e97`.
+- Numerics change only for Q4_0/Q4_1/Q4_K matrix-matrix matmuls on Metal: prefill, and IndexedGguf MoE above 8 tokens. Decode is unchanged.
+- Rollback: `git revert` the `build: bump candle pin to cc239bac` commit (`1b38a88`) restores `38147e97`.
+
 ## Rollback
 `git revert c2f74f8 5881c55 b691f99 a78a6a5` (newest first) restores the `f1bc1bba` pin. `b691f99` (Metal port) does not compile against the old candle and `c2f74f8` targets cudarc 0.19.10's bindings, so they have to be reverted together with `a78a6a5`; the test commit `5881c55` depends on the port. Tag `crabinfer-v1.1-base` keeps `f1bc1bba` reachable on lspecian/candle.
