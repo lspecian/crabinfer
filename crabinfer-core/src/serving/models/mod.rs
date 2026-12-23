@@ -31,6 +31,9 @@ pub mod qwen4_qsa;
 pub mod qwen4_state;
 #[cfg(test)]
 mod qwen4_tests;
+/// Qwen4 vision: preprocessing (4 MP cap) and the Qwen3-VL ViT + merger from
+/// the mmproj GGUF (23-11).
+pub mod qwen4_vision;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
