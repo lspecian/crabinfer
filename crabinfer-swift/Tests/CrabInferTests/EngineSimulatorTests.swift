@@ -197,6 +197,7 @@ final class EngineSimulatorTests: XCTestCase {
         XCTAssertTrue(message.contains("Model needs about"), message)
         XCTAssertTrue(message.contains("only 64 MB is available to this app"), message)
         XCTAssertTrue(message.contains("EngineConfig.memory_limit_bytes"), message)
+        XCTAssertFalse(message.contains(".."), message)
         XCTAssertFalse(small.isModelLoaded)
 
         // No crash, no leaked state: an unlimited engine loads the same model.

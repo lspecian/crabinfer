@@ -133,7 +133,9 @@ pub enum CrabInferError {
     ModelNotFound,
     #[error("Failed to load model: {reason}. Check that the file is a valid GGUF and the architecture is supported (Llama, Phi3, Qwen2/3, Gemma).")]
     ModelLoadFailed { reason: String },
-    #[error("Out of memory: {reason}. Try a smaller model, reduce context_length, or call unload_model() first.")]
+    // The reason may already end in a period (the iOS pre-flight text does);
+    // trim it so the message never reads "..table.. Try".
+    #[error("Out of memory: {}. Try a smaller model, reduce context_length, or call unload_model() first.", .reason.trim_end_matches('.'))]
     OutOfMemory { reason: String },
     #[error("Metal GPU not available. Set use_metal=false to use CPU inference, or ensure you are running on Apple Silicon.")]
     MetalNotAvailable,

@@ -2354,6 +2354,16 @@ mod tests {
         assert!(preflight_memory_check(100, 256, "x").is_ok());
     }
 
+    #[test]
+    fn out_of_memory_display_has_single_period() {
+        let err = preflight_memory_check(900, 256, "x").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("device table. Try a smaller model"), "{msg}");
+        assert!(!msg.contains(".."), "{msg}");
+        let plain = CrabInferError::OutOfMemory { reason: "no room".into() }.to_string();
+        assert!(plain.starts_with("Out of memory: no room. Try"), "{plain}");
+    }
+
     fn test_config() -> EngineConfig {
         EngineConfig {
             model_path: String::new(),
