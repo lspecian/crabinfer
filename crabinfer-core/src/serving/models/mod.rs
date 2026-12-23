@@ -18,6 +18,7 @@ pub mod mistral;
 pub mod moe;
 pub mod mtp;
 pub(crate) mod moe_fused;
+pub(crate) mod moe_indexed_gguf;
 pub(crate) mod moe_w4a16;
 pub mod phi3;
 pub mod qwen_moe;

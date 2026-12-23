@@ -517,7 +517,7 @@ pub struct MoeMetrics {
     /// `RoutePlan::host()` syncs (0 for fully device-side executors).
     pub host_syncs_total: std::sync::atomic::AtomicU64,
     /// MoE layer calls per executor, indexed like `ExecutorKind::ALL`.
-    pub executor_calls: [std::sync::atomic::AtomicU64; 5],
+    pub executor_calls: [std::sync::atomic::AtomicU64; super::models::moe::ExecutorKind::ALL.len()],
 }
 
 /// Plain-value copy of [`MoeMetrics`] (summed/maxed across workers by
@@ -529,7 +529,7 @@ pub struct MoeMetricsSnapshot {
     pub distinct_experts_max: u64,
     pub nonfinite_total: u64,
     pub host_syncs_total: u64,
-    pub executor_calls: [u64; 5],
+    pub executor_calls: [u64; super::models::moe::ExecutorKind::ALL.len()],
 }
 
 impl MoeMetrics {

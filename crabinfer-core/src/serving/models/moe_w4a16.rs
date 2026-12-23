@@ -72,6 +72,9 @@ pub(crate) fn check_experts(experts: &ExpertWeights, cfg: &RouterConfig) -> std:
     let mlps = match experts {
         ExpertWeights::Quantized(m) => m,
         ExpertWeights::Dense { .. } => return Err("dense experts (w4a16 needs GPTQ experts)".to_string()),
+        ExpertWeights::GgufStacked { .. } => {
+            return Err("GGUF stacked experts (w4a16 needs GPTQ experts)".to_string())
+        }
     };
     let e = mlps.len();
     if e == 0 {

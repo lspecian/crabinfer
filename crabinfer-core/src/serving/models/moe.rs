@@ -11,8 +11,8 @@
 //!
 //! Executors are pluggable: `Grouped` (generic, one host sync per routing
 //! chunk), `PerToken` (the old loop, kept as an explicit A/B arm and test
-//! oracle), `FusedHalf` (12-03), `IndexedW4A16` (12-07) and Phase 14's
-//! `Offloaded`. Executors never hold a stats sink; all counting goes through
+//! oracle), `FusedHalf` (12-03), `IndexedW4A16` (12-07), Phase 14's
+//! `Offloaded` and `IndexedGguf` (21-01, Metal). Executors never hold a stats sink; all counting goes through
 //! [`RoutePlan::host`] and the owning [`MoeBlock`], so one executor `Arc` can be
 //! shared between `clone_model()` clones that each own their own [`MoeStats`].
 
@@ -32,6 +32,29 @@ use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 /// candle's CUDA argsort uses one block per row with `ncols_pad * 4` bytes of
 /// shared memory; a single row longer than 8192 fails to launch (Pitfall 3).
 pub(crate) const MAX_SLOTS_PER_CHUNK: usize = 8192;
+
+/// Maximum routed slots per routing chunk on Metal.
+///
+/// candle's Metal `arg_sort` (behind `sort_last_dim` on the flattened `[T*k]`
+/// ids in [`route_logits`]) runs one bitonic threadgroup per row, at most 1024
+/// threads, and silently returned a wrong order above 1024 elements, with no
+/// error (21-RESEARCH Pitfall 1). 21-02 fixes the sort in the fork; this
+/// guard stays regardless.
+pub(crate) const METAL_MAX_SLOTS_PER_CHUNK: usize = 1024;
+
+/// Routed-slot limit per chunk for a Metal (`true`) or other device.
+pub(crate) fn max_slots_for(is_metal: bool) -> usize {
+    if is_metal {
+        METAL_MAX_SLOTS_PER_CHUNK
+    } else {
+        MAX_SLOTS_PER_CHUNK
+    }
+}
+
+/// Routed-slot limit per chunk on `device` (CPU and CUDA keep 8192).
+pub(crate) fn max_slots_per_chunk(device: &Device) -> usize {
+    max_slots_for(device.is_metal())
+}
 
 /// Environment variable selecting the expert executor at load time.
 pub const MOE_EXECUTOR_ENV: &str = "CRABINFER_MOE_EXECUTOR";
@@ -204,6 +227,36 @@ impl RoutePlan {
         }
         Ok(self.host.get().expect("host route just set"))
     }
+
+    /// Test-only plan from given `[T, k]` ids and weights (21-03 feeds the
+    /// same routes to every executor arm). Sorted ids/slots are computed with
+    /// the same `sort_last_dim(true)` as [`route_logits`]; no host copy yet.
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        topk_ids: Tensor,
+        topk_w: Tensor,
+        num_experts: usize,
+        stats: Arc<MoeStats>,
+    ) -> Result<RoutePlan> {
+        let (t, k) = topk_ids.dims2()?;
+        if topk_w.dims() != [t, k] {
+            return err(format!("RoutePlan::from_parts: ids [{t}, {k}] vs weights {:?}", topk_w.dims()));
+        }
+        let topk_ids = fresh(&topk_ids.to_dtype(DType::U32)?)?;
+        let topk_w = fresh(&topk_w.to_dtype(DType::F32)?)?;
+        let (sorted_ids, sorted_slots) = topk_ids.flatten_all()?.sort_last_dim(true)?;
+        Ok(RoutePlan {
+            num_tokens: t,
+            top_k: k,
+            num_experts,
+            topk_ids,
+            topk_w,
+            sorted_expert_ids: fresh(&sorted_ids)?,
+            sorted_slots: fresh(&sorted_slots)?,
+            host: OnceLock::new(),
+            stats,
+        })
+    }
 }
 
 /// Mask experts outside the kept groups to -inf (no scatter needed).
@@ -300,15 +353,19 @@ pub enum ExecutorKind {
     FusedHalf,
     IndexedW4A16,
     Offloaded,
+    /// Metal: candle `QTensor::indexed_moe_forward` over stacked GGUF experts.
+    /// Appended last so existing metric indices do not move.
+    IndexedGguf,
 }
 
 impl ExecutorKind {
-    pub const ALL: [ExecutorKind; 5] = [
+    pub const ALL: [ExecutorKind; 6] = [
         ExecutorKind::PerToken,
         ExecutorKind::Grouped,
         ExecutorKind::FusedHalf,
         ExecutorKind::IndexedW4A16,
         ExecutorKind::Offloaded,
+        ExecutorKind::IndexedGguf,
     ];
 
     fn index(self) -> usize {
@@ -318,6 +375,7 @@ impl ExecutorKind {
             ExecutorKind::FusedHalf => 2,
             ExecutorKind::IndexedW4A16 => 3,
             ExecutorKind::Offloaded => 4,
+            ExecutorKind::IndexedGguf => 5,
         }
     }
 }
@@ -330,9 +388,9 @@ pub enum ExecutorChoice {
 }
 
 impl ExecutorChoice {
-    const VALID: &'static str = "auto, per_token, grouped, fused_half, w4a16";
+    const VALID: &'static str = "auto, per_token, grouped, fused_half, w4a16, indexed_gguf";
 
-    /// Parse one of `auto|per_token|grouped|fused_half|w4a16`.
+    /// Parse one of `auto|per_token|grouped|fused_half|w4a16|indexed_gguf`.
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
@@ -340,6 +398,7 @@ impl ExecutorChoice {
             "grouped" => Ok(Self::Force(ExecutorKind::Grouped)),
             "fused_half" => Ok(Self::Force(ExecutorKind::FusedHalf)),
             "w4a16" => Ok(Self::Force(ExecutorKind::IndexedW4A16)),
+            "indexed_gguf" => Ok(Self::Force(ExecutorKind::IndexedGguf)),
             other => err(format!(
                 "{MOE_EXECUTOR_ENV}={other:?} is not valid; expected one of: {}",
                 Self::VALID
@@ -391,13 +450,78 @@ pub enum ExpertWeights {
     Dense { gate: Vec<Tensor>, up: Vec<Tensor>, down: Vec<Tensor> },
     /// Per expert quantized (GPTQ/AWQ/INT8/...) MLPs.
     Quantized(Vec<SwiGluMlp>),
+    /// GGUF stacked experts exactly as stored (`ffn_{gate,up,down}_exps`):
+    /// gate/up `[E, I, H]`, down `[E, H, I]`, already on the target device.
+    /// Built with [`ExpertWeights::gguf_stacked`].
+    GgufStacked {
+        gate: Arc<candle_core::quantized::QTensor>,
+        up: Arc<candle_core::quantized::QTensor>,
+        down: Arc<candle_core::quantized::QTensor>,
+    },
+}
+
+/// Bytes of one `[rows, cols]` matrix of `dtype` (whole GGML blocks).
+fn ggml_matrix_bytes(dtype: candle_core::quantized::GgmlDType, rows: usize, cols: usize) -> Result<usize> {
+    let bs = dtype.block_size();
+    if cols % bs != 0 {
+        return err(format!("GGUF expert row length {cols} is not a multiple of the {dtype:?} block size {bs}"));
+    }
+    Ok(rows * (cols / bs) * dtype.type_size())
+}
+
+/// Per-expert `[rows, cols]` QTensors sliced out of a stacked `[E, rows, cols]`
+/// QTensor (byte copy of each expert; quantized blocks never span experts).
+fn split_stacked(q: &candle_core::quantized::QTensor, device: &Device) -> Result<Vec<MaybeQuantizedLinear>> {
+    use candle_core::quantized::{ggml_file::qtensor_from_ggml, QMatMul};
+    let (e, rows, cols) = q.shape().dims3()?;
+    let eb = ggml_matrix_bytes(q.dtype(), rows, cols)?;
+    let bytes = q.data()?;
+    // Device buffers may be padded/rounded past the logical payload; only the
+    // first `E * eb` bytes are expert data.
+    if bytes.len() < e * eb {
+        return err(format!(
+            "GGUF stacked experts: {} bytes for {e} x [{rows}, {cols}] {:?} (need {})",
+            bytes.len(),
+            q.dtype(),
+            e * eb
+        ));
+    }
+    (0..e)
+        .map(|x| {
+            let t = qtensor_from_ggml(q.dtype(), &bytes[x * eb..(x + 1) * eb], vec![rows, cols], device)?;
+            Ok(MaybeQuantizedLinear::QMatMul(QMatMul::from_qtensor(t)?))
+        })
+        .collect()
 }
 
 impl ExpertWeights {
+    /// Stacked GGUF experts: gate/up `[E, I, H]`, down `[E, H, I]`.
+    pub fn gguf_stacked(
+        gate: Arc<candle_core::quantized::QTensor>,
+        up: Arc<candle_core::quantized::QTensor>,
+        down: Arc<candle_core::quantized::QTensor>,
+    ) -> Result<Self> {
+        let (g, u, d) = (gate.shape().dims().to_vec(), up.shape().dims().to_vec(), down.shape().dims().to_vec());
+        let ok = g.len() == 3
+            && u == g
+            && d.len() == 3
+            && d[0] == g[0]
+            && d[1] == g[2]
+            && d[2] == g[1]
+            && g[0] > 0;
+        if !ok {
+            return err(format!(
+                "ExpertWeights::gguf_stacked: expected gate/up [E, I, H] and down [E, H, I], got gate {g:?} up {u:?} down {d:?}"
+            ));
+        }
+        Ok(Self::GgufStacked { gate, up, down })
+    }
+
     pub fn num_experts(&self) -> usize {
         match self {
             Self::Dense { gate, .. } => gate.len(),
             Self::Quantized(v) => v.len(),
+            Self::GgufStacked { gate, .. } => gate.shape().dims()[0],
         }
     }
 
@@ -429,6 +553,18 @@ impl ExpertWeights {
                     ))
                 })
                 .collect(),
+            Self::GgufStacked { gate, up, down } => {
+                // Reference/CPU arm: per-expert QMatMuls over byte slices. The
+                // stacked Arcs drop at the end of this arm, so a forced Grouped
+                // run does not keep both layouts alive.
+                let (g, u, d) = (split_stacked(&gate, device)?, split_stacked(&up, device)?, split_stacked(&down, device)?);
+                drop((gate, up, down));
+                Ok(g.into_iter()
+                    .zip(u)
+                    .zip(d)
+                    .map(|((g, u), d)| SwiGluMlp::new(g, d, u))
+                    .collect())
+            }
         }
     }
 }
@@ -652,7 +788,8 @@ impl ExpertExecutor for PerTokenExecutor {
 }
 
 /// Build the executor for `choice`. `Force(k)` builds k or fails (NO
-/// fallback). `Auto` tries FusedHalf then IndexedW4A16 on CUDA, else Grouped.
+/// fallback). `Auto` tries FusedHalf then IndexedW4A16 on CUDA, IndexedGguf
+/// on Metal, else Grouped.
 /// `experts` may arrive CPU-resident; every executor uploads its weights to
 /// `device` exactly once. Returns the executor and the selection reason.
 pub fn select_executor(
@@ -686,6 +823,9 @@ pub fn select_executor(
         ExecutorChoice::Force(ExecutorKind::Offloaded) => {
             err("the Offloaded executor is installed by expert offload (replace_executor), not selectable at load")
         }
+        ExecutorChoice::Force(ExecutorKind::IndexedGguf) => super::moe_indexed_gguf::try_build(&experts, cfg, device)
+            .map(|e| (e, format!("forced by {MOE_EXECUTOR_ENV}")))
+            .map_err(|r| candle_core::Error::Msg(format!("{MOE_EXECUTOR_ENV}=indexed_gguf unavailable: {r}"))),
         ExecutorChoice::Auto => {
             let mut reasons = Vec::new();
             if device.is_cuda() {
@@ -696,6 +836,11 @@ pub fn select_executor(
                 match super::moe_w4a16::try_build(&experts, cfg, device) {
                     Ok(e) => return Ok((e, "auto: w4a16 available".to_string())),
                     Err(r) => reasons.push(format!("w4a16: {r}")),
+                }
+            } else if device.is_metal() {
+                match super::moe_indexed_gguf::try_build(&experts, cfg, device) {
+                    Ok(e) => return Ok((e, "auto: indexed_gguf available".to_string())),
+                    Err(r) => reasons.push(format!("indexed_gguf: {r}")),
                 }
             } else {
                 reasons.push("non-CUDA device".to_string());
@@ -761,14 +906,14 @@ struct StepAccum {
     /// Flags whose length did not match `nonfinite` (OR'd on the host).
     nonfinite_extra: Vec<Tensor>,
     syncs_at_last_take: u64,
-    calls_at_last_take: [u64; 5],
+    calls_at_last_take: [u64; ExecutorKind::ALL.len()],
 }
 
 /// Per-model-instance MoE counters and step accumulator.
 #[derive(Default)]
 pub struct MoeStats {
     host_syncs: AtomicU64,
-    calls: [AtomicU64; 5],
+    calls: [AtomicU64; ExecutorKind::ALL.len()],
     step: Mutex<StepAccum>,
 }
 
@@ -1008,14 +1153,15 @@ impl MoeBlock {
     }
 
     /// Routed + shared output `[T, H]`. Tokens are chunked so `T_chunk*k <=
-    /// MAX_SLOTS_PER_CHUNK`; each chunk is routed and executed independently.
+    /// max_slots_per_chunk(device)` (8192; 1024 on Metal); each chunk is
+    /// routed and executed independently.
     pub fn forward(&self, x: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         let (t, h) = x.dims2()?;
         if t == 0 {
             return Tensor::zeros((0, h), x.dtype(), x.device());
         }
         let k = self.cfg.top_k;
-        let chunk = (MAX_SLOTS_PER_CHUNK / k).max(1);
+        let chunk = (max_slots_per_chunk(x.device()) / k).max(1);
         self.stats.record_call(self.executor.kind());
 
         let n_chunks = t.div_ceil(chunk);
@@ -1444,11 +1590,25 @@ mod tests {
     }
 
     #[test]
+    fn executor_kind_index_matches_all() {
+        for (i, k) in ExecutorKind::ALL.iter().enumerate() {
+            assert_eq!(k.index(), i, "{k:?}");
+        }
+        assert_eq!(ExecutorKind::IndexedGguf.index(), 5, "IndexedGguf is appended last");
+        let st = MoeStats::default();
+        assert_eq!(st.calls.len(), ExecutorKind::ALL.len());
+        for k in ExecutorKind::ALL {
+            st.record_call(k);
+            assert_eq!(st.calls(k), 1);
+        }
+    }
+
+    #[test]
     fn forced_unavailable_executor_fails() {
         let mut rng = Rng(7);
         let cfg = RouterConfig::softmax_greedy(4, 2, false);
         let experts = dense_experts(&mut rng, 4, 16, 16);
-        for kind in [ExecutorKind::FusedHalf, ExecutorKind::IndexedW4A16, ExecutorKind::Offloaded] {
+        for kind in [ExecutorKind::FusedHalf, ExecutorKind::IndexedW4A16, ExecutorKind::Offloaded, ExecutorKind::IndexedGguf] {
             let r = select_executor(ExecutorChoice::Force(kind), experts.clone(), &cfg, &Device::Cpu);
             assert!(r.is_err(), "{kind:?} must not fall back");
         }
