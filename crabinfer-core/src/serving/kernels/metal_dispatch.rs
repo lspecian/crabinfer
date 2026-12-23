@@ -557,6 +557,12 @@ fn dispatch_paged_attention_v1(
     Ok(())
 }
 
+/// Largest `num_seqs` any V2 dispatch has seen in this process (test-only;
+/// 20-04 asserts the engine ran V2 with several sequences in one batch).
+/// Atomic, not thread-local: the serving engine runs on its own thread.
+#[cfg(test)]
+pub(crate) static V2_MAX_NUM_SEQS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn dispatch_paged_attention_v2(
     device: &candle_core::MetalDevice,
     output: &Tensor,
@@ -574,6 +580,8 @@ fn dispatch_paged_attention_v2(
     max_num_partitions: usize,
 ) -> Result<()> {
     let dtype = query.dtype();
+    #[cfg(test)]
+    V2_MAX_NUM_SEQS.fetch_max(num_seqs, std::sync::atomic::Ordering::Relaxed);
 
     // Allocate temporary buffers for V2
     let exp_sums = Tensor::zeros(
@@ -704,7 +712,9 @@ fn dispatch_paged_attention_v2(
         set_bytes(encoder2, 6, &(num_heads as i32));
     }
 
-    let reduce_shared = 2 * max_num_partitions * 4;
+    // Metal requires threadgroup memory lengths in multiples of 16 bytes
+    // (the API validation layer aborts on e.g. 24 for 3 partitions).
+    let reduce_shared = (2 * max_num_partitions * 4).next_multiple_of(16);
     encoder2.set_threadgroup_memory_length(0, reduce_shared);
     encoder2.dispatch_thread_groups(
         MTLSize { width: num_heads, height: num_seqs, depth: 1 },

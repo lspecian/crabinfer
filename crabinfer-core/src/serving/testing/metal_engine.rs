@@ -67,11 +67,39 @@ struct Run {
     outs: Vec<Vec<u32>>,
     preemptions: u64,
     host_kv_enabled: bool,
+    prefix_hit_tokens: u64,
 }
 
-/// Greedy run of `prompts` through the serving engine (`EngineHandle`, eager,
-/// no prefix cache, no host tier) with a pool of `num_blocks`.
-fn run_engine(dev: &Device, spec: &TinyLlamaSpec, dtype: ServingDType, num_blocks: usize, prompts: &[Vec<u32>]) -> Run {
+/// Engine knobs the parity tests vary (the rest is fixed: eager, no host tier).
+#[derive(Clone, Copy)]
+struct Opts {
+    max_tokens: usize,
+    max_num_seqs: usize,
+    max_num_batched_tokens: usize,
+    enable_prefix_cache: bool,
+    /// Submit each prompt only after the previous one finished.
+    sequential: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            max_tokens: MAX_TOKENS,
+            max_num_seqs: 8,
+            max_num_batched_tokens: 256,
+            enable_prefix_cache: false,
+            sequential: false,
+        }
+    }
+}
+
+/// A started engine plus the fixture directory it was loaded from.
+struct Engine {
+    handle: EngineHandle,
+    _dir: tempfile::TempDir,
+}
+
+fn start_engine(dev: &Device, spec: &TinyLlamaSpec, dtype: ServingDType, num_blocks: usize, o: Opts) -> Engine {
     let d = tempfile::tempdir().unwrap();
     write_tiny_llama_with(d.path(), spec).unwrap();
     let resolved = crate::serving::quantization::resolve_serving_dtype(dtype, dev).unwrap();
@@ -83,64 +111,96 @@ fn run_engine(dev: &Device, spec: &TinyLlamaSpec, dtype: ServingDType, num_block
         EOS_TOKEN_ID,
         dev.clone(),
         ServingEngineConfig {
-            max_num_seqs: 8,
-            max_num_batched_tokens: 256,
+            max_num_seqs: o.max_num_seqs,
+            max_num_batched_tokens: o.max_num_batched_tokens,
             block_size: BLOCK_SIZE,
             num_kv_cache_blocks: Some(num_blocks),
-            enable_prefix_cache: false,
+            enable_prefix_cache: o.enable_prefix_cache,
             enforce_eager: true,
             serving_dtype: dtype,
             ..ServingEngineConfig::default()
         },
     )
     .unwrap();
-    let params = SamplingParams { temperature: 0.0, max_tokens: MAX_TOKENS, ..Default::default() };
+    Engine { handle, _dir: d }
+}
+
+/// Greedy tokens of one batch of `prompts` on a running engine. Every stream
+/// must end with MaxTokens or EndOfSequence (never Error, never cut off).
+fn run_batch(handle: &EngineHandle, prompts: &[Vec<u32>], o: Opts) -> Vec<Vec<u32>> {
+    let params = SamplingParams { temperature: 0.0, max_tokens: o.max_tokens, ..Default::default() };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let outs = rt.block_on(async {
-        let mut rxs = Vec::new();
-        for p in prompts {
-            rxs.push(handle.submit(p.clone(), params.clone()).unwrap());
+    rt.block_on(async {
+        let drain = |mut rx: tokio::sync::mpsc::Receiver<crate::serving::engine_loop::GeneratedToken>| async move {
+            let mut v = Vec::new();
+            let mut finish = None;
+            while let Some(t) = rx.recv().await {
+                v.push(t.token_id);
+                if t.finish_reason.is_some() {
+                    finish = t.finish_reason;
+                    break;
+                }
+            }
+            (v, finish)
+        };
+        let mut results = Vec::new();
+        if o.sequential {
+            for p in prompts {
+                let rx = handle.submit(p.clone(), params.clone()).unwrap();
+                results.push(drain(rx).await);
+            }
+        } else {
+            let mut rxs = Vec::new();
+            for p in prompts {
+                rxs.push(handle.submit(p.clone(), params.clone()).unwrap());
+            }
+            // Drain every stream concurrently (one task per stream).
+            let tasks: Vec<_> = rxs.into_iter().map(|rx| tokio::spawn(drain(rx))).collect();
+            for t in tasks {
+                results.push(t.await.unwrap());
+            }
         }
-        // Drain every stream concurrently: the per-request token channel holds
-        // 32 tokens, so reading them one after another would let a later
-        // stream fill up while an earlier one is still decoding.
-        let tasks: Vec<_> = rxs
+        results
             .into_iter()
-            .map(|mut rx| {
-                tokio::spawn(async move {
-                    let mut v = Vec::new();
-                    let mut finish = None;
-                    while let Some(t) = rx.recv().await {
-                        v.push(t.token_id);
-                        if t.finish_reason.is_some() {
-                            finish = t.finish_reason;
-                            break;
-                        }
-                    }
-                    (v, finish)
-                })
+            .map(|(v, finish)| {
+                assert_ne!(finish, Some(FinishReason::Error), "engine forward failed");
+                assert!(
+                    matches!(finish, Some(FinishReason::MaxTokens | FinishReason::EndOfSequence)),
+                    "stream ended with {finish:?} after {} tokens",
+                    v.len()
+                );
+                v
             })
-            .collect();
-        let mut outs = Vec::new();
-        for t in tasks {
-            let (v, finish) = t.await.unwrap();
-            assert_ne!(finish, Some(FinishReason::Error), "engine forward failed");
-            assert!(
-                matches!(finish, Some(FinishReason::MaxTokens | FinishReason::EndOfSequence)),
-                "stream ended with {finish:?} after {} tokens (pool {num_blocks})",
-                v.len()
-            );
-            outs.push(v);
-        }
-        outs
-    });
+            .collect()
+    })
+}
+
+/// Greedy run of `prompts` through a fresh serving engine.
+fn run_engine_opts(
+    dev: &Device,
+    spec: &TinyLlamaSpec,
+    dtype: ServingDType,
+    num_blocks: usize,
+    prompts: &[Vec<u32>],
+    o: Opts,
+) -> Run {
+    let e = start_engine(dev, spec, dtype, num_blocks, o);
+    let outs = run_batch(&e.handle, prompts, o);
     let run = Run {
         outs,
-        preemptions: handle.preemptions_total(),
-        host_kv_enabled: handle.host_kv_stats().is_some(),
+        preemptions: e.handle.preemptions_total(),
+        host_kv_enabled: e.handle.host_kv_stats().is_some(),
+        prefix_hit_tokens: e.handle.prefix_cache_hit_tokens(),
     };
-    handle.shutdown();
+    assert_eq!(e.handle.moe_nonfinite_total(), 0, "non-finite logits");
+    e.handle.shutdown();
     run
+}
+
+/// Greedy run of `prompts` through the serving engine (`EngineHandle`, eager,
+/// no prefix cache, no host tier) with a pool of `num_blocks`.
+fn run_engine(dev: &Device, spec: &TinyLlamaSpec, dtype: ServingDType, num_blocks: usize, prompts: &[Vec<u32>]) -> Run {
+    run_engine_opts(dev, spec, dtype, num_blocks, prompts, Opts::default())
 }
 
 /// Every sequence must produce enough tokens that the preempted ones were
@@ -438,4 +498,131 @@ fn metal_chunked_prefill_matches_single_and_cpu() {
         assert!(cos_cpu > 0.999, "{name}: F16 chunked vs CPU F32 min cosine {cos_cpu}");
     }
     assert_eq!(fallback_calls(), before, "Metal chunked prefill used the host-readback gather fallback");
+}
+
+/// Five prompts of mixed lengths (3..=40 tokens).
+fn mixed_prompts() -> Vec<Vec<u32>> {
+    vec![prompt(3, 5, 2), prompt(12, 7, 3), prompt(21, 11, 5), prompt(33, 13, 9), prompt(40, 17, 1)]
+}
+
+/// Batched greedy decode through the whole engine, with prompts chunked by a
+/// 64-token step budget (cached-context prefill inside the engine): Metal
+/// F32 tokens == CPU F32 tokens, head 64 and head 256 GQA 8.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_engine_greedy_matches_cpu() {
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let specs = head_specs();
+    let ps = mixed_prompts();
+    let o = Opts { max_tokens: 24, max_num_batched_tokens: 64, ..Opts::default() };
+    for (name, spec) in [specs[0], specs[3]] {
+        let cpu = run_engine_opts(&Device::Cpu, &spec, ServingDType::F32, BIG_POOL, &ps, o);
+        let gpu = run_engine_opts(&metal, &spec, ServingDType::F32, BIG_POOL, &ps, o);
+        for (i, v) in cpu.outs.iter().enumerate() {
+            assert!(v.len() >= 8, "{name}: cpu sequence {i} stopped after {} tokens: {v:?}", v.len());
+        }
+        assert_eq!(gpu.outs, cpu.outs, "{name}: Metal F32 greedy tokens differ from CPU");
+        let lens: Vec<usize> = gpu.outs.iter().map(Vec::len).collect();
+        eprintln!("metal_engine_greedy_matches_cpu {name}: equal, output lengths {lens:?}");
+    }
+}
+
+/// Two prompts of 600 and 700 tokens decoded together: max_context_len > 512
+/// selects paged attention V2, with both sequences in one dispatch (the 18-04
+/// bug shape). Metal F32 == CPU, nothing was preempted (so the two never
+/// ran one at a time), and V2 saw num_seqs >= 2.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_engine_long_context_v2() {
+    use crate::serving::kernels::metal_dispatch::V2_MAX_NUM_SEQS;
+    use std::sync::atomic::Ordering;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let spec = TinyLlamaSpec { head_size: 128, ..TinyLlamaSpec::default() };
+    let ps = vec![prompt(600, 7, 3), prompt(700, 11, 5)];
+    // Full length: ceil(616/16) + ceil(716/16) = 39 + 45 = 84 blocks.
+    let need: usize = ps.iter().map(|p| (p.len() + 16).div_ceil(BLOCK_SIZE)).sum();
+    let pool = 96;
+    assert!(need <= pool, "fixture: {need} blocks do not fit {pool}");
+    let o = Opts { max_tokens: 16, max_num_seqs: 2, max_num_batched_tokens: 512, ..Opts::default() };
+    let cpu = run_engine_opts(&Device::Cpu, &spec, ServingDType::F32, pool, &ps, o);
+    V2_MAX_NUM_SEQS.store(0, Ordering::Relaxed);
+    let gpu = run_engine_opts(&metal, &spec, ServingDType::F32, pool, &ps, o);
+    let v2_seqs = V2_MAX_NUM_SEQS.load(Ordering::Relaxed);
+    eprintln!(
+        "metal_engine_long_context_v2: lengths {:?}, preemptions {}, V2 max num_seqs {v2_seqs}",
+        gpu.outs.iter().map(Vec::len).collect::<Vec<_>>(),
+        gpu.preemptions
+    );
+    assert_eq!(gpu.preemptions, 0, "the {pool}-block pool must hold both sequences");
+    assert_eq!(cpu.preemptions, 0);
+    assert!(v2_seqs >= 2, "V2 never ran with both sequences in one batch (max num_seqs {v2_seqs})");
+    for (i, v) in cpu.outs.iter().enumerate() {
+        assert!(v.len() >= 2, "cpu sequence {i} stopped after {} tokens", v.len());
+    }
+    assert_eq!(gpu.outs, cpu.outs, "Metal V2 greedy tokens differ from CPU");
+}
+
+/// Two requests sharing a 48-token prefix, the second submitted after the
+/// first finished: the second reuses >= 48 cached tokens, and F32 outputs
+/// equal a prefix-cache-off run and the CPU reference.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_engine_prefix_hit_matches_cold() {
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let spec = TinyLlamaSpec::head64();
+    let prefix = prompt(48, 7, 3);
+    let mut a = prefix.clone();
+    a.extend(prompt(9, 13, 2));
+    let mut b = prefix.clone();
+    b.extend(prompt(14, 19, 6));
+    let ps = vec![a, b];
+    let base = Opts { max_tokens: 24, sequential: true, ..Opts::default() };
+    let hot = run_engine_opts(&metal, &spec, ServingDType::F32, BIG_POOL, &ps, Opts { enable_prefix_cache: true, ..base });
+    let cold = run_engine_opts(&metal, &spec, ServingDType::F32, BIG_POOL, &ps, base);
+    let cpu = run_engine_opts(&Device::Cpu, &spec, ServingDType::F32, BIG_POOL, &ps, base);
+    eprintln!("metal_engine_prefix_hit_matches_cold: prefix hit tokens {}", hot.prefix_hit_tokens);
+    assert!(hot.prefix_hit_tokens >= 48, "prefix hit tokens {} < 48", hot.prefix_hit_tokens);
+    assert_eq!(cold.prefix_hit_tokens, 0);
+    assert_eq!(hot.outs, cold.outs, "prefix-cache hit changed Metal F32 greedy output");
+    assert_eq!(cold.outs, cpu.outs, "Metal F32 differs from CPU");
+}
+
+/// The Metal default dtype (Auto -> F16): a batch completes without errors
+/// or non-finite logits, and 20 identical runs give identical tokens
+/// (encoder / hazard races, Pitfall 7). Agreement with CPU F32 on the first
+/// 4 tokens is printed, not asserted (F16 may flip near-ties).
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_engine_default_dtype_f16_deterministic() {
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let resolved = crate::serving::quantization::resolve_serving_dtype(ServingDType::Auto, &metal).unwrap();
+    assert_eq!(resolved, candle_core::DType::F16, "Metal Auto must resolve to F16");
+    let spec = TinyLlamaSpec::head64();
+    let ps = mixed_prompts();
+    let o = Opts { max_tokens: 16, ..Opts::default() };
+    let cpu = run_engine_opts(&Device::Cpu, &spec, ServingDType::F32, BIG_POOL, &ps, o);
+    let e = start_engine(&metal, &spec, ServingDType::Auto, BIG_POOL, o);
+    let first = run_batch(&e.handle, &ps, o);
+    for i in 1..20 {
+        let again = run_batch(&e.handle, &ps, o);
+        assert_eq!(again, first, "F16 run {i} differs from run 0");
+    }
+    assert_eq!(e.handle.moe_nonfinite_total(), 0, "non-finite logits");
+    e.handle.shutdown();
+    let (mut same, mut total) = (0, 0);
+    for (g, c) in first.iter().zip(&cpu.outs) {
+        for (x, y) in g.iter().zip(c).take(4) {
+            total += 1;
+            same += usize::from(x == y);
+        }
+    }
+    eprintln!("metal_engine_default_dtype_f16_deterministic: 20 runs identical; first-4-token agreement with CPU F32 {same}/{total}");
 }
