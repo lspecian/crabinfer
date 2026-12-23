@@ -90,7 +90,7 @@ iOS terminates an app that uses more than its per-app memory limit (jetsam), how
 |---|---|---|---|---|---|---|
 | 4 GB iPhones (e.g. iPhone 12, iPhone 13) | 4 GB | ~2-2.5 GB | ~2.1 GB | 1.2 GB (borderline) | SmolLM2-360M Q8_0 (`smollm2-360m-q8`) | Not yet verified on a physical device |
 | 6 GB iPhones (e.g. iPhone 14, iPhone 15) | 6 GB | ~3-4 GB | ~3.2 GB | 2.0 GB | Qwen3-1.7B Q4_K_M (`qwen3-1.7b-q4km`) | Not yet verified on a physical device |
-| 8 GB iPhones (e.g. iPhone 15 Pro, iPhone 16 series, iPhone 17) and 8 GB iPads | 8 GB | ~6 GB | ~4.2 GB | 2.8 GB | Qwen3-1.7B Q4_K_M (`qwen3-1.7b-q4km`) | Not yet verified on a physical device |
+| 8 GB iPhones (e.g. iPhone 15 Pro, iPhone 16 series, iPhone 17) and 8 GB iPads | 8 GB | ~6 GB | ~4.2 GB (phones), ~4.4 GB (iPads) | 2.8 GB | Qwen3-1.7B Q4_K_M (`qwen3-1.7b-q4km`) | Not yet verified on a physical device |
 | M-series iPads with 12-16 GB (and any other iOS device with more than ~9 GB) | 12-16 GB | ~6 GB without the entitlement | 6 GiB | 4.0 GB | Qwen3-1.7B Q4_K_M (`qwen3-1.7b-q4km`). Larger models need the increased-memory-limit entitlement, which the SDK does not request. | Not yet verified on a physical device |
 | Mac (Apple Silicon) | 8-192 GB | n/a | n/a | n/a | The Swift package is iOS-only. On a Mac, use the Rust crate, CLI, server, Node.js binding or Tauri: see the [server](server-quickstart.md), [Electron/Node.js](electron-quickstart.md) and [Tauri](../../examples/tauri-demo/README.md) guides. | Tested on the host (desktop paths) |
 
