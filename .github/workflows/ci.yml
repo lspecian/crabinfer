@@ -166,6 +166,6 @@ jobs:
       - name: cargo check crabinfer-server (cuda)
         run: cargo check --locked -p crabinfer-server --no-default-features --features cuda
 
-      - name: flash-attn compile (advisory, heavy)
-        continue-on-error: true
-        run: cargo check --locked -p crabinfer-core --no-default-features --features flash-attn,providers
+      # flash-attn compiles hundreds of nvcc kernels (30+ min); run it manually
+      # when touching flash-attn code: cargo check --locked -p crabinfer-core
+      # --no-default-features --features flash-attn,providers
