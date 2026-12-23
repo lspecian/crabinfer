@@ -22,6 +22,10 @@ pub mod metal_backend;
 #[cfg(feature = "metal")]
 pub(crate) mod metal_kv_quant;
 
+/// Gated DeltaNet scan for Qwen4 recurrent layers (23-06).
+#[cfg(feature = "metal")]
+pub mod metal_gdn;
+
 #[cfg(feature = "cuda")]
 pub mod cuda_backend;
 

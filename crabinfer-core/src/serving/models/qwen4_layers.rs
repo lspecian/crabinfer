@@ -359,8 +359,19 @@ pub(crate) fn gdn_scan_reference(
     Tensor::stack(&outs, 0)
 }
 
-/// Scan dispatcher: the reference everywhere for now; 23-06 routes Metal
-/// to the ported `gated_delta_net` kernel (same arguments and layout).
+/// `CRABINFER_QWEN4_GDN=reference` forces [`gdn_scan_reference`] on Metal
+/// (debug A/B against the kernel). Read once per process.
+#[cfg(feature = "metal")]
+fn gdn_force_reference() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| std::env::var("CRABINFER_QWEN4_GDN").is_ok_and(|v| v.eq_ignore_ascii_case("reference")))
+}
+
+/// Scan dispatcher. On Metal: the ported llama.cpp `gated_delta_net`
+/// kernel ([`crate::serving::kernels::metal_gdn::gdn_scan_metal`], one
+/// dispatch per call, `state` updated in place on the GPU); everywhere
+/// else (and with `CRABINFER_QWEN4_GDN=reference`): [`gdn_scan_reference`].
+/// Same arguments, layouts and math.
 pub(crate) fn gdn_scan(
     q: &Tensor,
     k: &Tensor,
@@ -369,6 +380,15 @@ pub(crate) fn gdn_scan(
     beta: &Tensor,
     state: &mut Tensor,
 ) -> Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if q.device().is_metal() && !gdn_force_reference() {
+        use crate::serving::kernels::metal_gdn::gdn_scan_metal;
+        if state.dtype() != candle_core::DType::F32 || !state.is_contiguous() {
+            *state = state.to_dtype(candle_core::DType::F32)?.contiguous()?;
+        }
+        let t = q.dims()[0];
+        return gdn_scan_metal(&q.contiguous()?, &k.contiguous()?, &v.contiguous()?, &g.contiguous()?, &beta.contiguous()?, state, &[0, t]);
+    }
     gdn_scan_reference(q, k, v, g, beta, state)
 }
 
