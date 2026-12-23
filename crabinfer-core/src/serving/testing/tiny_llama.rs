@@ -1436,6 +1436,131 @@ mod slow_consumer_tests {
     }
 }
 
+/// Phase-20 deferred item 8: the in-flight slot used to be released only
+/// when the engine dropped the request state on the step after the final
+/// token, so a client resubmitting on `finish_reason` could get a spurious
+/// `Overloaded`. Now the slot is released just before the final token is
+/// sent, exactly once on every exit path.
+#[cfg(test)]
+mod in_flight_release_tests {
+    use super::*;
+    use crate::serving::engine_loop::{EngineError, EngineHandle, ServingEngineConfig};
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::safetensors_loader::load_model_from_safetensors;
+    use crate::serving::sequence::{FinishReason, SamplingParams};
+    use candle_core::DType;
+    use std::time::{Duration, Instant};
+    use tokenizers::Tokenizer;
+
+    /// Outside the vocab: streams run to max_tokens.
+    const NO_EOS: u32 = 10_000;
+
+    fn start(max_num_seqs: usize) -> (tempfile::TempDir, EngineHandle) {
+        let dev = Device::Cpu;
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let model = load_model_from_safetensors(d.path(), &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let handle = EngineHandle::start(
+            model,
+            tok,
+            NO_EOS,
+            dev,
+            ServingEngineConfig {
+                max_num_seqs,
+                max_num_batched_tokens: 256,
+                block_size: 16,
+                num_kv_cache_blocks: Some(64),
+                enable_prefix_cache: false,
+                enforce_eager: true,
+                ..ServingEngineConfig::default()
+            },
+        )
+        .unwrap();
+        (d, handle)
+    }
+
+    fn wait_idle(handle: &EngineHandle, what: &str) {
+        let t0 = Instant::now();
+        while handle.in_flight_count() != 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "{what}: in_flight stuck at {}",
+                handle.in_flight_count()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// With one slot, a request submitted the moment the previous stream
+    /// delivers `finish_reason` is admitted every time, and the counter
+    /// ends at exactly 0 (a double release would wrap it).
+    #[test]
+    fn resubmit_after_finish_is_not_overloaded() {
+        let params = SamplingParams { temperature: 0.0, max_tokens: 4, ..Default::default() };
+        let prompt: Vec<u32> = (1..=8).collect();
+        let (_d, handle) = start(1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut rx = handle.submit(prompt.clone(), params.clone()).unwrap();
+            for i in 0..50 {
+                // The slot is taken: a second submit is overloaded.
+                assert!(matches!(handle.submit(prompt.clone(), params.clone()), Err(EngineError::Overloaded)));
+                let mut finish = None;
+                while let Some(t) = rx.recv().await {
+                    if t.finish_reason.is_some() {
+                        finish = t.finish_reason;
+                        break;
+                    }
+                }
+                assert_eq!(finish, Some(FinishReason::MaxTokens), "request {i}");
+                rx = match handle.submit(prompt.clone(), params.clone()) {
+                    Ok(rx) => rx,
+                    Err(e) => panic!("request {}: resubmit right after finish_reason failed: {e}", i + 1),
+                };
+            }
+            drop(rx);
+        });
+        wait_idle(&handle, "after resubmits");
+        handle.shutdown();
+    }
+
+    /// A client that disconnects mid-stream releases its slot once (via
+    /// cancellation), and the slot can be reused.
+    #[test]
+    fn cancelled_request_releases_slot_once() {
+        let prompt: Vec<u32> = (1..=8).collect();
+        let long = SamplingParams { temperature: 0.0, max_tokens: 200, ..Default::default() };
+        let short = SamplingParams { temperature: 0.0, max_tokens: 2, ..Default::default() };
+        let (_d, handle) = start(1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for _ in 0..5 {
+                let mut rx = handle.submit(prompt.clone(), long.clone()).unwrap();
+                let first = rx.recv().await.expect("first token");
+                assert!(first.finish_reason.is_none());
+                drop(rx);
+                wait_idle(&handle, "after cancel");
+                let mut rx = handle.submit(prompt.clone(), short.clone()).unwrap();
+                let mut finish = None;
+                while let Some(t) = rx.recv().await {
+                    if t.finish_reason.is_some() {
+                        finish = t.finish_reason;
+                        break;
+                    }
+                }
+                assert_eq!(finish, Some(FinishReason::MaxTokens));
+            }
+        });
+        wait_idle(&handle, "end");
+        // Let the engine run its cleanup step for the last request; the
+        // counter must stay at 0 (no second release from the state drop).
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(handle.in_flight_count(), 0);
+        handle.shutdown();
+    }
+}
+
 /// Chunked prefill continuation on CPU (runs in every build).
 #[cfg(test)]
 mod chunked_tests {

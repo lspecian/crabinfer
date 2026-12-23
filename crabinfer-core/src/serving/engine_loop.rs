@@ -1308,21 +1308,28 @@ impl EngineHandle {
         sampling_params.max_tokens =
             sampling_params.max_tokens.min(self.max_model_len - prompt_tokens.len());
 
-        // Check queue depth — reject early if overloaded
-        let current = self.in_flight.load(Ordering::Relaxed);
-        if current >= self.max_in_flight {
-            return Err(EngineError::Overloaded);
+        // Check queue depth — reject early if overloaded. One atomic
+        // check-and-increment, so concurrent submits cannot overshoot.
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= self.max_in_flight {
+                return Err(EngineError::Overloaded);
+            }
+            match self.in_flight.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => current = now,
+            }
         }
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-
-        let in_flight = self.in_flight.clone();
+        // From here every exit path (send failure, finish, error, cancel)
+        // releases the slot exactly once through the guard.
+        let in_flight = InFlightGuard(self.in_flight.clone());
         // Unbounded: see `TokenReceiver` (never block the engine, never drop).
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let request = EngineRequest {
             prompt_tokens,
             sampling_params,
             token_sender: tx,
-            in_flight_counter: Some(in_flight),
+            in_flight: Some(in_flight),
         };
         self.request_tx
             .send(request)
@@ -1682,8 +1689,21 @@ struct EngineRequest {
     prompt_tokens: Vec<u32>,
     sampling_params: SamplingParams,
     token_sender: TokenSender,
-    /// Shared counter to decrement when this request completes.
-    in_flight_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// In-flight slot, released when this request finishes.
+    in_flight: Option<InFlightGuard>,
+}
+
+/// One `EngineHandle::submit` admission slot. Dropping it decrements the
+/// shared in-flight counter, so the slot is released exactly once whatever
+/// the exit path. The engine drops it just before sending a request's
+/// terminal token (`RequestState::send_final`), so a client that resubmits
+/// on `finish_reason` never sees its own finished request still counted.
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Batched input tensors for a single forward pass.
@@ -1766,18 +1786,28 @@ pub(crate) fn guided_stop_suppressed(
     guided.is_some() && token != eos && params.stop_token_ids.contains(&token)
 }
 
-/// Per-request tracking: sender channel + optional in-flight counter.
+/// Per-request tracking: sender channel + in-flight slot. The slot is
+/// released by `send_final` or, on cancel/cleanup, when the state drops.
 struct RequestState {
     sender: TokenSender,
-    in_flight_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    in_flight: Option<InFlightGuard>,
 }
 
-impl Drop for RequestState {
-    fn drop(&mut self) {
-        // Decrement in-flight counter when this request is cleaned up
-        if let Some(counter) = &self.in_flight_counter {
-            counter.fetch_sub(1, Ordering::Relaxed);
-        }
+impl RequestState {
+    /// Send a non-terminal token.
+    fn send(&self, token: GeneratedToken) {
+        // Fails only when the client is gone (receiver dropped):
+        // check_cancellations cleans up. The channel never fills.
+        let _ = self.sender.send(token);
+    }
+
+    /// Release the in-flight slot, then send the terminal token. Releasing
+    /// first means the client can resubmit as soon as it sees
+    /// `finish_reason`. Idempotent: the slot is released once.
+    fn send_final(&mut self, token: GeneratedToken) {
+        debug_assert!(token.finish_reason.is_some());
+        drop(self.in_flight.take());
+        let _ = self.sender.send(token);
     }
 }
 
@@ -2102,14 +2132,13 @@ impl ServingEngineInner {
             for sched in &output.scheduled {
                 self.scheduler
                     .finish_sequence(sched.seq_id, FinishReason::Cancelled);
-                if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
-                    let _ = rs.sender.send(GeneratedToken {
+                if let Some(mut rs) = self.token_senders.remove(&sched.seq_id) {
+                    rs.send_final(GeneratedToken {
                         token_id: 0,
                         finish_reason: Some(FinishReason::Error),
                         logprob: None,
                         top_logprobs: None,
                     });
-                    // rs is dropped here → decrements in_flight counter
                 }
                 self.guided_states.remove(&sched.seq_id);
                 if let Some(rt) = &mut self.spec_runtime {
@@ -2292,11 +2321,15 @@ impl ServingEngineInner {
             // Before the final token reaches the client (its /metrics scrape follows).
             self.finish_offload_request(seq_id, true);
         }
-        if let Some(rs) = self.token_senders.get(&seq_id) {
+        if let Some(rs) = self.token_senders.get_mut(&seq_id) {
             let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
-            // Fails only when the client is gone (receiver dropped):
-            // check_cancellations cleans up. The channel never fills.
-            let _ = rs.sender.send(token);
+            if finish_reason.is_some() {
+                // Slot released before the client sees finish_reason; the
+                // state itself is removed by handle_finished next step.
+                rs.send_final(token);
+            } else {
+                rs.send(token);
+            }
         }
 
         if let Some(reason) = finish_reason {
@@ -2420,7 +2453,7 @@ impl ServingEngineInner {
             .add_request(req.prompt_tokens, req.sampling_params);
         self.token_senders.insert(seq_id, RequestState {
             sender: req.token_sender,
-            in_flight_counter: req.in_flight_counter,
+            in_flight: req.in_flight,
         });
 
         // Initialize guided decoding state if constraint is present
@@ -3191,8 +3224,8 @@ impl ServingEngineInner {
         tracing::warn!("Sequence {seq_id} failed: {reason}; its KV blocks are not cached");
         self.moe_metrics.nonfinite_total.fetch_add(1, Ordering::Relaxed);
         self.scheduler.finish_sequence(seq_id, FinishReason::Error);
-        if let Some(rs) = self.token_senders.remove(&seq_id) {
-            let _ = rs.sender.send(GeneratedToken {
+        if let Some(mut rs) = self.token_senders.remove(&seq_id) {
+            rs.send_final(GeneratedToken {
                 token_id: 0,
                 finish_reason: Some(FinishReason::Error),
                 logprob: None,
