@@ -25,13 +25,45 @@ React UI (src/)  ──invoke/listen──▶  Tauri commands (src-tauri/src/com
   Provider API keys are stored in the macOS Keychain and are never written to that JSON file.
 - The tray menu, hide-on-close and the `Cmd+Shift+Space` global shortcut work as they do in Electron.
 
+## Install the release DMG (Apple Silicon, macOS 13+)
+
+Tagged releases attach `CrabInfer_<tag>_aarch64.dmg` (for example `CrabInfer_v1.2-rc1_aarch64.dmg`).
+The app is **not signed with an Apple Developer ID and not notarized** (Developer ID signing is
+tracked as SIGN-01 and planned). It is ad-hoc signed, so macOS blocks the first launch and you have
+to allow it once.
+
+1. Download the DMG from the project's GitHub release. Optionally check it:
+   `shasum -a 256 CrabInfer_<tag>_aarch64.dmg` and compare with the line in `SHA256SUMS`
+   attached to the same release.
+2. Open the DMG, drag **CrabInfer** to **Applications**, eject the DMG.
+3. Open CrabInfer. macOS says it can't verify that the app is free of malware. Click **Done**
+   (not Move to Trash).
+4. Open **System Settings > Privacy & Security**, scroll to Security, find "CrabInfer was
+   blocked..." and click **Open Anyway**, then **Open**, and confirm with your password or Touch ID.
+   macOS remembers the exception. Since macOS 15, Control-click > Open no longer bypasses
+   this check, so the Settings route is the only one in the GUI.
+5. If there is no Open Anyway button, or macOS says the app "is damaged and can't be opened",
+   remove the quarantine flag and open it again:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/CrabInfer.app
+   ```
+
+   Only do this for a DMG downloaded from this project's release and checked against `SHA256SUMS`.
+
+After each update macOS may ask again whether CrabInfer may use its saved API keys in the
+Keychain (ad-hoc signatures change with every build, so the old Keychain permission does not carry
+over). Click **Always Allow**.
+
+The exact dialog wording above is to be confirmed in the v1.2 click-through.
+
 ## Prerequisites
 
 - macOS on Apple Silicon, with Xcode command line tools, Rust stable and Node 20 or later.
-- The candle fork (`lspecian/candle`, branch `ios-metal-fix`) checked out as `../candle`, a sibling of
-  this repo, the same as for the root workspace. `src-tauri/` is its **own Cargo workspace** (not a
-  member of the repo-root workspace), so it repeats the root's candle `[patch]` with paths
-  relative to itself.
+- candle comes from the rev pin in the root `Cargo.toml` through the `crabinfer-core` path
+  dependency; no candle checkout is needed. `src-tauri/` is its **own Cargo workspace** (not a
+  member of the repo-root workspace) with its own `Cargo.lock`; `scripts/check-candle-pin.sh`
+  checks that both lockfiles resolve the same candle rev.
 
 ## Run
 
@@ -49,6 +81,12 @@ npm run tauri build              # release (thin LTO); target/release/bundle/...
 ```
 
 `cargo tauri …` works the same way if you have `tauri-cli` installed.
+
+- `CI=true npx tauri build --bundles app,dmg` skips the AppleScript that lays out the DMG window in
+  Finder, which is useful in non-interactive shells (SSH, agents).
+- The bundle is ad-hoc signed (`bundle.macOS.signingIdentity: "-"` in `src-tauri/tauri.conf.json`).
+- Tagged releases build the DMG in `.github/workflows/release.yml` (job `build-tauri`). Tags that
+  contain `-` (for example `v1.2-rc1`) are published as prereleases.
 
 Models come from the shared CrabInfer store at
 `~/Library/Application Support/CrabInfer/models/`, the same store the Electron and Swift apps use.
@@ -72,4 +110,15 @@ cargo test --test stream_e2e -- --ignored --nocapture --test-threads=1
 - `llama` and unknown architectures use the ChatML template, not core's llama3 template.
 - The agent is **passthrough**: one LLM round, facts kept in memory, no tool
   execution. This matches the Electron demo, where crabinfer-node does not wire up the tool loop.
-- Native notifications for agent replies are not ported yet.
+
+## Desktop features
+
+- A native notification is posted when a chat reply finishes by itself (not when you press Stop)
+  while the window is hidden or another app is active. In `npm run tauri dev` notifications are
+  attributed to Terminal, so test them on the bundled app. If no banner appears, check
+  System Settings > Notifications > CrabInfer and your Focus settings.
+- Each reply shows its stats: tok/s, time to first token, tokens generated, peak RSS (the
+  process's peak resident memory since launch) and the backend (Metal or CPU).
+- The backend badge shows which backend the loaded model uses and why (for example
+  "qwen3 is Metal-validated" or "llama runs on CPU").
+- Model load and download errors are shown inline instead of failing silently.
