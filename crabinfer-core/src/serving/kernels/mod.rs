@@ -39,6 +39,7 @@ pub use cuda_backend::CudaBackend;
 pub enum HeadSize {
     H64 = 64,
     H128 = 128,
+    H256 = 256,
 }
 
 impl HeadSize {
@@ -46,6 +47,7 @@ impl HeadSize {
         match n {
             64 => Some(Self::H64),
             128 => Some(Self::H128),
+            256 => Some(Self::H256),
             _ => None,
         }
     }

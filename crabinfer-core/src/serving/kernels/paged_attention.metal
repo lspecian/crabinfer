@@ -12,7 +12,7 @@
 //
 // Template parameters:
 //   T          = float or half
-//   HEAD_SIZE  = 64, 128
+//   HEAD_SIZE  = 64, 128, 256
 //   BLOCK_SIZE = 16
 //   NUM_THREADS = 256
 //   PARTITION_SIZE = 0 (V1) or 512 (V2)
@@ -44,6 +44,10 @@ inline float simd_sum(float val) {
 // ─── Threadgroup-level reduction ─────────────────────────────────────────
 
 #define NUM_SIMD_GROUPS 8 // 256 threads / 32 simd width
+
+// V2 partition size (tokens per partition), shared by pass 1 and the reduce.
+// Must match PARTITION_SIZE in kernels/mod.rs.
+constant constexpr int V2_PARTITION_SIZE = 512;
 
 float threadgroup_max(float val,
                       uint simd_lane,
@@ -98,6 +102,9 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int NUM_THREADS, int PARTIT
     // V2 only:
     device float         *exp_sums       [[buffer(12)]],  // [num_seqs, num_heads, max_partitions]
     device float         *max_logits     [[buffer(13)]],  // [num_seqs, num_heads, max_partitions]
+    // Global partition count the host allocated tmp_output / exp_sums /
+    // max_logits with (V1 binds 1; unused).
+    constant int         &max_num_partitions [[buffer(14)]],
     // Grid indices
     uint3 tgid [[threadgroup_position_in_grid]],           // (head_idx, seq_idx, partition_idx)
     uint tid   [[thread_index_in_threadgroup]],
@@ -106,6 +113,8 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int NUM_THREADS, int PARTIT
     // Threadgroup memory
     threadgroup float *shared_mem [[threadgroup(0)]])
 {
+    static_assert(PARTITION_SIZE == 0 || PARTITION_SIZE == V2_PARTITION_SIZE,
+                  "V2 pass 1 and the reduce must agree on the partition size");
     constexpr int VEC_SZ = VEC_SIZE<T>();
     constexpr int X = 16 / sizeof(T);
     // How many threads cooperate to process one K vector (one block row)
@@ -290,11 +299,11 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int NUM_THREADS, int PARTIT
     // ── Write output ──
     if (tid < ACTIVE_THREADS) {
         if (PARTITION_SIZE > 0) {
-            // V2: write to partitioned output
-            const int max_partitions = (context_len + PARTITION_SIZE - 1) / PARTITION_SIZE;
-            device T *out_ptr = output + seq_idx * num_heads * max_partitions * HEAD_SIZE
-                              + head_idx * max_partitions * HEAD_SIZE
-                              + partition_idx * HEAD_SIZE;
+            // V2: write to partitioned output. Rows are strided by the
+            // global max_num_partitions (the host allocation), not this
+            // sequence's own partition count.
+            const ulong row = ((ulong)seq_idx * num_heads + head_idx) * max_num_partitions;
+            device T *out_ptr = output + (row + partition_idx) * HEAD_SIZE;
             for (int e = 0; e < ELEMS_PER; e++) {
                 int head_dim = tid * ELEMS_PER + e;
                 if (head_dim < HEAD_SIZE) {
@@ -303,7 +312,7 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int NUM_THREADS, int PARTIT
             }
             // Store partition-level stats for reduce
             if (tid == 0) {
-                int idx = seq_idx * num_heads * max_partitions + head_idx * max_partitions + partition_idx;
+                const ulong idx = row + partition_idx;
                 exp_sums[idx] = exp_sum;
                 max_logits[idx] = qk_max;
             }
@@ -330,6 +339,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS>
     const device T       *tmp_output     [[buffer(3)]],   // [num_seqs, num_heads, max_partitions, head_size]
     const device int     *context_lens   [[buffer(4)]],   // [num_seqs]
     constant int         &max_num_partitions [[buffer(5)]],
+    constant int         &num_heads      [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]],           // (head_idx, seq_idx, 1)
     uint tid   [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
@@ -338,26 +348,25 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS>
 {
     const uint head_idx = tgid.x;
     const uint seq_idx = tgid.y;
-    const int num_heads = tgid.x; // overloaded — see dispatch
-    // Actually we need num_heads from context; pass via constant or compute from grid
-    // For now, use max_num_partitions to index correctly
+
+    // Row (seq, head): partition stats at base_idx + p, partition outputs at
+    // (base_idx + p) * HEAD_SIZE, final output at row * HEAD_SIZE.
+    const ulong row = (ulong)seq_idx * num_heads + head_idx;
+    const ulong base_idx = row * max_num_partitions;
+    device T *out_ptr = output + row * HEAD_SIZE;
 
     const int context_len = context_lens[seq_idx];
-    const int num_partitions = (context_len + 512 - 1) / 512; // PARTITION_SIZE = 512
+    const int num_partitions = (context_len + V2_PARTITION_SIZE - 1) / V2_PARTITION_SIZE;
     if (num_partitions <= 1) {
         // Single partition — just copy
         if (tid < (uint)HEAD_SIZE) {
-            const device T *src = tmp_output + seq_idx * max_num_partitions * HEAD_SIZE
-                                + head_idx * max_num_partitions * HEAD_SIZE;
-            device T *dst = output + seq_idx * HEAD_SIZE + head_idx * HEAD_SIZE;
-            // Actually need num_heads in the stride — fix with actual dispatch
-            dst[tid] = src[tid];
+            const device T *src = tmp_output + base_idx * HEAD_SIZE;
+            out_ptr[tid] = src[tid];
         }
         return;
     }
 
     // Find global max logit
-    const int base_idx = seq_idx * max_num_partitions + head_idx * max_num_partitions;
     float global_max = -INFINITY;
     for (int p = tid; p < num_partitions; p += NUM_THREADS) {
         global_max = max(global_max, max_logits[base_idx + p]);
@@ -393,16 +402,12 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS>
             for (int e = 0; e < ELEMS_PER; e++) {
                 int head_dim = tid * ELEMS_PER + e;
                 if (head_dim < HEAD_SIZE) {
-                    const device T *part_out = tmp_output
-                        + seq_idx * max_num_partitions * HEAD_SIZE
-                        + head_idx * max_num_partitions * HEAD_SIZE
-                        + p * HEAD_SIZE;
+                    const device T *part_out = tmp_output + (base_idx + p) * HEAD_SIZE;
                     result[e] += weight * float(part_out[head_dim]);
                 }
             }
         }
 
-        device T *out_ptr = output + seq_idx * HEAD_SIZE + head_idx * HEAD_SIZE;
         for (int e = 0; e < ELEMS_PER; e++) {
             int head_dim = tid * ELEMS_PER + e;
             if (head_dim < HEAD_SIZE) {
@@ -426,34 +431,44 @@ template [[host_name(NAME)]] \
     const device int*, const device int*, \
     constant int&, constant float&, constant int&, constant int&, \
     constant int&, constant int&, \
-    device float*, device float*, \
+    device float*, device float*, constant int&, \
     uint3, uint, uint, uint, threadgroup float*);
 
 #define INSTANTIATE_PA_REDUCE(T, HS, NAME) \
 template [[host_name(NAME)]] \
 [[kernel]] void paged_attention_v2_reduce<T, HS, 256>( \
     device T*, const device float*, const device float*, \
-    const device T*, const device int*, constant int&, \
+    const device T*, const device int*, constant int&, constant int&, \
     uint3, uint, uint, uint, threadgroup float*);
 
 // float, head_size=64, block_size=16
 INSTANTIATE_PA(float, 64, 16, 0,   "paged_attention_float_hs64_bs16_ps0")
-INSTANTIATE_PA(float, 64, 16, 512, "paged_attention_float_hs64_bs16_ps512")
+INSTANTIATE_PA(float, 64, 16, V2_PARTITION_SIZE, "paged_attention_float_hs64_bs16_ps512")
 
 // float, head_size=128, block_size=16
 INSTANTIATE_PA(float, 128, 16, 0,   "paged_attention_float_hs128_bs16_ps0")
-INSTANTIATE_PA(float, 128, 16, 512, "paged_attention_float_hs128_bs16_ps512")
+INSTANTIATE_PA(float, 128, 16, V2_PARTITION_SIZE, "paged_attention_float_hs128_bs16_ps512")
 
 // half, head_size=64, block_size=16
 INSTANTIATE_PA(half, 64, 16, 0,   "paged_attention_half_hs64_bs16_ps0")
-INSTANTIATE_PA(half, 64, 16, 512, "paged_attention_half_hs64_bs16_ps512")
+INSTANTIATE_PA(half, 64, 16, V2_PARTITION_SIZE, "paged_attention_half_hs64_bs16_ps512")
 
 // half, head_size=128, block_size=16
 INSTANTIATE_PA(half, 128, 16, 0,   "paged_attention_half_hs128_bs16_ps0")
-INSTANTIATE_PA(half, 128, 16, 512, "paged_attention_half_hs128_bs16_ps512")
+INSTANTIATE_PA(half, 128, 16, V2_PARTITION_SIZE, "paged_attention_half_hs128_bs16_ps512")
+
+// float, head_size=256, block_size=16 (Qwen-family attention)
+INSTANTIATE_PA(float, 256, 16, 0,   "paged_attention_float_hs256_bs16_ps0")
+INSTANTIATE_PA(float, 256, 16, V2_PARTITION_SIZE, "paged_attention_float_hs256_bs16_ps512")
+
+// half, head_size=256, block_size=16
+INSTANTIATE_PA(half, 256, 16, 0,   "paged_attention_half_hs256_bs16_ps0")
+INSTANTIATE_PA(half, 256, 16, V2_PARTITION_SIZE, "paged_attention_half_hs256_bs16_ps512")
 
 // V2 reduce kernels
 INSTANTIATE_PA_REDUCE(float, 64,  "paged_attention_v2_reduce_float_hs64")
 INSTANTIATE_PA_REDUCE(float, 128, "paged_attention_v2_reduce_float_hs128")
 INSTANTIATE_PA_REDUCE(half, 64,   "paged_attention_v2_reduce_half_hs64")
 INSTANTIATE_PA_REDUCE(half, 128,  "paged_attention_v2_reduce_half_hs128")
+INSTANTIATE_PA_REDUCE(float, 256, "paged_attention_v2_reduce_float_hs256")
+INSTANTIATE_PA_REDUCE(half, 256,  "paged_attention_v2_reduce_half_hs256")

@@ -5,7 +5,7 @@
 
 use candle_core::{DType, Device, Result, Tensor};
 use candle_metal_kernels::metal::ComputeCommandEncoder;
-use objc2_metal::MTLSize;
+use objc2_metal::{MTLDevice, MTLSize};
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
@@ -293,10 +293,26 @@ pub fn paged_attention(
 
     let max_blocks_per_seq = block_tables.dims()[1];
 
-    // V1 vs V2 decision
-    let max_num_partitions = (config.max_context_len + PARTITION_SIZE - 1) / PARTITION_SIZE;
+    // V1 vs V2 decision. V1 keeps every logit of the longest context in
+    // threadgroup memory, so it is only allowed when that fits the device
+    // limit (32 KiB on Apple GPUs: ~8k tokens).
+    let max_num_partitions = config.max_context_len.div_ceil(PARTITION_SIZE).max(1);
+    let tg_limit = device.metal_device().as_ref().maxThreadgroupMemoryLength();
+    let v1_tg_bytes = v1_shared_mem_size(config.max_context_len, head_size) + STATIC_SCRATCH_BYTES;
+    let v2_tg_bytes = v2_shared_mem_size(config.max_context_len, head_size) + STATIC_SCRATCH_BYTES;
     let use_v1 = max_num_partitions == 1
-        || (num_seqs * num_heads > 512 && PARTITION_SIZE % BLOCK_SIZE == 0);
+        || (num_seqs * num_heads > 512
+            && PARTITION_SIZE % BLOCK_SIZE == 0
+            && v1_tg_bytes <= tg_limit);
+    let tg_bytes = if use_v1 { v1_tg_bytes } else { v2_tg_bytes };
+    if tg_bytes > tg_limit {
+        candle_core::bail!(
+            "paged_attention: {} needs {tg_bytes} bytes of threadgroup memory, device limit is {tg_limit} \
+             (max_context_len {}, head_size {head_size})",
+            if use_v1 { "V1" } else { "V2" },
+            config.max_context_len
+        );
+    }
 
     let dtype_str = match dtype {
         DType::F32 => "float",
@@ -362,12 +378,7 @@ fn dispatch_paged_attention_v1(
     let kv_block_stride = (config.num_kv_heads * head_size * BLOCK_SIZE) as i32;
     let kv_head_stride = (head_size * BLOCK_SIZE) as i32;
 
-    // Shared memory: max(logits_size, output_scratch)
-    let padded_context = ((config.max_context_len + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
-    let logits_size = padded_context * 4; // f32 per token
-    let num_warps = NUM_THREADS / 32;
-    let output_scratch = (num_warps / 2) * head_size * 4;
-    let shared_mem_size = logits_size.max(output_scratch);
+    let shared_mem_size = v1_shared_mem_size(config.max_context_len, head_size);
 
     {
         let (o_store, o_layout) = output.storage_and_layout();
@@ -409,6 +420,7 @@ fn dispatch_paged_attention_v1(
         // Bind dummy (same as output, will be unused due to PARTITION_SIZE=0)
         encoder.set_output_buffer(12, Some(o_buf), 0);
         encoder.set_output_buffer(13, Some(o_buf), 0);
+        set_bytes(encoder, 14, &1i32); // max_num_partitions (unused by V1)
     }
 
     // Threadgroup memory
@@ -479,12 +491,7 @@ fn dispatch_paged_attention_v2(
     let kv_block_stride = (config.num_kv_heads * head_size * BLOCK_SIZE) as i32;
     let kv_head_stride = (head_size * BLOCK_SIZE) as i32;
 
-    let padded_context = ((config.max_context_len + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
-    let partition_context = PARTITION_SIZE.min(padded_context);
-    let logits_size = partition_context * 4;
-    let num_warps = NUM_THREADS / 32;
-    let output_scratch = (num_warps / 2) * head_size * 4;
-    let shared_mem_size = logits_size.max(output_scratch);
+    let shared_mem_size = v2_shared_mem_size(config.max_context_len, head_size);
 
     {
         let (q_store, q_layout) = query.storage_and_layout();
@@ -520,6 +527,8 @@ fn dispatch_paged_attention_v2(
         set_bytes(encoder, 11, &kv_head_stride);
         encoder.set_output_buffer(12, Some(es_buf), es_layout.start_offset() * exp_sums.dtype().size_in_bytes());
         encoder.set_output_buffer(13, Some(ml_buf), ml_layout.start_offset() * max_logits.dtype().size_in_bytes());
+        // Row stride of tmp_output / exp_sums / max_logits (global, not per sequence).
+        set_bytes(encoder, 14, &(max_num_partitions as i32));
     }
 
     encoder.set_threadgroup_memory_length(0, shared_mem_size);
@@ -570,6 +579,7 @@ fn dispatch_paged_attention_v2(
         encoder2.set_input_buffer(3, Some(to_buf), 0);
         encoder2.set_input_buffer(4, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
         set_bytes(encoder2, 5, &(max_num_partitions as i32));
+        set_bytes(encoder2, 6, &(num_heads as i32));
     }
 
     let reduce_shared = 2 * max_num_partitions * 4;
@@ -583,6 +593,28 @@ fn dispatch_paged_attention_v2(
 }
 
 // ─── Utility ─────────────────────────────────────────────────────────────
+
+/// Static threadgroup arrays in the paged-attention kernel
+/// (`threadgroup float scratch[NUM_SIMD_GROUPS]`), on top of the dynamic
+/// `threadgroup(0)` buffer.
+const STATIC_SCRATCH_BYTES: usize = (NUM_THREADS / 32) * 4;
+
+/// Dynamic threadgroup memory for V1: every (block-padded) logit of the
+/// longest context, at least the output scratch.
+fn v1_shared_mem_size(max_context_len: usize, head_size: usize) -> usize {
+    let padded_context = max_context_len.div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+    let logits_size = padded_context * 4; // f32 per token
+    let output_scratch = (NUM_THREADS / 32 / 2) * head_size * 4;
+    logits_size.max(output_scratch)
+}
+
+/// Dynamic threadgroup memory for V2 pass 1: one partition of logits.
+fn v2_shared_mem_size(max_context_len: usize, head_size: usize) -> usize {
+    let padded_context = max_context_len.div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+    let logits_size = PARTITION_SIZE.min(padded_context) * 4;
+    let output_scratch = (NUM_THREADS / 32 / 2) * head_size * 4;
+    logits_size.max(output_scratch)
+}
 
 /// Set inline bytes on a compute encoder at the given buffer index.
 fn set_bytes<T>(encoder: &ComputeCommandEncoder, index: usize, data: &T) {

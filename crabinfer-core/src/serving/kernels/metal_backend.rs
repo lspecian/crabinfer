@@ -35,7 +35,7 @@ impl KernelBackend for MetalBackend {
     ) -> Result<()> {
         let head_size = HeadSize::from_usize(config.head_size).ok_or_else(|| {
             candle_core::Error::Msg(format!(
-                "unsupported head size {} for Metal paged attention (supported: 64, 128)",
+                "unsupported head size {} for Metal paged attention (supported: 64, 128, 256)",
                 config.head_size
             ))
         })?;
