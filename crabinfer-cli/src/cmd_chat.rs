@@ -4,7 +4,23 @@ use crabinfer_core::provider::ChatMessage;
 use crabinfer_core::EngineConfig;
 use std::io::Write;
 
-pub fn run(model: &str, max_tokens: u32, temperature: f32, context_length: u32, cpu: bool) {
+pub fn run(
+    model: &str,
+    max_tokens: u32,
+    temperature: f32,
+    context_length: u32,
+    cpu: bool,
+    reasoning_effort: Option<&str>,
+    hide_reasoning: bool,
+) {
+    // 23-10: hybrid recurrent GGUFs (qwen4exp) chat on the in-process serving engine.
+    if crate::cmd_inproc::is_hybrid_model(model) {
+        let effort = crate::cmd_inproc::parse_effort(reasoning_effort);
+        crate::cmd_inproc::chat_repl(model, max_tokens, temperature, context_length, cpu, effort, hide_reasoning);
+        return;
+    }
+    crate::cmd_inproc::warn_effort_ignored(reasoning_effort);
+
     let config = EngineConfig {
         model_path: String::new(),
         max_tokens,

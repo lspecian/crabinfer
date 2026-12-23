@@ -3,6 +3,7 @@ pub mod config;
 pub mod prompt_normalize;
 pub mod error;
 pub mod engine_slot;
+pub mod inproc;
 pub mod autofit;
 pub mod routes;
 pub mod state;
