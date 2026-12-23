@@ -7,6 +7,7 @@ pub mod tiny_mimo;
 pub mod qwen2_real;
 pub mod gguf_real;
 pub mod tiny_qwen_moe;
+pub mod tiny_qwen_moe_gguf;
 pub mod offload_fixtures;
 pub mod golden;
 /// Engine-level Metal tests (20-03 recompute preemption; 20-04 parity).

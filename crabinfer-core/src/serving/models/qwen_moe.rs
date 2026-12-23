@@ -16,8 +16,10 @@
 //! model keeps every `ModelRunner` default related to KV-cache formats.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 use std::sync::Arc;
 
+use candle_core::quantized::{gguf_file, QMatMul};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::Module;
 
@@ -605,6 +607,243 @@ impl SafetensorsQwenMoeModel {
             }
         }
         Ok(Self { variant, embed_table, layers, norm, lm_head, config, moe_stats, expert_store, host_embed })
+    }
+
+    /// Load a `general.architecture = qwen3moe` GGUF (llama.cpp layout) with
+    /// the executor choice from `CRABINFER_MOE_EXECUTOR` (unset = Auto).
+    pub fn from_gguf<R: Read + Seek>(
+        ct: gguf_file::Content,
+        reader: &mut R,
+        device: &Device,
+        quantization: QuantizationMethod,
+    ) -> Result<Self> {
+        let choice = ExecutorChoice::from_env()?;
+        Self::from_gguf_with_choice(ct, reader, device, quantization, choice)
+    }
+
+    /// [`Self::from_gguf`] with an explicit executor choice (tests).
+    ///
+    /// Tensor names follow candle `quantized_qwen3_moe.rs` / llama.cpp. Every
+    /// layer is MoE. Routed experts stay as the stacked GGUF QTensors
+    /// (`ffn_{gate,up,down}_exps`, [`moe::ExpertWeights::GgufStacked`]),
+    /// loaded straight onto `device` and never dequantized; `quantization`
+    /// applies to attention and lm_head only. The router (`ffn_gate_inp`) is
+    /// dequantized to F32. `norm_topk_prob` is true for Qwen3-MoE and is not
+    /// stored in GGUF (21-RESEARCH Pitfall 5).
+    pub fn from_gguf_with_choice<R: Read + Seek>(
+        ct: gguf_file::Content,
+        reader: &mut R,
+        device: &Device,
+        quantization: QuantizationMethod,
+        choice: ExecutorChoice,
+    ) -> Result<Self> {
+        const ARCH: &str = "qwen3moe";
+        let fail = |m: String| candle_core::Error::Msg(format!("qwen3moe GGUF: {m}"));
+        let md = &ct.metadata;
+        let arch = md.get("general.architecture").and_then(|v| v.to_string().ok()).cloned().unwrap_or_default();
+        if arch != ARCH {
+            return Err(fail(format!("general.architecture is {arch:?}, expected \"{ARCH}\"")));
+        }
+        let opt_u32 = |suffix: &str| -> Result<Option<usize>> {
+            let key = format!("{ARCH}.{suffix}");
+            match md.get(&key) {
+                None => Ok(None),
+                Some(v) => v.to_u32().map(|v| Some(v as usize)).map_err(|e| fail(format!("{key}: {e}"))),
+            }
+        };
+        let get_u32 = |suffix: &str| -> Result<usize> {
+            opt_u32(suffix)?.ok_or_else(|| fail(format!("missing key {ARCH}.{suffix}")))
+        };
+        let opt_f32 = |suffix: &str| -> Result<Option<f32>> {
+            let key = format!("{ARCH}.{suffix}");
+            match md.get(&key) {
+                None => Ok(None),
+                Some(v) => v.to_f32().map(Some).map_err(|e| fail(format!("{key}: {e}"))),
+            }
+        };
+
+        let nh = get_u32("attention.head_count")?;
+        let nkv = get_u32("attention.head_count_kv")?;
+        let num_layers = get_u32("block_count")?;
+        let hidden = get_u32("embedding_length")?;
+        let hd = opt_u32("attention.key_length")?.unwrap_or(hidden / nh.max(1));
+        let eps = opt_f32("attention.layer_norm_rms_epsilon")?.unwrap_or(1e-6) as f64;
+        // Never hard-coded: the Coder uses 1e7, the base model 1e6.
+        let rope_theta = opt_f32("rope.freq_base")?.ok_or_else(|| fail(format!("missing key {ARCH}.rope.freq_base")))?;
+        let max_seq_len = get_u32("context_length")?;
+        let num_experts = get_u32("expert_count")?;
+        let top_k = get_u32("expert_used_count")?;
+        let expert_ff = get_u32("expert_feed_forward_length")?;
+        if let Some(s) = opt_u32("expert_shared_feed_forward_length")? {
+            if s > 0 {
+                return Err(fail(format!(
+                    "{ARCH}.expert_shared_feed_forward_length = {s}: shared experts are not supported (Qwen3-MoE has none)"
+                )));
+            }
+        }
+        if num_experts == 0 {
+            return Err(fail(format!(
+                "{ARCH}.expert_count = 0: dense qwen3moe GGUF is not served by the MoE loader"
+            )));
+        }
+        if nh == 0 || nkv == 0 || nh % nkv != 0 {
+            return Err(fail(format!("head_count {nh} / head_count_kv {nkv} invalid")));
+        }
+
+        let wrap = |q: candle_core::quantized::QTensor| -> Result<MaybeQuantizedLinear> {
+            MaybeQuantizedLinear::from_qmatmul(QMatMul::from_qtensor(q)?, quantization, device)
+        };
+        let mut tensor = |name: &str| -> Result<candle_core::quantized::QTensor> {
+            ct.tensor(reader, name, device).map_err(|e| fail(format!("{name}: {e}")))
+        };
+
+        // Embeddings: dense F32 table (as the llama GGUF loader does).
+        let embed_table = tensor("token_embd.weight")?.dequantize(device)?.to_dtype(DType::F32)?;
+        let (vocab_size, embed_h) = embed_table.dims2()?;
+        if embed_h != hidden {
+            return Err(fail(format!("token_embd is [{vocab_size}, {embed_h}], embedding_length {hidden}")));
+        }
+        let lm_head = if ct.tensor_infos.contains_key("output.weight") {
+            wrap(tensor("output.weight")?)?
+        } else {
+            wrap(tensor("token_embd.weight")?)?
+        };
+        let norm = RmsNorm::from_qtensor(tensor("output_norm.weight")?, eps)?;
+        let (cos, sin) = precompute_rope(hd, rope_theta, max_seq_len, device)?;
+        let rope_style = RopeStyle::for_gguf_arch(ARCH);
+
+        let moe_stats = MoeStats::new();
+        let router_cfg = RouterConfig::softmax_greedy(num_experts, top_k, true);
+        let mut dtypes = std::collections::BTreeMap::<String, usize>::new();
+        let mut layers = Vec::with_capacity(num_layers);
+        for i in 0..num_layers {
+            let p = format!("blk.{i}");
+            let mut proj = |name: &str| -> Result<MaybeQuantizedLinear> {
+                let q = tensor(&format!("{p}.{name}.weight"))?;
+                // Per-tensor dtype: attn_v / ffn_down_exps mix quant types across layers.
+                *dtypes.entry(format!("{name}:{:?}", q.dtype())).or_default() += 1;
+                wrap(q)
+            };
+            let (q, k, v, o) = (proj("attn_q")?, proj("attn_k")?, proj("attn_v")?, proj("attn_output")?);
+            let mut qk = |name: &str| -> Result<RmsNorm> {
+                let n = RmsNorm::from_qtensor(tensor(&format!("{p}.{name}.weight"))?, eps)?;
+                if n.weight.dims() != [hd] {
+                    return Err(fail(format!(
+                        "{p}.{name}.weight: expected per-head q/k norm of shape [{hd}], got {:?}",
+                        n.weight.dims()
+                    )));
+                }
+                Ok(n)
+            };
+            let qk_norm = QkNorm::PerHead(qk("attn_q_norm")?, qk("attn_k_norm")?);
+
+            let router_w = tensor(&format!("{p}.ffn_gate_inp.weight"))?.dequantize(device)?.to_dtype(DType::F32)?;
+            if router_w.dims() != [num_experts, hidden] {
+                return Err(fail(format!(
+                    "{p}.ffn_gate_inp.weight is {:?}, expected [{num_experts}, {hidden}]",
+                    router_w.dims()
+                )));
+            }
+            let router = MaybeQuantizedLinear::QMatMul(QMatMul::Tensor(router_w));
+            let mut exps = |name: &str| -> Result<Arc<candle_core::quantized::QTensor>> {
+                let q = tensor(&format!("{p}.{name}.weight"))?;
+                *dtypes.entry(format!("{name}:{:?}", q.dtype())).or_default() += 1;
+                Ok(Arc::new(q))
+            };
+            let experts = moe::ExpertWeights::gguf_stacked(exps("ffn_gate_exps")?, exps("ffn_up_exps")?, exps("ffn_down_exps")?)
+                .map_err(|e| fail(format!("{p}: {e}")))?;
+            if let moe::ExpertWeights::GgufStacked { gate, .. } = &experts {
+                if gate.shape().dims() != [num_experts, expert_ff, hidden] {
+                    return Err(fail(format!(
+                        "{p}.ffn_gate_exps.weight is {:?}, expected [{num_experts}, {expert_ff}, {hidden}]",
+                        gate.shape().dims()
+                    )));
+                }
+            }
+            let mlp = QwenMlp::Moe(MoeBlock::new(
+                i,
+                router,
+                None,
+                router_cfg.clone(),
+                experts,
+                None,
+                Arc::clone(&moe_stats),
+                choice,
+                device,
+            )?);
+            layers.push(QwenMoeLayer {
+                attn_norm: RmsNorm::from_qtensor(tensor(&format!("{p}.attn_norm.weight"))?, eps)?,
+                q,
+                k,
+                v,
+                o,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                qk_norm,
+                clip_qkv: None,
+                ffn_norm: RmsNorm::from_qtensor(tensor(&format!("{p}.ffn_norm.weight"))?, eps)?,
+                mlp,
+                attention: PagedAttentionLayer::with_rope(nh, nkv, hd, cos.clone(), sin.clone(), rope_style),
+            });
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            intermediate_size: expert_ff,
+            num_heads: nh,
+            num_kv_heads: nkv,
+            num_layers,
+            head_size: hd,
+            vocab_size,
+            rms_norm_eps: eps,
+            rope_theta,
+            rope_dim: hd,
+            max_seq_len,
+        };
+        let kinds: Vec<String> = layers
+            .iter()
+            .filter_map(|l| match &l.mlp {
+                QwenMlp::Moe(b) => Some(format!("{:?}", b.executor_kind())),
+                QwenMlp::Dense(_) => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        tracing::info!(
+            "Qwen3Moe model loaded: source=gguf hidden={hidden} heads={nh} kv_heads={nkv} head_size={hd} layers={num_layers} \
+             experts={num_experts} top_k={top_k} expert_ff={expert_ff} norm_topk_prob=true rope_theta={rope_theta} \
+             max_seq={max_seq_len} vocab={vocab_size} executors={kinds:?} dtypes={dtypes:?} quantization={quantization}"
+        );
+        Ok(Self {
+            variant: QwenMoeVariant::Qwen3Moe,
+            embed_table,
+            layers,
+            norm,
+            lm_head,
+            config,
+            moe_stats,
+            expert_store: None,
+            host_embed: false,
+        })
+    }
+
+    /// Rope style of every layer (tests).
+    #[cfg(test)]
+    pub(crate) fn rope_styles(&self) -> Vec<RopeStyle> {
+        self.layers.iter().map(|l| l.attention.rope_style).collect()
+    }
+
+    /// Router configuration of every MoE layer (tests).
+    #[cfg(test)]
+    pub(crate) fn moe_router_configs(&self) -> Vec<RouterConfig> {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.mlp {
+                QwenMlp::Moe(b) => Some(b.router_config().clone()),
+                QwenMlp::Dense(_) => None,
+            })
+            .collect()
     }
 
     pub fn variant(&self) -> QwenMoeVariant {

@@ -341,10 +341,10 @@ struct ArchitectureEntry {
 /// Global architecture registry.
 ///
 /// Add new architectures by appending to this array.
-static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[ArchitectureEntry {
-    names: &["llama"],
-    factory: llama_factory,
-}];
+static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
+    ArchitectureEntry { names: &["llama"], factory: llama_factory },
+    ArchitectureEntry { names: &["qwen3moe"], factory: qwen3moe_gguf_factory },
+];
 
 /// Factory wrapper for LlamaModel.
 fn llama_factory(
@@ -354,6 +354,17 @@ fn llama_factory(
     quantization: QuantizationMethod,
 ) -> Result<Box<dyn ModelRunner>> {
     let model = llama::LlamaModel::from_gguf(ct, file, device, quantization)?;
+    Ok(Box::new(model))
+}
+
+/// Factory wrapper for Qwen3-MoE GGUF (`general.architecture = qwen3moe`).
+fn qwen3moe_gguf_factory(
+    ct: gguf_file::Content,
+    file: &mut std::fs::File,
+    device: &Device,
+    quantization: QuantizationMethod,
+) -> Result<Box<dyn ModelRunner>> {
+    let model = qwen_moe::SafetensorsQwenMoeModel::from_gguf(ct, file, device, quantization)?;
     Ok(Box::new(model))
 }
 
@@ -681,6 +692,9 @@ mod tests {
     fn test_supported_architectures() {
         let archs = supported_architectures();
         assert!(archs.contains(&"llama"));
+        assert!(archs.contains(&"qwen3moe"));
+        assert!(find_architecture("qwen3moe").is_some());
+        assert!(find_architecture("Qwen3MoE").is_some());
         assert!(!archs.is_empty());
     }
 
