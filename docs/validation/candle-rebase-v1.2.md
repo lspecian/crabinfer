@@ -76,5 +76,94 @@ lspecian/candle `d6bfeb0bc4b5ba0d27f41bcec59a503c51a249dc` (one commit on top of
 - CLI smoke, Qwen3-0.6B Q4_K_M, `--temperature 0`, Metal (another GPU job was running at the same time): 64 tokens: 272.8 / 278.5 / 285.2 / 270.8 / 266.0 tok/s, peak 1323-1326 MB. 256 tokens: 264.9 / 269.6 / 274.2 tok/s, peak 1324-1326 MB. The `b332035e` binary in the same session: 64 tokens 265.3 / 279.2 tok/s, 256 tokens 270.3 / 271.6 tok/s, peak 1321-1327 MB. Throughput and peak memory are unchanged against 18-04's ~265 tok/s and ~1317 MB. The generated text is byte-identical across pins and runs.
 - Rollback: `git revert 9972715 768c459` restores the `b332035e` pin and the fresh-`MTLBuffer` token map.
 
+## Follow-up pin: 38147e97 (Metal arg_sort above 1024; qwen3moe clear_kv_cache; host-wait counter)
+lspecian/candle `38147e97a12040ce12dbfe2ff4a37408170e1a77` is 5 commits on top of `91dc258305bed5fc26ea3ab1e61afed4532324e4` (v1.2-rebase, pushed fast-forward twice; the intermediate pin `1fac4a42` lasted one crabinfer commit). Phase 21-02.
+
+| Fork commit | Change |
+|---|---|
+| `a89dd999` | metal: arg_sort correct for any last-dim size |
+| `1925558c` | transformers: `GGUFQWenMoE::clear_kv_cache` |
+| `c3ce75e8` | metal: count host waits (`MetalDevice::host_wait_count`) |
+| `1fac4a42` | metal: keep pooled buffers across readbacks (`CANDLE_METAL_POOL_RETAIN_BYTES`); batch residency removals; `MetalDevice::fresh_allocation_count` |
+| `38147e97` | metal: drop the readback retention budget again; keep the batched removals and the miss counter |
+
+**Bugs.**
+- The Metal `arg_sort_last_dim` / `sort_last_dim` (`call_arg_sort`) runs one threadgroup of `ncols_pad` threads per row, and Apple caps threadgroups at 1024 threads. For last dims above 1024 it returned a wrong order with no error.
+  - On `91dc2583`, all 84 n > 1024 cases of the new test failed: n in {1025, 1500, 2048, 4097, 8192, 16384, 65536} x rows {1, 3} x asc/desc x {f32 with duplicates, u32 in [0, 128), f16}.
+  - The indices were not even permutations.
+  - All n <= 1024 cases passed.
+- The multi-block `call_mlx_arg_sort` (unused before this pin) had two bugs of its own:
+  - The merge kernel was always the `float32` instantiation, so it gave wrong orders for u32/f16/bf16/u8/i64.
+  - The final index copy used the value dtype's `copy2d` kernel instead of u32, which left half the index bytes unwritten for f16/bf16.
+
+  With the dispatch fix but the old helper, u32 at n = 4097 already sorted wrongly.
+- `GGUFQWenMoE` had no `clear_kv_cache`, so a second prompt at offset 0 attended over the stale cache (`broadcast_add` shape mismatch). 19-02c deferred item 12.
+
+**Fixes.**
+- Sort dispatch (`candle-core/src/sort.rs`):
+
+  | Last dim (padded) | Dtype | Path |
+  |---|---|---|
+  | <= 1024 | any with a bitonic kernel | Bitonic `call_arg_sort`, unchanged and byte-identical. Routers with E = 128/256 and Phase 22's sorts stay on this path. |
+  | > 1024 | U8, U32, I64, F16, BF16, F32 | `call_mlx_arg_sort`, a multi-block merge sort (ascending). Descending is the ascending sort with each row's index order reversed (`index_select`, in `Tensor::arg_sort_last_dim`), so ties and NaN placement are the reverse of ascending. |
+  | > 1024 | F64, I16, I32 and others | `bail!("Metal arg_sort: last dim {n} > 1024 is not supported for {dtype:?}")` |
+
+  `call_mlx_arg_sort` now:
+  - uses the value dtype in the merge kernel name;
+  - always copies the indices with `copy2d` u32;
+  - errors when the block count would not fit one partition threadgroup (more than 1023 blocks, i.e. n above about 4.19M).
+- `clear_kv_cache`: `GGUFQWenMoE` -> layer -> attention -> `ConcatKvCache::reset()`.
+- Wait counter:
+  - `Commands` has a relaxed `AtomicU64`. It is incremented on every call of `flush_and_wait` (so `wait_until_completed` / `synchronize`) and of `flush_and_wait_current`. These are the only paths that block the CPU on GPU completion; all of them go through `ensure_completed`.
+  - It counts calls, whether or not work was pending.
+  - API: `MetalDevice::host_wait_count() -> u64` (per device / command queue) and `Commands::host_wait_count()`.
+  - Because it is per device, tests do not need `--test-threads=1` unless they share a device.
+- Pool: `drop_unused_buffers` removes swept buffers from the residency set in one commit instead of one per buffer. `MetalDevice::fresh_allocation_count()` counts pool misses. The pool policy itself (every readback sweeps unused buffers) is the same as on `91dc2583`. A retention budget (`1fac4a42`) was tried and removed; see the 21-02 SUMMARY.
+
+**Fork tests (M4 Max, `--features metal`).**
+- `tests/metal_sort.rs`: 3 passed. It covers the matrix above, offset (narrowed) inputs, and checks that F64/I32/I16 above 1024 error.
+- `tests/metal_host_waits.rs`: 1 passed. Enqueue-only work (matmul, unary chain, argsort, an upload) leaves the count unchanged; `to_vec1` and `synchronize` each raise it.
+- `tests/metal_pool_reuse.rs`: 1 passed. Pool-miss counter: reuse between readbacks, and a miss after a readback or `synchronize`.
+- `candle-transformers --test quantized_embedding quantized_qwen3_moe_clear_kv_cache_cpu`: passes. On CPU, with a dense `expert_count = 0` tiny GGUF in a `Cursor`, it runs forward, one more token, clear, then forward again, and the logits are equal. Without the reset it fails.
+- Suites:
+  - `cargo test -p candle-core --features metal`: 376 passed. Only the 3 known failures remain: `meshgrid_with_empty_axis_metal`, `conv2d_grad_noncontiguous_kernel_metal`, `index_select_strided_ids_grad_metal`.
+  - `--test metal_indexed_moe`: 5 passed.
+  - candle-metal-kernels: 61 passed, including `mlx_sort`.
+  - candle-nn metal: 86 passed.
+  - candle-transformers `quantized_qwen3_moe`: 1 passed; `--features metal --test metal_moe --test quantized_embedding`: 6 passed.
+  - `cargo check -p candle-core --no-default-features`: OK.
+
+  The candle-nn and kernels results are from `1fac4a42`; `38147e97` only changes `metal_backend/device.rs` and one candle-core test.
+
+**crabinfer.**
+- `9270020` and `ca41e8d` build: each changes only the 5 `rev` lines and the candle source lines of both lockfiles. `cargo update -p candle-core` also reshuffled `windows-sys` picks, so the lockfile candle lines were rewritten in place instead. `cargo metadata --locked` is OK for both lockfiles.
+- `db2d7f5` test: `crabinfer-core/tests/metal_moe_sort.rs`, both tests local-only:
+  - `metal_sort_over_1024_matches_cpu`: u32 routing ids of length T*8 (T in {129, 300, 1024}) ascending; f32 `[3, 1025]` / `[3, 4096]` descending.
+  - `metal_wait_counter_counts_readbacks`.
+- `scripts/check-candle-pin.sh`: `candle pin OK: 38147e97...` for both lockfiles.
+- Test results on `38147e97`:
+  - `cargo test --workspace --locked`: 45 binaries, 1933 passed, 0 failed, 58 ignored.
+  - `--test metal_moe_sort -- --ignored`: 2 passed.
+  - `scripts/metal-local.sh`: green, 11/11 lib tests plus all integration tests.
+  - `cargo build --release --locked -p crabinfer-cli`: OK.
+- On `1fac4a42`, `metal-local.sh` failed `metal_engine_default_dtype_f16_deterministic` with `Overloaded` at `metal_engine.rs:155`.
+  - This is the known admission race (20-VERIFICATION, deferred item 8): `in_flight` is released one step after the terminal token.
+  - It also failed with `CANDLE_METAL_POOL_RETAIN_BYTES=0`, i.e. with the old allocator behaviour. The machine load average was 75-100.
+  - No determinism assertion fired.
+- Decode tok/s, Qwen3-Coder-30B-A3B Q4_K_M, `scripts/metal-moe-gate.sh` MODE=bench:
+  - The binaries are line-table release builds of `91dc2583` (21-01b's profile binary) and `38147e97`, run interleaved.
+  - All runs had other projects' `cargo test`/`build` running at some point and are labelled `contended=1`.
+  - Results:
+
+    | Binary | Short medians (3 runs each) | 1k medians |
+    |---|---|---|
+    | `91dc2583` | 53.42 / 42.86 / 58.36 | 50.97 / 36.70 / 49.63 |
+    | `38147e97` | 49.53 / 55.01 | 33.29 / 47.65 |
+
+    A third `38147e97` bench hit Metal out-of-memory while another executor's 7B f32 server was loading, and is discarded.
+  - The difference is within the run-to-run noise (single runs ranged 18-72 tok/s).
+  - Every run: 48/48 IndexedGguf, `host_syncs_total=0`, `nonfinite=0`, `llama_prefix_match_chars=151`.
+- Rollback: `git revert ca41e8d db2d7f5 9270020` restores the `91dc2583` pin.
+
 ## Rollback
 `git revert c2f74f8 5881c55 b691f99 a78a6a5` (newest first) restores the `f1bc1bba` pin. `b691f99` (Metal port) does not compile against the old candle and `c2f74f8` targets cudarc 0.19.10's bindings, so they have to be reverted together with `a78a6a5`; the test commit `5881c55` depends on the port. Tag `crabinfer-v1.1-base` keeps `f1bc1bba` reachable on lspecian/candle.
