@@ -724,6 +724,157 @@ fn dispatch_paged_attention_v2(
     Ok(())
 }
 
+// ─── Qwen4 QSA decode attention (23-10b) ────────────────────────────────
+
+const QSA_PAGED_ATTENTION_SOURCE: &str = include_str!("qsa_paged_attention.metal");
+
+/// Decode attention over the paged cache restricted to the selected QSA
+/// blocks (`qsa_paged_attention.metal` pass 1, then the V2 reduce of
+/// `paged_attention.metal`). Everything stays on the GPU: the selection
+/// arrives as a device mask, so there is no readback.
+///
+/// - `output`: `[num_seqs, num_heads, head_size]`, `query`'s dtype
+/// - `query`: `[num_seqs, num_heads, head_size]`, contiguous, cache dtype
+/// - `block_tables` `[num_seqs, max_blocks]` i32, `context_lens` `[num_seqs]` i32
+///   (a row = one decode query at position `context_len - 1`)
+/// - `block_mask`: `[num_seqs, mask_stride]` f32, `> 0` = complete QSA block
+///   (`ratio` tokens) selected; the incomplete tail is always attended
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_paged_attention(
+    output: &Tensor,
+    query: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    block_mask: &Tensor,
+    ratio: usize,
+    config: &PagedAttentionConfig,
+) -> Result<()> {
+    let device = get_metal_device(query)?;
+    let dtype = query.dtype();
+    let head_size = config.head_size.value();
+    let (num_seqs, num_heads, hs) = query.dims3()?;
+    if hs != head_size || !query.is_contiguous() || !block_mask.is_contiguous() || block_mask.dtype() != DType::F32 {
+        candle_core::bail!("qsa_paged_attention: query [S, H, {head_size}] and an f32 block mask must be contiguous");
+    }
+    if key_cache.dtype() != dtype || value_cache.dtype() != dtype {
+        candle_core::bail!("qsa_paged_attention: query {dtype:?} vs cache {:?}", key_cache.dtype());
+    }
+    let (mask_rows, mask_stride) = block_mask.dims2()?;
+    if mask_rows != num_seqs || ratio == 0 {
+        candle_core::bail!("qsa_paged_attention: mask rows {mask_rows} for {num_seqs} sequences (ratio {ratio})");
+    }
+    let dtype_str = match dtype {
+        DType::F32 => "float",
+        DType::F16 => "half",
+        d => candle_core::bail!("qsa_paged_attention: unsupported dtype {d:?}"),
+    };
+    if !matches!(head_size, 16 | 256) {
+        candle_core::bail!("qsa_paged_attention: head size {head_size} not instantiated (16, 256)");
+    }
+    let max_blocks_per_seq = block_tables.dims()[1];
+    let max_num_partitions = config.max_context_len.div_ceil(PARTITION_SIZE).max(1);
+    let tg_bytes = v2_shared_mem_size(config.max_context_len, head_size) + STATIC_SCRATCH_BYTES;
+    let tg_limit = device.metal_device().as_ref().maxThreadgroupMemoryLength();
+    if tg_bytes > tg_limit {
+        candle_core::bail!("qsa_paged_attention: {tg_bytes} bytes of threadgroup memory > device limit {tg_limit}");
+    }
+
+    let exp_sums = Tensor::zeros((num_seqs, num_heads, max_num_partitions), DType::F32, query.device())?;
+    let max_logits = Tensor::zeros((num_seqs, num_heads, max_num_partitions), DType::F32, query.device())?;
+    let tmp_output = Tensor::zeros((num_seqs, num_heads, max_num_partitions, head_size), dtype, query.device())?;
+
+    let pipeline = kernels().get_pipeline(
+        device.metal_device(),
+        QSA_PAGED_ATTENTION_SOURCE,
+        &format!("qsa_paged_attention_{dtype_str}_hs{head_size}"),
+    )?;
+    let guard = device.command_encoder()?;
+    let encoder: &ComputeCommandEncoder = guard.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    let q_stride = (num_heads * head_size) as i32;
+    let kv_block_stride = (config.num_kv_heads * head_size * BLOCK_SIZE) as i32;
+    let kv_head_stride = (head_size * BLOCK_SIZE) as i32;
+    {
+        let buf = |t: &Tensor| -> Result<(candle_metal_kernels::metal::Buffer, usize)> {
+            let (s, l) = t.storage_and_layout();
+            match &*s {
+                candle_core::Storage::Metal(m) => Ok((m.buffer().clone(), l.start_offset() * t.dtype().size_in_bytes())),
+                _ => candle_core::bail!("qsa_paged_attention: expected Metal tensors"),
+            }
+        };
+        let (to_buf, to_off) = buf(&tmp_output)?;
+        let (q_buf, q_off) = buf(query)?;
+        let (kc_buf, kc_off) = buf(key_cache)?;
+        let (vc_buf, vc_off) = buf(value_cache)?;
+        let (bt_buf, bt_off) = buf(block_tables)?;
+        let (cl_buf, cl_off) = buf(context_lens)?;
+        let (es_buf, es_off) = buf(&exp_sums)?;
+        let (ml_buf, ml_off) = buf(&max_logits)?;
+        let (bm_buf, bm_off) = buf(block_mask)?;
+        encoder.set_output_buffer(0, Some(&to_buf), to_off);
+        encoder.set_input_buffer(1, Some(&q_buf), q_off);
+        encoder.set_input_buffer(2, Some(&kc_buf), kc_off);
+        encoder.set_input_buffer(3, Some(&vc_buf), vc_off);
+        encoder.set_input_buffer(4, Some(&bt_buf), bt_off);
+        encoder.set_input_buffer(5, Some(&cl_buf), cl_off);
+        set_bytes(encoder, 6, &(config.num_kv_heads as i32));
+        set_bytes(encoder, 7, &config.scale);
+        set_bytes(encoder, 8, &(max_blocks_per_seq as i32));
+        set_bytes(encoder, 9, &q_stride);
+        set_bytes(encoder, 10, &kv_block_stride);
+        set_bytes(encoder, 11, &kv_head_stride);
+        encoder.set_output_buffer(12, Some(&es_buf), es_off);
+        encoder.set_output_buffer(13, Some(&ml_buf), ml_off);
+        set_bytes(encoder, 14, &(max_num_partitions as i32));
+        encoder.set_input_buffer(15, Some(&bm_buf), bm_off);
+        set_bytes(encoder, 16, &(mask_stride as i32));
+        set_bytes(encoder, 17, &(ratio as i32));
+    }
+    encoder.set_threadgroup_memory_length(0, v2_shared_mem_size(config.max_context_len, head_size));
+    encoder.dispatch_thread_groups(
+        MTLSize { width: num_heads, height: num_seqs, depth: max_num_partitions },
+        MTLSize { width: NUM_THREADS, height: 1, depth: 1 },
+    );
+    drop(guard);
+
+    // Pass 2: the unchanged V2 reduce.
+    let reduce = kernels().get_pipeline(
+        device.metal_device(),
+        PAGED_ATTENTION_SOURCE,
+        &format!("paged_attention_v2_reduce_{dtype_str}_hs{head_size}"),
+    )?;
+    let guard2 = device.command_encoder()?;
+    let encoder2: &ComputeCommandEncoder = guard2.as_ref();
+    encoder2.set_compute_pipeline_state(&reduce);
+    {
+        let (o_store, o_layout) = output.storage_and_layout();
+        let (es_store, _) = exp_sums.storage_and_layout();
+        let (ml_store, _) = max_logits.storage_and_layout();
+        let (to_store, _) = tmp_output.storage_and_layout();
+        let (cl_store, cl_layout) = context_lens.storage_and_layout();
+        let o_buf = match &*o_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let es_buf = match &*es_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let ml_buf = match &*ml_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let to_buf = match &*to_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        let cl_buf = match &*cl_store { candle_core::Storage::Metal(s) => s.buffer(), _ => candle_core::bail!("Metal") };
+        encoder2.set_output_buffer(0, Some(o_buf), o_layout.start_offset() * dtype.size_in_bytes());
+        encoder2.set_input_buffer(1, Some(es_buf), 0);
+        encoder2.set_input_buffer(2, Some(ml_buf), 0);
+        encoder2.set_input_buffer(3, Some(to_buf), 0);
+        encoder2.set_input_buffer(4, Some(cl_buf), cl_layout.start_offset() * context_lens.dtype().size_in_bytes());
+        set_bytes(encoder2, 5, &(max_num_partitions as i32));
+        set_bytes(encoder2, 6, &(num_heads as i32));
+    }
+    encoder2.set_threadgroup_memory_length(0, (2 * max_num_partitions * 4).next_multiple_of(16));
+    encoder2.dispatch_thread_groups(
+        MTLSize { width: num_heads, height: num_seqs, depth: 1 },
+        MTLSize { width: NUM_THREADS, height: 1, depth: 1 },
+    );
+    Ok(())
+}
+
 // ─── Utility ─────────────────────────────────────────────────────────────
 
 /// Static threadgroup arrays in the paged-attention kernel
