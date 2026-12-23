@@ -1052,6 +1052,12 @@ fn load_serving_pool(
     let resolved_serving_dtype = crabinfer_core::serving::quantization::resolve_serving_dtype(
         serving_dtype, &device,
     ).map_err(|e| format!("Dtype resolution failed: {e}"))?;
+    // Fail fast on a KV data dtype the device's kernels cannot run (BF16 on
+    // Metal) before the weight load; build_engine checks it again.
+    crabinfer_core::serving::quantization::check_kv_dtype_for_device(
+        kv_cache_dtype.resolve(resolved_serving_dtype),
+        &device,
+    )?;
 
     let mut profile_info: Option<ProfileLoad> = None;
     // Weight VRAM: free device memory just before the model load (12-08).

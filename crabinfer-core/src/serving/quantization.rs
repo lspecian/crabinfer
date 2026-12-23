@@ -413,7 +413,8 @@ impl KvCacheSpec {
 /// `Auto` selects the best dtype for the detected hardware:
 /// - CUDA sm_80+ (Ampere, Hopper): BF16
 /// - CUDA sm_70+ (Volta, Turing): F16
-/// - CPU / Metal / older CUDA: F32
+/// - Metal: F16 (the Metal kernels are F32/F16 only; BF16 is refused)
+/// - CPU / older CUDA: F32
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServingDType {
     /// Automatically select the best dtype for the device.
@@ -500,14 +501,25 @@ fn detect_best_dtype(_device: &Device) -> DType {
 ///   Returns an error with a helpful suggestion if not.
 /// - `BF16` on non-CUDA: allowed (candle CPU supports BF16).
 /// - `F16`/`F32`: always honoured without hardware checks.
+/// - Metal: see [`metal_serving_dtype`] (`Auto` -> F16, `BF16` refused).
 pub fn resolve_serving_dtype(dtype: ServingDType, device: &Device) -> Result<DType> {
+    if device.is_metal() {
+        let d = metal_serving_dtype(dtype)?;
+        if dtype == ServingDType::Auto {
+            tracing::info!(
+                "Auto-selecting serving dtype: F16 (Metal: kernels support F32/F16; F16 is the Metal default)"
+            );
+        }
+        tracing::info!("Serving dtype: {:?}", d);
+        return Ok(d);
+    }
     let resolved = match dtype {
         ServingDType::Auto => {
             let best = detect_best_dtype(device);
             let rationale = match best {
                 DType::BF16 => "CUDA sm_80+ detected — using BF16 (Ampere+ native)",
                 DType::F16 => "CUDA sm_70+ detected — using F16",
-                _ => "CPU/Metal or old CUDA — using F32",
+                _ => "CPU or old CUDA — using F32",
             };
             tracing::info!("Auto-selecting serving dtype: {:?} ({})", best, rationale);
             best
@@ -544,6 +556,42 @@ pub fn resolve_serving_dtype(dtype: ServingDType, device: &Device) -> Result<DTy
 
     tracing::info!("Serving dtype: {:?}", resolved);
     Ok(resolved)
+}
+
+/// Serving dtype policy on Metal (device-free so it is testable anywhere).
+///
+/// The Metal paged-attention, reshape_and_cache and gather_kv kernels are
+/// F32/F16 only, so `Auto` resolves to F16 and `BF16` is refused up front
+/// (before the weight load) instead of failing inside a kernel.
+pub fn metal_serving_dtype(requested: ServingDType) -> Result<DType> {
+    match requested {
+        ServingDType::Auto | ServingDType::F16 => Ok(DType::F16),
+        ServingDType::F32 => Ok(DType::F32),
+        ServingDType::BF16 => Err(candle_core::Error::Msg(
+            "--dtype bf16 is not supported on Metal: the Metal paged-attention kernels are \
+             F32/F16 only; use --dtype f16 (the Metal default) or --dtype f32"
+                .to_string(),
+        )),
+    }
+}
+
+/// Refuse KV-cache data dtypes the device's kernels cannot handle.
+///
+/// On Metal a BF16 KV cache is refused (F32/F16 kernels). Quantized (U8) KV
+/// data dtypes are refused on Metal by `check_kv_quant_supported`; this only
+/// covers the float modes. Everything else is accepted unchanged.
+pub fn check_kv_dtype_for_device(
+    kv_data_dtype: DType,
+    device: &Device,
+) -> std::result::Result<(), String> {
+    if device.is_metal() && kv_data_dtype == DType::BF16 {
+        return Err(
+            "--kv-cache-dtype bf16 is not supported on Metal (F32/F16 kernels); \
+             use --kv-cache-dtype auto or f16"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Returns `true` for weight tensor names that must remain in full precision (F32)
@@ -2257,6 +2305,46 @@ mod serving_dtype_tests {
     fn test_resolve_serving_dtype_explicit_f32() {
         let result = resolve_serving_dtype(ServingDType::F32, &Device::Cpu).unwrap();
         assert_eq!(result, candle_core::DType::F32);
+    }
+
+    #[test]
+    fn metal_serving_dtype_policy() {
+        use candle_core::DType;
+        assert_eq!(metal_serving_dtype(ServingDType::Auto).unwrap(), DType::F16);
+        assert_eq!(metal_serving_dtype(ServingDType::F16).unwrap(), DType::F16);
+        assert_eq!(metal_serving_dtype(ServingDType::F32).unwrap(), DType::F32);
+        let msg = metal_serving_dtype(ServingDType::BF16).unwrap_err().to_string();
+        assert!(msg.contains("--dtype bf16 is not supported on Metal"), "{msg}");
+        assert!(msg.contains("F32/F16 only"), "{msg}");
+        assert!(msg.contains("--dtype f16"), "{msg}");
+        assert!(msg.contains("--dtype f32"), "{msg}");
+    }
+
+    #[test]
+    fn check_kv_dtype_for_device_cpu_allows_bf16() {
+        use candle_core::DType;
+        for dt in [DType::BF16, DType::F16, DType::F32, DType::U8] {
+            assert!(check_kv_dtype_for_device(dt, &Device::Cpu).is_ok(), "{dt:?}");
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+    fn metal_resolve_serving_dtype_auto_is_f16() {
+        use candle_core::DType;
+        let Some(metal) = crate::serving::testing::metal_test_device() else {
+            return;
+        };
+        assert_eq!(resolve_serving_dtype(ServingDType::Auto, &metal).unwrap(), DType::F16);
+        assert_eq!(resolve_serving_dtype(ServingDType::F16, &metal).unwrap(), DType::F16);
+        assert_eq!(resolve_serving_dtype(ServingDType::F32, &metal).unwrap(), DType::F32);
+        let err = resolve_serving_dtype(ServingDType::BF16, &metal).unwrap_err().to_string();
+        assert!(err.contains("not supported on Metal"), "{err}");
+        let kv_err = check_kv_dtype_for_device(DType::BF16, &metal).unwrap_err();
+        assert!(kv_err.contains("--kv-cache-dtype bf16 is not supported on Metal"), "{kv_err}");
+        assert!(check_kv_dtype_for_device(DType::F16, &metal).is_ok());
+        assert!(check_kv_dtype_for_device(DType::F32, &metal).is_ok());
     }
 }
 
