@@ -24,7 +24,7 @@ cpu-only = ["crabinfer-core/cpu-only"]
 crabinfer-core = { path = "../crabinfer-core", default-features = false, features = ["providers"] }
 
 # Candle (for GGUF loading in serving engine path)
-candle-core = { git = "https://github.com/lspecian/candle", branch = "ios-metal-fix" }
+candle-core = { workspace = true }
 
 # Tokenizer (for serving engine path)
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

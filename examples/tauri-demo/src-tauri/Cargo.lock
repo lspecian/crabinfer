@@ -467,6 +467,7 @@ dependencies = [
 [[package]]
 name = "candle-core"
 version = "0.9.2"
+source = "git+https://github.com/lspecian/candle?rev=f1bc1bbab325d39ea76331fcd761e78ed70b90fb#f1bc1bbab325d39ea76331fcd761e78ed70b90fb"
 dependencies = [
  "byteorder",
  "candle-metal-kernels",
@@ -492,6 +493,7 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.9.2"
+source = "git+https://github.com/lspecian/candle?rev=f1bc1bbab325d39ea76331fcd761e78ed70b90fb#f1bc1bbab325d39ea76331fcd761e78ed70b90fb"
 dependencies = [
  "half",
  "objc2",
@@ -505,6 +507,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.9.2"
+source = "git+https://github.com/lspecian/candle?rev=f1bc1bbab325d39ea76331fcd761e78ed70b90fb#f1bc1bbab325d39ea76331fcd761e78ed70b90fb"
 dependencies = [
  "candle-core",
  "candle-metal-kernels",
@@ -521,6 +524,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.9.2"
+source = "git+https://github.com/lspecian/candle?rev=f1bc1bbab325d39ea76331fcd761e78ed70b90fb#f1bc1bbab325d39ea76331fcd761e78ed70b90fb"
 dependencies = [
  "byteorder",
  "candle-core",
@@ -538,6 +542,7 @@ dependencies = [
 [[package]]
 name = "candle-ug"
 version = "0.9.2"
+source = "git+https://github.com/lspecian/candle?rev=f1bc1bbab325d39ea76331fcd761e78ed70b90fb#f1bc1bbab325d39ea76331fcd761e78ed70b90fb"
 dependencies = [
  "ug",
  "ug-metal",
@@ -7281,7 +7286,3 @@ checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "candle-flash-attn"
-version = "0.9.2"

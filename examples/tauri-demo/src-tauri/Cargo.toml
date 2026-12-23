@@ -42,13 +42,6 @@ lto = "thin"
 strip = true
 opt-level = 3
 
-# Standalone workspace (not a member of the root workspace), so it repeats the
-# root's candle [patch]: the candle fork is checked out as a sibling of the repo.
+# Standalone workspace (not a member of the root workspace). candle comes in only
+# through the crabinfer-core path dependency, which inherits the root's rev pin.
 [workspace]
-
-[patch."https://github.com/lspecian/candle"]
-candle-core = { path = "../../../../candle/candle-core" }
-candle-nn = { path = "../../../../candle/candle-nn" }
-candle-transformers = { path = "../../../../candle/candle-transformers" }
-candle-metal-kernels = { path = "../../../../candle/candle-metal-kernels" }
-candle-flash-attn = { path = "../../../../candle/candle-flash-attn" }
