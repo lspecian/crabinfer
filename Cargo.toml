@@ -12,8 +12,8 @@ opt-level = 3
 # `cargo update -p candle-core` here and in examples/tauri-demo/src-tauri.
 # Local hacking: see .cargo/config.toml.example.
 [workspace.dependencies]
-candle-core = { git = "https://github.com/lspecian/candle", rev = "d6bfeb0bc4b5ba0d27f41bcec59a503c51a249dc" }
-candle-nn = { git = "https://github.com/lspecian/candle", rev = "d6bfeb0bc4b5ba0d27f41bcec59a503c51a249dc" }
-candle-transformers = { git = "https://github.com/lspecian/candle", rev = "d6bfeb0bc4b5ba0d27f41bcec59a503c51a249dc" }
-candle-metal-kernels = { git = "https://github.com/lspecian/candle", rev = "d6bfeb0bc4b5ba0d27f41bcec59a503c51a249dc" }
-candle-flash-attn = { git = "https://github.com/lspecian/candle", rev = "d6bfeb0bc4b5ba0d27f41bcec59a503c51a249dc" }
+candle-core = { git = "https://github.com/lspecian/candle", rev = "91dc258305bed5fc26ea3ab1e61afed4532324e4" }
+candle-nn = { git = "https://github.com/lspecian/candle", rev = "91dc258305bed5fc26ea3ab1e61afed4532324e4" }
+candle-transformers = { git = "https://github.com/lspecian/candle", rev = "91dc258305bed5fc26ea3ab1e61afed4532324e4" }
+candle-metal-kernels = { git = "https://github.com/lspecian/candle", rev = "91dc258305bed5fc26ea3ab1e61afed4532324e4" }
+candle-flash-attn = { git = "https://github.com/lspecian/candle", rev = "91dc258305bed5fc26ea3ab1e61afed4532324e4" }

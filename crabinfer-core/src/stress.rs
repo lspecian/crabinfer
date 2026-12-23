@@ -126,6 +126,7 @@ impl CrabInferEngine {
                 let old_model = self.model.lock_recover().take();
                 *self.model_info.lock_recover() = None;
                 *self.streaming.lock_recover() = None;
+                self.stream_active.store(false, std::sync::atomic::Ordering::SeqCst);
                 *self.last_stats.lock_recover() = None;
                 if let Some(loaded) = old_model {
                     drop(loaded);

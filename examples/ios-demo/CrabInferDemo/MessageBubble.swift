@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct MessageBubble: View {
-    let message: ChatMessage
+    let message: DemoChatMessage
 
     var body: some View {
         HStack {

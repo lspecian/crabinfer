@@ -153,6 +153,7 @@ enum CrabInferError {
     "DownloadFailed",
     "IntegrityCheckFailed",
     "StorageError",
+    "Suspended",
 };
 
 // The main inference engine
@@ -195,6 +196,21 @@ interface CrabInferEngine {
     
     // Check if a model is loaded
     boolean is_model_loaded();
+
+    // Stop the running generation within a couple of tokens. Lock-free:
+    // safe to call from the main thread while a token is being generated.
+    void cancel();
+
+    // App going to background: cancel, wait up to timeout_ms for the forward
+    // pass to finish, drain the Metal queue. Returns true if idle in time.
+    // While suspended, next_token/complete/load_model throw Suspended.
+    boolean suspend(u32 timeout_ms);
+
+    // App back in foreground: lift the suspend gate.
+    void resume();
+
+    // Whether suspend() is in effect (lock-free).
+    boolean is_suspended();
 
     // Get current Metal GPU memory allocation in bytes
     u64 metal_allocated_bytes();

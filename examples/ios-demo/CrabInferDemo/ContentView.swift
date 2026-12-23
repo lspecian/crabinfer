@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
-    @StateObject private var vm = InferenceViewModel()
+    @ObservedObject var vm: InferenceViewModel
     @State private var showModelSheet = false
     @State private var showSplash = true
 
@@ -27,12 +27,14 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onChange(of: vm.isReady) { ready in
+        .onChange(of: vm.isReady) { _, ready in
             if ready {
                 withAnimation(.easeOut(duration: 0.4)) {
                     showSplash = false
                 }
-                if !vm.isModelLoaded {
+                // The smoke runner loads the model itself; no sheet over it.
+                let smokeMode = ProcessInfo.processInfo.environment["CRABINFER_SMOKE_MODEL_ID"] != nil
+                if !vm.isModelLoaded && !smokeMode {
                     showModelSheet = true
                 }
             }
