@@ -72,7 +72,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           N=$(cargo test --locked -p crabinfer-core --features metal,providers --tests -- --list --ignored 2>/dev/null | grep -cE '(^|::)metal_[A-Za-z0-9_]*: test$' || true)
-          MSG="$N Metal GPU tests are local-only and were NOT run on this runner (scripts/metal-local.sh)"
+          MSG="$N Metal GPU tests are local-only: not part of the required gate (advisory run below; full run via scripts/metal-local.sh)"
           echo "$MSG"
           echo "$MSG" >> "$GITHUB_STEP_SUMMARY"
           test "$N" -gt 0

@@ -10,7 +10,7 @@ Branch: v1.2-impl (PR #2, draft)
   `METAL_PROBE usable=true device="Device { raw: <AppleParavirtDevice ...>" compute_ok=true max_abs_diff=0.0000000037252903`
 - Local M4 Max probe line:
   `METAL_PROBE usable=true device="Device { raw: <AGXG16CDevice ...>" compute_ok=true max_abs_diff=0.0000000037252903`
-- Local-only Metal tests (ignored, `metal_` prefix): 1 (`metal_matmul_softmax_matches_cpu_512`).
+- Local-only Metal tests (ignored, `metal_` prefix): 2 (`metal_matmul_softmax_matches_cpu_512`, plus the paged-attention check in `tests/metal_paged_attention.rs`). The CI count step reports the current number.
   CI prints the count and fails if it reaches 0. The advisory step runs them on the runner with `continue-on-error`.
 
 ## CUDA compile check
