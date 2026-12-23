@@ -202,6 +202,7 @@ mod tests {
             tool_call_id: None,
             tool_calls: None,
             name: None,
+            reasoning_content: None,
         }]);
 
         // Create a minimal AppState-like check: both provided should error

@@ -10,6 +10,7 @@ use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::common::ChatMessage;
 use crate::types::openai::{FunctionCall, ResponseFormat, ToolCall, ToolChoice, ToolDefinition};
+use crabinfer_core::chat_template::ReasoningEffort;
 use crabinfer_core::serving::engine_loop::{GeneratedToken, TokenReceiver};
 use crabinfer_core::serving::guided::GuidedConstraint;
 use crabinfer_core::serving::sequence::{FinishReason, SamplingParams};
@@ -36,11 +37,33 @@ pub(crate) fn build_prompt(
     engine: &WorkerPool,
     messages: &[ChatMessage],
 ) -> Result<BuiltPrompt, ServerError> {
+    build_prompt_with(state, engine, messages, ReasoningEffort::default())
+}
+
+/// [`build_prompt`] with a reasoning effort (qwen4 family only; other
+/// families render exactly as [`build_prompt`]).
+pub(crate) fn build_prompt_with(
+    state: &AppState,
+    engine: &WorkerPool,
+    messages: &[ChatMessage],
+    effort: ReasoningEffort,
+) -> Result<BuiltPrompt, ServerError> {
     let architecture = super::openai::resolve_architecture(state);
-    let text = apply_chat_template(&architecture, messages);
-    let tokens = engine
-        .encode(&text)
+    let (text, tokens) = if crate::chat_template::is_qwen4(&architecture) {
+        let pieces = crate::chat_template::qwen4_pieces(messages, effort);
+        let text = crabinfer_core::chat_template::qwen4_pieces_to_string(&pieces);
+        let tokens = crate::chat_template::encode_qwen4_pieces(engine.tokenizer(), &pieces, |s| {
+            engine.encode(s).map_err(|e| e.to_string())
+        })
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+        (text, tokens)
+    } else {
+        let text = apply_chat_template(&architecture, messages);
+        let tokens = engine
+            .encode(&text)
+            .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+        (text, tokens)
+    };
     let pin_prefix_tokens = state.system_prefix.hint(&architecture, messages, &tokens, |s| {
         engine.encode(s).map_err(|e| e.to_string())
     });
@@ -194,6 +217,7 @@ pub(crate) fn prepare_messages(
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }
@@ -207,6 +231,7 @@ pub(crate) fn prepare_messages(
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }
@@ -227,6 +252,7 @@ pub(crate) fn prepare_messages(
                     tool_call_id: None,
                     tool_calls: None,
                     name: None,
+                    reasoning_content: None,
                 });
             }
             "assistant" if msg.tool_calls.is_some() => {
@@ -246,6 +272,7 @@ pub(crate) fn prepare_messages(
                     tool_call_id: None,
                     tool_calls: None,
                     name: None,
+                    reasoning_content: msg.reasoning_content.clone(),
                 });
             }
             _ => {

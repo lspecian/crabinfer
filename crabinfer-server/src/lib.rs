@@ -1111,6 +1111,7 @@ pub(crate) fn chat_template_arch(model_type: &str) -> &'static str {
         "qwen2" | "qwen2_5" => "qwen2",
         "qwen3" | "qwen3_5" => "qwen2", // Qwen3 uses ChatML like Qwen2
         "qwen2_moe" | "qwen3_moe" => "qwen2", // Qwen MoE: ChatML
+        "qwen4_exp" | "qwen4exp" | "qwen4" => "qwen4", // reasoning-effort turn + <think> prompt
         "phi3" | "phi" => "phi3",
         "gemma" | "gemma2" | "gemma3" => "gemma3",
         "mistral" => "mistral",
@@ -1193,8 +1194,13 @@ fn chat_template_family(template: &str) -> Option<&'static str> {
 /// family when present; without one, ChatML control tokens in the vocab
 /// (and no Llama-3 header tokens) mean ChatML. Otherwise `heuristic` (the
 /// architecture-derived name) is kept. Models whose heuristic already renders
-/// ChatML (Qwen) keep their label.
+/// ChatML (Qwen) keep their label. Qwen4 (GGUF `qwen4exp`) is always the
+/// `qwen4` family: its template has ChatML markers, but plain ChatML would drop
+/// the reasoning-effort system turn and the `<think>` generation prompt.
 pub(crate) fn detect_chat_arch(heuristic: &str, chat_template: Option<&str>, vocab_has: impl Fn(&str) -> bool) -> String {
+    if matches!(heuristic, "qwen4exp" | "qwen4_exp" | "qwen4") {
+        return "qwen4".to_string();
+    }
     let family = match chat_template {
         Some(t) => chat_template_family(t),
         None => (vocab_has("<|im_start|>") && !vocab_has("<|start_header_id|>")).then_some("chatml"),
@@ -1287,7 +1293,7 @@ pub(crate) fn safetensors_eos_ids(dir: &std::path::Path, tokenizer: &tokenizers:
 pub(crate) fn resolve_gguf_eos(gguf_eos: Option<u32>, chat_arch: &str, vocab: impl Fn(&str) -> Option<u32>) -> Vec<u32> {
     let mut ids = vec![gguf_eos.or_else(|| heuristic_eos(&vocab)).unwrap_or(2)];
     let end_of_turn = match chat_arch {
-        "chatml" | "qwen2" | "qwen3" => Some("<|im_end|>"),
+        "chatml" | "qwen2" | "qwen3" | "qwen4" => Some("<|im_end|>"),
         "llama" | "llama3" => Some("<|eot_id|>"),
         _ => None,
     };
@@ -3112,6 +3118,7 @@ mod tests {
             tool_call_id: None,
             tool_calls: None,
             name: None,
+            reasoning_content: None,
         }];
         let p = crate::chat_template::apply_chat_template(&super::detect_chat_arch("llama", Some(SMOL_TEMPLATE), none), &msgs);
         assert_eq!(p, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
@@ -3827,5 +3834,41 @@ mod hybrid_gate_tests {
         let legacy = ServerConfig { serving: false, ..c.clone() };
         let e = build_state(&legacy).err().expect("legacy refused").to_string();
         assert!(e.contains("needs the serving engine"), "{e}");
+    }
+}
+
+/// 23-09 (QWN4-04): qwen4exp renders with the `qwen4` chat family.
+#[cfg(test)]
+mod qwen4_chat_arch_tests {
+    use super::*;
+    use crabinfer_core::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
+
+    const QWEN4_JINJA: &str = include_str!("../../crabinfer-core/src/serving/testing/golden/qwen4/chat_template.jinja");
+
+    #[test]
+    fn qwen4_template_chat_arch() {
+        let none = |_: &str| false;
+        let chatml_vocab = |t: &str| t == "<|im_start|>" || t == "<|im_end|>";
+        // The official template has <|im_start|>: it must not downgrade qwen4exp to chatml.
+        assert_eq!(detect_chat_arch("qwen4exp", Some(QWEN4_JINJA), none), "qwen4");
+        assert_eq!(detect_chat_arch("qwen4exp", None, chatml_vocab), "qwen4");
+        assert_eq!(chat_template_arch("qwen4_exp"), "qwen4");
+        // Other architectures with the same markers are unchanged.
+        assert_eq!(detect_chat_arch("llama", Some(QWEN4_JINJA), none), "chatml");
+        assert_eq!(detect_chat_arch("qwen3", Some(QWEN4_JINJA), none), "qwen3");
+        // <|im_end|> stops a qwen4 turn.
+        let vocab = |t: &str| (t == "<|im_end|>").then_some(248046);
+        assert_eq!(resolve_gguf_eos(Some(248046), "qwen4", vocab), vec![248046]);
+        assert_eq!(resolve_gguf_eos(Some(248044), "qwen4", vocab), vec![248044, 248046]);
+        // The fixture GGUF (general.architecture qwen4exp) resolves to qwen4.
+        let d = tempfile::tempdir().unwrap();
+        let spec = write_tiny_qwen4_gguf(d.path(), &TinyQwen4Params::dense_f32()).unwrap();
+        let c = ServerConfig {
+            model_path: spec.gguf_path.to_string_lossy().into_owned(),
+            serving: true,
+            cpu: true,
+            ..ServerConfig::default()
+        };
+        assert_eq!(static_meta::resolve_static_meta(&c).unwrap().chat_template_arch, "qwen4");
     }
 }

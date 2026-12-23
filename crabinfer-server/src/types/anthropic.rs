@@ -161,6 +161,7 @@ impl AnthropicMessage {
             tool_call_id: None,
             tool_calls: None,
             name: None,
+            reasoning_content: None,
         }
     }
 }

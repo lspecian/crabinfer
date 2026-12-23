@@ -35,6 +35,7 @@ fn build_messages(req: &MessagesRequest, state: &AppState) -> Vec<ChatMessage> {
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }

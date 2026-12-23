@@ -547,6 +547,7 @@ fn chat_msgs(system: &str, user: &str) -> Vec<crabinfer_server::types::common::C
         tool_call_id: None,
         tool_calls: None,
         name: None,
+        reasoning_content: None,
     };
     vec![m("system", system), m("user", user)]
 }

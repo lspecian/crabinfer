@@ -357,6 +357,7 @@ fn msg(role: &str, text: String) -> ChatMessage {
         tool_call_id: None,
         tool_calls: None,
         name: None,
+        reasoning_content: None,
     }
 }
 
@@ -462,6 +463,7 @@ fn translate_input(req: &ResponsesRequest) -> Vec<ChatMessage> {
                     tool_call_id: Some(call_id.clone()),
                     tool_calls: None,
                     name: call_names.get(call_id).cloned(),
+                    reasoning_content: None,
                 });
             }
             InputItem::Other => {}
@@ -490,6 +492,7 @@ fn push_tool_call(out: &mut Vec<ChatMessage>, call_id: &str, name: &str, argumen
         tool_call_id: None,
         tool_calls: Some(vec![call]),
         name: None,
+        reasoning_content: None,
     });
 }
 

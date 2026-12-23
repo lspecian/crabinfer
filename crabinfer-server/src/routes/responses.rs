@@ -139,7 +139,7 @@ fn now_secs() -> u64 {
 }
 
 fn system(text: String) -> ChatMessage {
-    ChatMessage { role: "system".into(), content: Some(MessageContent::Text(text)), tool_call_id: None, tool_calls: None, name: None }
+    ChatMessage { role: "system".into(), content: Some(MessageContent::Text(text)), tool_call_id: None, tool_calls: None, name: None, reasoning_content: None }
 }
 
 /// Merge the leading system block into ONE system message: the request's own
@@ -691,7 +691,7 @@ mod tests {
         system(t.to_string())
     }
     fn user(t: &str) -> ChatMessage {
-        ChatMessage { role: "user".into(), content: Some(MessageContent::Text(t.into())), tool_call_id: None, tool_calls: None, name: None }
+        ChatMessage { role: "user".into(), content: Some(MessageContent::Text(t.into())), tool_call_id: None, tool_calls: None, name: None, reasoning_content: None }
     }
 
     #[test]
