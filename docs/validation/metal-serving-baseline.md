@@ -147,4 +147,17 @@ Preemption (20-03):
 | `./build.sh` then `scripts/ios-swift-test.sh --skip-build` | `IOS_SWIFT_TEST result=pass backend=Metal sim="iPhone 17 27.2"` |
 
 ## CI
-Pending push.
+- First push, run https://github.com/lspecian/crabinfer/actions/runs/51280746383 on `60f307e`:
+  - macOS, tauri-demo and cuda-check: success.
+  - Linux: failure. `crabinfer-core/tests/ios_engine_e2e.rs` from Phase 19 calls Darwin-only `libc::proc_pid_rusage` / `rusage_info_v4`, so the test target did not build on Linux.
+  - Fixed in `5b4e515` by compiling that file only on macOS/iOS.
+- Run https://github.com/lspecian/crabinfer/actions/runs/51282575197 on `5b4e515`: all jobs success.
+  - Build & Test (macOS-ARM64, Metal build): success. The hosted probe reported `usable=true` (AppleParavirtDevice, compute_ok=true).
+  - Metal GPU tests (advisory, paravirtual GPU): 16 passed, 0 failed:
+    - core lib: the 10 in-crate `metal_*` tests, including the `metal_engine` parity, preemption and working-set tests;
+    - `metal_paged_attention`: 4 tests, including the V2 reduce stress test;
+    - `metal_gather_kv`: 1 test;
+    - `metal_probe`: 1 test.
+  - Build & Test (Linux-x64, CPU): success.
+  - CUDA compile check (no GPU): success. It compiles the new quantized-embedding code at candle `91dc2583`.
+  - Check Tauri Demo App: success.
