@@ -2115,7 +2115,7 @@ mod int8_cpu_tests {
     use crate::serving::engine_loop::{EngineHandle, ServingEngineConfig, SpecSetup};
     use crate::serving::kernels::detect_backend;
     use crate::serving::models::attention::KV_QUANT_MULTI_ROW_CALLS;
-    use crate::serving::quantization::{KVCacheDType, QuantizationMethod};
+    use crate::serving::quantization::{KVCacheDType, QuantizationMethod, ServingDType};
     use crate::serving::safetensors_loader::load_model_from_safetensors;
     use crate::serving::sequence::FinishReason;
     use crate::serving::speculative::{SpeculativeConfig, SpeculativeState};
@@ -2164,55 +2164,150 @@ mod int8_cpu_tests {
         assert!(cos >= 0.999, "last-position cosine {cos}");
     }
 
-    fn engine_cfg() -> ServingEngineConfig {
-        ServingEngineConfig {
-            max_num_seqs: 8,
-            max_num_batched_tokens: 256,
-            block_size: 16,
-            num_kv_cache_blocks: Some(64),
-            enable_prefix_cache: false,
-            enforce_eager: true,
-            kv_cache_dtype: KVCacheDType::Int8,
-            ..ServingEngineConfig::default()
+    /// Engine knobs for [`start_engine_on`] / [`run_engine_on`] (22-02: shared
+    /// by the CPU int8 tests and the Metal int8 tests).
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct EngineOpts {
+        pub fixture: TinyLlamaSpec,
+        pub dtype: ServingDType,
+        pub kv: KVCacheDType,
+        pub num_blocks: usize,
+        /// `max_num_batched_tokens` (the per-step token budget; below the
+        /// prompt length the prefill is chunked).
+        pub step_budget: usize,
+        pub prefix_cache: bool,
+        pub max_tokens: usize,
+        /// Submit each prompt only after the previous one finished.
+        pub sequential: bool,
+    }
+
+    impl Default for EngineOpts {
+        /// The original CPU int8 engine setup (13-06).
+        fn default() -> Self {
+            Self {
+                fixture: TinyLlamaSpec::default(),
+                dtype: ServingDType::Auto,
+                kv: KVCacheDType::Int8,
+                num_blocks: 64,
+                step_budget: 256,
+                prefix_cache: false,
+                max_tokens: 16,
+                sequential: true,
+            }
         }
     }
 
-    fn greedy(handle: &EngineHandle, prompt: Vec<u32>, max_tokens: usize) -> (Vec<u32>, Option<FinishReason>) {
+    /// A started engine plus the fixture directory (tokenizer.json) it came from.
+    pub(super) struct StartedEngine {
+        pub handle: EngineHandle,
+        /// Keeps the fixture files alive while the engine runs.
+        pub _dir: tempfile::TempDir,
+    }
+
+    pub(super) fn start_engine_on(dev: &Device, o: &EngineOpts, spec: Option<SpecSetup>) -> candle_core::Result<StartedEngine> {
+        let resolved = crate::serving::quantization::resolve_serving_dtype(o.dtype, dev)?;
+        let (d, model) = load_spec(dev, resolved, &o.fixture, false);
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        let cfg = ServingEngineConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: o.step_budget,
+            block_size: 16,
+            num_kv_cache_blocks: Some(o.num_blocks),
+            enable_prefix_cache: o.prefix_cache,
+            enforce_eager: true,
+            kv_cache_dtype: o.kv,
+            serving_dtype: o.dtype,
+            ..ServingEngineConfig::default()
+        };
+        let handle = match spec {
+            None => EngineHandle::start(model, tok, EOS_TOKEN_ID, dev.clone(), cfg)?,
+            Some(s) => EngineHandle::start_with_spec(model, tok, EOS_TOKEN_ID, dev.clone(), cfg, s)?,
+        };
+        Ok(StartedEngine { handle, _dir: d })
+    }
+
+    /// Greedy (tokens, finish) of every prompt on a running engine. Streams
+    /// are drained concurrently (or one prompt at a time if `sequential`).
+    pub(super) fn run_batch(
+        handle: &EngineHandle,
+        prompts: &[Vec<u32>],
+        max_tokens: usize,
+        sequential: bool,
+    ) -> Vec<(Vec<u32>, Option<FinishReason>)> {
         let params = crate::serving::sequence::SamplingParams { temperature: 0.0, max_tokens, ..Default::default() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let mut rx = handle.submit(prompt, params).unwrap();
-            let mut v = Vec::new();
-            let mut fin = None;
-            while let Some(t) = rx.recv().await {
-                v.push(t.token_id);
-                if t.finish_reason.is_some() {
-                    fin = t.finish_reason;
-                    break;
+            let drain = |mut rx: crate::serving::engine_loop::TokenReceiver| async move {
+                let mut v = Vec::new();
+                let mut fin = None;
+                while let Some(t) = rx.recv().await {
+                    v.push(t.token_id);
+                    if t.finish_reason.is_some() {
+                        fin = t.finish_reason;
+                        break;
+                    }
+                }
+                (v, fin)
+            };
+            let mut out = Vec::new();
+            if sequential {
+                for p in prompts {
+                    out.push(drain(handle.submit(p.clone(), params.clone()).unwrap()).await);
+                }
+            } else {
+                let rxs: Vec<_> = prompts.iter().map(|p| handle.submit(p.clone(), params.clone()).unwrap()).collect();
+                let tasks: Vec<_> = rxs.into_iter().map(|rx| tokio::spawn(drain(rx))).collect();
+                for t in tasks {
+                    out.push(t.await.unwrap());
                 }
             }
-            (v, fin)
+            out
         })
+    }
+
+    pub(super) struct EngineRun {
+        pub outs: Vec<(Vec<u32>, Option<FinishReason>)>,
+        pub preemptions: u64,
+        pub prefix_hit_tokens: u64,
+        pub verify_steps: u64,
+        pub nonfinite: u64,
+        pub mode: crate::serving::quantization::KvQuantMode,
+    }
+
+    /// One batch of `prompts` through a fresh engine on `dev`.
+    pub(super) fn run_engine_on(dev: &Device, o: &EngineOpts, spec: Option<SpecSetup>, prompts: &[Vec<u32>]) -> EngineRun {
+        let e = start_engine_on(dev, o, spec).unwrap();
+        let outs = run_batch(&e.handle, prompts, o.max_tokens, o.sequential);
+        let run = EngineRun {
+            outs,
+            preemptions: e.handle.preemptions_total(),
+            prefix_hit_tokens: e.handle.prefix_cache_hit_tokens(),
+            verify_steps: e.handle.spec_metrics().verify_steps,
+            nonfinite: e.handle.moe_nonfinite_total(),
+            mode: e.handle.kv_cache_spec().unwrap().mode,
+        };
+        e.handle.shutdown();
+        run
+    }
+
+    /// Prompt ids of `text` under the fixture tokenizer.
+    pub(super) fn encode(text: &str) -> Vec<u32> {
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_llama(d.path()).unwrap();
+        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
+        tok.encode(text, false).unwrap().get_ids().to_vec()
     }
 
     /// (tokens, finish) of the int8 engine, optionally with a speculative setup.
     fn run_engine(text: &str, max_tokens: usize, spec: Option<SpecSetup>) -> (Vec<u32>, Option<FinishReason>, u64) {
-        let dev = Device::Cpu;
-        let (d, model) = load(&dev, DType::F32);
-        let tok = Tokenizer::from_file(d.path().join("tokenizer.json")).unwrap();
-        let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
-        let handle = match spec {
-            None => EngineHandle::start(model, tok, EOS_TOKEN_ID, dev, engine_cfg()).unwrap(),
-            Some(s) => EngineHandle::start_with_spec(model, tok, EOS_TOKEN_ID, dev, engine_cfg(), s).unwrap(),
-        };
-        assert_eq!(handle.kv_cache_spec().unwrap().mode, crate::serving::quantization::KvQuantMode::Int8);
-        let (v, fin) = greedy(&handle, prompt, max_tokens);
-        let verify = handle.spec_metrics().verify_steps;
-        handle.shutdown();
-        (v, fin, verify)
+        let o = EngineOpts { max_tokens, ..EngineOpts::default() };
+        let mut r = run_engine_on(&Device::Cpu, &o, spec, &[encode(text)]);
+        assert_eq!(r.mode, crate::serving::quantization::KvQuantMode::Int8);
+        let (v, fin) = r.outs.remove(0);
+        (v, fin, r.verify_steps)
     }
 
-    const TEXT: &str = "abcabcabc the quick brown fox abcabcabc";
+    pub(super) const TEXT: &str = "abcabcabc the quick brown fox abcabcabc";
 
     /// 13-06b: a K bias with outlier channels gets smoothing planes, and
     /// int8 decode with them tracks f32 KV much more closely than without.
@@ -2481,6 +2576,333 @@ mod k8v4_cpu_tests {
         );
         if fin == Some(FinishReason::MaxTokens) {
             assert_eq!(v.len(), 12);
+        }
+    }
+}
+
+/// int8 KV on Metal (22-02), against the CPU int8 oracle: model level
+/// (plain and K-bias smoothing, head 16/64/256 GQA 8), chunked prefill over
+/// an int8 context, and engine level (chunked batch, prefix hit, recompute
+/// preemption, F16 default, n-gram verify rows, the k8v4 refusal).
+///
+/// Every test holds `int8::lock()` for its whole body: any int8 forward bumps
+/// the process-wide `KV_QUANT_MULTI_ROW_CALLS` that other tests read.
+///
+/// Cross-device engine comparisons (Metal vs CPU) use a near-tie rule: a
+/// divergence is exempt only if the CPU top-2 logit gap at the first
+/// divergent position is below `GAP_TOL`; it is counted (`near_ties=<n>`)
+/// and that prompt is compared only up to that position. Same-device
+/// comparisons are exact.
+#[cfg(all(test, feature = "metal"))]
+mod int8_metal_tests {
+    use super::int8::*;
+    use super::int8_cpu_tests::{encode, run_batch, run_engine_on, start_engine_on, EngineOpts, TEXT};
+    use super::*;
+    use crate::serving::draft::{DraftKind, SpecConfig, SpecMode};
+    use crate::serving::engine_loop::SpecSetup;
+    use crate::serving::kernels::detect_backend;
+    use crate::serving::models::attention::KV_QUANT_MULTI_ROW_CALLS;
+    use crate::serving::quantization::{KVCacheDType, KvQuantMode, ServingDType};
+    use crate::serving::sequence::FinishReason;
+    use candle_core::DType;
+    use std::sync::atomic::Ordering;
+
+    const GAP_TOL: f32 = 1e-3;
+
+    fn head256_gqa8() -> TinyLlamaSpec {
+        TinyLlamaSpec { head_size: 256, num_heads: 16, num_kv_heads: 2, num_layers: 2 }
+    }
+
+    fn metal() -> Option<Device> {
+        crate::serving::testing::metal_test_device()
+    }
+
+    /// Deterministic prompt over the tiny vocab (1..=120, never EOS 0).
+    fn prompt(len: usize, mul: usize, add: usize) -> Vec<u32> {
+        (0..len).map(|i| ((i * mul + add) % 120 + 1) as u32).collect()
+    }
+
+    fn top2_gap(v: &[f32]) -> f32 {
+        let mut s: Vec<f32> = v.to_vec();
+        s.sort_by(|a, b| b.total_cmp(a));
+        s[0] - s[1]
+    }
+
+    /// CPU int8 F32 top-2 logit gap of the next token after `prompt ++ prefix`
+    /// (prefill the prompt, then decode `prefix` one token at a time).
+    fn cpu_top2_gap(fixture: &TinyLlamaSpec, prompt: &[u32], prefix: &[u32]) -> f32 {
+        let dev = Device::Cpu;
+        assert!(prompt.len() + prefix.len() < NUM_BLOCKS * crate::serving::kernels::BLOCK_SIZE);
+        let (_d, m) = load_spec(&dev, DType::F32, fixture, false);
+        let b = detect_backend(Some(&dev));
+        let kv = alloc(m.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+        let mut last = step(m.as_ref(), b.as_ref(), &kv, prompt, 0, &dev).pop().unwrap();
+        for (i, &t) in prefix.iter().enumerate() {
+            last = step(m.as_ref(), b.as_ref(), &kv, &[t], prompt.len() + i, &dev).remove(0);
+        }
+        top2_gap(&last)
+    }
+
+    /// Every stream ended with MaxTokens or EndOfSequence; returns the tokens.
+    fn tokens(what: &str, outs: &[(Vec<u32>, Option<FinishReason>)]) -> Vec<Vec<u32>> {
+        outs.iter()
+            .enumerate()
+            .map(|(i, (v, fin))| {
+                assert!(
+                    matches!(fin, Some(FinishReason::MaxTokens | FinishReason::EndOfSequence)),
+                    "{what}: stream {i} ended with {fin:?} after {} tokens",
+                    v.len()
+                );
+                assert!(!v.is_empty(), "{what}: stream {i} produced nothing");
+                v.clone()
+            })
+            .collect()
+    }
+
+    /// Metal vs CPU token streams under the near-tie rule. Returns near_ties.
+    fn cross_device(what: &str, fixture: &TinyLlamaSpec, prompts: &[Vec<u32>], metal: &[Vec<u32>], cpu: &[Vec<u32>]) -> usize {
+        assert_eq!(metal.len(), cpu.len());
+        let mut near = 0;
+        for (i, (m, c)) in metal.iter().zip(cpu).enumerate() {
+            let n = m.len().min(c.len());
+            let first = (0..n).find(|&j| m[j] != c[j]).or((m.len() != c.len()).then_some(n));
+            let Some(pos) = first else { continue };
+            let gap = cpu_top2_gap(fixture, &prompts[i], &c[..pos]);
+            eprintln!(
+                "{what}: prompt {i} (len {}) diverges at {pos} (metal {:?} cpu {:?}); cpu top-2 gap {gap:.3e}",
+                prompts[i].len(),
+                m.get(pos),
+                c.get(pos)
+            );
+            assert!(gap < GAP_TOL, "{what}: prompt {i} diverges at {pos} with cpu top-2 gap {gap} >= {GAP_TOL}");
+            near += 1;
+        }
+        eprintln!("{what}: near_ties={near}");
+        near
+    }
+
+    /// Same quantization on Metal and CPU: prefill + 4 decode steps,
+    /// max |dlogit| <= 1e-2 (F32 activations), plain and with K smoothing,
+    /// for head 16 (22-01 H16), 64 and 256 GQA 8.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_tiny_llama_int8_matches_cpu_int8() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        let cpu = Device::Cpu;
+        let fixtures = [("head16", TinyLlamaSpec::default()), ("head64", TinyLlamaSpec::head64()), ("head256_gqa8", head256_gqa8())];
+        for (name, fx) in fixtures {
+            for k_bias in [false, true] {
+                let (_d1, m_gpu) = load_spec(&dev, DType::F32, &fx, k_bias);
+                let (_d2, m_cpu) = load_spec(&cpu, DType::F32, &fx, k_bias);
+                let b_gpu = detect_backend(Some(&dev));
+                let b_cpu = detect_backend(Some(&cpu));
+                assert_eq!(b_gpu.name(), "metal");
+                let kv_gpu = alloc(m_gpu.as_ref(), KVCacheDType::Int8, DType::F32, &dev);
+                let kv_cpu = alloc(m_cpu.as_ref(), KVCacheDType::Int8, DType::F32, &cpu);
+                assert_eq!(kv_gpu.planes.caches[0].0.dtype(), DType::U8);
+                assert_eq!(kv_gpu.k_smooth.is_empty(), !k_bias, "{name}: smoothing planes iff k_bias");
+                assert_eq!(kv_cpu.k_smooth.is_empty(), !k_bias);
+                let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &PROMPT, 0, &dev);
+                let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &PROMPT, 0, &cpu);
+                let mut worst = max_abs_diff(g.last().unwrap(), c.last().unwrap());
+                let mut tok = argmax(c.last().unwrap()) as u32;
+                for i in 0..4 {
+                    let pos = PROMPT.len() + i;
+                    let g = step(m_gpu.as_ref(), b_gpu.as_ref(), &kv_gpu, &[tok], pos, &dev).remove(0);
+                    let c = step(m_cpu.as_ref(), b_cpu.as_ref(), &kv_cpu, &[tok], pos, &cpu).remove(0);
+                    assert!(g.iter().all(|x| x.is_finite()), "{name}: non-finite Metal logits");
+                    worst = worst.max(max_abs_diff(&g, &c));
+                    tok = argmax(&c) as u32;
+                }
+                eprintln!("int8 metal vs cpu {name} (k_bias {k_bias}): max|dlogit| {worst:.3e}");
+                assert!(worst <= 1e-2, "{name} k_bias {k_bias}: int8 Metal vs CPU max|dlogit| {worst}");
+            }
+        }
+    }
+
+    /// Chunked prefill over an int8 context on Metal (gather_kv_quant) vs a
+    /// single shot: last-position cosine >= 0.999, and only the chunked run
+    /// takes the multi-row quant (context) path.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_tiny_llama_int8_chunked_matches_single_shot() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        let (_d, model) = load(&dev, DType::F32);
+        let backend = detect_backend(Some(&dev));
+        let ids = prompt_ids(70);
+        let before = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed);
+        let single = prefill(model.as_ref(), backend.as_ref(), &alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev), &ids, 70, &dev);
+        assert_eq!(KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed), before, "single shot must not gather");
+        let chunked = prefill(model.as_ref(), backend.as_ref(), &alloc(model.as_ref(), KVCacheDType::Int8, DType::F32, &dev), &ids, 16, &dev);
+        let calls = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed) - before;
+        assert!(calls > 0, "chunks must gather int8 context");
+        let cos = cosine(&single[69], &chunked[69]);
+        let min_cos = single.iter().zip(&chunked).map(|(a, b)| cosine(a, b)).fold(1f32, f32::min);
+        // Also against the CPU int8 chunked run (same quantization).
+        let cpu = Device::Cpu;
+        let (_dc, m_cpu) = load(&cpu, DType::F32);
+        let b_cpu = detect_backend(Some(&cpu));
+        let c_chunked = prefill(m_cpu.as_ref(), b_cpu.as_ref(), &alloc(m_cpu.as_ref(), KVCacheDType::Int8, DType::F32, &cpu), &ids, 16, &cpu);
+        let vs_cpu = chunked.iter().zip(&c_chunked).map(|(a, b)| max_abs_diff(a, b)).fold(0f32, f32::max);
+        eprintln!(
+            "int8 metal chunked vs single: last cos {cos:.6}, min cos {min_cos:.6}, multi-row calls {calls}; \
+             chunked metal vs cpu max|dlogit| {vs_cpu:.3e}"
+        );
+        assert!(cos >= 0.999, "last-position cosine {cos}");
+        assert!(vs_cpu <= 1e-2, "chunked Metal vs CPU int8 max|dlogit| {vs_cpu}");
+    }
+
+    /// Greedy engine output on Metal int8 F32 equals CPU int8 F32 (near-tie
+    /// rule): chunked batch, prefix-cache hit, recompute preemption.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_engine_greedy_matches_cpu() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        let cpu = Device::Cpu;
+        let mut near_total = 0;
+
+        // (a) 5 prompts of 3..40 tokens, step budget 32 (chunked prefill).
+        let ps: Vec<Vec<u32>> =
+            [(3, 7, 3), (12, 11, 5), (21, 13, 9), (33, 17, 1), (40, 19, 4)].iter().map(|&(l, m, a)| prompt(l, m, a)).collect();
+        for (name, fx) in [("head16", TinyLlamaSpec::default()), ("head64", TinyLlamaSpec::head64())] {
+            let o = EngineOpts {
+                fixture: fx,
+                dtype: ServingDType::F32,
+                step_budget: 32,
+                max_tokens: 24,
+                sequential: false,
+                ..EngineOpts::default()
+            };
+            let m = run_engine_on(&dev, &o, None, &ps);
+            let c = run_engine_on(&cpu, &o, None, &ps);
+            assert_eq!(m.mode, KvQuantMode::Int8);
+            assert_eq!((m.nonfinite, c.nonfinite), (0, 0));
+            let (mt, ct) = (tokens("metal (a)", &m.outs), tokens("cpu (a)", &c.outs));
+            eprintln!("(a) {name}: metal lens {:?} cpu lens {:?}", mt.iter().map(Vec::len).collect::<Vec<_>>(), ct.iter().map(Vec::len).collect::<Vec<_>>());
+            near_total += cross_device(&format!("(a) chunked batch {name}"), &fx, &ps, &mt, &ct);
+        }
+
+        // (b) prefix-cache hit: hot == cold on Metal (exact), Metal == CPU.
+        let fx = TinyLlamaSpec::head64();
+        let shared = prompt(48, 5, 2);
+        let pb: Vec<Vec<u32>> = [vec![5u32, 6, 7], vec![9, 8, 7, 6]]
+            .into_iter()
+            .map(|tail| shared.iter().copied().chain(tail).collect())
+            .collect();
+        let ob = EngineOpts { fixture: fx, dtype: ServingDType::F32, max_tokens: 16, sequential: true, ..EngineOpts::default() };
+        let hot = run_engine_on(&dev, &EngineOpts { prefix_cache: true, ..ob }, None, &pb);
+        let cold = run_engine_on(&dev, &ob, None, &pb);
+        let c = run_engine_on(&cpu, &ob, None, &pb);
+        assert!(hot.prefix_hit_tokens > 0, "no prefix-cache hit");
+        let (ht, mt, ct) = (tokens("metal hot", &hot.outs), tokens("metal cold", &cold.outs), tokens("cpu (b)", &c.outs));
+        assert_eq!(ht, mt, "metal int8: prefix-cache hit changed greedy output");
+        eprintln!("(b) prefix hit tokens {}", hot.prefix_hit_tokens);
+        near_total += cross_device("(b) prefix hit", &fx, &pb, &mt, &ct);
+
+        // (c) recompute preemption: small pool == large pool on Metal, == CPU.
+        let pc: Vec<Vec<u32>> =
+            [(24, 7, 3), (28, 11, 5), (32, 13, 9), (26, 17, 1), (30, 19, 4)].iter().map(|&(l, m, a)| prompt(l, m, a)).collect();
+        let max_tokens = 40;
+        let need = |p: &Vec<u32>| (p.len() + max_tokens).div_ceil(16);
+        let small = pc.iter().map(need).max().unwrap() + 3;
+        let all: usize = pc.iter().map(need).sum();
+        assert!(small * 2 < all, "fixture: small pool {small} must not fit {all}");
+        let oc = EngineOpts { fixture: fx, dtype: ServingDType::F32, max_tokens, sequential: false, ..EngineOpts::default() };
+        let big = run_engine_on(&dev, &oc, None, &pc);
+        let tiny = run_engine_on(&dev, &EngineOpts { num_blocks: small, ..oc }, None, &pc);
+        let c = run_engine_on(&cpu, &oc, None, &pc);
+        assert_eq!(big.preemptions, 0, "the large pool must not preempt");
+        assert!(tiny.preemptions > 0, "a {small}-block pool must preempt");
+        let (bt, tt, ct) = (tokens("metal big", &big.outs), tokens("metal small", &tiny.outs), tokens("cpu (c)", &c.outs));
+        for (i, o) in tt.iter().enumerate() {
+            assert!(o.len() >= 20, "sequence {i} stopped after {} tokens", o.len());
+        }
+        assert_eq!(tt, bt, "metal int8: recompute preemption changed greedy output");
+        eprintln!("(c) pool {small} blocks (needs {all}): {} preemptions", tiny.preemptions);
+        near_total += cross_device("(c) preemption", &fx, &pc, &bt, &ct);
+        eprintln!("metal_int8_engine_greedy_matches_cpu: near_ties={near_total}");
+    }
+
+    /// The Metal default dtype (Auto -> F16) with int8 KV: deterministic over
+    /// 10 batches on one engine, no errors, finite logits, and the first 4
+    /// tokens agree with CPU int8 F32 in >= 3/4 positions per prompt.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_engine_f16_default_deterministic() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        assert_eq!(crate::serving::quantization::resolve_serving_dtype(ServingDType::Auto, &dev).unwrap(), DType::F16);
+        let ps: Vec<Vec<u32>> =
+            [(3, 7, 3), (12, 11, 5), (21, 13, 9), (33, 17, 1), (40, 19, 4)].iter().map(|&(l, m, a)| prompt(l, m, a)).collect();
+        let o = EngineOpts { dtype: ServingDType::Auto, step_budget: 32, max_tokens: 16, sequential: false, ..EngineOpts::default() };
+        let e = start_engine_on(&dev, &o, None).unwrap();
+        assert_eq!(e.handle.kv_cache_spec().unwrap().mode, KvQuantMode::Int8);
+        let first = tokens("metal f16 run 0", &run_batch(&e.handle, &ps, o.max_tokens, false));
+        for r in 1..10 {
+            let again = tokens(&format!("metal f16 run {r}"), &run_batch(&e.handle, &ps, o.max_tokens, false));
+            assert_eq!(again, first, "metal int8 f16: run {r} differs from run 0");
+        }
+        assert_eq!(e.handle.moe_nonfinite_total(), 0, "non-finite logits");
+        e.handle.shutdown();
+        let c = run_engine_on(&Device::Cpu, &EngineOpts { dtype: ServingDType::F32, ..o }, None, &ps);
+        let ct = tokens("cpu f32", &c.outs);
+        let mut total = 0;
+        for (i, (m, c)) in first.iter().zip(&ct).enumerate() {
+            let agree = m.iter().zip(c).take(4).filter(|(a, b)| a == b).count();
+            eprintln!("f16 default prompt {i}: first-4 agreement with cpu f32 {agree}/4 (metal {:?} cpu {:?})", &m[..m.len().min(4)], &c[..c.len().min(4)]);
+            assert!(agree >= 3, "prompt {i}: first-4 agreement {agree}/4");
+            total += agree;
+        }
+        eprintln!("metal_int8_engine_f16_default_deterministic: 10/10 identical, first-4 agreement {total}/{}", 4 * ps.len());
+    }
+
+    /// int8 + n-gram drafting on Metal equals int8 without drafting, and the
+    /// verify rows went through the quantized attention path.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_with_ngram_draft() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        // TEXT (the CPU port's prompt) plus a periodic prompt whose greedy
+        // continuation keeps matching n-grams, so verify runs repeatedly.
+        let o = EngineOpts { dtype: ServingDType::F32, max_tokens: 32, ..EngineOpts::default() };
+        let periodic: Vec<u32> = (0..48).map(|i| [10u32, 11, 12, 13, 14, 15][i % 6]).collect();
+        let p = [encode(TEXT), periodic];
+        let plain = run_engine_on(&dev, &o, None, &p);
+        let spec = SpecSetup {
+            config: SpecConfig { mode: SpecMode::Fixed(DraftKind::Ngram), num_draft_tokens: 4, ..SpecConfig::default() },
+            draft: None,
+        };
+        let before = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed);
+        let spec_run = run_engine_on(&dev, &o, Some(spec), &p);
+        let calls = KV_QUANT_MULTI_ROW_CALLS.load(Ordering::Relaxed) - before;
+        let verify = spec_run.verify_steps;
+        eprintln!("metal int8 + ngram: verify steps {verify}, quant multi-row calls {calls}");
+        assert_eq!(tokens("spec", &spec_run.outs), tokens("plain", &plain.outs), "int8 + ngram changed greedy output on Metal");
+        assert!(verify > 0, "no verify steps ran");
+        assert!(calls >= verify * NUM_LAYERS as u64, "verify did not use the quant attention path ({calls})");
+    }
+
+    /// k8v4 has no Metal kernels: the engine refuses it naming Metal.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_engine_k8v4_refused() {
+        let _q = lock();
+        let Some(dev) = metal() else { return };
+        let o = EngineOpts { fixture: TinyLlamaSpec::head64(), dtype: ServingDType::F32, kv: KVCacheDType::K8V4, ..EngineOpts::default() };
+        match start_engine_on(&dev, &o, None) {
+            Ok(e) => {
+                e.handle.shutdown();
+                panic!("metal engine accepted --kv k8v4");
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("metal k8v4 refusal: {msg}");
+                assert!(msg.contains("Metal") && msg.contains("--kv int8"), "{msg}");
+            }
         }
     }
 }
