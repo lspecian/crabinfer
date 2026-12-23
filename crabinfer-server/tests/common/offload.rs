@@ -78,6 +78,9 @@ pub fn offload_config(dir: &Path, f: impl FnOnce(&mut ServerConfig)) -> ServerCo
         expert_offload: true,
         expert_cache_slots: Some(4),
         expert_cpu_threads: Some(2),
+        // Fixture arenas are tiny; the 4 GiB default floor makes hosted
+        // runners (about 4 GiB available) refuse to load them.
+        host_ram_floor_mib: 256,
         ..ServerConfig::default()
     };
     f(&mut cfg);
