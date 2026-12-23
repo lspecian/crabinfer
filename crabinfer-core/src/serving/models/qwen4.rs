@@ -1,11 +1,14 @@
-//! Qwen4-35B-A3B (`general.architecture = qwen4exp`) GGUF loader, text weights.
+//! Qwen4-35B-A3B (`general.architecture = qwen4exp`): GGUF loader (text
+//! weights) and the serving [`Qwen4Model`] (`ModelRunner`).
 //!
 //! [`Qwen4Config::from_gguf`] reads every `qwen4exp.*` key (research "GGUF
 //! metadata"); [`Qwen4Weights::load`] loads the trunk `blk.0..n_layers-1`
 //! (the MTP block `blk.{n_layers..}` and `nextn.*` are skipped), splits the
 //! fused tensors, and opens the PLE table on the host ([`PleTable`]; the
-//! `per_layer_token_embd` tensor is never read as a `QTensor`). No forward
-//! here: the layer loop and the `ModelRunner` are plan 23-04.
+//! `per_layer_token_embd` tensor is never read as a `QTensor`).
+//! [`Qwen4Model`] (23-04) runs the layer loop of llama.cpp qwen4exp.cpp's
+//! `graph` constructor with the layer math of `qwen4_layers`, the
+//! per-sequence state of `qwen4_state` and the QSA dense path of `qwen4_qsa`.
 //!
 //! GGUF facts this loader relies on (llama.cpp `convert_hf_to_gguf` qwen4exp.py
 //! and qwen4exp.cpp, b12977, copies in `~/.crabinfer/qwen4-ref/llamacpp/`):
@@ -32,13 +35,21 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use candle_core::quantized::{ggml_file::qtensor_from_ggml, gguf_file, GgmlDType, QMatMul, QTensor};
 use candle_core::{DType, Device, Module, Result, Tensor};
 
-use super::moe::ExpertWeights;
+use super::attention::precompute_rope;
+use super::moe::{ExecutorChoice, ExecutorKind, ExpertWeights, MoeBlock, MoeStats, MoeStepStats};
+use super::qwen4_layers::{
+    build_moe_block, final_mixer, gdn_forward, hc_combine, hc_mix, ple_forward, rec, GdnDims, NodeCapture, NodeStat,
+    PleDims, Qwen4Attention,
+};
 use super::qwen4_ple_table::{PleHashConfig, PleTable, PLE_TABLE_TENSOR};
+use super::qwen4_qsa::{IndexerLayerState, QsaConfig, RopePositions};
+use super::qwen4_state::{state_slots_from_env, Qwen4StatePool, StateLayout};
+use super::{select_rows, ForwardContext, GraphCapture, ModelConfig, ModelRunner};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 
 pub const ARCH: &str = "qwen4exp";
@@ -934,6 +945,379 @@ impl Qwen4Weights {
             tensor_dtypes.len()
         );
         Ok(Self { config: c, token_embd, vocab_size, lm_head, final_mix, layers, ple_table, tensor_dtypes })
+    }
+}
+
+// ─── Qwen4Model: the serving ModelRunner (23-04) ──────────────────────────
+
+/// Rows of the RoPE tables built at load: `min(context_length, this)`
+/// (the real file advertises 1M positions).
+pub const QWEN4_MAX_ROPE_POSITIONS: usize = 262_144;
+
+/// Token embedding lookup. `token_embd` is Q8_0 in the real file (2 GB as
+/// F32), so host-readable types are gathered and dequantized on the host
+/// from the mmap (exactly llama.cpp's `get_rows` dequant) and uploaded as
+/// `[T, H]` F32; other types fall back to a dequantized device table.
+enum Embedder {
+    Host(PleTable),
+    Device(Tensor),
+}
+
+impl Embedder {
+    fn lookup(&self, ids: &[u32], device: &Device) -> Result<Tensor> {
+        match self {
+            Embedder::Host(t) => {
+                let mut out = vec![0f32; ids.len() * t.dim()];
+                t.gather(ids, &mut out)?;
+                Tensor::from_vec(out, (ids.len(), t.dim()), device)
+            }
+            Embedder::Device(tab) => tab.index_select(&Tensor::new(ids, tab.device())?, 0),
+        }
+    }
+}
+
+enum RunMixer {
+    Gdn(Qwen4Gdn),
+    Attn(Qwen4Attention),
+}
+
+struct RunLayer {
+    hc_attn: Qwen4HcMix,
+    hc_ffn: Qwen4HcMix,
+    mixer: RunMixer,
+    ple: Option<Qwen4Ple>,
+    kv_index: Option<usize>,
+}
+
+/// Everything a clone shares (weights, tables, config).
+struct Qwen4Core {
+    cfg: Qwen4Config,
+    model_config: ModelConfig,
+    embed: Embedder,
+    ple_table: PleTable,
+    ple_hash: PleHashConfig,
+    layers: Vec<RunLayer>,
+    final_mix: Qwen4FinalMix,
+    lm_head: Qwen4Linear,
+    qsa: QsaConfig,
+    gdn: GdnDims,
+    pled: PleDims,
+    device: Device,
+}
+
+/// Qwen4-35B-A3B on the serving engine: paged KV for the attention layers,
+/// model-owned recurrent state per sequence ([`Qwen4StatePool`]).
+pub struct Qwen4Model {
+    core: Arc<Qwen4Core>,
+    /// Per layer; outside `core` so a clone gets its own stats sink.
+    moe: Vec<MoeBlock>,
+    moe_stats: Arc<MoeStats>,
+    pool: Qwen4StatePool,
+    /// Node capture for per-layer comparison (test / debug only; `None` in production).
+    capture: Mutex<Option<NodeCapture>>,
+}
+
+fn need_ids() -> candle_core::Error {
+    candle_core::Error::Msg("qwen4exp needs engine sequence ids (ForwardContext.seq_ids / token_ids)".into())
+}
+
+/// `f(i, rows of sequence i)` for every non-empty segment of `qsl`, concatenated.
+fn per_seq(qsl: &[usize], x: &Tensor, mut f: impl FnMut(usize, Tensor) -> Result<Tensor>) -> Result<Tensor> {
+    let n_seqs = qsl.len() - 1;
+    if n_seqs == 1 {
+        return f(0, x.clone());
+    }
+    let mut parts = Vec::with_capacity(n_seqs);
+    for i in 0..n_seqs {
+        let (a, b) = (qsl[i], qsl[i + 1]);
+        if b > a {
+            parts.push(f(i, x.narrow(0, a, b - a)?)?);
+        }
+    }
+    Tensor::cat(&parts, 0)
+}
+
+impl Qwen4Model {
+    /// Load with the executor from `CRABINFER_MOE_EXECUTOR` and the slot
+    /// count from `CRABINFER_QWEN4_STATE_SLOTS` (default 16).
+    pub fn from_gguf(ct: gguf_file::Content, file: &mut File, device: &Device, quantization: QuantizationMethod) -> Result<Self> {
+        let choice = ExecutorChoice::from_env()?;
+        Self::from_gguf_with(ct, file, device, quantization, choice, state_slots_from_env()?)
+    }
+
+    /// [`Self::from_gguf`] with an explicit MoE executor and state slot count.
+    pub fn from_gguf_with(
+        ct: gguf_file::Content,
+        file: &mut File,
+        device: &Device,
+        quantization: QuantizationMethod,
+        choice: ExecutorChoice,
+        state_slots: usize,
+    ) -> Result<Self> {
+        check_tensor_types(&ct)?;
+        let w = Qwen4Weights::load(&ct, file, device, quantization)?;
+        let Qwen4Weights { config: c, token_embd, vocab_size, lm_head, final_mix, layers, ple_table, tensor_dtypes } = w;
+        if c.value_length != c.head_dim {
+            return Err(fail(format!("attention.value_length {} != key_length {}", c.value_length, c.head_dim)));
+        }
+        let embed = match tensor_dtypes.get("token_embd.weight") {
+            Some(dt) if PleTable::host_readable(*dt) => Embedder::Host(PleTable::open_tensor(file, &ct, "token_embd.weight")?),
+            _ => Embedder::Device(token_embd.dequantize(device)?.to_dtype(DType::F32)?),
+        };
+        drop(token_embd);
+        let max_pos = c.context_length.clamp(1, QWEN4_MAX_ROPE_POSITIONS);
+        let (cos, sin) = precompute_rope(c.rope_dim, c.rope_theta, max_pos, device)?;
+        let moe_stats = MoeStats::new();
+        let mut moe = Vec::with_capacity(layers.len());
+        let mut run = Vec::with_capacity(layers.len());
+        for (il, l) in layers.into_iter().enumerate() {
+            let Qwen4Layer { kind: _, hc_attn, hc_ffn, mixer, ple, moe: m } = l;
+            moe.push(build_moe_block(il, m, &c, Arc::clone(&moe_stats), choice, device)?);
+            let mixer = match mixer {
+                Qwen4Mixer::Gdn(g) => RunMixer::Gdn(g),
+                Qwen4Mixer::Attn(a) => RunMixer::Attn(Qwen4Attention::new(a, &c, cos.clone(), sin.clone())),
+            };
+            run.push(RunLayer { hc_attn, hc_ffn, mixer, ple, kv_index: c.kv_index[il] });
+        }
+        let model_config = ModelConfig {
+            hidden_size: c.hidden,
+            intermediate_size: c.expert_ff,
+            num_heads: c.heads,
+            num_kv_heads: c.kv_heads,
+            // KV-layer view: only the attention layers own paged KV.
+            num_layers: c.attn_layers.len(),
+            head_size: c.head_dim,
+            vocab_size,
+            rms_norm_eps: c.rms_eps as f64,
+            rope_theta: c.rope_theta,
+            rope_dim: c.rope_dim,
+            max_seq_len: max_pos,
+        };
+        let pool = Qwen4StatePool::new(StateLayout::new(&c), device.clone(), state_slots);
+        tracing::info!(
+            "Qwen4Model ready: layers={} kv_layers={} state_slots={} bytes_per_slot(4096)={} embed={} moe={:?}",
+            c.n_layers,
+            c.attn_layers.len(),
+            pool.capacity(),
+            pool.bytes_per_slot(4096),
+            if matches!(embed, Embedder::Host(_)) { "host" } else { "device" },
+            moe.first().map(|b| b.executor_kind())
+        );
+        let core = Qwen4Core {
+            qsa: QsaConfig::new(&c, cos, sin),
+            gdn: GdnDims::new(&c),
+            pled: PleDims::new(&c),
+            ple_hash: c.ple.hash(),
+            cfg: c,
+            model_config,
+            embed,
+            ple_table,
+            layers: run,
+            final_mix,
+            lm_head,
+            device: device.clone(),
+        };
+        Ok(Self { core: Arc::new(core), moe, moe_stats, pool, capture: Mutex::new(None) })
+    }
+
+    pub fn qwen4_config(&self) -> &Qwen4Config {
+        &self.core.cfg
+    }
+
+    pub fn state_pool(&self) -> &Qwen4StatePool {
+        &self.pool
+    }
+
+    /// Turn node capture on for `names` (llama.cpp node names, full like
+    /// `hc_mixed-0` or base like `l_last`; an empty list = every node) or
+    /// off (`None`). Test / debug only: capture copies tensors to the host.
+    pub fn set_capture(&self, names: Option<Vec<String>>) {
+        let mut c = self.capture.lock().unwrap_or_else(|p| p.into_inner());
+        *c = names.map(|n| NodeCapture::new(if n.is_empty() { None } else { Some(n) }));
+    }
+
+    /// The nodes captured since the last call (empty when capture is off).
+    pub fn take_capture(&self) -> Vec<NodeStat> {
+        let mut c = self.capture.lock().unwrap_or_else(|p| p.into_inner());
+        c.as_mut().map(|c| std::mem::take(&mut c.stats)).unwrap_or_default()
+    }
+
+    fn forward_impl(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: Option<&[usize]>) -> Result<Tensor> {
+        let core = &*self.core;
+        let c = &core.cfg;
+        let seq_ids = ctx.seq_ids.ok_or_else(need_ids)?;
+        let token_ids = ctx.token_ids.ok_or_else(need_ids)?;
+        let qsl = ctx.query_start_loc;
+        let n_seqs = qsl.len().saturating_sub(1);
+        let n = token_ids.len();
+        if n_seqs == 0 || qsl[n_seqs] != n || input_ids.dim(0)? != n || seq_ids.len() != n_seqs || ctx.seq_lens.len() != n_seqs {
+            candle_core::bail!(
+                "qwen4exp: inconsistent batch: {} ids, {n} host ids, query_start_loc {qsl:?}, {} seq ids, {} seq_lens",
+                input_ids.dim(0)?,
+                seq_ids.len(),
+                ctx.seq_lens.len()
+            );
+        }
+        let dev = input_ids.device();
+        // Host positions: sequence i's chunk ends at its context length.
+        let mut pos = Vec::with_capacity(n);
+        let mut starts = Vec::with_capacity(n_seqs);
+        for i in 0..n_seqs {
+            let q_len = qsl[i + 1] - qsl[i];
+            let start = ctx.seq_lens[i].checked_sub(q_len).ok_or_else(|| {
+                candle_core::Error::Msg(format!("qwen4exp: sequence {i}: {q_len} new tokens but context length {}", ctx.seq_lens[i]))
+            })?;
+            starts.push(start);
+            pos.extend(start..ctx.seq_lens[i]);
+        }
+
+        let mut cap_guard = self.capture.lock().unwrap_or_else(|p| p.into_inner());
+        let cap = &mut *cap_guard;
+        if let Some(cp) = cap.as_mut() {
+            cp.begin_forward();
+        }
+        let mut pool = self.pool.lock();
+        let slots: Vec<usize> = (0..n_seqs)
+            .map(|i| pool.acquire(seq_ids[i], starts[i], self.pool.layout(), self.pool.device()))
+            .collect::<Result<_>>()?;
+        let mut states = pool.states_mut(&slots)?;
+
+        // Embeddings and the host PLE rows (one upload each).
+        let emb = core.embed.lookup(token_ids, dev)?;
+        rec(cap, || "model.input_embed".into(), &emb)?;
+        let mut ple_host = Vec::with_capacity(n * c.hidden);
+        for (i, st) in states.iter_mut().enumerate() {
+            let toks = &token_ids[qsl[i]..qsl[i + 1]];
+            ple_host.extend(core.ple_table.embed_tokens(&core.ple_hash, &st.ple.history, toks)?);
+            let keep = c.ple.ngram_size - 1;
+            st.ple.history.extend_from_slice(toks);
+            let drop_n = st.ple.history.len().saturating_sub(keep);
+            st.ple.history.drain(..drop_n);
+        }
+        let ple_emb = Tensor::from_vec(ple_host, (n, c.hidden), dev)?;
+        rec(cap, || "ple_embd".into(), &ple_emb)?;
+
+        let (hc, h, eps) = (c.hc_count, c.hidden, c.rms_eps);
+        // hc_init: hc identical copies of the embedding
+        let mut res = emb.unsqueeze(1)?.broadcast_as((n, hc, h))?.contiguous()?;
+        let n_layers = core.layers.len();
+        for (il, layer) in core.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                res = per_seq(qsl, &res, |i, r| {
+                    let (a, b) = (qsl[i], qsl[i + 1]);
+                    ple_forward(ple, &core.pled, &r, &ple_emb.narrow(0, a, b - a)?, &mut states[i].ple.conv, il, cap)
+                })?;
+            }
+            let (mixed, inject) = hc_mix(&layer.hc_attn, &res, eps, il, cap)?;
+            let mut cur = match &layer.mixer {
+                RunMixer::Gdn(g) => per_seq(qsl, &mixed, |i, x| {
+                    let st = states[i].gdn_mut(il)?;
+                    gdn_forward(g, &core.gdn, &x, &mut st.conv, &mut st.ssm, il, cap)
+                })?,
+                RunMixer::Attn(a) => {
+                    let kv = layer.kv_index.ok_or_else(|| fail(format!("layer {il}: attention without a KV index")))?;
+                    let mut idx: Vec<&mut IndexerLayerState> =
+                        states.iter_mut().map(|s| s.indexer_mut(il)).collect::<Result<_>>()?;
+                    a.forward(&mixed, ctx, RopePositions::Linear(&pos), kv, &core.qsa, &mut idx, il, cap)?
+                }
+            };
+            let mut inject = inject;
+            if il + 1 == n_layers {
+                // Everything below is per token: keep only the rows that
+                // produce logits (qwen4exp.cpp `crop_before_nextn`).
+                if let Some(rows) = logits_rows {
+                    cur = select_rows(&cur, rows)?;
+                    inject = select_rows(&inject, rows)?;
+                    res = select_rows(&res, rows)?;
+                }
+            }
+            res = hc_combine(&res, &cur, &inject)?;
+            rec(cap, || format!("hc_combine-{il}"), &res)?;
+            let (mixed, inject) = hc_mix(&layer.hc_ffn, &res, eps, il, cap)?;
+            let ffn = self.moe[il].forward(&mixed, ctx)?;
+            rec(cap, || format!("ffn_out-{il}"), &ffn)?;
+            res = hc_combine(&res, &ffn, &inject)?;
+            rec(cap, || format!("l_last-{il}"), &res)?;
+        }
+        let normed = final_mixer(&core.final_mix, &res, eps)?;
+        rec(cap, || "result_norm".into(), &normed)?;
+        let logits = core.lm_head.forward(&normed)?;
+        rec(cap, || "result_output".into(), &logits)?;
+        for (i, st) in states.iter_mut().enumerate() {
+            st.next_pos = ctx.seq_lens[i];
+        }
+        Ok(logits)
+    }
+}
+
+impl ModelRunner for Qwen4Model {
+    fn graph_capture(&self) -> GraphCapture {
+        GraphCapture::Unsupported("qwen4exp keeps per-sequence recurrent state and gathers PLE rows on the host")
+    }
+
+    fn is_hybrid_recurrent(&self) -> bool {
+        true
+    }
+
+    fn release_sequence(&self, seq_id: crate::serving::sequence::SeqId) {
+        self.pool.release(seq_id);
+    }
+
+    fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
+        self.forward_impl(input_ids, ctx, None)
+    }
+
+    fn forward_rows(&self, input_ids: &Tensor, ctx: &ForwardContext, logits_rows: &[usize]) -> Result<Tensor> {
+        self.forward_impl(input_ids, ctx, Some(logits_rows))
+    }
+
+    fn clone_model(&self) -> Box<dyn ModelRunner> {
+        let moe_stats = MoeStats::new();
+        Box::new(Self {
+            core: Arc::clone(&self.core),
+            moe: self.moe.iter().map(|b| b.with_stats(Arc::clone(&moe_stats))).collect(),
+            moe_stats,
+            // each worker engine has its own SeqId space
+            pool: self.pool.fresh(),
+            capture: Mutex::new(None),
+        })
+    }
+
+    fn num_layers(&self) -> usize {
+        self.core.cfg.n_layers
+    }
+    fn num_kv_layers(&self) -> usize {
+        self.core.cfg.attn_layers.len()
+    }
+    fn num_kv_heads(&self) -> usize {
+        self.core.cfg.kv_heads
+    }
+    fn head_size(&self) -> usize {
+        self.core.cfg.head_dim
+    }
+    fn num_heads(&self) -> usize {
+        self.core.cfg.heads
+    }
+    fn config(&self) -> &ModelConfig {
+        &self.core.model_config
+    }
+
+    fn supports_quantized_kv(&self) -> bool {
+        false
+    }
+
+    fn take_moe_step_stats(&self) -> Option<MoeStepStats> {
+        match self.moe_stats.take_step() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("qwen4exp: reading MoE step stats failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn moe_executor_kinds(&self) -> Vec<ExecutorKind> {
+        self.moe.iter().map(|b| b.executor_kind()).collect()
     }
 }
 

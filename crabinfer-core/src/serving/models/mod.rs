@@ -28,6 +28,9 @@ pub mod qwen4;
 pub mod qwen4_layers;
 pub mod qwen4_ple_table;
 pub mod qwen4_qsa;
+pub mod qwen4_state;
+#[cfg(test)]
+mod qwen4_tests;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
@@ -370,7 +373,22 @@ struct ArchitectureEntry {
 static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
     ArchitectureEntry { names: &["llama"], factory: llama_factory },
     ArchitectureEntry { names: &["qwen3moe"], factory: qwen3moe_gguf_factory },
+    ArchitectureEntry { names: &["qwen4exp"], factory: qwen4_gguf_factory },
 ];
+
+/// Factory wrapper for Qwen4-35B-A3B GGUF (`general.architecture = qwen4exp`).
+/// The tensor-type allowlist is checked again here: IQ quants (unreadable
+/// by candle) already fail in `Content::read`, which callers should do
+/// through [`qwen4::read_qwen4_gguf`] for the bartowski refusal message.
+fn qwen4_gguf_factory(
+    ct: gguf_file::Content,
+    file: &mut std::fs::File,
+    device: &Device,
+    quantization: QuantizationMethod,
+) -> Result<Box<dyn ModelRunner>> {
+    qwen4::check_tensor_types(&ct)?;
+    Ok(Box::new(qwen4::Qwen4Model::from_gguf(ct, file, device, quantization)?))
+}
 
 /// Factory wrapper for LlamaModel.
 fn llama_factory(
