@@ -1179,3 +1179,88 @@ fn metal_qwen4_fixture_forward_matches_cpu() {
         m1.argmax, cpu.argmax
     );
 }
+
+/// 23-08: the tiny qwen4exp fixture through the serving engine on Metal
+/// (GDN scan kernel, paged attention, recurrent state per sequence), with
+/// the server's hybrid overrides (prefix cache off, no speculation):
+/// - AllF32: three concurrent requests under a 24-token budget (chunked,
+///   mixed prefill + decode batches) on Metal give the CPU's solo tokens;
+/// - QuantMix: concurrent on Metal == each request alone on Metal, and a
+///   recompute preemption on Metal changes nothing.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_qwen4_fixture_engine() {
+    use crate::serving::engine_loop::qwen4_tests::{cfg, drive, engine_on, greedy, prompt, solo_on, BLOCK};
+    use crate::serving::testing::tiny_qwen4_gguf::TinyQwen4Params;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let prompts = vec![prompt(9, 7, 3), prompt(30, 11, 5), prompt(45, 13, 9)];
+    let params = greedy(12);
+
+    // AllF32: Metal concurrent == CPU sequential.
+    let p = TinyQwen4Params::dense_f32();
+    let mut fx = engine_on(&metal, &p, 4, cfg(64, 24, 4));
+    let metal_conc = drive(&mut fx, &prompts, &params);
+    let (mixed, widest) = fx.batch_shape();
+    assert!(mixed && widest >= 3, "fixture: batches not mixed ({mixed}, widest {widest})");
+    let cpu = solo_on(&Device::Cpu, &p, &prompts, &params);
+    eprintln!("metal_qwen4_fixture_engine AllF32: Metal concurrent {metal_conc:?}, CPU solo {cpu:?}");
+    assert_eq!(metal_conc, cpu, "AllF32: Metal concurrent != CPU sequential");
+
+    // QuantMix: Metal concurrent == Metal sequential.
+    let q = TinyQwen4Params::dense_quant();
+    let mut fx = engine_on(&metal, &q, 4, cfg(64, 24, 4));
+    let conc = drive(&mut fx, &prompts, &params);
+    let seq = solo_on(&metal, &q, &prompts, &params);
+    eprintln!("metal_qwen4_fixture_engine QuantMix: concurrent {conc:?}, sequential {seq:?}");
+    assert_eq!(conc, seq, "QuantMix: Metal concurrent != sequential");
+
+    // QuantMix with a pool that forces recompute preemption.
+    let long = greedy(MAX_TOKENS);
+    let pre: Vec<Vec<u32>> = vec![prompt(24, 7, 3), prompt(28, 11, 5), prompt(32, 13, 9), prompt(26, 17, 1), prompt(30, 19, 4)];
+    let max_one = pre.iter().map(|x| (x.len() + MAX_TOKENS).div_ceil(BLOCK)).max().unwrap();
+    let mut fx = engine_on(&metal, &q, 8, cfg(max_one + 3, 256, 8));
+    let preempted = drive(&mut fx, &pre, &long);
+    let n = fx.handle.preemptions_total();
+    assert!(n > 0, "a {}-block pool must preempt", max_one + 3);
+    let unpre = solo_on(&metal, &q, &pre, &long);
+    eprintln!("metal_qwen4_fixture_engine QuantMix preemption: {n} preemptions");
+    assert_eq!(preempted, unpre, "QuantMix: preempted run != unpreempted on Metal");
+}
+
+/// 23-08 regression: a quantized (GGUF) linear on Metal applied to a
+/// `narrow`ed row block with a non-zero start offset (one sequence of a
+/// batch) must use those rows. candle cc239bac's Metal mm path drops the
+/// offset; `MaybeQuantizedLinear` hands it a fresh tensor. Compared with
+/// the CPU on the same weights, for 1-row (mv) and multi-row (mm) blocks.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_quantized_linear_narrowed_rows() {
+    use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+    use candle_core::{Module, Tensor};
+    use crate::serving::quantization::MaybeQuantizedLinear;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let (n, k, rows) = (64usize, 256usize, 9usize);
+    let w: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+    let x: Vec<f32> = (0..rows * k).map(|i| ((i * 53 % 97) as f32 - 48.0) / 48.0).collect();
+    let lin = |dev: &Device| {
+        let wt = Tensor::from_vec(w.clone(), (n, k), dev).unwrap();
+        let q = QTensor::quantize(&wt, GgmlDType::Q8_0).unwrap();
+        MaybeQuantizedLinear::QMatMul(QMatMul::from_qtensor(q).unwrap())
+    };
+    let (lm, lc) = (lin(&metal), lin(&Device::Cpu));
+    let xm = Tensor::from_vec(x.clone(), (rows, k), &metal).unwrap();
+    let xc = Tensor::from_vec(x.clone(), (rows, k), &Device::Cpu).unwrap();
+    for (start, len) in [(0usize, 4usize), (4, 5), (3, 1), (8, 1), (2, 6)] {
+        let gm: Vec<Vec<f32>> = lm.forward(&xm.narrow(0, start, len).unwrap()).unwrap().to_vec2().unwrap();
+        let gc: Vec<Vec<f32>> = lc.forward(&xc.narrow(0, start, len).unwrap()).unwrap().to_vec2().unwrap();
+        let d = gm.iter().flatten().zip(gc.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let scale = gc.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        eprintln!("metal_quantized_linear_narrowed_rows {start}..{}: max|diff| {d:e} (max|y| {scale})", start + len);
+        // CPU Q8_0 quantizes the activations too; a wrong row block is off by O(max|y|).
+        assert!(d < 0.02 * scale, "rows {start}..{}: Metal vs CPU max|diff| {d} (max|y| {scale})", start + len);
+    }
+}

@@ -74,6 +74,8 @@ pub struct LoadedEngine {
     pub offload: Option<OffloadState>,
     /// Host KV tier sizing (Phase 16); the tier itself lives in the workers.
     pub host_kv: Option<HostKvReport>,
+    /// Capability flags of the effective engine config (23-08, /metrics).
+    pub features: crate::state::ModelFeatures,
 }
 
 impl LoadedEngine {
@@ -92,6 +94,7 @@ impl LoadedEngine {
             tokenizer: Some(self.tokenizer.clone()),
             chat_template_arch: self.model_info.architecture.clone(),
             max_model_len: self.max_model_len,
+            features: self.features,
         }
     }
 }
@@ -1089,8 +1092,9 @@ fn teardown(loaded: Arc<LoadedEngine>, gate: ReleaseGate) -> TeardownResult {
         autofit,
         offload,
         host_kv,
+        features,
     } = loaded;
-    let rest = (model_info, model_id, tokenizer, kv_budget, max_model_len, load_secs, effective_config, autofit, offload, host_kv);
+    let rest = (model_info, model_id, tokenizer, kv_budget, max_model_len, load_secs, effective_config, autofit, offload, host_kv, features);
     // 3. Join the engine threads (the engines drop on their own threads).
     if let Err(e) = pool.shutdown_and_join(JOIN_TIMEOUT) {
         tracing::error!("unload: engine join failed: {e}");

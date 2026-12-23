@@ -141,6 +141,14 @@ pub fn run(
         std::process::exit(1);
     }
 
+    // 23-08: read the GGUF arch from the header; a hybrid recurrent model
+    // (qwen4exp) implies --serving and refused flags fail here, before the
+    // --serving-dependent checks below and before any weight load.
+    if let Err(e) = crabinfer_server::resolve_hybrid_serving(&mut server_config) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+
     if server_config.draft_model_path.is_some() && !server_config.serving {
         eprintln!("Error: --draft-model requires --serving flag");
         std::process::exit(1);

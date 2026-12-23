@@ -66,6 +66,15 @@ impl AppState {
         self.meta(|m| m.max_model_len).unwrap_or(0)
     }
 
+    /// Capability flags (23-08): the loaded engine's when loaded, else the
+    /// static metadata's (defaults when neither is known).
+    pub fn features(&self) -> ModelFeatures {
+        if let Some(f) = self.slot.as_ref().and_then(|s| s.peek(|e| e.features)) {
+            return f;
+        }
+        self.meta(|m| m.features).unwrap_or_default()
+    }
+
     /// Save the expert profile (OFFL-05) of the loaded engine. `Ok(None)`
     /// when unloaded, without offload or without a profile path.
     pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
@@ -86,6 +95,33 @@ pub struct StaticModelMeta {
     /// Chat template architecture (model metadata; `--chat-template` overrides it).
     pub chat_template_arch: String,
     pub max_model_len: usize,
+    /// Capability flags of the effective engine config (23-08, /metrics).
+    pub features: ModelFeatures,
+}
+
+/// Engine capability flags exposed on /metrics for every model (23-08):
+/// `crabinfer_hybrid_recurrent`, `crabinfer_prefix_cache_enabled`,
+/// `crabinfer_spec_enabled`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelFeatures {
+    /// The model keeps recurrent state outside the paged KV cache (qwen4exp).
+    pub hybrid_recurrent: bool,
+    /// The engine runs with the prefix cache on.
+    pub prefix_cache_enabled: bool,
+    /// The engine resolves speculative decoding to anything but off.
+    pub spec_enabled: bool,
+}
+
+impl ModelFeatures {
+    /// Flags implied by a (post-override) server config: prefix cache on
+    /// unless `disable_prefix_cache`, spec on unless `--spec` resolves to off.
+    pub fn from_config(cfg: &crate::ServerConfig, hybrid_recurrent: bool) -> Self {
+        let spec_on = cfg
+            .resolve_spec_mode()
+            .map(|m| m != crabinfer_core::serving::draft::SpecMode::Off)
+            .unwrap_or(false);
+        Self { hybrid_recurrent, prefix_cache_enabled: !cfg.disable_prefix_cache, spec_enabled: spec_on }
+    }
 }
 
 /// Host KV tier sizing decided at startup (16-05), exposed via /metrics.

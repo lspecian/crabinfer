@@ -91,6 +91,7 @@ impl EngineLoader for FakeLoader {
             autofit: None,
             offload: None,
             host_kv: None,
+            features: Default::default(),
         })
     }
 }
