@@ -28,6 +28,12 @@ pub(crate) const SUPPORTED_HEAD_DIMS: [usize; 2] = [32, 128];
 /// Largest `n_seqs` per dispatch (the offsets go through `setBytes`, 4 KiB).
 const MAX_SEQS: usize = 1023;
 
+/// Dispatches encoded by [`gdn_scan_metal`] in this process (test-only;
+/// the fixture forward test asserts the Metal path really ran the kernel).
+/// Atomic: the serving engine runs on its own thread.
+#[cfg(test)]
+pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Mirrors `GdnParams` in the shader (9 x 4 bytes, no padding).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -207,6 +213,8 @@ pub fn gdn_scan_metal(q: &Tensor, k: &Tensor, v: &Tensor, g: &Tensor, beta: &Ten
         MTLSize { width: 32, height: nsg, depth: 1 },
     );
     drop(guard);
+    #[cfg(test)]
+    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(out)
 }
 

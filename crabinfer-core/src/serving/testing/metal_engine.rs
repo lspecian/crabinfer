@@ -1034,3 +1034,148 @@ fn metal_moe_forward_waits_layer_invariant() {
     }
     assert_eq!(fallback_calls(), before, "a forward used the host-readback gather fallback");
 }
+
+// ─── 23-06: Qwen4 (qwen4exp) fixture forward on Metal ─────────────────────
+
+/// Forward harness for the tiny qwen4exp fixture on any device: one
+/// sequence through the paged KV path (a hand-built `ForwardContext`, as in
+/// `models::qwen4_tests`), the recurrent state carried in the model's pool.
+#[cfg(feature = "metal")]
+mod qwen4_fwd {
+    use candle_core::{DType, Device, Tensor};
+
+    use crate::serving::engine_loop::allocate_kv_caches;
+    use crate::serving::kernels::{detect_backend, BLOCK_SIZE};
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::models::qwen4::{read_qwen4_gguf, Qwen4Model};
+    use crate::serving::models::{ForwardContext, ModelRunner};
+    use crate::serving::quantization::QuantizationMethod;
+    use crate::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
+
+    /// 128 token slots, shuffled physical blocks.
+    const BLOCKS: [i32; 8] = [3, 0, 7, 1, 5, 2, 6, 4];
+
+    /// Last-row logits of every forward and the token fed after each one.
+    pub(super) struct Run {
+        pub rows: Vec<Vec<f32>>,
+        pub argmax: Vec<u32>,
+    }
+
+    /// Prefill `prompt` in one shot, then `decode` single-token steps. The
+    /// token fed at decode step `s` is `forced[s]` when given (teacher
+    /// forcing, so two devices stay aligned), else the previous argmax.
+    pub(super) fn run(dev: &Device, p: &TinyQwen4Params, prompt: &[u32], decode: usize, forced: Option<&[u32]>) -> Run {
+        let d = tempfile::tempdir().unwrap();
+        let s = write_tiny_qwen4_gguf(d.path(), p).unwrap();
+        let mut f = std::fs::File::open(&s.gguf_path).unwrap();
+        let ct = read_qwen4_gguf(&mut f).unwrap();
+        let model =
+            Qwen4Model::from_gguf_with(ct, &mut f, dev, QuantizationMethod::None, ExecutorChoice::Force(ExecutorKind::Grouped), 4)
+                .unwrap();
+        let cfg = model.config().clone();
+        let kv = allocate_kv_caches(model.num_kv_layers(), BLOCKS.len(), cfg.num_kv_heads, cfg.head_size, BLOCK_SIZE, DType::F32, dev)
+            .unwrap();
+        let backend = detect_backend(Some(dev));
+        assert!(prompt.len() + decode <= BLOCKS.len() * BLOCK_SIZE);
+        let step = |ids: &[u32], start: usize| -> Vec<f32> {
+            let n = ids.len();
+            let pos: Vec<i64> = (start..start + n).map(|p| p as i64).collect();
+            let slots: Vec<i32> =
+                (start..start + n).map(|p| BLOCKS[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32).collect();
+            let positions = Tensor::new(pos.as_slice(), dev).unwrap();
+            let slot_mapping = Tensor::new(slots.as_slice(), dev).unwrap();
+            let context_lens = Tensor::new(&[(start + n) as i32], dev).unwrap();
+            let block_table = Tensor::new(&BLOCKS[..], dev).unwrap().reshape((1, BLOCKS.len())).unwrap();
+            let ctx = ForwardContext {
+                positions: &positions,
+                block_table: &block_table,
+                slot_mapping: &slot_mapping,
+                context_lens: &context_lens,
+                query_start_loc: &[0, n],
+                seq_lens: &[start + n],
+                kv_caches: &kv,
+                max_context_len: start + n,
+                is_all_decode: n == 1,
+                backend: backend.as_ref(),
+                kv_quant: None,
+                seq_ids: Some(&[1]),
+                token_ids: Some(ids),
+            };
+            let input = Tensor::new(ids, dev).unwrap();
+            let out: Vec<Vec<f32>> = model.forward(&input, &ctx).unwrap().to_dtype(DType::F32).unwrap().to_vec2().unwrap();
+            out.last().unwrap().clone()
+        };
+        let mut rows = vec![step(prompt, 0)];
+        let mut argmax = vec![super::argmax(&rows[0]) as u32];
+        for s in 0..decode {
+            let tok = forced.map(|f| f[s]).unwrap_or(argmax[s]);
+            let r = step(&[tok], prompt.len() + s);
+            argmax.push(super::argmax(&r) as u32);
+            rows.push(r);
+        }
+        assert!(rows.iter().flatten().all(|x| x.is_finite()), "non-finite qwen4 logits on {dev:?}");
+        Run { rows, argmax }
+    }
+}
+
+/// The tiny qwen4exp fixture (3 GDN layers on the Metal scan kernel, 1
+/// gated-attention layer on paged attention, PLE, HC, MoE): prefill + 15
+/// greedy decode steps.
+/// - AllF32: Metal == CPU token for token (and == the llama.cpp golden),
+///   every logits row within 1e-3.
+/// - QuantMix: two Metal runs give identical ids; vs CPU (teacher-forced on
+///   the CPU tokens), any argmax mismatch must be a near tie on the CPU
+///   (top-2 margin < 0.05): CPU QMatMul quantizes activations to Q8_K,
+///   Metal does not (Pitfall 10).
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_qwen4_fixture_forward_matches_cpu() {
+    use crate::serving::testing::tiny_qwen4_gguf::{load_qwen4_fixture_golden, TinyQwen4Params};
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let golden = load_qwen4_fixture_golden("fixture_dense.json").unwrap();
+    let prompt = golden.prompt_ids.clone();
+    const DECODE: usize = 15;
+
+    // AllF32
+    let p = TinyQwen4Params::dense_f32();
+    let cpu = qwen4_fwd::run(&Device::Cpu, &p, &prompt, DECODE, None);
+    let dispatches = || crate::serving::kernels::metal_gdn::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
+    let before = dispatches();
+    let m = qwen4_fwd::run(&metal, &p, &prompt, DECODE, None);
+    // 3 GDN layers x (1 prefill + DECODE) forwards, one dispatch each (other
+    // tests may run kernels concurrently, so at least).
+    let ran = dispatches() - before;
+    let forced_ref = std::env::var("CRABINFER_QWEN4_GDN").is_ok_and(|v| v.eq_ignore_ascii_case("reference"));
+    assert!(forced_ref || ran >= 3 * (DECODE + 1), "Metal forward did not run the GDN kernel ({ran} dispatches)");
+    let d = max_diff_rows(&m.rows, &cpu.rows);
+    eprintln!("metal_qwen4_fixture_forward_matches_cpu AllF32: ids {:?}, logits max|diff| {d:e}", m.argmax);
+    assert_eq!(m.argmax, cpu.argmax, "AllF32: Metal vs CPU greedy ids");
+    assert!(d < 1e-3, "AllF32: Metal vs CPU logits max|diff| {d}");
+    let want = &golden.greedy_ids[..golden.greedy_ids.len().min(DECODE + 1)];
+    assert_eq!(&m.argmax[..want.len()], want, "AllF32: Metal greedy ids vs llama.cpp golden");
+
+    // QuantMix
+    let p = TinyQwen4Params::dense_quant();
+    let m1 = qwen4_fwd::run(&metal, &p, &prompt, DECODE, None);
+    let m2 = qwen4_fwd::run(&metal, &p, &prompt, DECODE, None);
+    assert_eq!(m1.argmax, m2.argmax, "QuantMix: Metal greedy ids differ between two runs");
+    let det = max_diff_rows(&m1.rows, &m2.rows);
+    let cpu = qwen4_fwd::run(&Device::Cpu, &p, &prompt, DECODE, None);
+    let forced = qwen4_fwd::run(&metal, &p, &prompt, DECODE, Some(&cpu.argmax[..DECODE]));
+    let mut ties = Vec::new();
+    for (s, (row, (&c, &g))) in cpu.rows.iter().zip(cpu.argmax.iter().zip(&forced.argmax)).enumerate() {
+        if c != g {
+            let margin = (row[c as usize] - row[g as usize]).abs();
+            assert!(margin < 0.05, "QuantMix step {s}: Metal argmax {g} vs CPU {c}, CPU margin {margin} is not a near tie");
+            ties.push((s, margin));
+        }
+    }
+    let dq = max_diff_rows(&forced.rows, &cpu.rows);
+    eprintln!(
+        "metal_qwen4_fixture_forward_matches_cpu QuantMix: Metal ids {:?} (run-to-run logits max|diff| {det:e}), CPU ids {:?}, \
+         teacher-forced logits max|diff| {dq:e}, near-tie mismatches {ties:?}",
+        m1.argmax, cpu.argmax
+    );
+}
