@@ -643,12 +643,22 @@ fn ngram_no_match_offers_zero() {
 /// HARD: Fixed(Ngram) greedy == Off (tiny Llama, prompts with repeats).
 #[test]
 fn ngram_engine_greedy_equals_off() {
-    let fx = fixture();
-    let prompts = vec![
+    ngram_engine_greedy_equals_off_body();
+}
+
+fn ngram_equality_prompts() -> Vec<Vec<u32>> {
+    vec![
         repeated(&[10, 11, 12, 13], 24),
         repeated(&[40, 41, 42, 43, 44, 45], 30),
         [repeated(&[5, 6, 7], 12), (50..60).collect()].concat(),
-    ];
+    ]
+}
+
+/// Body of `ngram_engine_greedy_equals_off` on the suite device; returns
+/// (prompts, spec-on output).
+fn ngram_engine_greedy_equals_off_body() -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let fx = fixture();
+    let prompts = ngram_equality_prompts();
     let params = greedy(32);
     let want = reference(&fx, &prompts, &params);
     let (target, counts) = counting(&fx.dir);
@@ -659,6 +669,7 @@ fn ngram_engine_greedy_equals_off() {
     eprintln!("ngram: offered={} accepted={} verify={}", m.offered(DraftKind::Ngram), m.accepted(DraftKind::Ngram), m.verify_steps);
     assert!(m.offered(DraftKind::Ngram) > 0, "{m:?}");
     assert_eq!(eng.target_forwards_for_test(counts.total()), steps, "one target forward per engine step");
+    (prompts, got)
 }
 
 // ─── MTP source (15-03) ──────────────────────────────────────────────────
@@ -761,6 +772,10 @@ fn mtp_kv_layer_allocated() {
 /// BigramIdentity: the MTP layer predicts exactly the target's next token.
 #[test]
 fn mtp_identity_accepts() {
+    mtp_identity_accepts_body();
+}
+
+fn mtp_identity_accepts_body() {
     let fx = mimo(TinyMimoVariant::BigramIdentity);
     let prompts = vec![mimo_prompt(1, 12), mimo_prompt(2, 20)];
     let params = greedy(32);
@@ -1594,7 +1609,81 @@ mod cuda_graph_tests {
 #[cfg(feature = "metal")]
 mod metal_spec_tests {
     use super::*;
-    use crate::serving::testing::metal_test_device;
+    use crate::serving::testing::{metal_test_device, with_suite_device};
+
+    /// Cross-device near-tie bound (logit gap, nats); same as 22-02.
+    const GAP_TOL: f32 = 1e-3;
+
+    /// CPU F32 top-2 logit gap of the next token after `tokens` (tiny
+    /// Llama, one prefill forward).
+    fn cpu_top2_gap(tokens: &[u32]) -> f32 {
+        use crate::serving::engine_loop::allocate_kv_caches;
+        use crate::serving::kernels::BLOCK_SIZE;
+        let fx = fixture();
+        let dev = Device::Cpu;
+        let model = load_model_from_safetensors(&fx.dir, &dev, QuantizationMethod::None, DType::F32).unwrap();
+        let backend = detect_backend(Some(&dev));
+        let nblocks = tokens.len().div_ceil(BLOCK_SIZE).max(1);
+        let kv = allocate_kv_caches(
+            tiny_llama::NUM_LAYERS, nblocks, tiny_llama::NUM_KV_HEADS, tiny_llama::HEAD_SIZE, BLOCK_SIZE, DType::F32, &dev,
+        )
+        .unwrap();
+        let mut m = RowsMeta { query_start_loc: vec![0], ..Default::default() };
+        let slots: Vec<u32> = (0..tokens.len() as u32).collect();
+        m.push_chunk(tokens, 0, &slots, (0..nblocks as u32).collect());
+        let b = m.upload(&dev).unwrap();
+        let l = model.forward(&b.input_ids, &b.forward_context(&kv, backend.as_ref())).unwrap();
+        let mut v: Vec<f32> = l.get(l.dim(0).unwrap() - 1).unwrap().to_vec1().unwrap();
+        v.sort_by(|a, b| b.total_cmp(a));
+        v[0] - v[1]
+    }
+
+    /// Metal vs CPU token streams: a divergence is exempt only when the CPU
+    /// top-2 gap there is < GAP_TOL (printed, counted, compared up to that
+    /// position). Returns near_ties.
+    fn cross_device(what: &str, prompts: &[Vec<u32>], metal: &[Vec<u32>], cpu: &[Vec<u32>]) -> usize {
+        assert_eq!(metal.len(), cpu.len());
+        let mut near = 0;
+        for (i, (m, c)) in metal.iter().zip(cpu).enumerate() {
+            let n = m.len().min(c.len());
+            let first = (0..n).find(|&j| m[j] != c[j]).or((m.len() != c.len()).then_some(n));
+            let Some(pos) = first else { continue };
+            let gap = cpu_top2_gap(&[prompts[i].as_slice(), &c[..pos]].concat());
+            eprintln!("{what}: prompt {i} diverges at {pos} (metal {:?} cpu {:?}); cpu top-2 gap {gap:.3e}", m.get(pos), c.get(pos));
+            assert!(gap < GAP_TOL, "{what}: prompt {i} diverges at {pos} with cpu top-2 gap {gap} >= {GAP_TOL}");
+            near += 1;
+        }
+        eprintln!("{what}: near_ties={near}");
+        near
+    }
+
+    /// Fixed(Ngram) greedy == Off on Metal F32 (exact, same device, one
+    /// target forward per step), and Metal spec-on vs the CPU spec-off
+    /// reference under the near-tie rule.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_ngram_engine_greedy_equals_off() {
+        let Some(metal) = metal_test_device() else { return };
+        let (prompts, got) = with_suite_device(metal, DType::F32, || {
+            assert!(dev().is_metal(), "override not active");
+            ngram_engine_greedy_equals_off_body()
+        });
+        assert!(dev().is_cpu(), "override not restored");
+        let fx = fixture();
+        let cpu = reference(&fx, &prompts, &greedy(32));
+        cross_device("metal_ngram_engine_greedy_equals_off", &prompts, &got, &cpu);
+    }
+
+    /// BigramIdentity MTP on Metal F32: spec == off, acceptance > 0.9.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_mtp_identity_accepts() {
+        let Some(metal) = metal_test_device() else { return };
+        with_suite_device(metal, DType::F32, || {
+            assert!(dev().is_metal(), "override not active");
+            mtp_identity_accepts_body()
+        });
+    }
 
     /// Verify-vs-decode drift for one device at F32 (tiny Llama, head 16).
     /// Returns (per-R max |logit(M=R) - logit(M=1)|, per-chunk max
