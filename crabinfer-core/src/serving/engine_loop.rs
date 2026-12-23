@@ -2077,6 +2077,13 @@ impl ServingEngineInner {
                 .fetch_add(output.preempted.len() as u64, Ordering::Relaxed);
         }
 
+        // Preempted sequences lose their KV and restart from position 0, so
+        // any per-sequence model state (hybrid recurrent models) is invalid.
+        // Swap-out preemption reports here too; hybrid models refuse swap.
+        for &seq_id in &output.preempted {
+            self.model.release_sequence(seq_id);
+        }
+
         // Preempted sequences lose their KV; reset every draft source.
         if let Some(rt) = &mut self.spec_runtime {
             for &seq_id in &output.preempted {
@@ -2517,6 +2524,9 @@ impl ServingEngineInner {
             if let Some(rt) = &mut self.spec_runtime {
                 rt.on_remove(seq_id);
             }
+            // Waiting/swapped cancellations never reach `output.finished`;
+            // running ones do and are released again there (idempotent).
+            self.model.release_sequence(seq_id);
         }
     }
 
@@ -2535,6 +2545,9 @@ impl ServingEngineInner {
             if let Some(rt) = &mut self.spec_runtime {
                 rt.on_remove(seq_id);
             }
+
+            // Drop per-sequence model state (finish, error or abort).
+            self.model.release_sequence(seq_id);
 
             tracing::debug!("Sequence {seq_id} cleaned up");
         }
@@ -4471,6 +4484,10 @@ mod tests {
 #[cfg(all(test, feature = "test-fixtures"))]
 #[path = "engine_loop_moe_tests.rs"]
 mod moe_guard_tests;
+
+#[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_state_tests.rs"]
+mod state_tests;
 
 #[cfg(all(test, feature = "test-fixtures"))]
 #[path = "engine_loop_host_kv_tests.rs"]
