@@ -65,13 +65,14 @@ impl Model {
     /// Explicitly clear KV caches.
     ///
     /// Phi3, Qwen2, Llama, and Gemma3 auto-reset their KV cache when
-    /// `forward()` is called with `index_pos == 0`, but Qwen3 uses
-    /// `ConcatKvCache` which only appends — it must be cleared explicitly.
+    /// `forward()` is called with `index_pos == 0`, but Qwen3 and Qwen3-MoE
+    /// use `ConcatKvCache`, which only appends: they must be cleared
+    /// explicitly (after the Metal warm-up and before every prefill at 0).
     fn clear_kv_cache(&mut self) {
         match self {
             Model::Qwen3(m) => m.clear_kv_cache(),
-            // Qwen3MoE: clear_kv_cache not yet upstream; silently skip
-            Model::Qwen3Moe(_m) => {},
+            // candle GGUFQWenMoE::clear_kv_cache (fork pin 38147e97+).
+            Model::Qwen3Moe(m) => m.clear_kv_cache(),
             // Other architectures auto-reset on index_pos==0
             _ => {}
         }
@@ -2452,5 +2453,112 @@ mod tests {
         let engine = CrabInferEngine::new(test_config()).unwrap();
         // No Metal device active — should return 0
         assert_eq!(engine.metal_allocated_bytes(), 0);
+    }
+
+    // ── 21-03: qwen3moe KV reset (19-02c deferred item 12) ──────────────
+
+    /// Logits of `ids` at position 0, flattened.
+    fn qwen3moe_logits(m: &mut Model, ids: &[u32], dev: &Device) -> candle_core::Result<Vec<f32>> {
+        let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
+        m.forward(&x, 0)?.to_dtype(candle_core::DType::F32)?.flatten_all()?.to_vec1()
+    }
+
+    fn load_qwen3moe(path: &std::path::Path, dev: &Device) -> Model {
+        let mut f = std::fs::File::open(path).unwrap();
+        let ct = gguf_file::Content::read(&mut f).unwrap();
+        Model::Qwen3Moe(Qwen3MoeModelWeights::from_gguf(ct, &mut f, dev, candle_core::DType::F32).unwrap())
+    }
+
+    /// Forward, clear, forward the same ids at position 0: bitwise equal
+    /// logits. A fresh model without the clear must error or differ (the
+    /// check is sensitive to the reset).
+    fn assert_qwen3moe_clear_resets(path: &std::path::Path, dev: &Device) {
+        let ids: Vec<u32> = (3..12).collect();
+        let mut m = load_qwen3moe(path, dev);
+        let first = qwen3moe_logits(&mut m, &ids, dev).unwrap();
+        m.clear_kv_cache();
+        let second = qwen3moe_logits(&mut m, &ids, dev).unwrap();
+        assert!(first.iter().all(|v| v.is_finite()));
+        assert!(
+            first.iter().zip(&second).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "logits after clear_kv_cache differ from the first forward"
+        );
+        let mut stale = load_qwen3moe(path, dev);
+        let a = qwen3moe_logits(&mut stale, &ids, dev).unwrap();
+        match qwen3moe_logits(&mut stale, &ids, dev) {
+            Err(_) => {}
+            Ok(b) => assert!(a != b, "without clear_kv_cache the second forward must see the stale cache"),
+        }
+    }
+
+    fn qwen3moe_engine(dir: &std::path::Path, use_metal: bool) -> CrabInferEngine {
+        let cfg = EngineConfig {
+            model_path: String::new(),
+            max_tokens: 64,
+            temperature: 0.0,
+            top_p: 0.9,
+            context_length: 512,
+            use_metal,
+            memory_limit_bytes: 0,
+            metallib_path: String::new(),
+        };
+        let engine = CrabInferEngine::new(cfg).unwrap();
+        engine.load_model(dir.join("model.gguf").to_string_lossy().into_owned()).unwrap();
+        engine
+    }
+
+    /// Two greedy `complete()` calls in a row give the same text (the
+    /// second prefill at position 0 must not see the first one's KV, nor the
+    /// warm-up's on Metal).
+    fn assert_two_completions(engine: &CrabInferEngine) {
+        let prompt = "the quick brown fox".to_string();
+        let a = engine.complete(prompt.clone(), 8, 0.0).expect("first complete()");
+        let b = engine.complete(prompt, 8, 0.0).expect("second complete()");
+        assert_eq!(a, b, "second completion differs");
+        assert!(!a.is_empty());
+    }
+
+    #[test]
+    fn qwen3moe_dense_clear_kv_cache_resets() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, FixtureVariant, TinyQwen3MoeGgufParams};
+        let d = tempfile::tempdir().unwrap();
+        let s = write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::with_variant(FixtureVariant::DenseFfn)).unwrap();
+        assert_qwen3moe_clear_resets(&s.gguf_path, &Device::Cpu);
+    }
+
+    #[test]
+    fn qwen3moe_dense_engine_two_completions() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, FixtureVariant, TinyQwen3MoeGgufParams};
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::with_variant(FixtureVariant::DenseFfn)).unwrap();
+        let engine = qwen3moe_engine(d.path(), false);
+        assert_two_completions(&engine);
+    }
+
+    /// MoE path (candle `FusedMoeGGUF` -> `indexed_moe_forward`, Metal only).
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_qwen3moe_clear_kv_cache_resets() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, TinyQwen3MoeGgufParams};
+        let Some(metal) = crate::serving::testing::metal_test_device() else { return };
+        let d = tempfile::tempdir().unwrap();
+        let s = write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::default()).unwrap();
+        assert_qwen3moe_clear_resets(&s.gguf_path, &metal);
+    }
+
+    /// The `crabinfer run` scenario: Metal load (with its warm-up forward),
+    /// then two prompts.
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_qwen3moe_engine_two_completions() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, TinyQwen3MoeGgufParams};
+        let Some(_metal) = crate::serving::testing::metal_test_device() else { return };
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::default()).unwrap();
+        let engine = qwen3moe_engine(d.path(), true);
+        assert_eq!(engine.model.lock_recover().as_ref().map(|l| l.device.is_metal()), Some(true), "engine fell back to CPU");
+        assert_two_completions(&engine);
     }
 }

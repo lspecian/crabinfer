@@ -141,8 +141,9 @@ impl M {
         match self {
             M::Qwen3(m) => m.clear_kv_cache(),
             M::Llama(m) => m.clear_kv_cache(),
-            // Reset at index_pos 0; Qwen3MoE has no clear (as in the engine).
-            M::Qwen2(_) | M::Phi3(_) | M::Gemma3(_) | M::Qwen3Moe(_) => {}
+            M::Qwen3Moe(m) => m.clear_kv_cache(),
+            // Reset at index_pos 0.
+            M::Qwen2(_) | M::Phi3(_) | M::Gemma3(_) => {}
         }
     }
 }
