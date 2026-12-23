@@ -394,20 +394,32 @@ pub(crate) fn gdn_forward(
     let beta = candle_nn::ops::sigmoid(&x.matmul(&w.beta.t()?)?)?; // [T, vh]
     let alpha = x.matmul(&w.alpha.t()?)?;
     let g = softplus(&alpha.broadcast_add(&w.dt_bias)?)?.broadcast_mul(&w.a)?; // [T, vh], ssm_a = -exp(A_log)
+    rec(cap, || format!("gate-{il}"), &g)?;
+    rec(cap, || format!("beta_sigmoid-{il}"), &beta)?;
     // build_conv_state_at + ggml_ssm_conv + silu
     let conv = candle_nn::ops::silu(&causal_conv(&qkv, conv_state, &w.conv1d, 1)?)?;
+    rec(cap, || format!("conv_output_silu-{il}"), &conv)?;
     let q = conv.narrow(1, 0, kd)?.reshape((t, d.k_heads, hd))?;
     let k = conv.narrow(1, kd, kd)?.reshape((t, d.k_heads, hd))?;
     let v = conv.narrow(1, 2 * kd, vd)?.reshape((t, d.v_heads, hd))?;
-    // build_gdn_l2_norm: rms_norm * 1/sqrt(d) (= x / sqrt(sum x^2 + d * eps))
-    let l2 = |x: &Tensor| -> Result<Tensor> { rms_unit(x, d.eps)? / (hd as f64).sqrt() };
+    // build_gdn_l2_norm / HF `l2norm`: x / sqrt(sum x^2 + eps), i.e.
+    // rms_norm with eps / d, times 1/sqrt(d). (rms_norm(x, eps) / sqrt(d)
+    // would be x / sqrt(sum x^2 + d * eps): off by ~1e-4 relative on the
+    // fixture, caught by qwen4_fixture_nodes_match_llamacpp.)
+    let l2 = |x: &Tensor| -> Result<Tensor> { rms_unit(x, d.eps / hd as f32)? / (hd as f64).sqrt() };
     let (q, k) = (l2(&q)?, l2(&k)?);
+    rec(cap, || format!("q_conv_predelta-{il}"), &q)?;
+    rec(cap, || format!("k_conv_predelta-{il}"), &k)?;
+    rec(cap, || format!("v_conv_predelta-{il}"), &v)?;
     let o = gdn_scan(&q, &k, &v.contiguous()?, &g, &beta, ssm_state)?; // [T, vh, hd]
     rec(cap, || format!("attn_output-{il}"), &o)?;
     // build_norm_gated: rmsnorm(o) * ssm_norm * sigmoid(z)  (sigmoid, not silu)
+    rec(cap, || format!("z-{il}"), &z)?;
     let z = z.reshape((t, d.v_heads, hd))?;
     let o = rms_gamma(&o, &w.norm, d.eps)?.mul(&candle_nn::ops::sigmoid(&z)?)?;
-    let out = w.out.forward(&o.reshape((t, vd))?)?;
+    let o = o.reshape((t, vd))?;
+    rec(cap, || format!("final_output-{il}"), &o)?;
+    let out = w.out.forward(&o)?;
     rec(cap, || format!("linear_attn_out-{il}"), &out)?;
     Ok(out)
 }

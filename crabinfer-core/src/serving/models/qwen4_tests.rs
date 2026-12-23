@@ -7,6 +7,7 @@ use candle_core::{DType, Device, Tensor};
 
 use super::moe::{ExecutorChoice, ExecutorKind};
 use super::qwen4::{read_qwen4_gguf, Qwen4Model};
+use super::qwen4_layers::NodeStat;
 use super::qwen4_state::StateLayout;
 use super::{ForwardContext, ModelRunner};
 use crate::serving::engine_loop::allocate_kv_caches;
@@ -68,6 +69,12 @@ impl Harness {
 
     /// One forward over `chunks` (all rows' logits, `[T, V]`).
     fn try_step(&self, chunks: &[Chunk]) -> candle_core::Result<Vec<Vec<f32>>> {
+        self.try_step_rows(chunks, None)
+    }
+
+    /// One forward; `rows` = only those rows' logits (`forward_rows`, which
+    /// also crops the last layer like llama.cpp's output-row selection).
+    fn try_step_rows(&self, chunks: &[Chunk], rows: Option<&[usize]>) -> candle_core::Result<Vec<Vec<f32>>> {
         let mut pos = Vec::new();
         let mut slots = Vec::new();
         let mut ids = Vec::new();
@@ -108,7 +115,11 @@ impl Harness {
             token_ids: Some(&ids),
         };
         let input = Tensor::new(ids.as_slice(), &CPU)?;
-        self.model.forward(&input, &ctx)?.to_dtype(DType::F32)?.to_vec2()
+        let out = match rows {
+            Some(r) => self.model.forward_rows(&input, &ctx, r)?,
+            None => self.model.forward(&input, &ctx)?,
+        };
+        out.to_dtype(DType::F32)?.to_vec2()
     }
 
     fn step(&self, chunks: &[Chunk]) -> Vec<Vec<f32>> {
@@ -339,4 +350,145 @@ fn qwen4_state_bytes_per_slot() {
     assert_eq!(real.bytes_per_slot(0), fixed + 10 * 3 * 512);
     assert_eq!(real.bytes_per_slot(32_768), 108_117_000);
     assert_eq!(real.bytes_per_slot(32_768) - fixed, 41_958_400);
+}
+
+/// Non-1 dims of a ggml shape (llama.cpp sometimes keeps a unit dim we
+/// fold, e.g. `ple_gate` is `[1, heads, T]` there and `[heads, T]` here;
+/// the value order is the same).
+fn squeeze(s: &[usize]) -> Vec<usize> {
+    s.iter().copied().filter(|&d| d != 1).collect()
+}
+
+/// Relative sum tolerance (plan: 1e-4).
+const SUM_REL: f64 = 1e-4;
+/// Edge-value tolerance (plan: abs 1e-4; the golden prints 4 decimals).
+const EDGE_ABS: f64 = 1e-4;
+
+/// One node's agreement: `Err(reason)` on a mismatch, else (sum |d|, sum
+/// tolerance, worst edge |d|).
+fn compare_node(node: &serde_json::Value, st: &NodeStat) -> Result<(f64, f64, f64), String> {
+    let gshape: Vec<usize> = node["shape"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+    if squeeze(&gshape) != squeeze(&st.shape) {
+        return Err(format!("shape {:?} vs golden {gshape:?}", st.shape));
+    }
+    let numel: usize = gshape.iter().product();
+    // Sum: rel 1e-4 of the larger of |sum| and an abs floor that scales
+    // with sqrt(numel) (sums of many O(1) values with cancellation; the
+    // golden is accumulated in f32 by ggml, ours in f64).
+    let gsum = node["sum"].as_f64().unwrap();
+    let floor = 0.01 * (numel as f64).sqrt();
+    let tol = SUM_REL * gsum.abs().max(floor);
+    let dsum = (st.sum - gsum).abs();
+    if dsum > tol {
+        return Err(format!("sum {} vs golden {gsum} (|d| {dsum:e} > {tol:e})", st.sum));
+    }
+    let ne0 = gshape[0];
+    let (ne1, ne2) = (gshape[1], gshape[2]);
+    let mut worst = 0f64;
+    let rows = node["rows"].as_array().unwrap();
+    let idx = node["row_index"].as_array().unwrap();
+    assert_eq!(rows.len(), idx.len());
+    for (row, ix) in rows.iter().zip(idx) {
+        let ix: Vec<usize> = ix.as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let off = ((ix[0] * ne2 + ix[1]) * ne1 + ix[2]) * ne0;
+        let ours = &st.values[off..off + ne0];
+        let parts = row.as_array().unwrap();
+        let head: Vec<f64> = parts[0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let tail: Vec<f64> = parts[1].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let pairs = head.iter().enumerate().map(|(k, &g)| (k, g)).chain(tail.iter().enumerate().map(|(k, &g)| (ne0 - tail.len() + k, g)));
+        for (k, g) in pairs {
+            let d = (ours[k] as f64 - g).abs();
+            worst = worst.max(d);
+            if d > EDGE_ABS {
+                return Err(format!("value [{ix:?}][{k}] {} vs golden {g} (|d| {d:e})", ours[k]));
+            }
+        }
+    }
+    Ok((dsum, tol, worst))
+}
+
+/// Prefill the dense golden prompt with capture on; every node we record
+/// that llama.cpp also printed (same name and occurrence) agrees in shape,
+/// sum and edge values. The last row only produces logits (llama.cpp crops
+/// the last layer to the output row), so the prefill uses `forward_rows`.
+#[test]
+fn qwen4_fixture_nodes_match_llamacpp() {
+    let g = load_qwen4_fixture_golden("fixture_dense.json").unwrap();
+    assert!(g.llama_refused.is_none(), "golden was refused by llama.cpp: {:?}", g.llama_refused);
+    let h = Harness::new(&TinyQwen4Params::dense_f32());
+    h.model.set_capture(Some(Vec::new()));
+    let n = g.prompt_ids.len();
+    let logits = h.try_step_rows(&[Chunk { seq: 1, row: 0, start: 0, ids: g.prompt_ids.clone() }], Some(&[n - 1])).unwrap();
+    let stats = h.model.take_capture();
+    h.model.set_capture(None);
+    assert_eq!(logits.len(), 1);
+    assert_eq!(argmax(&logits[0]), g.greedy_ids[0]);
+
+    let ours: std::collections::HashMap<(String, usize), &NodeStat> =
+        stats.iter().map(|s| ((s.name.clone(), s.occurrence), s)).collect();
+    let mut compared = std::collections::HashSet::new();
+    let mut failures = Vec::new();
+    for (gi, node) in g.nodes.iter().enumerate() {
+        let name = node["name"].as_str().unwrap().to_string();
+        let occ = node["occurrence"].as_u64().unwrap() as usize;
+        let Some(st) = ours.get(&(name.clone(), occ)) else { continue };
+        compared.insert((name.clone(), occ));
+        match compare_node(node, st) {
+            Ok((dsum, tol, edge)) => eprintln!("  ok   #{gi:3} {name}[{occ}] sum |d| {dsum:.2e} (tol {tol:.1e}) edge |d| {edge:.2e}"),
+            Err(e) => {
+                eprintln!("  FAIL #{gi:3} {name}[{occ}]: {e}");
+                failures.push(format!("#{gi} {name}[{occ}]: {e}"));
+            }
+        }
+    }
+    let uncompared: Vec<String> =
+        stats.iter().filter(|s| !compared.contains(&(s.name.clone(), s.occurrence))).map(|s| format!("{}[{}]", s.name, s.occurrence)).collect();
+    assert!(uncompared.is_empty(), "captured nodes with no llama.cpp counterpart: {uncompared:?}");
+    let mut required: Vec<(String, usize)> = vec![("ple_embd".into(), 0), ("result_norm".into(), 0), ("result_output".into(), 0)];
+    for il in 0..4 {
+        required.extend([(format!("hc_mixed-{il}"), 0), (format!("hc_mixed-{il}"), 1), (format!("attn_output-{il}"), 0), (format!("l_last-{il}"), 0)]);
+        if il < 3 {
+            required.push((format!("linear_attn_out-{il}"), 0));
+        }
+    }
+    let missing: Vec<_> = required.iter().filter(|k| !compared.contains(*k)).collect();
+    assert!(missing.is_empty(), "required nodes not compared: {missing:?}");
+    assert!(failures.is_empty(), "{} of {} nodes diverge; first in graph order: {}", failures.len(), compared.len(), failures[0]);
+    eprintln!("qwen4_fixture_nodes_match_llamacpp: {} nodes agree", compared.len());
+}
+
+/// Prefill, then decode one token at a time through the paged cache (the
+/// recurrent state carried in the pool): the greedy ids equal llama.cpp's.
+#[test]
+fn qwen4_fixture_greedy_matches_llamacpp() {
+    let g = load_qwen4_fixture_golden("fixture_dense.json").unwrap();
+    assert!(g.llama_refused.is_none());
+    let want = &g.greedy_ids[..g.greedy_ids.len().min(16)];
+    assert!(!want.is_empty());
+    let h = Harness::new(&TinyQwen4Params::dense_f32());
+    let (_, toks) = h.generate(1, 0, &g.prompt_ids, &[], want.len() - 1);
+    assert_eq!(toks, want, "greedy ids vs llama.cpp");
+    // chunked prefill gives the same continuation
+    let (_, toks2) = h.generate(2, 1, &g.prompt_ids, &[7, 9], want.len() - 1);
+    assert_eq!(toks2, want, "greedy ids after chunked prefill");
+    eprintln!("qwen4_fixture_greedy_matches_llamacpp: {} ids agree", want.len());
+}
+
+/// Capture off: nothing is recorded and the logits are bit-identical to a
+/// capture-on run (capture only reads tensors back, it never changes math).
+#[test]
+fn qwen4_fixture_capture_off_is_free() {
+    let h = Harness::new(&TinyQwen4Params::dense_f32());
+    let prompt = dense_prompt();
+    let off = h.step(&[Chunk { seq: 1, row: 0, start: 0, ids: prompt.clone() }]);
+    assert!(h.model.take_capture().is_empty());
+    h.model.set_capture(Some(vec!["l_last".into(), "result_output".into()]));
+    let on = h.step(&[Chunk { seq: 2, row: 1, start: 0, ids: prompt.clone() }]);
+    let stats = h.model.take_capture();
+    assert_eq!(stats.len(), 5, "4 l_last + result_output: {:?}", stats.iter().map(|s| &s.name).collect::<Vec<_>>());
+    h.model.set_capture(None);
+    assert_eq!(off, on, "capture must not change logits");
+    let again = h.step(&[Chunk { seq: 3, row: 2, start: 0, ids: prompt }]);
+    assert!(h.model.take_capture().is_empty());
+    assert_eq!(off, again);
 }
