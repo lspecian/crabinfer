@@ -3596,12 +3596,16 @@ pub(crate) fn check_kv_quant_supported(
         return Ok(());
     }
     let mode = spec.mode;
-    if !(device.is_cpu() || device.is_cuda()) {
-        let name = if device.is_metal() { "metal" } else { "this device" };
-        return Err(format!(
-            "quantized KV (--kv int8|k8v4) is only implemented for CUDA and CPU; {name} is not supported"
-        ));
-    }
+    let kind = if device.is_cpu() {
+        KvDeviceKind::Cpu
+    } else if device.is_cuda() {
+        KvDeviceKind::Cuda
+    } else if device.is_metal() {
+        KvDeviceKind::Metal
+    } else {
+        KvDeviceKind::Other
+    };
+    kv_quant_device_rule(mode, kind)?;
     if !model.supports_quantized_kv() {
         let c = model.config();
         return Err(format!(
@@ -3613,6 +3617,42 @@ pub(crate) fn check_kv_quant_supported(
     }
     let _ = mode;
     Ok(())
+}
+
+/// Device family for the quantized-KV device rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvDeviceKind {
+    Cpu,
+    Cuda,
+    Metal,
+    Other,
+}
+
+/// Which quantized KV modes a device family implements (22-02).
+///
+/// Float KV (`None`) is allowed everywhere. CPU and CUDA implement int8 and
+/// k8v4. Metal implements int8 only (22-01 kernels); k8v4 on Metal is
+/// refused with a pointer to `--kv int8`. Quantized KV stays opt-in: nothing
+/// here makes it a default (`--kv auto` resolves to float).
+pub(crate) fn kv_quant_device_rule(
+    mode: super::quantization::KvQuantMode,
+    kind: KvDeviceKind,
+) -> std::result::Result<(), String> {
+    use super::quantization::KvQuantMode;
+    match (mode, kind) {
+        (KvQuantMode::None, _) => Ok(()),
+        (_, KvDeviceKind::Cpu | KvDeviceKind::Cuda) => Ok(()),
+        (KvQuantMode::Int8, KvDeviceKind::Metal) => Ok(()),
+        (KvQuantMode::K8V4, KvDeviceKind::Metal) => Err(
+            "--kv k8v4 is not implemented on Metal (only int8 KV has Metal kernels); \
+             use --kv int8 or a float KV mode"
+                .to_string(),
+        ),
+        (_, KvDeviceKind::Other) => Err(format!(
+            "quantized KV (--kv {mode}) is only implemented for CUDA, Metal (int8) and CPU; \
+             this device is not supported"
+        )),
+    }
 }
 
 /// Refuse a quantized KV mode the kernel backend does not implement.
@@ -4687,6 +4727,43 @@ mod kv_quant_engine_tests {
         };
         let out = run_eos_with(1000, vec![1], params);
         assert_eq!(out, vec![(0, None), (0, None), (1, Some(FinishReason::EndOfSequence))]);
+    }
+
+    #[test]
+    fn kv_quant_device_rule_table() {
+        use KvDeviceKind::*;
+        use KvQuantMode::*;
+        for kind in [Cpu, Cuda, Metal, Other] {
+            assert!(kv_quant_device_rule(None, kind).is_ok(), "{kind:?}");
+        }
+        for kind in [Cpu, Cuda, Metal] {
+            assert!(kv_quant_device_rule(Int8, kind).is_ok(), "int8 {kind:?}");
+        }
+        for kind in [Cpu, Cuda] {
+            assert!(kv_quant_device_rule(K8V4, kind).is_ok(), "k8v4 {kind:?}");
+        }
+        let e = kv_quant_device_rule(K8V4, Metal).unwrap_err();
+        assert!(e.contains("k8v4") && e.contains("Metal") && e.contains("--kv int8"), "{e}");
+        for mode in [Int8, K8V4] {
+            let e = kv_quant_device_rule(mode, Other).unwrap_err();
+            assert!(e.contains("only implemented for CUDA, Metal (int8) and CPU"), "{e}");
+        }
+    }
+
+    /// Opt-in proof: neither `--kv auto` nor an explicit float KV dtype can
+    /// resolve to a quantized mode, and the Metal auto serving dtype stays F16.
+    #[test]
+    fn kv_quant_stays_opt_in_on_metal_defaults() {
+        use crate::serving::quantization::{metal_serving_dtype, ServingDType};
+        let c = ShapeModel::new(64, 0, true).config.clone();
+        for kv in [KVCacheDType::Auto, KVCacheDType::F16] {
+            for dt in [DType::F16, DType::F32] {
+                let s = KvCacheSpec::new(kv, dt, &c, 2, 16).unwrap();
+                assert_eq!(s.mode, KvQuantMode::None, "{kv:?} {dt:?}");
+                assert!(!s.is_quantized());
+            }
+        }
+        assert_eq!(metal_serving_dtype(ServingDType::Auto).unwrap(), DType::F16);
     }
 
     #[test]

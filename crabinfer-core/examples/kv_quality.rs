@@ -21,6 +21,11 @@
 //!     --example kv_quality -- --model ~/.crabinfer/models/smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf \
 //!     --device cuda --dtype f32 --ref fp16 --modes bf16 --n 8192 --out /tmp/crabinfer-kvq/q.json
 //!
+//! Metal (Apple GPU; BF16 KV is refused on Metal, so the bf16 noise floor is measured
+//! with `--device cpu --modes bf16`, see scripts/kv_quality_gate.sh KVQ_NF_SOURCE=cpu):
+//!   cargo run --release -p crabinfer-core --features metal,providers --example kv_quality -- \
+//!     --model <gguf> --device metal --dtype f32 --ref fp16 --modes int8 --n 8192 --out /tmp/q.json
+//!
 //! CPU self-check with the synthetic fixture (feature test-fixtures):
 //!   cargo run -p crabinfer-core --no-default-features --features cpu-only,providers,test-fixtures \
 //!     --example kv_quality -- --fixture tiny-llama --device cpu --dtype f32 --ref f32 --modes f32 \
@@ -62,7 +67,7 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "kv_quality --model <gguf file | safetensors dir> [--tokenizer tokenizer.json] [--device cuda|cpu]\n\
+    "kv_quality --model <gguf file | safetensors dir> [--tokenizer tokenizer.json] [--device cuda|metal|cpu]\n\
      \x20          [--dtype f32|bf16|f16] [--ref fp16] [--modes bf16,int8,...] [--n 8192] [--chunk 512]\n\
      \x20          [--decode-tail 256] [--skip 1024] [--corpus FILE] [--out JSON]\n\
      \x20          [--fixture tiny-llama|tiny-llama-h64] [--self-check]\n\
@@ -73,7 +78,13 @@ fn parse_args() -> Res<Args> {
     let mut a = Args {
         model: None,
         tokenizer: None,
-        device: if cfg!(feature = "cuda") { "cuda".into() } else { "cpu".into() },
+        device: if cfg!(feature = "cuda") {
+            "cuda".into()
+        } else if cfg!(feature = "metal") {
+            "metal".into()
+        } else {
+            "cpu".into()
+        },
         dtype: "f32".into(),
         reference: "fp16".into(),
         modes: vec!["bf16".into()],
@@ -154,7 +165,17 @@ fn select_device(name: &str) -> Res<Device> {
                 Err("--device cuda needs a build with --features cuda".into())
             }
         }
-        other => Err(format!("unknown device {other} (cuda|cpu)")),
+        "metal" => {
+            #[cfg(feature = "metal")]
+            {
+                Device::new_metal(0).map_err(|e| format!("Metal device: {e}"))
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                Err("--device metal needs a build with --features metal".into())
+            }
+        }
+        other => Err(format!("unknown device {other} (cuda|metal|cpu)")),
     }
 }
 
@@ -519,8 +540,16 @@ fn git_commit() -> String {
 
 fn run(args: Args) -> Res<Value> {
     let t0 = Instant::now();
-    let device = select_device(&args.device)?;
     let act = parse_dtype(&args.dtype)?;
+    if args.device == "metal" {
+        if let Some(m) = std::iter::once(&args.reference).chain(args.modes.iter()).find(|m| m.as_str() == "bf16") {
+            return Err(format!(
+                "KV mode {m} is not supported on Metal (BF16 KV is refused there); measure the bf16 \
+                 noise floor with --device cpu --modes bf16 (scripts/kv_quality_gate.sh KVQ_NF_SOURCE=cpu)"
+            ));
+        }
+    }
+    let device = select_device(&args.device)?;
     // Validate every mode name before loading anything.
     for m in std::iter::once(&args.reference).chain(args.modes.iter()) {
         kv_mode(m, act)?;

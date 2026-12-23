@@ -855,6 +855,26 @@ pub fn spec_max_verify_rows(gguf_on_cuda: bool, env: Option<&str>) -> usize {
     if gguf_on_cuda { 4.min(default) } else { default }
 }
 
+/// MiMo-7B-RL `--spec mtp` vs `--spec off` tok/s ratio on Metal (22-05).
+const METAL_MTP_AB_RATIO: &str = "0.92";
+
+/// Draft sources `--spec auto` must not use. On Metal, MTP is excluded from
+/// auto (also the default, no `--spec`): MiMo-7B-RL `--spec mtp` loses its
+/// A/B against `--spec off` there (docs/validation/spec-mtp-metal-v1.2.md).
+/// An explicit `--spec mtp` still enables it; CPU/CUDA are unchanged. Pure:
+/// the caller passes `device.is_metal()` and the raw `--spec` value.
+pub fn spec_auto_exclusions(
+    is_metal: bool,
+    explicit_spec: Option<&str>,
+) -> Vec<crabinfer_core::serving::draft::DraftKind> {
+    use crabinfer_core::serving::draft::{DraftKind, SpecMode};
+    let auto = match explicit_spec {
+        None => true,
+        Some(s) => s.parse::<SpecMode>() == Ok(SpecMode::Auto),
+    };
+    if is_metal && auto { vec![DraftKind::Mtp] } else { Vec::new() }
+}
+
 /// Template family named by the model's own Jinja `chat_template`, from its
 /// control tokens. `None` when the template is not one we render.
 fn chat_template_family(template: &str) -> Option<&'static str> {
@@ -1672,8 +1692,15 @@ fn load_serving_pool(
             dwell: config.spec_dwell,
             ..Default::default()
         },
+        auto_exclude: spec_auto_exclusions(device.is_metal(), config.spec.as_deref()),
         ..SpecConfig::default()
     };
+    if spec_config.auto_exclude.contains(&crabinfer_core::serving::draft::DraftKind::Mtp) {
+        tracing::info!(
+            "Speculative drafting: MTP excluded from --spec auto on Metal (A/B {METAL_MTP_AB_RATIO}x vs off; \
+             docs/validation/spec-mtp-metal-v1.2.md); use --spec mtp to enable"
+        );
+    }
     tracing::info!(
         "Speculation: mode={:?} k={} max_verify_rows={}",
         spec_config.mode,
@@ -2819,6 +2846,23 @@ mod tests {
         assert_eq!(super::spec_max_verify_rows(false, Some(" 6 ")), 6);
         assert_eq!(super::spec_max_verify_rows(true, Some("1")), 4);
         assert_eq!(super::spec_max_verify_rows(true, Some("x")), 4);
+    }
+
+    /// 22-05: on Metal, `--spec auto` (also the default, no `--spec`)
+    /// excludes MTP; an explicit `--spec mtp` and CPU/CUDA exclude nothing.
+    #[test]
+    fn metal_spec_auto_excludes_mtp() {
+        use crabinfer_core::serving::draft::DraftKind;
+        use super::spec_auto_exclusions;
+        assert_eq!(spec_auto_exclusions(true, None), vec![DraftKind::Mtp]);
+        assert_eq!(spec_auto_exclusions(true, Some("auto")), vec![DraftKind::Mtp]);
+        assert_eq!(spec_auto_exclusions(true, Some(" AUTO ")), vec![DraftKind::Mtp]);
+        for explicit in ["mtp", "ngram", "off", "model"] {
+            assert!(spec_auto_exclusions(true, Some(explicit)).is_empty(), "{explicit}");
+        }
+        for spec in [None, Some("auto"), Some("mtp")] {
+            assert!(spec_auto_exclusions(false, spec).is_empty(), "{spec:?}");
+        }
     }
 
     /// Draft KV is re-sized from the DRAFT config in float bytes: the target's

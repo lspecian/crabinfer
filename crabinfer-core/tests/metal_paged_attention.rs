@@ -2,7 +2,7 @@
 //! `serving/kernels/metal_dispatch.rs` (reshape_and_cache, copy_blocks,
 //! paged attention V1 and the two-pass V2): Metal output must match the CPU
 //! backend. Guards the candle encoder-API port (CommandsGuard plus declared
-//! input/output buffers for candle's hazard tracking), head sizes 64/128/256,
+//! input/output buffers for candle's hazard tracking), head sizes 16/64/128/256,
 //! and V2 (context > 512) with several sequences, heads and GQA ratio 8.
 #![cfg(feature = "metal")]
 
@@ -143,7 +143,8 @@ fn metal_paged_attention_matches_cpu_heads() -> Result<()> {
         ((4, 2), &[600, 1100, 513], "V2, 3 seqs, multi-head"),
         ((16, 2), &[700, 64], "V2, GQA 8"),
     ];
-    for head_size in [64usize, 128, 256] {
+    // Head 16: the tiny_llama / tiny_mimo test fixtures (22-03 runs them on Metal).
+    for head_size in [16usize, 64, 128, 256] {
         for (dtype, tol) in [(DType::F32, 1e-4f32), (DType::F16, 2e-2)] {
             for (heads, lens, what) in cases {
                 let tag = format!("hs{head_size} {dtype:?} {heads:?} {lens:?} ({what})");

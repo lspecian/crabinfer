@@ -12,7 +12,7 @@
 //
 // Template parameters:
 //   T          = float or half
-//   HEAD_SIZE  = 64, 128, 256
+//   HEAD_SIZE  = 16 (test fixtures), 64, 128, 256
 //   BLOCK_SIZE = 16
 //   NUM_THREADS = 256
 //   PARTITION_SIZE = 0 (V1) or 512 (V2)
@@ -121,6 +121,10 @@ template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int NUM_THREADS, int PARTIT
     constexpr int THREAD_GROUP_SIZE = (32 / BLOCK_SIZE > 1) ? (32 / BLOCK_SIZE) : 1;
     constexpr int NUM_THREAD_GROUPS = NUM_THREADS / THREAD_GROUP_SIZE;
     constexpr int NUM_VECS_PER_THREAD = HEAD_SIZE / THREAD_GROUP_SIZE / VEC_SZ;
+    // Head 16 is the smallest: 16 / 2 / 4 = 2 (float), 16 / 2 / 8 = 1 (half).
+    static_assert(NUM_VECS_PER_THREAD >= 1, "head size too small for the K vector split");
+    static_assert(NUM_VECS_PER_THREAD * VEC_SZ * THREAD_GROUP_SIZE == HEAD_SIZE,
+                  "the thread group must cover the head exactly");
 
     const uint head_idx = tgid.x;
     const uint seq_idx = tgid.y;
@@ -448,6 +452,12 @@ template [[host_name(NAME)]] \
     const device T*, const device int*, constant int&, constant int&, \
     uint3, uint, uint, uint, threadgroup float*);
 
+// head_size=16 (tiny test fixtures: tiny_llama / tiny_mimo)
+INSTANTIATE_PA(float, 16, 16, 0,   "paged_attention_float_hs16_bs16_ps0")
+INSTANTIATE_PA(float, 16, 16, V2_PARTITION_SIZE, "paged_attention_float_hs16_bs16_ps512")
+INSTANTIATE_PA(half, 16, 16, 0,   "paged_attention_half_hs16_bs16_ps0")
+INSTANTIATE_PA(half, 16, 16, V2_PARTITION_SIZE, "paged_attention_half_hs16_bs16_ps512")
+
 // float, head_size=64, block_size=16
 INSTANTIATE_PA(float, 64, 16, 0,   "paged_attention_float_hs64_bs16_ps0")
 INSTANTIATE_PA(float, 64, 16, V2_PARTITION_SIZE, "paged_attention_float_hs64_bs16_ps512")
@@ -473,6 +483,8 @@ INSTANTIATE_PA(half, 256, 16, 0,   "paged_attention_half_hs256_bs16_ps0")
 INSTANTIATE_PA(half, 256, 16, V2_PARTITION_SIZE, "paged_attention_half_hs256_bs16_ps512")
 
 // V2 reduce kernels
+INSTANTIATE_PA_REDUCE(float, 16,  "paged_attention_v2_reduce_float_hs16")
+INSTANTIATE_PA_REDUCE(half, 16,   "paged_attention_v2_reduce_half_hs16")
 INSTANTIATE_PA_REDUCE(float, 64,  "paged_attention_v2_reduce_float_hs64")
 INSTANTIATE_PA_REDUCE(float, 128, "paged_attention_v2_reduce_float_hs128")
 INSTANTIATE_PA_REDUCE(half, 64,   "paged_attention_v2_reduce_half_hs64")

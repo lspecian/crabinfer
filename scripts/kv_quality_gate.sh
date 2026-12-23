@@ -25,8 +25,28 @@
 # Usage: kv_quality_gate.sh --mode <fp16|bf16|int8|k8v4> [--models smollm2-gguf,smollm2-st,qwen2.5-0.5b]
 #        [--n 8192,16384] [--out-dir /tmp/crabinfer-kvq/<mode>] [--port 18095] [--skip-build]
 #        [--only harness,needle,chunked]
-# Env:   KVQ_FEATURES (default "cuda"; e.g. "cuda,flash-attn"), KVQ_MODEL_<NAME> path overrides
-#        (NAME upper-cased, '-' and '.' -> '_'), KVQ_GPU_LOCK.
+# Env:   KVQ_FEATURES (default "cuda", "metal" with KVQ_DEVICE=metal; e.g. "cuda,flash-attn"),
+#        KVQ_MODEL_<NAME> path overrides (NAME upper-cased, '-' and '.' -> '_'), KVQ_GPU_LOCK,
+#        KVQ_CORPUS (corpus file; default <out-dir>/../corpus.txt, written by kv_needle.py).
+#        KVQ_DEVICE   cuda (default) | metal. metal: harness --device metal, builds with
+#                     --features metal, bf16 activations run as f16 (GGUF stays f32), the
+#                     harness modes drop bf16 (Metal refuses BF16 KV), and every model's
+#                     chunked check runs (no 6 GB skip). --mode bf16 is refused on metal.
+#        KVQ_NF_SOURCE same (default: bf16 noise floor measured in the same harness run) | cpu:
+#                     the bf16-vs-fp16 noise floor is measured by the same harness binary on
+#                     --device cpu (same model, activation dtype, N, chunk and corpus) into
+#                     harness-nf-<model>-<N>.json, in the background while the GPU steps run,
+#                     and merged as modes.bf16 into harness-<model>-<N>.json before evaluation
+#                     (the device run is kept as harness-<model>-<N>.metal.json). A failed or
+#                     missing NF run makes the cell BLOCKED (no NF), never NF = 0.
+#                     Required with KVQ_DEVICE=metal when the harness step runs.
+#                     KVQ_NF_MODEL_<NAME> overrides the model path of the CPU NF run only (e.g.
+#                     an F16 copy of a BF16 checkpoint: the CPU keeps BF16 weights as BF16, while
+#                     Metal casts them to F16, so the copy gives the CPU the same activations).
+#                     A valid NF JSON from an earlier run is reused when its .meta (model,
+#                     dtype, N, corpus sha) matches; the commit that measured it is kept in
+#                     the JSON and in gate-result.json's noise_floor_source (an NF is CPU
+#                     work, so a later Metal-only fix does not invalidate it).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -47,7 +67,7 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="$2"; shift 2;;
     --skip-build) SKIP_BUILD=1; shift;;
     --only) ONLY="$2"; shift 2;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0;;
+    -h|--help) sed -n '2,46p' "$0"; exit 0;;
     *) echo "unknown arg $1" >&2; exit 3;;
   esac
 done
@@ -55,8 +75,20 @@ case "$MODE" in fp16|bf16|int8|k8v4) ;; *) echo "need --mode fp16|bf16|int8|k8v4
 [[ -f "$THRESHOLDS" ]] || { echo "missing $THRESHOLDS" >&2; exit 3; }
 OUT_DIR=${OUT_DIR:-/tmp/crabinfer-kvq/$MODE}
 mkdir -p "$OUT_DIR"/bin "$OUT_DIR"/logs
-FEATURES=${KVQ_FEATURES:-cuda}
+DEVICE=${KVQ_DEVICE:-cuda}
+NF_SOURCE=${KVQ_NF_SOURCE:-same}
+case "$DEVICE" in cuda|metal) ;; *) echo "KVQ_DEVICE must be cuda or metal (got $DEVICE)" >&2; exit 3;; esac
+case "$NF_SOURCE" in same|cpu) ;; *) echo "KVQ_NF_SOURCE must be same or cpu (got $NF_SOURCE)" >&2; exit 3;; esac
+FEATURES=${KVQ_FEATURES:-$DEVICE}
 want() { [[ ",$ONLY," == *",$1,"* ]]; }
+if [[ "$DEVICE" == metal ]]; then
+  [[ "$MODE" != bf16 ]] || { echo "--mode bf16: BF16 KV is refused on Metal" >&2; exit 3; }
+  if want harness && [[ "$NF_SOURCE" != cpu ]]; then
+    echo "KVQ_DEVICE=metal cannot measure the bf16 noise floor on the device; set KVQ_NF_SOURCE=cpu" >&2; exit 3
+  fi
+fi
+# sha256 prefix (sha256sum on Linux and recent macOS, shasum -a 256 otherwise).
+sha16() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-16; }
 
 # ── Model registry: name -> path | activation dtype | max model len | extra server flags ──
 model_path() {
@@ -70,12 +102,15 @@ model_path() {
     *) echo "";;
   esac
 }
-model_dtype()  { case "$1" in smollm2-gguf) echo f32;; *) echo bf16;; esac; }
+model_dtype_cuda() { case "$1" in smollm2-gguf) echo f32;; *) echo bf16;; esac; }
+# Metal serves bf16 checkpoints as f16 (the server's Metal auto dtype); GGUF stays f32.
+model_dtype()  { local d; d=$(model_dtype_cuda "$1"); if [[ "$DEVICE" == metal && "$d" == bf16 ]]; then echo f16; else echo "$d"; fi; }
 model_maxlen() { case "$1" in smollm2-gguf|smollm2-st) echo 8192;; *) echo 16384;; esac; }
 model_flags()  { case "$1" in smollm2-gguf) echo "--enforce-eager";; *) echo "";; esac; }
 # Chunked check feasibility on a 6 GB GPU: the single-shot arm materializes logits for
 # every prompt token (7.7K x 151936 vocab x 4 B = 4.7 GB for Qwen) and OOMs.
 model_chunked_skip() {
+  if [[ "$DEVICE" == metal ]]; then echo ""; return; fi   # unified memory: the single-shot arm fits
   case "$1" in
     qwen2.5-0.5b|qwen3-0.6b) echo "single-shot ~7.7K prefill OOMs on 6 GB (full-vocab logits for every prompt token: 7.7K x 151936 x 4 B = 4.7 GB)";;
     *) echo "";;
@@ -106,6 +141,7 @@ export KVQ_GIT_COMMIT; KVQ_GIT_COMMIT=$(cat "$OUT_DIR/bin/commit" 2>/dev/null ||
 
 # ── GPU lock for the rest of the run (released when the script exits) ──
 if [[ -n "${KVQ_GPU_LOCK:-}" ]]; then
+  command -v flock >/dev/null 2>&1 || { echo "KVQ_GPU_LOCK set but flock is not installed" >&2; exit 3; }
   exec 9>>"$KVQ_GPU_LOCK"
   echo "waiting for GPU lock $KVQ_GPU_LOCK"
   flock 9
@@ -116,11 +152,15 @@ fi
 # fp16 needle baseline must see the same haystacks as the mode under test) ──
 CORPUS="${KVQ_CORPUS:-$OUT_DIR/../corpus.txt}"
 [[ -f "$CORPUS" ]] || python3 "$ROOT/scripts/kv_needle.py" --write-corpus "$CORPUS" >/dev/null
-sha256sum "$CORPUS" | cut -c1-16 > "$OUT_DIR/corpus.sha256"
+sha16 "$CORPUS" > "$OUT_DIR/corpus.sha256"
 
 # ── Server lifecycle (one at a time; always killed on exit) ──
 SERVER_PID=""
-cleanup() { if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi; }
+NF_PID=""
+cleanup() {
+  if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
+  if [[ -n "$NF_PID" ]] && kill -0 "$NF_PID" 2>/dev/null; then pkill -P "$NF_PID" 2>/dev/null || true; kill "$NF_PID" 2>/dev/null || true; fi
+}
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM   # a signal must end the run, not resume it without its server
 
@@ -157,7 +197,7 @@ validity_run() {  # model
   fi
   stop_server
   if [[ $ok -eq 1 ]]; then
-    "$HARNESS" --model "$(model_path "$m")" --device cuda --dtype "$(model_dtype "$m")" --ref fp16 --modes "" \
+    "$HARNESS" --model "$(model_path "$m")" --device "$DEVICE" --dtype "$(model_dtype "$m")" --ref fp16 --modes "" \
       --n 2048 --corpus "$CORPUS" --out "$OUT_DIR/logs/validity-ppl-$m.json" >/dev/null 2>"$OUT_DIR/logs/validity-ppl-$m.log" || true
     ppl=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ref"]["ppl"])' "$OUT_DIR/logs/validity-ppl-$m.json" 2>/dev/null || echo "")
   fi
@@ -196,7 +236,50 @@ model_valid() {
 }
 
 # ── 2. Harness ──
-cand_modes() { case "$MODE" in fp16) echo "bf16,fp16";; bf16) echo "bf16";; *) echo "bf16,$MODE";; esac; }
+cand_modes() {
+  if [[ "$NF_SOURCE" == cpu ]]; then echo "$MODE"; return; fi   # bf16 comes from the CPU NF run
+  case "$MODE" in fp16) echo "bf16,fp16";; bf16) echo "bf16";; *) echo "bf16,$MODE";; esac
+}
+# ── 2a. CPU noise floor (KVQ_NF_SOURCE=cpu): one background job, sequential cells ──
+nf_model_path() {  # KVQ_NF_MODEL_<NAME> or the gate model
+  local key; key="KVQ_NF_MODEL_$(echo "$1" | tr 'a-z.-' 'A-Z__')"
+  if [[ -n "${!key:-}" ]]; then echo "${!key}"; else model_path "$1"; fi
+}
+nf_meta() {  # model n -> identity of an NF measurement (the measuring commit is in the JSON)
+  echo "model=$(nf_model_path "$1") dtype=$(model_dtype "$1") n=$2 corpus=$(cat "$OUT_DIR/corpus.sha256")"
+}
+nf_cells() {  # prints "model n" for every harness cell
+  for m in "${MODEL_LIST[@]}"; do
+    model_valid "$m" || continue
+    for n in "${N_LIST[@]}"; do if (( n <= $(model_maxlen "$m") )); then echo "$m $n"; fi; done
+  done
+}
+nf_run_all() {
+  local m n out meta
+  while read -r m n; do
+    out="$OUT_DIR/harness-nf-$m-$n.json"; meta=$(nf_meta "$m" "$n")
+    if [[ -f "$out.meta" && "$(sed 's/ commit=.*//' "$out.meta")" == "$meta" ]] && python3 -c 'import json,sys; sys.exit(0 if "bf16" in json.load(open(sys.argv[1])).get("modes", {}) else 1)' "$out" 2>/dev/null; then
+      echo "== nf (cpu): $m N=$n reused ($out)"; continue
+    fi
+    rm -f "$out" "$out.meta"
+    echo "== nf (cpu): $m N=$n dtype=$(model_dtype "$m") start $(date '+%H:%M:%S')"
+    if "$HARNESS" --model "$(nf_model_path "$m")" --device cpu --dtype "$(model_dtype "$m")" \
+        --ref fp16 --modes bf16 --n "$n" --corpus "$CORPUS" --out "$out" \
+        >/dev/null 2>"$OUT_DIR/logs/harness-nf-$m-$n.log"; then
+      echo "$meta" > "$out.meta"
+      echo "== nf (cpu): $m N=$n done $(date '+%H:%M:%S')"
+    else
+      echo "== nf (cpu): $m N=$n FAILED: $(tail -1 "$OUT_DIR/logs/harness-nf-$m-$n.log")"
+      rm -f "$out"
+    fi
+  done < <(nf_cells)
+}
+if want harness && [[ "$NF_SOURCE" == cpu ]]; then
+  nf_run_all > "$OUT_DIR/logs/nf-cpu.txt" 2>&1 &
+  NF_PID=$!
+  echo "== nf (cpu): background job $NF_PID, progress in $OUT_DIR/logs/nf-cpu.txt"
+fi
+
 if want harness; then
   for m in "${MODEL_LIST[@]}"; do
     model_valid "$m" || { echo "== harness: $m BLOCKED (invalid)"; continue; }
@@ -204,12 +287,14 @@ if want harness; then
       (( n <= $(model_maxlen "$m") )) || continue
       out="$OUT_DIR/harness-$m-$n.json"
       echo "== harness: $m N=$n modes=$(cand_modes)"
-      if ! "$HARNESS" --model "$(model_path "$m")" --device cuda --dtype "$(model_dtype "$m")" \
+      if ! "$HARNESS" --model "$(model_path "$m")" --device "$DEVICE" --dtype "$(model_dtype "$m")" \
           --ref fp16 --modes "$(cand_modes)" --n "$n" --corpus "$CORPUS" --out "$out" \
           >/dev/null 2>"$OUT_DIR/logs/harness-$m-$n.log"; then
         echo "   harness failed: $(tail -1 "$OUT_DIR/logs/harness-$m-$n.log")"
         echo "{\"error\": $(tail -1 "$OUT_DIR/logs/harness-$m-$n.log" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))')}" > "$out"
       fi
+      # The device run is kept as .<device>.json; harness-$m-$n.json is rebuilt by the NF merge.
+      if [[ "$NF_SOURCE" == cpu ]]; then mv "$out" "$OUT_DIR/harness-$m-$n.$DEVICE.json"; fi
     done
   done
 fi
@@ -337,8 +422,46 @@ if want chunked; then
   done
 fi
 
+# ── 4b. Merge the CPU noise floor (KVQ_NF_SOURCE=cpu) ──
+if want harness && [[ "$NF_SOURCE" == cpu ]]; then
+  if [[ -n "$NF_PID" ]]; then
+    echo "== nf (cpu): waiting for background job $NF_PID"
+    wait "$NF_PID" || true
+    NF_PID=""
+    sed 's/^/   /' "$OUT_DIR/logs/nf-cpu.txt"
+  fi
+  while read -r m n; do
+    python3 - "$OUT_DIR/harness-$m-$n.$DEVICE.json" "$OUT_DIR/harness-nf-$m-$n.json" \
+        "$OUT_DIR/harness-$m-$n.json" "$(model_dtype "$m")" "$n" "$(cat "$OUT_DIR/corpus.sha256")" "$(nf_model_path "$m")" <<'EOF'
+import json, sys
+dev_path, nf_path, out, dtype, n, sha, nf_model = sys.argv[1:8]
+def load(p):
+    try:
+        return json.load(open(p))
+    except (OSError, ValueError):
+        return None
+h, nf = load(dev_path), load(nf_path)
+if h is None:
+    h = {"error": f"missing {dev_path}"}
+if "error" not in h:
+    bf = ((nf or {}).get("modes") or {}).get("bf16")
+    if bf is None or int((nf or {}).get("n", -1)) != int(n) or (nf or {}).get("dtype") != dtype:
+        h["nf_error"] = f"CPU noise floor missing or mismatched ({nf_path})"
+        h["modes"].pop("bf16", None)
+    else:
+        h["modes"]["bf16"] = bf
+        h["noise_floor_source"] = (f"cpu harness bf16 vs fp16, dtype {dtype}, N {n}, corpus {sha}, "
+                                   f"commit {nf.get('git_commit')}, file {nf_path.rsplit('/', 1)[-1]}, model {nf_model.rstrip('/').rsplit('/', 1)[-1]}")
+        h["noise_floor_ref_ppl_cpu"] = nf["ref"]["ppl"]
+json.dump(h, open(out, "w"), indent=2)
+print(f"   nf merge {out.rsplit('/', 1)[-1]}: {h.get('noise_floor_source') or h.get('nf_error') or h.get('error')}")
+EOF
+  done < <(nf_cells)
+fi
+
 # ── 5. Evaluate ──
 set +e
+export KVQ_EVAL_DEVICE="$DEVICE" KVQ_EVAL_NF_SOURCE="$NF_SOURCE"
 python3 - "$THRESHOLDS" "$OUT_DIR" "$MODE" "$MODELS" "$NS" <<'EOF'
 import json, os, sys
 thr_path, out_dir, mode, models, ns = sys.argv[1:6]
@@ -381,11 +504,21 @@ for m in models:
     for n in ns:
         if n > maxlen(m):
             continue
-        cell = {"model": m, "n": n, "checks": [], "status": "PASS"}
+        cell = {"model": m, "n": n, "checks": [], "status": "PASS",
+                "device": os.environ.get("KVQ_EVAL_DEVICE", "cuda")}
         cells.append(cell)
         if val is not None and not val.get("valid", False):
             cell["status"] = "BLOCKED"; cell["reason"] = val.get("reason", "invalid model"); continue
         h = load(os.path.join(out_dir, f"harness-{m}-{n}.json"))
+        if os.environ.get("KVQ_EVAL_NF_SOURCE", "same") == "same":
+            cell["noise_floor_source"] = "same device"
+        else:
+            cell["noise_floor_source"] = (h or {}).get("noise_floor_source") or "none"
+        # A missing noise floor is never NF = 0: the cell cannot be evaluated.
+        if h and "error" not in h and T["noise_floor_mode"] not in h.get("modes", {}):
+            cell["status"] = "BLOCKED"
+            cell["reason"] = "no NF: " + h.get("nf_error", f"modes.{T['noise_floor_mode']} missing in harness output")
+            continue
         def add(name, ok, value, lim, tier=None, gated=True):
             cell["checks"].append({"check": name, "tier": tier, "value": value, "limit": lim, "pass": bool(ok), "gated": gated})
         if not h or "error" in h:
