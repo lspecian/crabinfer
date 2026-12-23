@@ -1,7 +1,7 @@
 # int8 KV cache on Metal (Phase 22, MKV-01 / MKV-02)
 
 `--kv int8` on Apple GPUs: kernel evidence (22-01), engine-level parity against the
-CPU int8 oracle and a real-server smoke (22-02). The quality gate is 22-04: MKV-02 NOT MET, see the last section.
+CPU int8 oracle and a real-server smoke (22-02). The quality gate is 22-04: MKV-02 PASS (rule of 2026-12-20) after the F16 re-gate, see the last section.
 
 | | |
 |---|---|
@@ -148,6 +148,134 @@ plus the `metal_gather_kv`, `metal_paged_attention` and `metal_probe` integratio
 
 ## Quality gate (22-04)
 
+**Current result: `MKV-02: PASS (rule of 2026-12-20)`, from the F16 re-gate below.** The first run,
+at BF16 activations, did not meet MKV-02. It is kept as history after the re-gate.
+
+### Re-gate at F16 activations (after the MTL-03 loader fix)
+
+**Decision (owner, 2026-12-23): option 2.** Phase 20 (MTL-03) already decided that Metal serves
+F16 and refuses BF16. The loader kept BF16-on-disk weights as BF16 anyway, while the engine
+logged `Serving dtype: F16`, so this was a Phase 20 bug, not a new policy.
+
+**Fix (c2e20d5).** On Metal, `safetensors_loader::load_tensor` now casts a BF16 weight requested
+as F16 to F16. The cast runs on the host copy and is exact inside the F16 range. A weight that
+overflows F16 is an error naming `--dtype f32`. CPU and CUDA keep the old rule (no BF16<->F16
+cross-cast). QKV biases follow the projection compute dtype, so they become F16 too. The 5e6e33a
+BF16 widening in the Metal int8 wrappers stays as a defensive path.
+
+New tests (the full Metal suite passes, `--ignored metal_`: 33 tests):
+- `metal_bf16_checkpoint_serves_f16`: a BF16 checkpoint (k-bias fixture) served at F16 gives logits
+  bit-identical to the same values stored as F16, with fp16 and int8 KV, and different from real
+  BF16 compute (5248 differing logits).
+- `metal_load_tensor_casts_bf16_to_f16`: the cast, the F16->BF16 no-op, and the overflow refusal.
+
+**F16 sanity (before the re-gate).** fp16-KV reference PPL at N = 2048 on Metal:
+
+| Model | F16 (new) | F32 | BF16 (old) |
+|---|---|---|---|
+| Qwen2.5-0.5B | 10.7124 | 10.7113 | 10.727 |
+| SmolLM2-360M-st | 8.6731 | 8.6738 | 8.655 |
+
+- No inf or NaN; the largest weight magnitude is 214 (Qwen) and 7.47 (SmolLM2).
+- The server (no `--dtype`, so auto F16) answers " Paris. ..." for both models, with fp16 KV and with int8 KV.
+- Both servers log `Serving dtype: F16`, and there are 0 "skipping cross-cast" lines (224 and 168 before the fix).
+
+**Noise floor.** As before, the bf16-vs-fp16 noise floor is measured by the CPU harness at the Metal
+activation dtype. The CPU path is unchanged by the fix and would still compute a BF16 checkpoint
+in BF16, which is unhealthy at long context (deferred item 3). So the CPU NF for the two
+safetensors models ran on F16 copies of the checkpoints: an exact BF16->F16 conversion, through
+the new `KVQ_NF_MODEL_<NAME>` override (6181fd0). The CPU F16 references are healthy: their
+PPL is within 0.4% of Metal (table). The GGUF NF (F32) is reused from the first run. Every cell
+passes the plain limits as well, so the NF decides no cell.
+
+Commands (binaries 6181fd0, features `metal`, corpus 97fc76e26ea50992; fresh validity and fp16
+needle baselines in the new parent dir `~/.crabinfer/kvq-metal-f16`):
+
+```
+export KVQ_MODEL_SMOLLM2_GGUF=".../SmolLM2-360M-Instruct-Q8_0.gguf" KVQ_CORPUS="$HOME/.crabinfer/kvq-metal/corpus.txt" \
+       KVQ_NF_MODEL_SMOLLM2_ST=$HOME/.crabinfer/models/smollm2-360m-instruct-st-f16 \
+       KVQ_NF_MODEL_QWEN2_5_0_5B=$HOME/.crabinfer/models/qwen2.5-0.5b-instruct-f16
+# (validity ran in a first full invocation, which was stopped when another session's Metal
+#  tests started; the CPU NF cells were then run with the gate's harness binary into the out dir,
+#  with the gate's .meta, and reused)
+KVQ_DEVICE=metal scripts/kv_quality_gate.sh --mode int8 --skip-build --only needle,chunked --out-dir ~/.crabinfer/kvq-metal-f16/int8
+KVQ_DEVICE=metal scripts/kv_quality_gate.sh --mode fp16 --skip-build --only chunked --port 18096 --out-dir ~/.crabinfer/kvq-metal-f16/fp16
+KVQ_DEVICE=metal KVQ_NF_SOURCE=cpu scripts/kv_quality_gate.sh --mode int8 --skip-build --only harness --out-dir ~/.crabinfer/kvq-metal-f16/int8
+```
+
+The last invocation evaluates every artifact in the out dir (harness, needle, chunked). Its
+`gate-result.json` is the result of record.
+
+| Cell | NF source | CPU fp16 ref PPL (Metal) | NF_ppl | NF_disagree | NF_kl | PPL limit | top-1 limit | KL limit |
+|---|---|---|---|---|---|---|---|---|
+| smollm2-gguf / 8192 | cpu bf16 vs fp16, F32, commit 246254e, GGUF | 4.3980 (4.3898) | 2.10e-04 | 0.02134 | 2.14e-03 | 0.005 | 0.97 | 0.01 |
+| smollm2-st / 8192 | cpu bf16 vs fp16, F16, commit 6181fd0, smollm2-360m-instruct-st-f16 | 4.3988 (4.3876) | 2.33e-04 | 0.01158 | 6.77e-04 | 0.005 | 0.97 | 0.01 |
+| qwen2.5-0.5b / 8192 | cpu bf16 vs fp16, F16, commit 6181fd0, qwen2.5-0.5b-instruct-f16 | 3.9205 (3.9129) | 5.89e-04 | 0.01297 | 8.77e-04 | 0.005 | 0.97 | 0.01 |
+| qwen2.5-0.5b / 16384 | cpu bf16 vs fp16, F16, commit 6181fd0, qwen2.5-0.5b-instruct-f16 | 2.9054 (2.8945) | 9.11e-06 | 0.00924 | 6.82e-04 | 0.005 | 0.97227 | 0.01 |
+
+| Model | N | ppl_ref | ppl_int8 | PPL rel delta (limit) | top-1 (limit) | mean KL (limit) | p99 dlogit | needle fp16 / int8 | chunked int8 (>= 32) | chunked fp16 control | Cell (gate) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| smollm2-gguf | 8192 | 4.3898 | 4.3966 | 0.00155 (0.005) PASS | 0.98912 (0.97) PASS | 0.00045 (0.01) PASS | 0.547 | 9/9 / 9/9 PASS | 11/64 FAIL | 64/64 PASS | FAIL (chunked only) |
+| smollm2-st | 8192 | 4.3876 | 4.3906 | 0.00069 (0.005) PASS | 0.99051 (0.97) PASS | 0.00045 (0.01) PASS | 0.542 | 8/9 / 9/9 PASS | 11/64 FAIL | 64/64 PASS | FAIL (chunked only) |
+| qwen2.5-0.5b | 8192 | 3.9129 | 3.9135 | 0.00016 (0.005) PASS | 0.98717 (0.97) PASS | 0.00110 (0.01) PASS | 1.001 | 9/9 / 9/9 PASS | 29/64 FAIL | 64/64 PASS | FAIL (chunked only) |
+| qwen2.5-0.5b | 16384 | 2.8945 | 2.8957 | 0.00042 (0.005) PASS | 0.98965 (0.97227) PASS | 0.00090 (0.01) PASS | 0.923 | 6/9 / 6/9 PASS | n/a | n/a | PASS |
+
+- Validity: Qwen2.5-0.5B is VALID (" Paris. It is the largest city in Europe...", fp16 PPL at 2048 = 10.712).
+- Needle: every cell is informative, and int8 passes every case fp16 passes (no misses).
+- Qwen top-1 at 8K is now 0.98717, against the BF16 run's 0.97796 and the 3060's 0.98451. It is
+  above the plain 0.98 limit as well as the effective 0.97.
+- K smoothing (server log): Qwen `KV K smoothing: 24/24 layers (source Calib, alpha 0.75, max factor 18.7)`
+  (harness max_factor 18.68); SmolLM2 (both) `0/32 layers (source Calib, alpha 0.75, max factor 1.0)`.
+  No `CRABINFER_KV_SMOOTH*` was set.
+
+**Chunked, under the 2026-12-20 rule.** Every int8 failure has its fp16 control at 64/64 on the
+same model, so chunking itself is exact on Metal at F16:
+
+| Model | int8 prefix | first divergence | single-shot top-2 (gap, nats) | chunked top-2 (gap) | fp16 control | vs 3060 range 0.03-0.09 |
+|---|---|---|---|---|---|---|
+| smollm2-gguf | 11/64 | token 11 | ' understand' -2.8384 / ' properly' -2.8590 (0.021) | ' build' -2.8274 / ' properly' -2.8697 (0.042) | 64/64 | below (3060 also gave 11/64) |
+| smollm2-st | 11/64 | token 11 | ' build' -2.8327 / ' understand' -2.8606 (0.028) | ' understand' -2.8179 / ' properly' -2.8717 (0.054) | 64/64 | just below |
+| qwen2.5-0.5b | 29/64 | token 29 | ' Swift' -1.5432 / ' development' -1.6395 (0.096) | ' development' -1.6385 / ' Swift' -1.6512 (0.013) | 64/64 | just above |
+
+All three are recorded as the documented known limit of quantized KV. Two gaps fall slightly
+below the 3060's range and one slightly above; the rule records them regardless. These are
+near-ties of 0.02-0.10 nats where single-shot prefill attends to the unrounded K/V and chunked
+prefill reads the int8 cache.
+
+**Gate verdicts (verbatim):**
+
+```
+# int8 gate, evaluation of record (--only harness over the full out dir), binaries 6181fd0
+Verdict: FAIL
+exit=1
+# fp16 chunked control (--only chunked; the FAIL covers the not-run harness rows; chunked 64/64 on all three)
+Verdict: FAIL
+exit=1
+```
+
+The gate's FAIL is the chunked criterion only (gated, frozen at >= 32). That is the same
+situation as the 3060 HEAD re-run, which the owner accepted on 2026-12-20. All other checks pass.
+
+MKV-02: PASS (rule of 2026-12-20)
+
+**Comparison with the 3060 int8 record (same corpus):**
+
+| Model | N | PPL delta 3060 / Metal F16 | top-1 3060 / Metal F16 | KL 3060 / Metal F16 | needle int8 3060 / Metal | chunked int8 3060 / Metal |
+|---|---|---|---|---|---|---|
+| smollm2-gguf | 8192 | 0.00092 / 0.00155 | 0.97405 / 0.98912 | 0.00275 / 0.00045 | 9/9 / 9/9 | 11/64 / 11/64 |
+| smollm2-st | 8192 | 0.00114 / 0.00069 | 0.98200 / 0.99051 | 0.00125 / 0.00045 | 8/9 / 9/9 | 1/64 / 11/64 |
+| qwen2.5-0.5b | 8192 | -0.00043 / 0.00016 | 0.98451 / 0.98717 | 0.00190 / 0.00110 | 9/9 / 9/9 | SKIPPED / 29/64 |
+| qwen2.5-0.5b | 16384 | -0.00001 / 0.00042 | 0.98763 / 0.98965 | 0.00156 / 0.00090 | 8/9 / 6/9 (fp16 6/9) | n/a |
+
+The 3060 ran BF16 activations with FA2; Metal now runs F16. Decode throughput (GGUF F32, about
+8x slower with int8 at 8K) and the opt-in confirmation are unchanged, see below.
+
+Artifacts: `~/.crabinfer/kvq-metal-f16/{int8,fp16}/gate-result.json`, `int8-gate.log`,
+`int8-gate-needle-chunked.log`, `fp16-gate.log`, `f16check` (in `~/.crabinfer/kvq-metal/`).
+
+### History: first gate at BF16 activations (02b1162, superseded)
+
+
 **Result: MKV-02 is not met.** One gated harness check fails: Qwen2.5-0.5B at N = 8192, top-1
 agreement 0.97796 against the frozen 0.98. Every other validity, harness and needle check passes.
 The failure comes with BF16 activations on Metal. At F32 activations the same cell passes on
@@ -173,7 +301,7 @@ KVQ_DEVICE=metal KVQ_NF_SOURCE=cpu scripts/kv_quality_gate.sh --mode int8 --out-
 KVQ_DEVICE=metal scripts/kv_quality_gate.sh --mode fp16 --only chunked --port 18096 --out-dir $HOME/.crabinfer/kvq-metal/fp16
 ```
 
-### Activation dtype on Metal: BF16, not F16
+#### Activation dtype on Metal: BF16, not F16
 
 The plan assumed that the safetensors models run at F16 on Metal. They run at **BF16**. Both
 checkpoints are BF16 on disk, and `safetensors_loader::load_tensor` keeps a BF16 tensor as BF16
@@ -199,7 +327,7 @@ The fix lives in the Metal wrappers (`metal_kv_quant.rs`), and the shaders are u
 New test `metal_int8_bf16_activations`: 0 code and 0 scale mismatches, gather bit-exact, decode max
 diff 9.8e-4 (bound 2e-2). The whole `metal_int8_` suite (15 tests) passes.
 
-### Noise floor (CPU harness, `KVQ_NF_SOURCE=cpu`)
+#### Noise floor (CPU harness, `KVQ_NF_SOURCE=cpu`)
 
 BF16 KV is refused on Metal, so for each cell the gate ran
 `kv_quality --device cpu --dtype <same as Metal> --ref fp16 --modes bf16 --n N --corpus <same>`
@@ -223,7 +351,7 @@ only loosen them. Qwen 8K's CPU NF_disagree is 0, so its top-1 limit is the plai
 same limit the 3060 NF gave (0.00000) and the same as a CPU-F32 NF would give (NF_disagree 0.00335,
 limit min(0.98, 0.98995) = 0.98).
 
-### Per-cell results (Metal int8, gate-result.json)
+#### Per-cell results (Metal int8, gate-result.json)
 
 | Model | N | ppl_ref (fp16) | ppl_int8 | PPL rel delta (limit) | top-1 (limit) | mean KL (limit) | p99 abs dlogit | needle fp16 / int8 | chunked prefix int8 (>= 32) | chunked fp16 control | Cell |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -240,7 +368,7 @@ limit min(0.98, 0.98995) = 0.98).
   - qwen2.5-0.5b: `KV K smoothing: 24/24 layers (source Calib, alpha 0.75, max factor 18.6)`. Harness: 311 calibration tokens, max_factor 18.60. The 3060 gave 18.65.
   - No `CRABINFER_KV_SMOOTH*` variable was set.
 
-### Chunked vs single-shot (2026-12-20 rule)
+#### Chunked vs single-shot (2026-12-20 rule)
 
 The first divergent token and the top-2 logprob gap there come from the arms' logprobs (`logs/chunked-<model>-<kv>/{a,b}.out`):
 
@@ -262,7 +390,7 @@ batch/tile shape, and that flips a near-tie with no quantization involved (defer
 Under the plan's rule ("a chunked failure with the fp16 control also failing is a Metal chunking bug"),
 the smollm2-st chunked failure is not covered by the known-limit rule.
 
-### Qwen 8K top-1: int8 itself or Metal?
+#### Qwen 8K top-1: int8 itself or Metal?
 
 The plan's rule (a): rerun the failing cell's int8 mode on the CPU with the same scheme (bit-exact codes, 22-01).
 
@@ -283,7 +411,7 @@ appears when int8 KV meets BF16 compute on Metal: the BF16 dequantized gather, a
 softmax over a perturbed cache. The int8 codes are not the cause. They are bit-exact with the CPU
 in BF16 too (`metal_int8_bf16_activations`).
 
-### Gate verdicts (verbatim)
+#### Gate verdicts (verbatim)
 
 ```
 # int8 gate (KVQ_DEVICE=metal KVQ_NF_SOURCE=cpu --mode int8), binaries d618422
@@ -296,11 +424,11 @@ Verdict: FAIL
 exit=1
 ```
 
-MKV-02: NOT MET (Qwen2.5-0.5B N=8192 top-1 agreement 0.97796 < 0.98 with BF16 activations on Metal; smollm2-st chunked fails with its fp16 control also failing; rule of 2026-12-20 not satisfiable as written)
+BF16 run result (superseded by the F16 re-gate above): MKV-02 NOT MET (Qwen2.5-0.5B N=8192 top-1 agreement 0.97796 < 0.98 with BF16 activations on Metal; smollm2-st chunked fails with its fp16 control also failing; rule of 2026-12-20 not satisfiable as written)
 
-### Owner decision needed
+#### Owner decision (taken 2026-12-23: option 2)
 
-Options, none of them applied here:
+Options considered at the time:
 1. **Scope Metal int8 to F32/F16 activations.** Refuse `--kv int8` with a BF16 checkpoint on
    Metal, or widen such checkpoints to F32 when int8 is requested. At F32 the Qwen cells pass (8K
    0.98856, 16K 0.99121), and SmolLM2-st fp16 chunking is exact. This needs a re-gate at that
@@ -311,7 +439,7 @@ Options, none of them applied here:
    at BF16 unchanged.
 4. Accept the result as measured, with Metal int8 documented as below the bar for BF16 checkpoints.
 
-### Comparison with the 3060 int8 record (same corpus, 97fc76e26ea50992)
+#### Comparison with the 3060 int8 record (same corpus, 97fc76e26ea50992)
 
 | Model | N | PPL delta 3060 / Metal | top-1 3060 / Metal | KL 3060 / Metal | needle int8 3060 / Metal | chunked int8 3060 (HEAD re-run) / Metal |
 |---|---|---|---|---|---|---|
@@ -323,7 +451,7 @@ Options, none of them applied here:
 The 3060 needle and chunked columns are from the 048ef6f HEAD re-run, which has the same chat
 template as this branch. Harness numbers are identical between the 3060 run 2 and the re-run.
 
-### Decode throughput, int8 vs fp16 KV at 8K (informational)
+#### Decode throughput, int8 vs fp16 KV at 8K (informational)
 
 SmolLM2-360M Q8_0, `--dtype f32`, the 7781-token chunked prompt, single-shot prefill, one request
 each with `max_tokens` 1 and 129 (`ignore_eos`). The GPU was otherwise idle. The CPU was shared with
@@ -339,13 +467,13 @@ launches one threadgroup per head (15), while float V2 partitions the context. T
 deferred-items.md items 1 and 5. On Metal, int8 currently buys capacity (1.885x blocks, 22-02), not
 speed.
 
-### int8 stays opt-in
+#### int8 stays opt-in
 
 22-02 smoke `check=default_is_float result=PASS default: core_mode=none budget_kv_mode=fp16 gauge=fp16; auto: core_mode=none budget_kv_mode=fp16 gauge=fp16;`
 (server log `KV cache: mode none, data dtype F16, 655360 bytes/block (1.00x vs fp16)` with no `--kv` and with `--kv auto`).
 22-04 changes no default.
 
-### Artifacts (not durable; the tables above are the record)
+#### Artifacts (not durable; the tables above are the record)
 
 | Item | Path |
 |---|---|
