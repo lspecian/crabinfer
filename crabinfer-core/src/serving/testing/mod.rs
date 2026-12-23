@@ -9,6 +9,8 @@ pub mod gguf_real;
 pub mod tiny_qwen_moe;
 pub mod tiny_qwen_moe_gguf;
 pub mod tiny_qwen4_gguf;
+/// Tiny Qwen4 mmproj (clip / qwen3vl_merger) GGUF for the vision encoder (23-11).
+pub mod tiny_qwen4_mmproj;
 pub mod offload_fixtures;
 pub mod golden;
 /// Engine-level Metal tests (20-03 recompute preemption; 20-04 parity).
