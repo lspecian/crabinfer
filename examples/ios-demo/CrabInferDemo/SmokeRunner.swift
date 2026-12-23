@@ -134,12 +134,16 @@ final class SmokeRunner {
 
         // 5. Background / foreground: keep generating until the script
         // backgrounds the app; the scene-phase handlers do the rest.
+        // The model may end a reply (EOS) before the background transition
+        // arrives, so start a new reply until the suspend has happened.
         start = vm.producedTokens.value
         let bg = Task { @MainActor in
-            await self.vm.sendMessage(
-                "Write a very long story about a crab who travels around the world.",
-                maxTokens: 1500
-            )
+            for _ in 0..<20 where self.suspendedTokens == nil {
+                await self.vm.sendMessage(
+                    "Count from 1 to 1000, one number per line, with no other text.",
+                    maxTokens: 1500
+                )
+            }
         }
         let gotThree = await waitUntil(timeout: 120) { self.vm.producedTokens.value - start >= 3 }
         guard gotThree else { fail("background", "generation did not start") }
