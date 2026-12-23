@@ -395,6 +395,30 @@ mod fwd {
         }
         out
     }
+
+    /// Prefill `prompt` (F32 KV), drain the MoE step stats, then measure the
+    /// Metal host-wait count delta around ONE decode forward of `token` plus
+    /// its logits readback. Returns (waits, MoE layer calls of that step).
+    /// The inputs are uploaded before the measured window.
+    pub(super) fn decode_step_waits(model: &dyn ModelRunner, dev: &Device, prompt: &[u32], token: u32) -> (u64, u32) {
+        let Device::Metal(m) = dev else { panic!("decode_step_waits needs Metal") };
+        let cfg = model.config().clone();
+        let backend = detect_backend(Some(dev));
+        let kv = allocate_kv_caches(cfg.num_layers, NUM_BLOCKS, cfg.num_kv_heads, cfg.head_size, BLOCK_SIZE, DType::F32, dev)
+            .unwrap();
+        let pre = forward(model, backend.as_ref(), &kv, &inputs(dev, prompt, 0), 0);
+        let _: Vec<Vec<f32>> = pre.to_vec2().unwrap();
+        let _ = model.take_moe_step_stats();
+        let pos = prompt.len();
+        let inp = inputs(dev, &[token], pos);
+        let w0 = m.host_wait_count();
+        let logits = forward(model, backend.as_ref(), &kv, &inp, pos);
+        let row: Vec<Vec<f32>> = logits.to_vec2().unwrap();
+        let w1 = m.host_wait_count();
+        assert!(row[0].iter().all(|v| v.is_finite()));
+        let st = model.take_moe_step_stats().expect("MoE stats");
+        (w1 - w0, st.moe_layers)
+    }
 }
 
 #[cfg(feature = "metal")]
@@ -625,4 +649,386 @@ fn metal_engine_default_dtype_f16_deterministic() {
         }
     }
     eprintln!("metal_engine_default_dtype_f16_deterministic: 20 runs identical; first-4-token agreement with CPU F32 {same}/{total}");
+}
+
+// ─── 21-03: qwen3moe GGUF (IndexedGguf) through the engine on Metal ─────────
+
+#[cfg(feature = "metal")]
+mod moe_gguf {
+    use candle_core::Device;
+    use tokenizers::Tokenizer;
+
+    use crate::serving::engine_loop::{EngineHandle, MoeMetricsSnapshot, ServingEngineConfig, TokenLogprob, TokenReceiver};
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::quantization::{KVCacheDType, ServingDType};
+    use crate::serving::sequence::{FinishReason, SamplingParams};
+    use crate::serving::testing::tiny_qwen_moe_gguf::{load_tiny_qwen3moe_gguf, write_tiny_qwen3moe_gguf, TinyQwen3MoeGgufParams};
+
+    /// The fixture's `tokenizer.ggml.eos_token_id`.
+    pub(super) const MOE_EOS: u32 = 0;
+    const MOE_POOL: usize = 160;
+
+    pub(super) struct MoeFx {
+        _dir: tempfile::TempDir,
+        pub(super) gguf: std::path::PathBuf,
+        tok: std::path::PathBuf,
+        pub(super) layers: usize,
+    }
+
+    pub(super) fn moe_fx(p: TinyQwen3MoeGgufParams) -> MoeFx {
+        let d = tempfile::tempdir().unwrap();
+        let s = write_tiny_qwen3moe_gguf(d.path(), &p).unwrap();
+        MoeFx { gguf: s.gguf_path, tok: s.tokenizer_path, layers: s.num_layers, _dir: d }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct MoeOpts {
+        pub(super) max_tokens: usize,
+        pub(super) max_num_batched_tokens: usize,
+        pub(super) kv: KVCacheDType,
+        /// Top logprobs per token (0 = none).
+        pub(super) top_logprobs: usize,
+    }
+
+    impl Default for MoeOpts {
+        fn default() -> Self {
+            Self { max_tokens: 24, max_num_batched_tokens: 256, kv: KVCacheDType::Auto, top_logprobs: 0 }
+        }
+    }
+
+    pub(super) fn engine_config(o: MoeOpts) -> ServingEngineConfig {
+        ServingEngineConfig {
+            max_num_seqs: 8,
+            max_num_batched_tokens: o.max_num_batched_tokens,
+            block_size: super::BLOCK_SIZE,
+            num_kv_cache_blocks: Some(MOE_POOL),
+            enable_prefix_cache: false,
+            enforce_eager: true,
+            // GGUF serving runs F32 activations.
+            serving_dtype: ServingDType::F32,
+            kv_cache_dtype: o.kv,
+            ..ServingEngineConfig::default()
+        }
+    }
+
+    /// Load the fixture on `dev` with `choice`; returns the per-layer
+    /// executor kinds the loader picked.
+    pub(super) fn load(
+        fx: &MoeFx,
+        dev: &Device,
+        choice: ExecutorChoice,
+    ) -> (Box<dyn crate::serving::models::ModelRunner>, Tokenizer, Vec<ExecutorKind>) {
+        let model = load_tiny_qwen3moe_gguf(&fx.gguf, dev, choice).unwrap();
+        let kinds = model.moe_executor_kinds();
+        assert_eq!(kinds.len(), fx.layers, "every layer is MoE");
+        (model, Tokenizer::from_file(&fx.tok).unwrap(), kinds)
+    }
+
+    pub(super) fn start(fx: &MoeFx, dev: &Device, choice: ExecutorChoice, o: MoeOpts) -> (EngineHandle, Vec<ExecutorKind>) {
+        let (model, tok, kinds) = load(fx, dev, choice);
+        (EngineHandle::start(model, tok, MOE_EOS, dev.clone(), engine_config(o)).unwrap(), kinds)
+    }
+
+    /// One stream: tokens and, per token, the top logprobs (if requested).
+    #[derive(Clone, Debug)]
+    pub(super) struct Stream {
+        pub(super) tokens: Vec<u32>,
+        pub(super) top: Vec<Vec<TokenLogprob>>,
+    }
+
+    async fn drain(mut rx: TokenReceiver) -> (Stream, Option<FinishReason>) {
+        let mut s = Stream { tokens: Vec::new(), top: Vec::new() };
+        while let Some(t) = rx.recv().await {
+            s.tokens.push(t.token_id);
+            s.top.push(t.top_logprobs.clone().unwrap_or_default());
+            if t.finish_reason.is_some() {
+                return (s, t.finish_reason);
+            }
+        }
+        (s, None)
+    }
+
+    /// Greedy streams of `prompts` submitted together, drained concurrently.
+    /// Every stream ends with MaxTokens or EndOfSequence.
+    pub(super) fn run_batch(handle: &EngineHandle, prompts: &[Vec<u32>], o: MoeOpts) -> Vec<Stream> {
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: o.max_tokens,
+            logprobs: o.top_logprobs > 0,
+            top_logprobs: o.top_logprobs,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let rxs: Vec<_> = prompts.iter().map(|p| handle.submit(p.clone(), params.clone()).unwrap()).collect();
+            let tasks: Vec<_> = rxs.into_iter().map(|rx| tokio::spawn(drain(rx))).collect();
+            let mut out = Vec::new();
+            for t in tasks {
+                let (s, finish) = t.await.unwrap();
+                assert!(
+                    matches!(finish, Some(FinishReason::MaxTokens | FinishReason::EndOfSequence)),
+                    "stream ended with {finish:?} after {} tokens",
+                    s.tokens.len()
+                );
+                out.push(s);
+            }
+            out
+        })
+    }
+
+    /// Sequential single prompts of 5, 37 and 300 tokens, then a 4-way
+    /// concurrent batch: 7 streams.
+    pub(super) fn parity_workload(handle: &EngineHandle, o: MoeOpts) -> Vec<Stream> {
+        let mut out = Vec::new();
+        for p in [super::prompt(5, 7, 3), super::prompt(37, 11, 5), super::prompt(300, 13, 9)] {
+            out.extend(run_batch(handle, &[p], o));
+        }
+        out.extend(run_batch(handle, &batch4(), o));
+        out
+    }
+
+    pub(super) fn batch4() -> Vec<Vec<u32>> {
+        vec![super::prompt(9, 17, 1), super::prompt(16, 19, 4), super::prompt(23, 5, 2), super::prompt(31, 3, 7)]
+    }
+
+    pub(super) fn metrics(handle: &EngineHandle) -> MoeMetricsSnapshot {
+        handle.moe_metrics()
+    }
+}
+
+/// MMOE-01 (ROADMAP criterion 1): with Auto on Metal every MoE layer runs
+/// IndexedGguf and the engine records 0 MoE host syncs over a chunked
+/// 300-token prefill (256-token steps x k=8 = 2048 slots, two 1024-slot
+/// Metal routing chunks per layer) plus 3 concurrent prompts x 16 decode
+/// steps. Control: Force(Grouped) syncs, exactly one per MoE layer for an
+/// isolated decode step.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+fn metal_moe_engine_zero_host_syncs() {
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::testing::tiny_qwen_moe_gguf::TinyQwen3MoeGgufParams;
+    use moe_gguf::*;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    // k = 8 so a 256-token step crosses the 1024-slot Metal chunk.
+    let fx = moe_fx(TinyQwen3MoeGgufParams { experts: 16, top_k: 8, ..TinyQwen3MoeGgufParams::default() });
+    let o = MoeOpts { max_tokens: 16, max_num_batched_tokens: 256, ..MoeOpts::default() };
+    let long = vec![prompt(300, 13, 9)];
+    let short = vec![prompt(6, 7, 3), prompt(11, 11, 5), prompt(14, 17, 1)];
+
+    let (h, kinds) = start(&fx, &metal, ExecutorChoice::Auto, o);
+    assert_eq!(kinds, vec![ExecutorKind::IndexedGguf; fx.layers], "Auto on Metal must pick IndexedGguf");
+    let a = run_batch(&h, &long, o);
+    let b = run_batch(&h, &short, o);
+    let m = metrics(&h);
+    h.shutdown();
+    eprintln!(
+        "metal_moe_engine_zero_host_syncs: Auto: steps {}, host_syncs {}, indexed calls {}, grouped calls {}, nonfinite {}, lengths {:?}",
+        m.steps_total,
+        m.host_syncs_total,
+        m.executor_calls_for(ExecutorKind::IndexedGguf),
+        m.executor_calls_for(ExecutorKind::Grouped),
+        m.nonfinite_total,
+        a.iter().chain(&b).map(|s| s.tokens.len()).collect::<Vec<_>>()
+    );
+    assert_eq!(m.host_syncs_total, 0, "IndexedGguf engine run synced");
+    assert!(m.executor_calls_for(ExecutorKind::IndexedGguf) > 0);
+    assert_eq!(m.executor_calls_for(ExecutorKind::Grouped), 0);
+    assert_eq!(m.nonfinite_total, 0);
+    // Every engine step that ran the model ran IndexedGguf on every layer.
+    assert_eq!(m.executor_calls_for(ExecutorKind::IndexedGguf), m.steps_total * fx.layers as u64);
+
+    // Control on the same workload: Grouped reads every route on the host.
+    let (h, kinds) = start(&fx, &metal, ExecutorChoice::Force(ExecutorKind::Grouped), o);
+    assert_eq!(kinds, vec![ExecutorKind::Grouped; fx.layers]);
+    run_batch(&h, &long, o);
+    run_batch(&h, &short, o);
+    let g = metrics(&h);
+    h.shutdown();
+    assert!(g.host_syncs_total > 0, "Grouped control did not sync");
+    assert_eq!(g.executor_calls_for(ExecutorKind::IndexedGguf), 0);
+
+    // Isolated decode step (engine driven on this thread): +1 sync per layer.
+    let (model, tok, _) = load(&fx, &metal, ExecutorChoice::Force(ExecutorKind::Grouped));
+    let (mut eng, handle) =
+        crate::serving::engine_loop::EngineHandle::build_engine(model, tok, MOE_EOS, metal.clone(), engine_config(o), None).unwrap();
+    let params = crate::serving::sequence::SamplingParams { temperature: 0.0, max_tokens: 4, ..Default::default() };
+    let mut rx = handle.submit(prompt(10, 7, 3), params).unwrap();
+    let mut got = 0;
+    for _ in 0..10 {
+        eng.step_once();
+        while rx.try_recv().is_ok() {
+            got += 1;
+        }
+        if got > 0 {
+            break;
+        }
+    }
+    assert_eq!(got, 1, "prefill step produced the first token");
+    let before = handle.moe_metrics().host_syncs_total;
+    assert!(eng.step_once(), "decode step ran");
+    assert!(rx.try_recv().is_ok(), "decode step produced a token");
+    let per_step = handle.moe_metrics().host_syncs_total - before;
+    eprintln!(
+        "metal_moe_engine_zero_host_syncs: Grouped control: host_syncs {} over the workload, {per_step} for one decode step ({} MoE layers)",
+        g.host_syncs_total, fx.layers
+    );
+    assert_eq!(per_step, fx.layers as u64, "Grouped: one host sync per MoE layer per decode step");
+    drop(rx);
+    eng.step_once();
+}
+
+/// First index where two token streams differ.
+#[cfg(feature = "metal")]
+fn first_divergence(a: &[u32], b: &[u32]) -> Option<usize> {
+    a.iter().zip(b).position(|(x, y)| x != y).or((a.len() != b.len()).then(|| a.len().min(b.len())))
+}
+
+/// Near ties at the first CPU/Metal divergence of each stream: `(stream,
+/// step, CPU top-2 logprob gap)`.
+#[cfg(feature = "metal")]
+fn cpu_divergences(metal: &[moe_gguf::Stream], cpu: &[moe_gguf::Stream]) -> Vec<(usize, usize, f32)> {
+    let mut out = Vec::new();
+    for (i, (x, z)) in metal.iter().zip(cpu).enumerate() {
+        let Some(j) = first_divergence(&x.tokens, &z.tokens) else { continue };
+        let top = &z.top[j];
+        assert!(top.len() >= 2, "stream {i} step {j}: CPU top logprobs missing");
+        out.push((i, j, top[0].logprob - top[1].logprob));
+    }
+    out
+}
+
+/// MMOE-02 at engine level, tiny qwen3moe GGUF, prompts of 5, 37 and 300
+/// tokens plus a 4-way batch, 24 greedy tokens each:
+/// - QuantMix: IndexedGguf on Metal == Grouped on Metal, token for token;
+/// - AllF32: IndexedGguf on Metal == Grouped on CPU, except where the first
+///   divergence is a near tie (top-2 logprob gap < 0.01 in the CPU arm).
+///   The cross-device arm uses AllF32 because candle's CPU `QMatMul`
+///   quantizes activations to Q8 before every quantized dot (attention,
+///   lm_head and experts), so QuantMix CPU vs Metal is not an fp-rounding
+///   comparison; its divergences are printed, not asserted.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+fn metal_moe_engine_greedy_matches_grouped() {
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::testing::tiny_qwen_moe_gguf::{FixtureVariant, TinyQwen3MoeGgufParams};
+    use moe_gguf::*;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let quant = moe_fx(TinyQwen3MoeGgufParams::default());
+    let f32fx = moe_fx(TinyQwen3MoeGgufParams::with_variant(FixtureVariant::AllF32));
+    let o = MoeOpts::default();
+    let lp = MoeOpts { top_logprobs: 2, ..o };
+    let arm = |fx: &MoeFx, dev: &Device, kind: ExecutorKind, o: MoeOpts| {
+        let (h, kinds) = start(fx, dev, ExecutorChoice::Force(kind), o);
+        assert_eq!(kinds, vec![kind; fx.layers]);
+        let out = parity_workload(&h, o);
+        let m = metrics(&h);
+        h.shutdown();
+        assert_eq!(m.nonfinite_total, 0, "{kind:?} on {dev:?}: non-finite");
+        assert_eq!(m.executor_calls_for(kind), m.steps_total * fx.layers as u64);
+        (out, m)
+    };
+    let (a, ma) = arm(&quant, &metal, ExecutorKind::IndexedGguf, o);
+    let (b, mb) = arm(&quant, &metal, ExecutorKind::Grouped, o);
+    let (cq, _) = arm(&quant, &Device::Cpu, ExecutorKind::Grouped, lp);
+    let (a32, ma32) = arm(&f32fx, &metal, ExecutorKind::IndexedGguf, o);
+    let (c32, _) = arm(&f32fx, &Device::Cpu, ExecutorKind::Grouped, lp);
+    assert_eq!(ma.host_syncs_total + ma32.host_syncs_total, 0);
+    assert!(mb.host_syncs_total > 0);
+    let lens: Vec<usize> = a.iter().map(|s| s.tokens.len()).collect();
+    for st in a.iter().chain(&a32) {
+        assert!(st.tokens.len() >= 8, "stream too short to compare: {lens:?}");
+    }
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x.tokens, y.tokens, "QuantMix stream {i}: IndexedGguf (Metal) differs from Grouped (Metal)");
+    }
+    let quant_cpu = cpu_divergences(&a, &cq);
+    let f32_cpu = cpu_divergences(&a32, &c32);
+    for &(i, j, gap) in &f32_cpu {
+        assert!(gap < 0.01, "AllF32 stream {i}: Metal vs CPU divergence at step {j} is not a near tie (gap {gap})");
+    }
+    eprintln!(
+        "metal_moe_engine_greedy_matches_grouped: {} streams, lengths {lens:?}; QuantMix Metal IndexedGguf == Metal Grouped; \
+         AllF32 Metal vs CPU divergences (stream, step, gap) {f32_cpu:?}; QuantMix CPU (Q8 activations, report only) {quant_cpu:?}; \
+         host syncs indexed {} grouped {}",
+        a.len(),
+        ma.host_syncs_total,
+        mb.host_syncs_total
+    );
+}
+
+/// IndexedGguf on Metal with F16 KV: the same batch (4 short prompts plus
+/// the 300-token one) run 20 times gives identical tokens.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+fn metal_moe_engine_indexed_deterministic() {
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::quantization::KVCacheDType;
+    use crate::serving::testing::tiny_qwen_moe_gguf::TinyQwen3MoeGgufParams;
+    use moe_gguf::*;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let fx = moe_fx(TinyQwen3MoeGgufParams::default());
+    let o = MoeOpts { max_tokens: 16, kv: KVCacheDType::F16, ..MoeOpts::default() };
+    let (h, kinds) = start(&fx, &metal, ExecutorChoice::Force(ExecutorKind::IndexedGguf), o);
+    assert_eq!(kinds, vec![ExecutorKind::IndexedGguf; fx.layers]);
+    let mut ps = batch4();
+    ps.push(prompt(300, 13, 9));
+    let tokens = |v: Vec<Stream>| v.into_iter().map(|s| s.tokens).collect::<Vec<_>>();
+    let first = tokens(run_batch(&h, &ps, o));
+    for i in 1..20 {
+        assert_eq!(tokens(run_batch(&h, &ps, o)), first, "F16-KV IndexedGguf run {i} differs from run 0");
+    }
+    let m = metrics(&h);
+    h.shutdown();
+    assert_eq!(m.nonfinite_total, 0);
+    assert_eq!(m.host_syncs_total, 0);
+    eprintln!(
+        "metal_moe_engine_indexed_deterministic: 20 runs identical, lengths {:?}, {} steps",
+        first.iter().map(Vec::len).collect::<Vec<_>>(),
+        m.steps_total
+    );
+}
+
+/// Metal host waits (candle `MetalDevice::host_wait_count`) for one decode
+/// forward plus its logits readback, on a 2-layer and a 4-layer QuantMix
+/// fixture: equal under IndexedGguf (no per-layer wait), growing with layers
+/// under Grouped (one route readback per layer). The model runs on this
+/// thread, so `GATHER_FALLBACK_CALLS` covers it: it must not change.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+fn metal_moe_forward_waits_layer_invariant() {
+    use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
+    use crate::serving::testing::tiny_qwen_moe_gguf::TinyQwen3MoeGgufParams;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let before = fallback_calls();
+    let mut waits = std::collections::BTreeMap::new();
+    for kind in [ExecutorKind::IndexedGguf, ExecutorKind::Grouped] {
+        for layers in [2usize, 4] {
+            let fx = moe_gguf::moe_fx(TinyQwen3MoeGgufParams { layers, ..TinyQwen3MoeGgufParams::default() });
+            let (model, _, kinds) = moe_gguf::load(&fx, &metal, ExecutorChoice::Force(kind));
+            assert_eq!(kinds, vec![kind; layers]);
+            let (w, moe_layers) = fwd::decode_step_waits(model.as_ref(), &metal, &prompt(12, 7, 3), 17);
+            eprintln!("metal_moe_forward_waits_layer_invariant: {kind:?} {layers} layers: {w} host waits per decode step (+ readback), {moe_layers} MoE layer calls");
+            assert_eq!(moe_layers as usize, layers, "MoeStats per-layer count");
+            waits.insert((format!("{kind:?}"), layers), w);
+        }
+    }
+    let get = |k: &str, l: usize| waits[&(k.to_string(), l)];
+    assert_eq!(get("IndexedGguf", 2), get("IndexedGguf", 4), "IndexedGguf host waits grow with layer count: {waits:?}");
+    assert!(get("Grouped", 4) > get("Grouped", 2), "Grouped control: waits should grow with layers: {waits:?}");
+    // The logits readback is the only wait under IndexedGguf. Grouped adds
+    // `RoutePlan::host()` per layer: two readbacks (ids, weights), counted as
+    // one MoeStats host sync.
+    assert_eq!(get("IndexedGguf", 2), 1, "IndexedGguf: only the logits readback waits: {waits:?}");
+    for l in [2usize, 4] {
+        assert_eq!(get("Grouped", l), 1 + 2 * l as u64, "Grouped {l} layers: {waits:?}");
+    }
+    assert_eq!(fallback_calls(), before, "a forward used the host-readback gather fallback");
 }
