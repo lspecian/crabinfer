@@ -259,21 +259,6 @@ fn qwen4_fixture_reset_and_release() {
     assert_eq!(h.model.state_pool().len(), 2);
 }
 
-/// The qsa fixture (`indexer.top_k` 8: dense up to 11 tokens): within the
-/// bound it runs the dense path; the 48-token golden prompt errors clearly
-/// until 23-05 (never silently dense). 23-05 deletes this test.
-#[test]
-fn qwen4_fixture_qsa_bound_errors() {
-    let h = Harness::new(&TinyQwen4Params::qsa());
-    let g = load_qwen4_fixture_golden("fixture_qsa.json").unwrap();
-    assert!(g.prompt_ids.len() > 11);
-    h.step(&[Chunk { seq: 1, row: 0, start: 0, ids: g.prompt_ids[..11].to_vec() }]);
-    let e = h.try_step(&[Chunk { seq: 1, row: 0, start: 11, ids: vec![g.prompt_ids[11]] }]).unwrap_err().to_string();
-    assert!(e.contains("QSA selection path not implemented yet") && e.contains("context 12 > bound 11"), "{e}");
-    let e = h.try_step(&[Chunk { seq: 2, row: 1, start: 0, ids: g.prompt_ids.clone() }]).unwrap_err().to_string();
-    assert!(e.contains("QSA selection path not implemented yet"), "{e}");
-}
-
 /// `load_model_from_gguf` returns the qwen4exp runner with the hybrid
 /// capability answers; forwards without engine ids are refused.
 #[test]
