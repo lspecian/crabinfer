@@ -215,8 +215,14 @@ public enum CrabInfer {
 
     // MARK: - Engine
 
-    /// The main inference engine
-    public class Engine {
+    /// The main inference engine.
+    ///
+    /// `Engine` is `@unchecked Sendable`: the underlying Rust engine is
+    /// thread-safe (internal locks and atomics), so an `Engine` can be
+    /// captured by detached tasks. `cancel()`, `suspend(timeoutMs:)`,
+    /// `resume()` and `isSuspended` are safe to call from any thread,
+    /// including the main thread, while a token is being generated.
+    public final class Engine: @unchecked Sendable {
         private let rustEngine: CrabInferEngine
         private let config: Config
 
@@ -255,9 +261,56 @@ public enum CrabInfer {
             }.value
         }
 
-        /// Stream tokens as an AsyncSequence
+        /// Stream tokens as an AsyncSequence.
+        ///
+        /// Threading: each token is produced by a blocking Rust call that runs
+        /// in a detached task, off the main actor; tokens are delivered on a
+        /// background executor, so hop to the main actor before touching UI.
+        ///
+        /// Cancellation: cancelling the Swift `Task` that iterates the stream
+        /// (or calling `cancel()`) stops the Rust generation loop, also while
+        /// a token is in flight. The iteration then ends with `nil`.
+        ///
+        /// Conversation state: the engine keeps its KV cache between calls.
+        /// Call `reset()` before starting a new, unrelated conversation.
+        ///
+        /// While the engine is suspended (see `suspend(timeoutMs:)`), the
+        /// iteration throws `CrabInferError.Suspended`.
         public func stream(_ prompt: String) -> TokenStream {
             TokenStream(engine: rustEngine, prompt: prompt, maxTokens: config.maxTokens)
+        }
+
+        /// Stop the current generation (`stream` or `complete`).
+        ///
+        /// Lock-free and non-blocking, so it is safe to call from the main
+        /// thread. Does nothing when the engine is idle. A stream ends with
+        /// `nil` within a token or so; the next `stream` call starts fresh.
+        public func cancel() {
+            rustEngine.cancel()
+        }
+
+        /// Suspend GPU work, for example when the app leaves the foreground.
+        ///
+        /// Cancels any in-flight generation and waits up to `timeoutMs` for the
+        /// engine to become idle, then synchronizes the Metal device. While
+        /// suspended, `nextToken`, `stream`, `complete` and `loadModel` throw
+        /// `CrabInferError.Suspended`. Never waits on the model lock.
+        ///
+        /// - Returns: `true` if the engine was idle within the timeout.
+        @discardableResult
+        public func suspend(timeoutMs: UInt32 = 1500) -> Bool {
+            rustEngine.suspend(timeoutMs: timeoutMs)
+        }
+
+        /// Leave the suspended state (for example on `didBecomeActive`).
+        /// Call `reset()` before starting a new stream.
+        public func resume() {
+            rustEngine.resume()
+        }
+
+        /// Whether the engine is currently suspended.
+        public var isSuspended: Bool {
+            rustEngine.isSuspended()
         }
 
         /// Get the next token synchronously (for manual streaming control)
@@ -323,16 +376,43 @@ public enum CrabInfer {
             let prompt: String
             var remaining: UInt32
             var done = false
+            /// True while the Rust side holds an open stream for this iterator
+            /// (at least one token returned and no end-of-sequence yet).
+            var streamOpen = false
 
             public mutating func next() async throws -> Token? {
                 if done || remaining == 0 { return nil }
 
-                let result = try await Task.detached(priority: .userInitiated) { [engine, prompt] in
-                    try engine.nextToken(prompt: prompt)
-                }.value
+                // The consuming Task was cancelled between tokens: stop the
+                // Rust stream too, so the next stream starts clean.
+                if Task.isCancelled {
+                    await finishCancelled()
+                    return nil
+                }
+
+                // The detached task does not inherit cancellation, so forward
+                // it explicitly: onCancel stops the Rust loop even while a
+                // token is in flight (cancel() is lock-free).
+                let engine = self.engine
+                let prompt = self.prompt
+                let result = try await withTaskCancellationHandler {
+                    try await Task.detached(priority: .userInitiated) {
+                        try engine.nextToken(prompt: prompt)
+                    }.value
+                } onCancel: {
+                    engine.cancel()
+                }
 
                 guard let output = result else {
                     done = true
+                    streamOpen = false
+                    return nil
+                }
+                streamOpen = !output.isEndOfSequence
+
+                if Task.isCancelled {
+                    // The token raced the cancel; drop it and end the stream.
+                    await finishCancelled()
                     return nil
                 }
 
@@ -342,6 +422,23 @@ public enum CrabInfer {
                 }
                 remaining -= 1
                 return token
+            }
+
+            /// End the iteration after Swift Task cancellation. If the Rust
+            /// stream is still open, request a cancel and make one more
+            /// `nextToken` call: with the cancel pending it returns `nil`
+            /// right after taking the model lock (no forward pass), which
+            /// closes the stream, clears the KV cache and records lastStats.
+            private mutating func finishCancelled() async {
+                done = true
+                engine.cancel()
+                guard streamOpen else { return }
+                streamOpen = false
+                let engine = self.engine
+                let prompt = self.prompt
+                _ = await Task.detached(priority: .userInitiated) {
+                    try? engine.nextToken(prompt: prompt)
+                }.value
             }
         }
     }
@@ -715,7 +812,16 @@ extension CrabInfer {
             isGenerating = false
         }
 
-        /// Stream a response token by token, updating `currentOutput` in real time
+        /// Stop the current generation. Safe to call from the main thread.
+        public func cancel() {
+            engine.cancel()
+        }
+
+        /// Stream a response token by token, updating `currentOutput` in real time.
+        ///
+        /// Token generation runs off the main actor; cancelling the calling
+        /// Task (or calling `cancel()`) stops the engine. Call `reset()`
+        /// before starting a new conversation.
         public func stream(_ prompt: String) async {
             isGenerating = true
             currentOutput = ""
@@ -724,6 +830,10 @@ extension CrabInfer {
 
             do {
                 for try await token in engine.stream(prompt) {
+                    if Task.isCancelled {
+                        engine.cancel()
+                        break
+                    }
                     currentOutput += token.text
                 }
                 stats = engine.lastStats
