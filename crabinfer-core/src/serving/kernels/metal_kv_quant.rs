@@ -1154,4 +1154,66 @@ mod tests {
         let n = load.join().unwrap();
         println!("metal_int8 deterministic: background GPU load ran {n} matmuls meanwhile");
     }
+
+    // ─── MetalBackend wiring ─────────────────────────────────────────────
+
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_supports() {
+        use crate::serving::kernels::MetalBackend;
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        let be = MetalBackend::new();
+        assert!(be.supports_kv_quant(KvQuantMode::Int8));
+        assert!(!be.supports_kv_quant(KvQuantMode::K8V4));
+        assert!(!be.supports_kv_quant(KvQuantMode::None));
+        let p = Int8Planes::new(1, 1, 32, B, &metal);
+        let x = Tensor::zeros((1, 1, 32), DType::F32, &metal).unwrap();
+        let sm = Tensor::new(&[0i32], &metal).unwrap();
+        let k8 = KvQuantLayer::new(KvQuantMode::K8V4, &p.ks, &p.vs);
+        let e = be.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &k8, &sm).unwrap_err().to_string();
+        assert!(e.contains("k8v4"), "{e}");
+        let bt = Tensor::new(&[[0i32]], &metal).unwrap();
+        let e = be.gather_kv_quant(&p.k, &p.v, &k8, &bt, &[1], 1, 32, B, DType::F32).unwrap_err().to_string();
+        assert!(e.contains("k8v4"), "{e}");
+        let none = KvQuantLayer::new(KvQuantMode::None, &p.ks, &p.vs);
+        assert!(be.reshape_and_cache_quant(&x, &x, &p.k, &p.v, &none, &sm).is_err());
+        // Unsupported geometry is refused before any dispatch.
+        let p48 = Int8Planes::new(1, 1, 48, B, &metal);
+        let x48 = Tensor::zeros((1, 1, 48), DType::F32, &metal).unwrap();
+        assert!(be.reshape_and_cache_quant(&x48, &x48, &p48.k, &p48.v, &p48.layer(), &sm).is_ok(), "D=48 is a multiple of 16");
+        let p8 = Int8Planes::new(1, 1, 272, B, &metal);
+        let x8 = Tensor::zeros((1, 1, 272), DType::F32, &metal).unwrap();
+        let e = be.reshape_and_cache_quant(&x8, &x8, &p8.k, &p8.v, &p8.layer(), &sm).unwrap_err().to_string();
+        assert!(e.contains("head_size"), "{e}");
+        let xb = Tensor::zeros((1, 1, 32), DType::BF16, &metal).unwrap();
+        assert!(be.reshape_and_cache_quant(&xb, &xb, &p.k, &p.v, &p.layer(), &sm).is_err(), "BF16 refused");
+        println!("metal_int8 supports: Int8 only; k8v4 / none / bad geometry refused");
+    }
+
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_float_kernels_reject_u8_cache() {
+        use crate::serving::kernels::MetalBackend;
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        let be = MetalBackend::new();
+        let (h, d) = (1usize, 16usize);
+        let p = Int8Planes::new(2, h, d, B, &metal);
+        let x = Tensor::zeros((1, h, d), DType::F16, &metal).unwrap();
+        let sm = Tensor::new(&[0i32], &metal).unwrap();
+        let bt = Tensor::new(&[[0i32]], &metal).unwrap();
+        let cl = Tensor::new(&[1i32], &metal).unwrap();
+        let cfg = PagedAttentionConfig { head_size: d, num_kv_heads: h, scale: 1.0, max_context_len: 1 };
+        let mapping = Tensor::new(&[0i32, 1], &metal).unwrap();
+        let before = planes_to_cpu(&p).host();
+        let msg = "quantized cache passed to float kernel";
+        let e1 = be.reshape_and_cache(&x, &x, &p.k, &p.v, &sm).unwrap_err().to_string();
+        let e2 = be.paged_attention(&x, &x, &p.k, &p.v, &bt, &cl, &cfg).unwrap_err().to_string();
+        let e3 = be.gather_kv(&p.k, &p.v, &bt, &[1], h, d, B, DType::F16).unwrap_err().to_string();
+        let e4 = be.copy_blocks(&p.k, &p.v, &mapping, h * d * B).unwrap_err().to_string();
+        for e in [e1, e2, e3, e4] {
+            assert!(e.contains(msg), "{e}");
+        }
+        assert!(before == planes_to_cpu(&p).host(), "a float kernel touched the U8 planes");
+        println!("metal_int8 float kernels reject U8 caches (reshape, paged_attention, gather_kv, copy_blocks)");
+    }
 }
