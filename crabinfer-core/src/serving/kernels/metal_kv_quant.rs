@@ -161,6 +161,11 @@ fn i32_contiguous(t: &Tensor) -> Result<Tensor> {
 
 /// Quantize `key` / `value` `[T, H, D]` (F32 or F16) into the int8 planes at
 /// `slot_mapping` (I32; `< 0` = padding, skipped).
+///
+/// BF16 activations (BF16-on-disk safetensors keep BF16 weights on Metal, see
+/// `safetensors_loader::load_tensor`) are widened to F32 first. BF16 -> F32 is
+/// exact and the kernel quantizes in f32, so the codes and scales are those of
+/// the CPU reference over the same BF16 values.
 pub(crate) fn reshape_and_cache_int8(
     key: &Tensor,
     value: &Tensor,
@@ -170,6 +175,10 @@ pub(crate) fn reshape_and_cache_int8(
     slot_mapping: &Tensor,
 ) -> Result<()> {
     const OP: &str = "reshape_and_cache_quant";
+    if key.dtype() == DType::BF16 && value.dtype() == DType::BF16 {
+        let (k32, v32) = (key.to_dtype(DType::F32)?, value.to_dtype(DType::F32)?);
+        return reshape_and_cache_int8(&k32, &v32, key_cache, value_cache, q, slot_mapping);
+    }
     let g = Int8Geom::check(OP, key_cache, value_cache, q)?;
     let (num_tokens, num_heads, head_size) = key.dims3()?;
     if num_heads != g.h || head_size != g.d || value.dims() != key.dims() {
@@ -252,7 +261,8 @@ pub(crate) fn reshape_and_cache_int8(
 
 // ─── gather_kv (dequantizing) ────────────────────────────────────────────
 
-/// Dequantized `(K, V)` `[sum(ctx_lens), H, D]` in `out_dtype` (F32/F16).
+/// Dequantized `(K, V)` `[sum(ctx_lens), H, D]` in `out_dtype` (F32/F16;
+/// BF16 is dequantized in F32 and then rounded, like the CPU reference).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gather_kv_int8(
     key_cache: &Tensor,
@@ -266,6 +276,20 @@ pub(crate) fn gather_kv_int8(
     out_dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
     const OP: &str = "gather_kv_quant";
+    if out_dtype == DType::BF16 {
+        let (k, v) = gather_kv_int8(
+            key_cache,
+            value_cache,
+            q,
+            block_table,
+            ctx_lens,
+            num_kv_heads,
+            head_size,
+            block_size,
+            DType::F32,
+        )?;
+        return Ok((k.to_dtype(DType::BF16)?, v.to_dtype(DType::BF16)?));
+    }
     let g = Int8Geom::check(OP, key_cache, value_cache, q)?;
     if (num_kv_heads, head_size, block_size) != (g.h, g.d, g.b) {
         candle_core::bail!("{OP}: arguments do not match the cache geometry");
@@ -406,7 +430,9 @@ pub(crate) fn copy_blocks_quant(
 // ─── paged attention (decode) ────────────────────────────────────────────
 
 /// Decode attention over int8 pages (see `paged_attention_int8` in the
-/// shader). Query / output `[num_seqs, num_heads, D]` in F32 or F16.
+/// shader). Query / output `[num_seqs, num_heads, D]` in F32 or F16. A BF16
+/// query/output runs the F32 kernel on the widened (exact) query and rounds
+/// the result into `output`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paged_attention_int8(
     output: &Tensor,
@@ -419,6 +445,15 @@ pub(crate) fn paged_attention_int8(
     config: &PagedAttentionConfig,
 ) -> Result<()> {
     const OP: &str = "paged_attention_quant";
+    if query.dtype() == DType::BF16 {
+        if output.dtype() != DType::BF16 || output.dims() != query.dims() || !output.is_contiguous() {
+            candle_core::bail!("{OP}: output must match query dtype and shape and be contiguous");
+        }
+        let q32 = query.to_dtype(DType::F32)?;
+        let out32 = Tensor::zeros(q32.dims(), DType::F32, q32.device())?;
+        paged_attention_int8(&out32, &q32, key_cache, value_cache, q, block_tables, context_lens, config)?;
+        return output.slice_set(&out32.to_dtype(DType::BF16)?, 0, 0);
+    }
     let g = Int8Geom::check(OP, key_cache, value_cache, q)?;
     let (num_seqs, num_heads, head_size) = query.dims3()?;
     if head_size != g.d || config.head_size != g.d || config.num_kv_heads != g.h {
@@ -977,6 +1012,42 @@ mod tests {
         println!("metal_int8 decode worst max diff: F32 {:.2e}, F16 {:.2e}", worst[0], worst[1]);
     }
 
+    /// BF16 activations (BF16-on-disk safetensors on Metal, 22-04): write and
+    /// gather are bit-exact with the CPU reference over the same BF16 values,
+    /// and decode is within the F16 tolerance of the CPU F32 reference.
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_int8_bf16_activations() {
+        let Some(metal) = metal() else { eprintln!("SKIP: no Metal device"); return };
+        let cpu = CpuBackend::new();
+        let hkv = 2usize;
+        for hs in [64usize, 128] {
+            for smooth in [false, true] {
+                let ctx = [17usize, 300, 40];
+                let s = smooth.then(|| outlier_k(1, hkv, hs, 5 + hs as u64).1);
+                let (pg, pc, bt, mb) = fill(&metal, DType::BF16, &ctx, hkv, hs, 61 + hs as u64, s.as_deref());
+                let tag = format!("bf16 D={hs} smooth={smooth}");
+                let (c, sc) = compare_planes(&tag, &pg, &pc);
+                let btg = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &metal).unwrap();
+                let btc = Tensor::from_vec(bt.clone(), (ctx.len(), mb), &Device::Cpu).unwrap();
+                let (k, v) = gather_kv_int8(&pg.k, &pg.v, &pg.layer(), &btg, &ctx, hkv, hs, B, DType::BF16).unwrap();
+                assert_eq!(k.dtype(), DType::BF16, "{tag}");
+                let (k2, v2) = cpu.gather_kv_quant(&pc.k, &pc.v, &pc.layer(), &btc, &ctx, hkv, hs, B, DType::BF16).unwrap();
+                let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                assert_eq!(bits(&host_f32(&k), &host_f32(&k2)), 0, "{tag}: gather K");
+                assert_eq!(bits(&host_f32(&v), &host_f32(&v2)), 0, "{tag}: gather V");
+                for heads in [(4usize, 2usize), (16, 2)] {
+                    let d = Decode::new(&metal, DType::BF16, hs, heads, &ctx, smooth, 61 + hs as u64);
+                    let (a, b) = (d.metal(), d.cpu());
+                    let diff = max_abs_diff(&a, &b);
+                    assert!(diff <= tol(DType::F16), "{tag} heads={heads:?}: decode diff {diff}");
+                    assert!(a.iter().all(|x| x.is_finite()) && b.iter().any(|x| x.abs() > 1e-3), "{tag}");
+                    println!("metal_int8 {tag} heads={heads:?}: codes {c}, scale bits {sc}, gather exact, decode max diff {diff:.2e}");
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
     fn metal_int8_paged_attention_long_context() {
@@ -1185,9 +1256,13 @@ mod tests {
         let x8 = Tensor::zeros((1, 1, 272), DType::F32, &metal).unwrap();
         let e = be.reshape_and_cache_quant(&x8, &x8, &p8.k, &p8.v, &p8.layer(), &sm).unwrap_err().to_string();
         assert!(e.contains("head_size"), "{e}");
+        // BF16 activations are widened to F32 (22-04); other dtypes are refused.
         let xb = Tensor::zeros((1, 1, 32), DType::BF16, &metal).unwrap();
-        assert!(be.reshape_and_cache_quant(&xb, &xb, &p.k, &p.v, &p.layer(), &sm).is_err(), "BF16 refused");
-        println!("metal_int8 supports: Int8 only; k8v4 / none / bad geometry refused");
+        assert!(be.reshape_and_cache_quant(&xb, &xb, &p.k, &p.v, &p.layer(), &sm).is_ok(), "BF16 accepted");
+        let xu = Tensor::zeros((1, 1, 32), DType::U8, &metal).unwrap();
+        let e = be.reshape_and_cache_quant(&xu, &xu, &p.k, &p.v, &p.layer(), &sm).unwrap_err().to_string();
+        assert!(e.contains("unsupported dtype"), "{e}");
+        println!("metal_int8 supports: Int8 only; k8v4 / none / bad geometry / U8 refused, BF16 widened");
     }
 
     #[test]
