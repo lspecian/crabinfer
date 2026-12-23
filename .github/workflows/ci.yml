@@ -37,6 +37,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/check-runner-labels.sh
 
+      - name: Check release DMG wiring
+        if: runner.os == 'Linux'
+        run: bash scripts/check-release-dmg.sh
+
       - name: Check candle pin (single rev, no duplicate candle crates)
         run: bash scripts/check-candle-pin.sh
 
@@ -130,6 +134,10 @@ jobs:
       - name: Build Rust backend and tests
         working-directory: examples/tauri-demo/src-tauri
         run: cargo test --locked --no-run
+
+      - name: Run backend unit tests (no model)
+        working-directory: examples/tauri-demo/src-tauri
+        run: cargo test --locked --lib
 
   cuda-check:
     name: CUDA compile check (no GPU)
