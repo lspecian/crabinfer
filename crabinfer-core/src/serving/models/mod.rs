@@ -22,6 +22,9 @@ pub(crate) mod moe_indexed_gguf;
 pub(crate) mod moe_w4a16;
 pub mod phi3;
 pub mod qwen_moe;
+/// Qwen4-35B-A3B (`qwen4exp`) GGUF loader and host PLE table (23-03; registered with the ModelRunner in 23-04).
+pub mod qwen4;
+pub mod qwen4_ple_table;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
