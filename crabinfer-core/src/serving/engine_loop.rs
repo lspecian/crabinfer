@@ -4528,6 +4528,12 @@ mod state_tests;
 #[path = "engine_loop_host_kv_tests.rs"]
 mod host_kv_tests;
 
+// 23-08: qwen4exp per-sequence recurrent state through the engine (CPU;
+// testing/metal_engine.rs reuses the helpers on Metal).
+#[cfg(test)]
+#[path = "engine_loop_qwen4_tests.rs"]
+pub(crate) mod qwen4_tests;
+
 // ─── Quantized-KV plumbing tests (plan 13-02) ───────────────────────────
 
 #[cfg(test)]
