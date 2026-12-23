@@ -16,6 +16,10 @@
 //!
 //!   cargo test -p crabinfer-core --locked --test ios_engine_e2e -- --ignored --nocapture peak_memory
 //!   CRABINFER_TEST_MODEL=".../smollm2-360m-q8/SmolLM2-360M-Instruct-Q8_0.gguf" cargo test ... peak_memory
+//!
+//! Apple-only: the peak test reads `proc_pid_rusage` (Darwin libc), so the file
+//! is compiled out elsewhere (Linux CI builds every test target).
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
