@@ -30,7 +30,8 @@ use candle_transformers::models::quantized_qwen2::ModelWeights as Qwen2ModelWeig
 use candle_transformers::models::quantized_qwen3::ModelWeights as Qwen3ModelWeights;
 use candle_transformers::models::quantized_qwen3_moe::GGUFQWenMoE as Qwen3MoeModelWeights;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
@@ -132,6 +133,8 @@ struct StreamingState {
     start_time: Instant,
     /// Time to first token (set after first generation step)
     first_token_time: Option<Duration>,
+    /// Compute backend label captured at prefill so stats never need the model mutex
+    backend_label: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +178,13 @@ pub struct CrabInferEngine {
     /// Prevents concurrent `next_token()` / `complete()` calls from
     /// corrupting KV cache state.
     generating: AtomicBool,
+    /// Lock-free mirror of `model.is_some()` so `is_model_loaded()` never
+    /// blocks behind a prefill that holds the model mutex.
+    model_loaded: AtomicBool,
+    /// Number of real model loads performed by this engine.
+    load_count: AtomicU64,
+    /// Canonicalised path of the currently loaded model (for idempotent loads).
+    loaded_path: Mutex<Option<PathBuf>>,
 }
 
 impl CrabInferEngine {
@@ -207,6 +217,9 @@ impl CrabInferEngine {
             streaming: Mutex::new(None),
             metal_device: Mutex::new(None),
             generating: AtomicBool::new(false),
+            model_loaded: AtomicBool::new(false),
+            load_count: AtomicU64::new(0),
+            loaded_path: Mutex::new(None),
         };
 
         // Auto-load model if path provided
@@ -217,6 +230,14 @@ impl CrabInferEngine {
         Ok(engine)
     }
 
+    /// Number of real model loads performed (test/diagnostic aid).
+    #[doc(hidden)]
+    pub fn load_count(&self) -> u64 {
+        self.load_count.load(Ordering::Relaxed)
+    }
+
+    /// Load a model. Idempotent: loading the same (canonicalised) path again
+    /// while it is already loaded is a no-op.
     pub fn load_model(&self, model_path: String) -> Result<(), CrabInferError> {
         log_debug!("[CrabInfer] load_model called: {}", model_path);
 
@@ -224,6 +245,24 @@ impl CrabInferEngine {
         if !std::path::Path::new(&model_path).exists() {
             log_debug!("[CrabInfer] ERROR: model file not found");
             return Err(CrabInferError::ModelNotFound);
+        }
+
+        let canonical = std::fs::canonicalize(&model_path)
+            .unwrap_or_else(|_| PathBuf::from(&model_path));
+        if self.model_loaded.load(Ordering::Acquire)
+            && self.loaded_path.lock_recover().as_deref() == Some(canonical.as_path())
+        {
+            log_debug!("[CrabInfer] load_model: already loaded from this path, skipping");
+            return Ok(());
+        }
+
+        // Test seam: count loads without real weights.
+        #[cfg(test)]
+        if TEST_STUB_LOADER.with(|c| c.get()) {
+            self.load_count.fetch_add(1, Ordering::Relaxed);
+            *self.loaded_path.lock_recover() = Some(canonical);
+            self.model_loaded.store(true, Ordering::Release);
+            return Ok(());
         }
 
         // Check file size
@@ -441,6 +480,9 @@ impl CrabInferEngine {
             device,
             eos_token_id,
         });
+        *self.loaded_path.lock_recover() = Some(canonical);
+        self.load_count.fetch_add(1, Ordering::Relaxed);
+        self.model_loaded.store(true, Ordering::Release);
         *self.model_info.lock_recover() = Some(info);
         // Reset streaming state when loading a new model
         *self.streaming.lock_recover() = None;
@@ -754,6 +796,7 @@ impl CrabInferEngine {
                 logits_processor,
                 start_time,
                 first_token_time,
+                backend_label: format!("{:?}", loaded.device),
             };
 
             // Sample first token
@@ -765,7 +808,7 @@ impl CrabInferEngine {
 
             if token_id == loaded.eos_token_id {
                 log_debug!("[CrabInfer] EOS on first token, stopping");
-                self.store_streaming_stats(&state, &loaded.device);
+                self.store_streaming_stats(&state);
                 return Ok(None);
             }
 
@@ -781,6 +824,7 @@ impl CrabInferEngine {
 
             let probability = token_probability(&logits, token_id);
 
+            self.store_streaming_stats(&state);
             *streaming_guard = Some(state);
 
             return Ok(Some(TokenOutput {
@@ -799,7 +843,7 @@ impl CrabInferEngine {
         let total_len = state.position + gen_count;
         if total_len as u32 >= self.config.context_length {
             log_debug!("[CrabInfer] Context overflow at token {}, stopping", gen_count);
-            self.store_streaming_stats(state, &loaded.device);
+            self.store_streaming_stats(state);
             *streaming_guard = None;
             return Ok(None);
         }
@@ -846,7 +890,7 @@ impl CrabInferEngine {
         // Check EOS
         if token_id == loaded.eos_token_id {
             log_debug!("[CrabInfer] EOS at token #{}", gen_count + 1);
-            self.store_streaming_stats(state, &loaded.device);
+            self.store_streaming_stats(state);
             *streaming_guard = None;
             return Ok(Some(TokenOutput {
                 text: String::new(),
@@ -894,6 +938,10 @@ impl CrabInferEngine {
 
         let probability = token_probability(&logits, token_id);
 
+        // Refresh live stats so callers that simply stop calling (max tokens,
+        // stop sequence) still get correct stats.
+        self.store_streaming_stats(state);
+
         Ok(Some(TokenOutput {
             text,
             token_id,
@@ -903,7 +951,7 @@ impl CrabInferEngine {
     }
 
     /// Store stats from a finished streaming session
-    fn store_streaming_stats(&self, state: &StreamingState, device: &Device) {
+    fn store_streaming_stats(&self, state: &StreamingState) {
         let elapsed = state.start_time.elapsed();
         let count = state.generated_tokens.len() as u32;
         let tps = if elapsed.as_secs_f64() > 0.0 {
@@ -921,18 +969,18 @@ impl CrabInferEngine {
             time_to_first_token_ms: ttft,
             total_time_ms: elapsed.as_secs_f64() * 1000.0,
             peak_memory_bytes: self.memory_manager.lock_recover().peak_usage(),
-            compute_backend: format!("{:?}", device),
+            compute_backend: state.backend_label.clone(),
         });
     }
 
     pub fn reset(&self) {
         // Save stats from the active streaming session before clearing it
-        if let Some(state) = self.streaming.lock_recover().as_ref() {
-            if let Some(loaded) = self.model.lock_recover().as_ref() {
-                self.store_streaming_stats(state, &loaded.device);
-            }
+        // Lock order is always `model` then `streaming`; never take `model`
+        // while holding `streaming`.
+        let state = self.streaming.lock_recover().take();
+        if let Some(s) = state.as_ref() {
+            self.store_streaming_stats(s);
         }
-        *self.streaming.lock_recover() = None;
         // Clear KV caches for models that don't auto-reset (e.g. Qwen3)
         if let Some(loaded) = self.model.lock_recover().as_mut() {
             loaded.weights.clear_kv_cache();
@@ -986,10 +1034,13 @@ impl CrabInferEngine {
         }
     }
 
+    /// Unload the model. Also clears `last_stats` (stats belong to the model run).
     pub fn unload_model(&self) {
         // Take model out of the mutex, then drop the lock before dropping
         // the model. This ensures heavy Drop work (Candle tensors, Metal
         // buffers) doesn't hold the mutex.
+        self.model_loaded.store(false, Ordering::Release);
+        *self.loaded_path.lock_recover() = None;
         let old_model = self.model.lock_recover().take();
         *self.model_info.lock_recover() = None;
         *self.streaming.lock_recover() = None;
@@ -1025,7 +1076,7 @@ impl CrabInferEngine {
     }
 
     pub fn is_model_loaded(&self) -> bool {
-        self.model.lock_recover().is_some()
+        self.model_loaded.load(Ordering::Acquire)
     }
 
     /// Get current Metal GPU memory allocation in bytes.
@@ -1664,8 +1715,147 @@ fn token_probability(logits: &Tensor, token_id: u32) -> f32 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+thread_local! {
+    /// When set, `load_model` skips real weight loading and only records the load.
+    static TEST_STUB_LOADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn stub_tempfile(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("crabinfer-test-{}-{}", std::process::id(), name));
+        std::fs::write(&p, b"stub").unwrap();
+        p
+    }
+
+    fn test_state(n_tokens: usize, with_ttft: bool) -> StreamingState {
+        StreamingState {
+            prompt_tokens: vec![1, 2, 3],
+            generated_tokens: vec![7; n_tokens],
+            position: 3,
+            logits_processor: LogitsProcessor::new(42, None, None),
+            start_time: Instant::now() - Duration::from_millis(50),
+            first_token_time: if with_ttft { Some(Duration::from_millis(10)) } else { None },
+            backend_label: "Cpu".to_string(),
+        }
+    }
+
+    fn assert_stats(engine: &CrabInferEngine, n: u32) {
+        let s = engine.last_stats().expect("stats present");
+        assert_eq!(s.tokens_generated, n);
+        assert!(s.tokens_per_second > 0.0);
+        assert!(s.time_to_first_token_ms > 0.0);
+    }
+
+    #[test]
+    fn new_with_path_then_load_model_same_path_loads_once() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let p = stub_tempfile("once");
+        let mut cfg = test_config();
+        cfg.model_path = p.to_string_lossy().into_owned();
+        let engine = CrabInferEngine::new(cfg).unwrap();
+        assert_eq!(engine.load_count(), 1, "new() auto-loads");
+        assert!(engine.is_model_loaded());
+        engine.load_model(p.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(engine.load_count(), 1);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn load_model_different_path_reloads() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let a = stub_tempfile("a");
+        let b = stub_tempfile("b");
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.load_model(a.to_string_lossy().into_owned()).unwrap();
+        engine.load_model(b.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(engine.load_count(), 2);
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
+    }
+
+    #[test]
+    fn is_model_loaded_tracks_load_and_unload() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let p = stub_tempfile("track");
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        assert!(!engine.is_model_loaded());
+        engine.load_model(p.to_string_lossy().into_owned()).unwrap();
+        assert!(engine.is_model_loaded());
+        engine.unload_model();
+        assert!(!engine.is_model_loaded());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn is_model_loaded_does_not_block_on_model_mutex() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _g = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let mut ok = false;
+        for _ in 0..2 {
+            let t = Instant::now();
+            let _ = engine.is_model_loaded();
+            if t.elapsed() < Duration::from_millis(10) {
+                ok = true;
+                break;
+            }
+        }
+        h.join().unwrap();
+        assert!(ok, "is_model_loaded blocked on the model mutex");
+    }
+
+    #[test]
+    fn stats_stored_on_eos_like_path() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.store_streaming_stats(&test_state(5, true));
+        assert_stats(&engine, 5);
+        assert_eq!(engine.last_stats().unwrap().compute_backend, "Cpu");
+    }
+
+    #[test]
+    fn reset_stores_stats_without_model() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        *engine.streaming.lock().unwrap() = Some(test_state(3, true));
+        engine.reset();
+        assert!(engine.streaming.lock().unwrap().is_none());
+        assert_stats(&engine, 3);
+    }
+
+    #[test]
+    fn reset_does_not_deadlock_with_model_then_streaming_holder() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        *engine.streaming.lock().unwrap() = Some(test_state(4, true));
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let a = std::thread::spawn(move || {
+            let _m = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let _s = e2.streaming.lock().unwrap();
+        });
+        rx.recv().unwrap();
+        let e3 = engine.clone();
+        let (dtx, drx) = std::sync::mpsc::channel();
+        let b = std::thread::spawn(move || {
+            e3.reset();
+            dtx.send(()).unwrap();
+        });
+        drx.recv_timeout(Duration::from_secs(2)).expect("reset deadlocked");
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_stats(&engine, 4);
+    }
+
 
     fn test_config() -> EngineConfig {
         EngineConfig {

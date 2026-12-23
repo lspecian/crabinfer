@@ -163,6 +163,7 @@ interface CrabInferEngine {
     
     // Load a model (can be called after construction to swap models)
     [Throws=CrabInferError]
+    // Idempotent: loading the same path again while it is loaded is a no-op.
     void load_model(string model_path);
     
     // Get info about the currently loaded model
