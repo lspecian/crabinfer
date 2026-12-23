@@ -60,3 +60,25 @@ The spike record is `docs/validation/qwen4-35b-a3b-spike.md`.
 - Views and reshapes (`(reshaped)`, `(view)`, `(cont)` ...) are skipped.
 - The default regex fits under 1.5 MB (1.03 MB); it was not narrowed. The
   full 6.4 MB dump is `~/.crabinfer/qwen4-ref/ref/evalcb.txt`.
+
+## Tiny-fixture goldens (plan 23-03)
+
+`fixture_dense.json` (prompt "The cat sat on a mat.<|endoftext|>Hi": the PLE
+reset token is in the window of the last two tokens) and `fixture_qsa.json` are llama.cpp references for the
+synthetic qwen4exp fixtures written by
+`crabinfer-core/src/serving/testing/tiny_qwen4_gguf.rs` (`dense_f32`:
+`indexer.top_k` 2048; `qsa_f32`: `indexer.top_k` 8, so the 48-token prompt
+selects 2 of 12 blocks and `indexer_top_k-3` is `[2, 48]`). Regenerate with
+`bash scripts/qwen4-fixture-golden.sh` after any writer change (the
+`fixture_sha256` field changes with it).
+
+- Fields: `fixture`, `fixture_sha256` (of the written model.gguf), `llama_build`,
+  `prompt`, `prompt_ids` (`llama-tokenize --ids`; the fixture vocab is
+  byte-level, so ids = UTF-8 bytes), `greedy_text` / `greedy_ids` (16 greedy
+  tokens from `llama-simple -ngl 0 -n 16`, ids recovered from the raw stdout
+  bytes), `n_nodes`, `nodes` (every named node of `llama-eval-callback -n 1
+  -ngl 0 -c 256 -t 4 --seed 1`, same schema as `evalcb_summary.json`,
+  extracted with `--names '.*'`). A refused fixture would carry
+  `llama_refused` and no nodes instead.
+- Printed values have 4 decimals: compare edges with a tolerance of about
+  5e-5 and sums relative to their magnitude.
