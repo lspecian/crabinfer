@@ -3,8 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  # Manual dry run: builds every artifact but never creates a release or
-  # publishes anywhere.
+  # Manual dry run: builds every artifact (including the desktop DMG) but
+  # never creates a release or publishes anywhere.
   workflow_dispatch:
 
 permissions:
@@ -21,6 +21,8 @@ env:
 #   PUBLISH_NPM=true     needs secret NPM_TOKEN
 #   PUBLISH_CRATES=true  needs secret CARGO_REGISTRY_TOKEN (crates.io rejects git
 #                        dependencies, so candle must be published first)
+# Tags containing '-' (e.g. v1.2-rc1) are prereleases: the GitHub release is
+# marked prerelease / not latest and the registry publishers never run.
 
 jobs:
   # ─── Rust binaries (CLI + Server) ───────────────────────────────
@@ -240,10 +242,103 @@ jobs:
           name: xcframework
           path: CrabInferCore.xcframework.zip
 
+  # ─── Desktop app (unsigned, ad-hoc signed aarch64 DMG) ─────────
+  # No Apple Developer ID / notarization (SIGN-01 is deferred). The bundle is
+  # ad-hoc signed (tauri.conf.json signingIdentity "-") so Gatekeeper offers
+  # "Open Anyway" instead of "damaged". scripts/check-release-dmg.sh guards
+  # this wiring.
+  build-tauri:
+    name: Desktop DMG (aarch64)
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: examples/tauri-demo
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/tauri-demo/src-tauri/target
+          key: release-tauri-cargo-${{ hashFiles('examples/tauri-demo/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            release-tauri-cargo-
+
+      - name: Check candle pin
+        working-directory: .
+        run: bash scripts/check-candle-pin.sh
+
+      - name: Resolve app version from tag
+        id: ver
+        working-directory: .
+        run: bash scripts/release-version.sh
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # The cache restores target/, which may hold DMGs from older versions.
+      - name: Clear stale bundles
+        run: rm -rf src-tauri/target/release/bundle
+
+      - name: Build DMG (retry, hdiutil is flaky on hosted macOS)
+        env:
+          APPVER: ${{ steps.ver.outputs.appver }}
+        run: |
+          for i in 1 2 3; do
+            if npx tauri build --ci --bundles dmg --config "{\"version\":\"$APPVER\"}" -- --locked; then
+              break
+            fi
+            if [ "$i" = 3 ]; then
+              echo "tauri build failed 3 times" >&2
+              exit 1
+            fi
+            echo "retry $i"
+            sleep 20
+          done
+
+      - name: Verify signature, architecture and image
+        env:
+          APPVER: ${{ steps.ver.outputs.appver }}
+          LABEL: ${{ steps.ver.outputs.label }}
+        run: |
+          set -euo pipefail
+          DMG="src-tauri/target/release/bundle/dmg/CrabInfer_${APPVER}_aarch64.dmg"
+          test -f "$DMG"
+          APP=src-tauri/target/release/bundle/macos/CrabInfer.app
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          SIG=$(codesign -dv "$APP" 2>&1)
+          echo "$SIG" >&2
+          grep -q 'Signature=adhoc' <<<"$SIG"
+          ls "$APP/Contents/MacOS"
+          ARCHS=$(lipo -archs "$APP"/Contents/MacOS/*)
+          [ "$ARCHS" = arm64 ]
+          hdiutil verify "$DMG"
+          mkdir -p "$GITHUB_WORKSPACE/dmg-out"
+          cp "$DMG" "$GITHUB_WORKSPACE/dmg-out/CrabInfer_${LABEL}_aarch64.dmg"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-dmg
+          path: dmg-out/*.dmg
+          if-no-files-found: error
+
   # ─── Docker image (opt-in) ──────────────────────────────────────
   build-docker:
     name: Docker
-    if: github.event_name == 'push' && vars.PUBLISH_DOCKER == 'true'
+    if: github.event_name == 'push' && vars.PUBLISH_DOCKER == 'true' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -259,7 +354,7 @@ jobs:
 
       - name: Extract version from tag
         id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -275,7 +370,7 @@ jobs:
   # ─── Publish npm packages (opt-in) ──────────────────────────────
   publish-npm:
     name: Publish npm
-    if: github.event_name == 'push' && vars.PUBLISH_NPM == 'true'
+    if: github.event_name == 'push' && vars.PUBLISH_NPM == 'true' && !contains(github.ref_name, '-')
     needs: build-node
     runs-on: ubuntu-latest
     steps:
@@ -316,7 +411,7 @@ jobs:
   # ─── Publish crates.io (opt-in) ─────────────────────────────────
   publish-crate:
     name: Publish crates.io
-    if: github.event_name == 'push' && vars.PUBLISH_CRATES == 'true'
+    if: github.event_name == 'push' && vars.PUBLISH_CRATES == 'true' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -336,7 +431,7 @@ jobs:
   create-release:
     name: GitHub Release
     if: github.event_name == 'push'
-    needs: [build-rust, build-node, build-xcframework]
+    needs: [build-rust, build-node, build-xcframework, build-tauri]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -348,22 +443,26 @@ jobs:
 
       - name: Extract version from tag
         id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Compute checksums
         id: checksum
         run: |
           SHA=$(shasum -a 256 artifacts/xcframework/CrabInferCore.xcframework.zip | awk '{print $1}')
-          echo "SHA256=$SHA" >> $GITHUB_OUTPUT
+          echo "SHA256=$SHA" >> "$GITHUB_OUTPUT"
           mkdir -p node-addons
           for d in artifacts/node-*; do cp "$d"/*.node node-addons/; done
           (cd artifacts && shasum -a 256 crabinfer-*/*.tar.gz xcframework/*.zip) > SHA256SUMS
-          (cd node-addons && shasum -a 256 *.node) >> SHA256SUMS
+          (cd node-addons && shasum -a 256 -- *.node) >> SHA256SUMS
+          shasum -a 256 artifacts/desktop-dmg/*.dmg | sed 's#artifacts/desktop-dmg/##' >> SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          fail_on_unmatched_files: true
           files: |
             artifacts/crabinfer-darwin-arm64/*.tar.gz
             artifacts/crabinfer-darwin-x64/*.tar.gz
@@ -371,6 +470,7 @@ jobs:
             artifacts/crabinfer-linux-arm64/*.tar.gz
             artifacts/xcframework/CrabInferCore.xcframework.zip
             node-addons/*.node
+            artifacts/desktop-dmg/*.dmg
             SHA256SUMS
           body: |
             ## Downloads
@@ -381,6 +481,11 @@ jobs:
             | macOS Intel | `crabinfer-darwin-x64.tar.gz` | Metal |
             | Linux x64 | `crabinfer-linux-x64.tar.gz` | CPU |
             | Linux arm64 | `crabinfer-linux-arm64.tar.gz` | CPU |
+            | macOS Apple Silicon (desktop app) | `CrabInfer_${{ github.ref_name }}_aarch64.dmg` | Metal |
+
+            The desktop app is not signed with an Apple Developer ID and has not been through
+            Apple notarization. On first launch macOS blocks it: open System Settings > Privacy & Security and click
+            Open Anyway. See examples/tauri-demo/README.md. Verify the download against SHA256SUMS.
 
             Node.js native addons (`*.node`) and `CrabInferCore.xcframework.zip` are attached too.
             The Linux binaries are CPU-only; for NVIDIA GPUs build from source with
