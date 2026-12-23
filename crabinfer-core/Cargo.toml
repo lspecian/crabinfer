@@ -29,7 +29,7 @@ objc2-metal = { version = "0.3.1", optional = true }
 
 # Tokenizer — use fancy-regex (pure Rust) instead of onig (C library)
 # because Oniguruma's ___chkstk_darwin symbol doesn't link on iOS
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 
 # UniFFI for Swift bridge
 uniffi = { version = "0.28", features = ["cli"] }

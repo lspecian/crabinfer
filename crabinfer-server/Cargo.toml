@@ -27,7 +27,7 @@ crabinfer-core = { path = "../crabinfer-core", default-features = false, feature
 candle-core = { workspace = true }
 
 # Tokenizer (for serving engine path)
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 
 # Web framework
 axum = "0.8"
