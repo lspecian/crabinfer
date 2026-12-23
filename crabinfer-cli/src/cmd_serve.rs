@@ -1,6 +1,17 @@
 use crabinfer_server::config::{self, CliOverrides};
 use std::path::Path;
 
+/// Overrides for `--dtype` and `--expert-offload` (the rest of [`CliOverrides`]
+/// is defaulted). `--expert-offload` is a plain switch: absent leaves the TOML /
+/// env value. Split out so the clap parse test can check the mapping.
+pub(crate) fn dtype_offload_overrides(dtype: Option<String>, expert_offload: bool) -> CliOverrides {
+    CliOverrides {
+        dtype,
+        expert_offload: if expert_offload { Some(true) } else { None },
+        ..Default::default()
+    }
+}
+
 pub fn run(
     config_path: Option<&str>,
     model: Option<&str>,
@@ -26,6 +37,8 @@ pub fn run(
     kv_cache_dtype: Option<&str>,
     kv: Option<&str>,
     kv_cache_memory_bytes: Option<u64>,
+    dtype: Option<String>,
+    expert_offload: bool,
     max_model_len: Option<usize>,
     chat_template: Option<String>,
     swap_space: Option<f64>,
@@ -88,7 +101,6 @@ pub fn run(
         quantization: quantization.map(|s| s.to_string()),
         kv_cache_dtype,
         kv_cache_memory_bytes,
-        dtype: None,
         max_model_len,
         chat_template,
         swap_space,
@@ -107,7 +119,8 @@ pub fn run(
         load_timeout_secs: lifecycle.load_timeout,
         auto_load: lifecycle.auto_load_override(),
 
-        ..Default::default()
+        // --dtype / --expert-offload (20-03)
+        ..dtype_offload_overrides(dtype, expert_offload)
     };
     let mut overrides = overrides;
     host_kv.apply(&mut overrides);

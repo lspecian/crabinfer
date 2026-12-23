@@ -2124,6 +2124,10 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
     use crate::serving::host_ram::{HostRamAccountant, HostRamConsumer};
 
     let fail = |m: String| -> Result<Box<dyn ModelRunner>> { Err(candle_core::Error::Msg(format!("expert offload: {m}"))) };
+    // 20-03: unified memory; the experts are already in memory the GPU reads.
+    if a.device.is_metal() {
+        return fail("not supported on Metal (unified memory: the experts are already resident in memory the GPU reads directly)".to_string());
+    }
     match a.architecture {
         ModelArchitecture::Qwen2Moe | ModelArchitecture::Qwen3Moe | ModelArchitecture::Olmoe => {}
         other if other.is_moe() => {

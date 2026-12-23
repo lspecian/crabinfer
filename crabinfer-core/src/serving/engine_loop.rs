@@ -733,6 +733,16 @@ impl EngineHandle {
         config: ServingEngineConfig,
         spec: Option<SpecSetup>,
     ) -> CandleResult<(ServingEngineInner, Self)> {
+        // 20-03: on Metal the "host" KV tier would copy blocks within the same
+        // unified memory. Refuse it up front (before the KV allocation) instead
+        // of the old warn-and-continue; a full pool preempts and recomputes.
+        if config.host_kv.is_some() && device.is_metal() {
+            return Err(candle_core::Error::Msg(
+                "host KV tier is not supported on Metal (unified memory); preemption recomputes instead"
+                    .into(),
+            ));
+        }
+
         // Extract the embedding table before the model is moved into the
         // engine thread. Tensor clone is O(1) via Arc<Storage>.
         let embed_table = model.embedding_table().cloned();

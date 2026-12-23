@@ -294,6 +294,39 @@ pub fn validate_host_kv_flags(config: &ServerConfig) -> Result<(), String> {
     resolve_host_kv_size_logged(config.host_kv_cache_mib.as_deref(), swap_gib, true, false).map(|_| ())
 }
 
+/// Refuse the two v1.1 memory tiers that only add copies on unified memory
+/// (20-03). Pure: the caller passes `device.is_metal()`.
+///
+/// - `--expert-offload` on Metal: the experts already sit in memory the GPU
+///   reads directly.
+/// - A requested host KV tier on Metal (`--host-kv-cache-mib auto|N>0` or
+///   `--swap-space G>0`): KV blocks already live in unified memory; a full
+///   pool preempts and recomputes. `--host-kv-cache-mib 0`, the unset default
+///   and `--auto-pin-prefix` alone are fine (pinning needs a tier to act).
+/// - Not Metal: always Ok (CUDA / CPU behaviour unchanged).
+pub fn check_metal_serving_flags(config: &ServerConfig, is_metal: bool) -> Result<(), String> {
+    if !is_metal {
+        return Ok(());
+    }
+    if config.expert_offload {
+        return Err("--expert-offload is not supported on Metal: Apple Silicon GPUs share unified memory \
+with the CPU, so the experts are already resident in memory the GPU reads directly; remove \
+--expert-offload (pick a smaller quantization if the model does not fit)"
+            .to_string());
+    }
+    let host_requested = match config.host_kv_cache_mib.as_deref() {
+        Some(h) => !matches!(config::parse_host_kv_cache_mib(h)?, HostKvSize::Mib(0)),
+        None => false,
+    };
+    if host_requested || config.swap_space > 0.0 {
+        return Err("the host KV tier (--host-kv-cache-mib / --swap-space) is not supported on Metal: \
+KV blocks already live in unified memory; when the KV pool is full, sequences are preempted and \
+recomputed instead. Remove the flag or pass --host-kv-cache-mib 0"
+            .to_string());
+    }
+    Ok(())
+}
+
 /// `auto` host KV budget: `min(8 GiB, 0.4 * (available - floor))` rounded
 /// down to 256 MiB; 0 when that is under 512 MiB.
 pub fn auto_host_kv_budget(available: u64, floor: u64) -> u64 {
@@ -1011,6 +1044,9 @@ fn load_serving_pool(
         }
     };
     tracing::info!("Serving engine device: {:?}", device);
+    // 20-03: expert offload and the host KV tier are refused on Metal before
+    // any weight load (unified memory; preemption recomputes instead).
+    check_metal_serving_flags(config, device.is_metal())?;
 
     let quantization: QuantizationMethod = config
         .quantization
@@ -1472,10 +1508,15 @@ fn load_serving_pool(
         const MIB: u64 = 1 << 20;
         let is_cuda = device.is_cuda();
         let swap_gib = (config.swap_space != 0.0).then_some(config.swap_space);
+        // On Metal a requested tier was refused by check_metal_serving_flags, and
+        // the simulated-RAM test override must not turn `auto` on there either:
+        // Metal always resolves to the default-off path here.
+        let auto_capable =
+            !device.is_metal() && (is_cuda || config.host_ram_simulated_available_mib.is_some());
         let (size, source) = resolve_host_kv_size(
             config.host_kv_cache_mib.as_deref(),
             swap_gib,
-            is_cuda || config.host_ram_simulated_available_mib.is_some(),
+            auto_capable,
         )?;
         let available_at_sizing = host_ram.available();
         let floor = host_ram.free_floor();
@@ -2533,6 +2574,35 @@ mod host_kv_sizing_tests {
 mod tests {
     use crabinfer_core::serving::hub_download::is_hf_repo_id;
     use crabinfer_core::serving::worker_pool::RoutingPolicy;
+
+    // 20-03: expert offload and a requested host KV tier are refused on Metal.
+    #[test]
+    fn check_metal_serving_flags_policy() {
+        use super::{check_metal_serving_flags, ServerConfig};
+        let base = ServerConfig::default();
+        assert!(check_metal_serving_flags(&base, true).is_ok(), "defaults start on Metal");
+
+        let offload = ServerConfig { expert_offload: true, ..ServerConfig::default() };
+        let e = check_metal_serving_flags(&offload, true).unwrap_err();
+        assert!(e.contains("not supported on Metal") && e.contains("unified memory"), "{e}");
+        assert!(check_metal_serving_flags(&offload, false).is_ok(), "CUDA/CPU unchanged");
+
+        for host in ["512", "auto", "AUTO"] {
+            let c = ServerConfig { host_kv_cache_mib: Some(host.into()), ..ServerConfig::default() };
+            let e = check_metal_serving_flags(&c, true).unwrap_err();
+            assert!(e.contains("not supported on Metal") && e.contains("recomputed"), "{host}: {e}");
+            assert!(check_metal_serving_flags(&c, false).is_ok());
+        }
+        let swap = ServerConfig { swap_space: 4.0, ..ServerConfig::default() };
+        let e = check_metal_serving_flags(&swap, true).unwrap_err();
+        assert!(e.contains("recomputed"), "{e}");
+        assert!(check_metal_serving_flags(&swap, false).is_ok());
+
+        let zero = ServerConfig { host_kv_cache_mib: Some("0".into()), ..ServerConfig::default() };
+        assert!(check_metal_serving_flags(&zero, true).is_ok());
+        let pin = ServerConfig { host_kv_cache_mib: None, auto_pin_prefix: true, ..ServerConfig::default() };
+        assert!(check_metal_serving_flags(&pin, true).is_ok());
+    }
 
     #[test]
     fn chat_template_for_moe_model_types() {

@@ -262,6 +262,19 @@ enum Commands {
         #[arg(long, value_name = "N")]
         kv_cache_memory_bytes: Option<u64>,
 
+        /// Serving dtype: auto, f16, bf16, f32 (auto = F16 on Metal, BF16 on
+        /// Ampere+ CUDA, F32 on CPU)
+        #[arg(long)]
+        dtype: Option<String>,
+
+        /// Expert offload: keep the routed experts of a MoE model in host RAM and
+        /// cache some in VRAM; misses run on the CPU. Requires --serving and a
+        /// symmetric GPTQ MoE checkpoint (safetensors). Runs single-worker:
+        /// --workers is forced to 1 and --max-num-seqs is capped at --offload-max-batch.
+        /// Not supported on Metal (unified memory)
+        #[arg(long)]
+        expert_offload: bool,
+
         /// Maximum model context length (overrides model default)
         #[arg(long)]
         max_model_len: Option<usize>,
@@ -526,6 +539,8 @@ fn main() {
             kv_cache_dtype,
             kv,
             kv_cache_memory_bytes,
+            dtype,
+            expert_offload,
             max_model_len,
             chat_template,
             swap_space,
@@ -568,6 +583,8 @@ fn main() {
             kv_cache_dtype.as_deref(),
             kv.as_deref(),
             kv_cache_memory_bytes,
+            dtype,
+            expert_offload,
             max_model_len,
             chat_template,
             swap_space,
@@ -589,5 +606,45 @@ fn main() {
         // [17-08 connect]
         Commands::Connect(args) => std::process::exit(cmd_connect::run(args)),
 
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 20-03: `crabinfer serve` takes --dtype and --expert-offload and maps them
+    // into the server config (cmd_serve.rs used to hard-code dtype: None).
+    #[test]
+    fn serve_parses_dtype_and_expert_offload() {
+        let cli = Cli::try_parse_from([
+            "crabinfer", "serve", "--model", "m.gguf", "--serving", "--dtype", "f16",
+            "--expert-offload",
+        ])
+        .expect("serve flags parse");
+        let Commands::Serve { dtype, expert_offload, .. } = cli.command else {
+            panic!("expected the serve subcommand");
+        };
+        assert_eq!(dtype.as_deref(), Some("f16"));
+        assert!(expert_offload);
+
+        let overrides = cmd_serve::dtype_offload_overrides(dtype, expert_offload);
+        assert_eq!(overrides.dtype.as_deref(), Some("f16"));
+        assert_eq!(overrides.expert_offload, Some(true));
+        let mut cfg = crabinfer_server::config::CrabInferConfig::default().to_server_config();
+        crabinfer_server::config::apply_cli_overrides(&mut cfg, &overrides);
+        assert_eq!(cfg.dtype, "f16");
+        assert!(cfg.expert_offload);
+    }
+
+    #[test]
+    fn serve_defaults_leave_dtype_and_offload_unset() {
+        let cli = Cli::try_parse_from(["crabinfer", "serve", "--model", "m.gguf"]).unwrap();
+        let Commands::Serve { dtype, expert_offload, .. } = cli.command else {
+            panic!("expected the serve subcommand");
+        };
+        let overrides = cmd_serve::dtype_offload_overrides(dtype, expert_offload);
+        assert_eq!(overrides.dtype, None);
+        assert_eq!(overrides.expert_offload, None);
     }
 }
