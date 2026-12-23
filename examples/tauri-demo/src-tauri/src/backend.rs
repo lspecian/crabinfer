@@ -312,9 +312,9 @@ impl Backend {
         let use_metal =
             device.has_metal_gpu && (force_metal || METAL_SAFE_ARCHS.contains(&arch.as_str()));
 
-        // model_path is left empty on purpose: CrabInferEngine::new() auto-loads
-        // a non-empty path, and load_model() below would then load it a second
-        // time (the Electron/napi path does exactly that).
+        // model_path stays empty and the explicit load_model() below keeps error
+        // mapping in one place. (load_model is idempotent since CORE-01, so a
+        // non-empty path would no longer double-load.)
         let engine = CrabInferEngine::new(crabinfer_core::EngineConfig {
             model_path: String::new(),
             max_tokens: 2048,
