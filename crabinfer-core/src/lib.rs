@@ -10,6 +10,7 @@ pub mod chat_template;
 pub mod device;
 pub mod engine;
 pub mod memory_pressure;
+pub mod memory_estimate;
 pub mod prompt;
 pub mod conversation;
 pub mod facts;
