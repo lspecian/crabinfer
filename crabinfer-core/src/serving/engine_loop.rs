@@ -58,7 +58,24 @@ pub struct GeneratedToken {
     pub logprob: Option<f32>,
     /// Top log probabilities at this position (if top_logprobs requested).
     pub top_logprobs: Option<Vec<TokenLogprob>>,
+    /// With `finish_reason == Error`: the reason, when the engine has one
+    /// for the client (e.g. image input refused by the model, 23-12).
+    pub error: Option<String>,
 }
+
+/// Receiver of one request's token stream ([`EngineHandle::submit`]).
+///
+/// Unbounded on purpose: the engine loop is one thread stepping every
+/// sequence, so it must never wait on a client (backpressure from one slow
+/// reader would stall the whole batch), and it must never drop a token
+/// (a full bounded channel used to discard tokens, including the final one
+/// carrying `finish_reason`). This is vLLM's model: per-request output
+/// queues the engine core never blocks on. The queue is bounded per request
+/// anyway: at most `max_tokens` tokens (clamped to `max_model_len - prompt`)
+/// plus one terminal error token, and `max_in_flight` bounds the requests.
+/// Dropping the receiver still cancels the sequence on the next step.
+pub type TokenReceiver = tokio::sync::mpsc::UnboundedReceiver<GeneratedToken>;
+type TokenSender = tokio::sync::mpsc::UnboundedSender<GeneratedToken>;
 
 /// Configuration for the serving engine.
 #[derive(Debug, Clone)]
@@ -374,6 +391,9 @@ pub enum EngineError {
         prompt_tokens: usize,
         max_model_len: usize,
     },
+    /// The request is malformed (e.g. image spans outside the prompt).
+    /// Servers map this to HTTP 400.
+    InvalidRequest(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -386,6 +406,7 @@ impl std::fmt::Display for EngineError {
                 "This model's maximum context length is {max_model_len} tokens. However, your \
                  request has {prompt_tokens} input tokens. Please reduce the length of the input."
             ),
+            EngineError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
         }
     }
 }
@@ -421,6 +442,8 @@ pub struct EngineHandle {
     prefix_cache_hit_rate_bps: Arc<std::sync::atomic::AtomicU64>,
     /// Admissions that reused prefix-cached blocks (scheduler total).
     prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    /// Sequences preempted (blocks freed, recomputed on readmission; 20-03).
+    preemptions_total: Arc<std::sync::atomic::AtomicU64>,
     /// Admissions that reused nothing (scheduler total).
     prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     /// Prompt tokens served from the prefix cache (scheduler total).
@@ -501,7 +524,7 @@ pub struct MoeMetrics {
     /// `RoutePlan::host()` syncs (0 for fully device-side executors).
     pub host_syncs_total: std::sync::atomic::AtomicU64,
     /// MoE layer calls per executor, indexed like `ExecutorKind::ALL`.
-    pub executor_calls: [std::sync::atomic::AtomicU64; 5],
+    pub executor_calls: [std::sync::atomic::AtomicU64; super::models::moe::ExecutorKind::ALL.len()],
 }
 
 /// Plain-value copy of [`MoeMetrics`] (summed/maxed across workers by
@@ -513,7 +536,7 @@ pub struct MoeMetricsSnapshot {
     pub distinct_experts_max: u64,
     pub nonfinite_total: u64,
     pub host_syncs_total: u64,
-    pub executor_calls: [u64; 5],
+    pub executor_calls: [u64; super::models::moe::ExecutorKind::ALL.len()],
 }
 
 impl MoeMetrics {
@@ -619,6 +642,7 @@ impl Clone for EngineHandle {
             kv_blocks_total: self.kv_blocks_total.clone(),
             prefix_cache_hit_rate_bps: self.prefix_cache_hit_rate_bps.clone(),
             prefix_cache_hits: self.prefix_cache_hits.clone(),
+            preemptions_total: self.preemptions_total.clone(),
             prefix_cache_misses: self.prefix_cache_misses.clone(),
             prefix_cache_hit_tokens: self.prefix_cache_hit_tokens.clone(),
             cuda_graphs_enabled: self.cuda_graphs_enabled,
@@ -730,9 +754,47 @@ impl EngineHandle {
         tokenizer: Tokenizer,
         eos_token_id: u32,
         device: Device,
-        config: ServingEngineConfig,
+        mut config: ServingEngineConfig,
         spec: Option<SpecSetup>,
     ) -> CandleResult<(ServingEngineInner, Self)> {
+        // 20-03: on Metal the "host" KV tier would copy blocks within the same
+        // unified memory. Refuse it up front (before the KV allocation) instead
+        // of the old warn-and-continue; a full pool preempts and recomputes.
+        if config.host_kv.is_some() && device.is_metal() {
+            return Err(candle_core::Error::Msg(
+                "host KV tier is not supported on Metal (unified memory); preemption recomputes instead"
+                    .into(),
+            ));
+        }
+
+        // 23-08 (QWN4-05), defence in depth for callers other than the server:
+        // a hybrid recurrent model keeps state the KV blocks do not carry, so
+        // a prefix-cache hit, a draft rollback or a swapped/restored block
+        // would silently corrupt it. Speculation and the host tier are
+        // refused; the prefix cache is forced off (the default config has it on).
+        if model.is_hybrid_recurrent() {
+            if let Some(s) = spec.as_ref().filter(|s| s.config.mode != SpecMode::Off || s.draft.is_some()) {
+                return Err(candle_core::Error::Msg(format!(
+                    "speculative decoding is not supported for hybrid recurrent models (spec mode {:?}): draft rollback \
+                     needs recurrent-state snapshots (QWN4-09)",
+                    s.config.mode
+                )));
+            }
+            if config.host_kv.is_some() {
+                return Err(candle_core::Error::Msg(
+                    "the host KV tier is not supported for hybrid recurrent models: restored KV blocks would not \
+                     carry the recurrent state (QWN4-05)"
+                        .into(),
+                ));
+            }
+            if config.enable_prefix_cache {
+                tracing::warn!(
+                    "hybrid recurrent model: prefix cache forced off (the recurrent state is not cached with KV blocks, QWN4-09)"
+                );
+                config.enable_prefix_cache = false;
+            }
+        }
+
         // Extract the embedding table before the model is moved into the
         // engine thread. Tensor clone is O(1) via Arc<Storage>.
         let embed_table = model.embedding_table().cloned();
@@ -782,6 +844,8 @@ impl EngineHandle {
         )
         .map_err(candle_core::Error::Msg)?;
         check_kv_quant_supported(&kv_spec, model.as_ref(), &device).map_err(candle_core::Error::Msg)?;
+        super::quantization::check_kv_dtype_for_device(kv_spec.data_dtype, &device)
+            .map_err(candle_core::Error::Msg)?;
         let kv_dtype = kv_spec.data_dtype;
         let kv_dtype_bytes = kv_dtype.size_in_bytes();
         let bytes_per_block = kv_spec.bytes_per_block();
@@ -815,7 +879,8 @@ impl EngineHandle {
                     weight_dtype_bytes,
                 );
                 tracing::info!(
-                    "GPU memory profile: total={:.1}GB, weights={:.1}GB, activations={:.1}MB, kv_available={:.1}GB, blocks={}",
+                    "GPU memory profile: {}={:.1}GB, weights={:.1}GB, activations={:.1}MB, kv_available={:.1}GB, blocks={}",
+                    if device.is_metal() { "working_set" } else { "total" },
                     profile.total_memory as f64 / 1e9,
                     profile.weights_memory as f64 / 1e9,
                     profile.activation_memory as f64 / 1e6,
@@ -944,6 +1009,7 @@ impl EngineHandle {
         let kv_blocks_total = Arc::new(std::sync::atomic::AtomicUsize::new(num_blocks));
         let prefix_cache_hit_rate_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prefix_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let preemptions_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prefix_cache_misses = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let prefix_cache_hit_tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let cuda_graphs_captured = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1125,6 +1191,7 @@ impl EngineHandle {
             num_waiting: num_waiting.clone(),
             prefix_cache_hit_rate_bps: prefix_cache_hit_rate_bps.clone(),
             prefix_cache_hits: prefix_cache_hits.clone(),
+            preemptions_total: preemptions_total.clone(),
             prefix_cache_misses: prefix_cache_misses.clone(),
             prefix_cache_hit_tokens: prefix_cache_hit_tokens.clone(),
             cuda_graphs_captured: cuda_graphs_captured.clone(),
@@ -1141,6 +1208,7 @@ impl EngineHandle {
             guided_cache_size: guided_cache_size.clone(),
             moe_metrics: moe_metrics.clone(),
             poisoned: std::collections::HashSet::new(),
+            mm_attached: std::collections::HashSet::new(),
             host_kv,
             prompt_tokens_computed: prompt_tokens_computed.clone(),
             _live: live.clone(),
@@ -1160,6 +1228,7 @@ impl EngineHandle {
             kv_blocks_total,
             prefix_cache_hit_rate_bps,
             prefix_cache_hits,
+            preemptions_total,
             prefix_cache_misses,
             prefix_cache_hit_tokens,
             cuda_graphs_enabled: graphs_enabled,
@@ -1221,6 +1290,7 @@ impl EngineHandle {
             kv_blocks_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             prefix_cache_hit_rate_bps: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prefix_cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preemptions_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prefix_cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             prefix_cache_hit_tokens: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cuda_graphs_enabled: false,
@@ -1263,8 +1333,26 @@ impl EngineHandle {
     pub fn submit(
         &self,
         prompt_tokens: Vec<u32>,
+        sampling_params: SamplingParams,
+    ) -> Result<TokenReceiver, EngineError> {
+        self.submit_with_multimodal(prompt_tokens, sampling_params, None)
+    }
+
+    /// [`submit`](Self::submit) with the request's images (23-12):
+    /// `prompt_tokens` already carries the expanded `<|image_pad|>` runs at
+    /// the images' spans. Spans outside the prompt (or overlapping) are
+    /// [`EngineError::InvalidRequest`]; a model that cannot take images
+    /// finishes the request with `FinishReason::Error` and the model's
+    /// message in [`GeneratedToken::error`].
+    pub fn submit_with_multimodal(
+        &self,
+        prompt_tokens: Vec<u32>,
         mut sampling_params: SamplingParams,
-    ) -> Result<tokio::sync::mpsc::Receiver<GeneratedToken>, EngineError> {
+        multimodal: Option<Arc<crate::serving::models::MultimodalInput>>,
+    ) -> Result<TokenReceiver, EngineError> {
+        if let Some(mm) = &multimodal {
+            mm.check_spans(prompt_tokens.len()).map_err(EngineError::InvalidRequest)?;
+        }
         if prompt_tokens.len() >= self.max_model_len {
             return Err(EngineError::PromptTooLong {
                 prompt_tokens: prompt_tokens.len(),
@@ -1274,20 +1362,29 @@ impl EngineHandle {
         sampling_params.max_tokens =
             sampling_params.max_tokens.min(self.max_model_len - prompt_tokens.len());
 
-        // Check queue depth — reject early if overloaded
-        let current = self.in_flight.load(Ordering::Relaxed);
-        if current >= self.max_in_flight {
-            return Err(EngineError::Overloaded);
+        // Check queue depth — reject early if overloaded. One atomic
+        // check-and-increment, so concurrent submits cannot overshoot.
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= self.max_in_flight {
+                return Err(EngineError::Overloaded);
+            }
+            match self.in_flight.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(now) => current = now,
+            }
         }
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-
-        let in_flight = self.in_flight.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        // From here every exit path (send failure, finish, error, cancel)
+        // releases the slot exactly once through the guard.
+        let in_flight = InFlightGuard(self.in_flight.clone());
+        // Unbounded: see `TokenReceiver` (never block the engine, never drop).
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let request = EngineRequest {
             prompt_tokens,
             sampling_params,
             token_sender: tx,
-            in_flight_counter: Some(in_flight),
+            in_flight: Some(in_flight),
+            multimodal,
         };
         self.request_tx
             .send(request)
@@ -1409,6 +1506,12 @@ impl EngineHandle {
     /// Admissions that reused prefix-cached KV blocks (monotonic).
     pub fn prefix_cache_hits(&self) -> u64 {
         self.prefix_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Sequences preempted by the scheduler (monotonic). Preemption frees the
+    /// sequence's KV blocks; the sequence is re-prefilled on readmission.
+    pub fn preemptions_total(&self) -> u64 {
+        self.preemptions_total.load(Ordering::Relaxed)
     }
 
     /// Admissions that reused no cached blocks (monotonic).
@@ -1640,9 +1743,24 @@ impl EngineHandle {
 struct EngineRequest {
     prompt_tokens: Vec<u32>,
     sampling_params: SamplingParams,
-    token_sender: tokio::sync::mpsc::Sender<GeneratedToken>,
-    /// Shared counter to decrement when this request completes.
-    in_flight_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    token_sender: TokenSender,
+    /// In-flight slot, released when this request finishes.
+    in_flight: Option<InFlightGuard>,
+    /// The request's images (23-12).
+    multimodal: Option<Arc<crate::serving::models::MultimodalInput>>,
+}
+
+/// One `EngineHandle::submit` admission slot. Dropping it decrements the
+/// shared in-flight counter, so the slot is released exactly once whatever
+/// the exit path. The engine drops it just before sending a request's
+/// terminal token (`RequestState::send_final`), so a client that resubmits
+/// on `finish_reason` never sees its own finished request still counted.
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Batched input tensors for a single forward pass.
@@ -1665,6 +1783,11 @@ pub(crate) struct BatchInput {
     pub(crate) max_context_len: usize,
     /// Whether all sequences are in decode mode (1 token each).
     pub(crate) is_all_decode: bool,
+    /// Engine sequence per `query_start_loc` segment (empty when the batch
+    /// is not tied to engine sequences, e.g. draft-model forwards).
+    pub(crate) seq_ids: Vec<SeqId>,
+    /// Host copy of `input_ids`.
+    pub(crate) token_ids: Vec<u32>,
 }
 
 impl BatchInput {
@@ -1689,6 +1812,8 @@ impl BatchInput {
             is_all_decode: self.is_all_decode,
             backend,
             kv_quant: None,
+            seq_ids: (!self.seq_ids.is_empty()).then_some(&self.seq_ids[..]),
+            token_ids: Some(&self.token_ids),
         }
     }
 }
@@ -1725,18 +1850,28 @@ pub(crate) fn guided_stop_suppressed(
     guided.is_some() && token != eos && params.stop_token_ids.contains(&token)
 }
 
-/// Per-request tracking: sender channel + optional in-flight counter.
+/// Per-request tracking: sender channel + in-flight slot. The slot is
+/// released by `send_final` or, on cancel/cleanup, when the state drops.
 struct RequestState {
-    sender: tokio::sync::mpsc::Sender<GeneratedToken>,
-    in_flight_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    sender: TokenSender,
+    in_flight: Option<InFlightGuard>,
 }
 
-impl Drop for RequestState {
-    fn drop(&mut self) {
-        // Decrement in-flight counter when this request is cleaned up
-        if let Some(counter) = &self.in_flight_counter {
-            counter.fetch_sub(1, Ordering::Relaxed);
-        }
+impl RequestState {
+    /// Send a non-terminal token.
+    fn send(&self, token: GeneratedToken) {
+        // Fails only when the client is gone (receiver dropped):
+        // check_cancellations cleans up. The channel never fills.
+        let _ = self.sender.send(token);
+    }
+
+    /// Release the in-flight slot, then send the terminal token. Releasing
+    /// first means the client can resubmit as soon as it sees
+    /// `finish_reason`. Idempotent: the slot is released once.
+    fn send_final(&mut self, token: GeneratedToken) {
+        debug_assert!(token.finish_reason.is_some());
+        drop(self.in_flight.take());
+        let _ = self.sender.send(token);
     }
 }
 
@@ -1812,6 +1947,8 @@ pub(crate) struct ServingEngineInner {
     prefix_cache_hits: Arc<std::sync::atomic::AtomicU64>,
     prefix_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     prefix_cache_hit_tokens: Arc<std::sync::atomic::AtomicU64>,
+    /// Preempted-sequence total (read by EngineHandle; 20-03).
+    preemptions_total: Arc<std::sync::atomic::AtomicU64>,
     /// Captured CUDA graph count (read by EngineHandle).
     cuda_graphs_captured: Arc<std::sync::atomic::AtomicU64>,
     /// Decode steps served by graph replay (read by EngineHandle).
@@ -1841,6 +1978,9 @@ pub(crate) struct ServingEngineInner {
     /// forward (filled by `forward_target`, consumed by sampling and by
     /// `register_completed_blocks_guarded`).
     poisoned: std::collections::HashSet<SeqId>,
+    /// Image sequences attached to the model for their current run (23-12):
+    /// cleared on preemption (the restart re-attaches) and on finish.
+    mm_attached: std::collections::HashSet<SeqId>,
     /// Host KV tier (16-04): one tier per engine (per worker). With
     /// `--workers N` each worker owns a tier sized budget/N; chosen over one
     /// pool-wide tier so there are no cross-worker stream invariants, at the
@@ -1965,7 +2105,7 @@ impl ServingEngineInner {
         }
 
         // 4. Run one scheduling step
-        let output = self.scheduler.schedule();
+        let mut output = self.scheduler.schedule();
 
         // Update KV cache usage metrics
         let total = self.scheduler.num_total_blocks();
@@ -1989,6 +2129,22 @@ impl ServingEngineInner {
         let active_hashes = self.scheduler.active_block_hashes();
         *self.block_hash_snapshot.lock().unwrap() = active_hashes;
 
+        // Count preemptions with speculation off too (the normal case): both
+        // the watermark and the out-of-blocks paths of Scheduler::schedule
+        // report here.
+        if !output.preempted.is_empty() {
+            self.preemptions_total
+                .fetch_add(output.preempted.len() as u64, Ordering::Relaxed);
+        }
+
+        // Preempted sequences lose their KV and restart from position 0, so
+        // any per-sequence model state (hybrid recurrent models) is invalid.
+        // Swap-out preemption reports here too; hybrid models refuse swap.
+        for &seq_id in &output.preempted {
+            self.model.release_sequence(seq_id);
+            self.mm_attached.remove(&seq_id);
+        }
+
         // Preempted sequences lose their KV; reset every draft source.
         if let Some(rt) = &mut self.spec_runtime {
             for &seq_id in &output.preempted {
@@ -1999,6 +2155,10 @@ impl ServingEngineInner {
         // 5. Clean up finished sequences (also when nothing else is
         // scheduled: the last sequence's cleanup used to be skipped).
         self.handle_finished(&output);
+
+        // 5b. Images (23-12): attach before a sequence's position-0 chunk
+        // (admission and every recompute restart); refused ones leave the batch.
+        self.attach_multimodal_inputs(&mut output);
 
         if output.is_empty() {
             if blocking {
@@ -2051,14 +2211,14 @@ impl ServingEngineInner {
             for sched in &output.scheduled {
                 self.scheduler
                     .finish_sequence(sched.seq_id, FinishReason::Cancelled);
-                if let Some(rs) = self.token_senders.remove(&sched.seq_id) {
-                    let _ = rs.sender.try_send(GeneratedToken {
+                if let Some(mut rs) = self.token_senders.remove(&sched.seq_id) {
+                    rs.send_final(GeneratedToken {
                         token_id: 0,
                         finish_reason: Some(FinishReason::Error),
                         logprob: None,
                         top_logprobs: None,
+                        error: Some(format!("forward pass failed: {e}")),
                     });
-                    // rs is dropped here → decrements in_flight counter
                 }
                 self.guided_states.remove(&sched.seq_id);
                 if let Some(rt) = &mut self.spec_runtime {
@@ -2241,10 +2401,14 @@ impl ServingEngineInner {
             // Before the final token reaches the client (its /metrics scrape follows).
             self.finish_offload_request(seq_id, true);
         }
-        if let Some(rs) = self.token_senders.get(&seq_id) {
-            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
-            if rs.sender.try_send(token).is_err() {
-                // Client disconnected — check_cancellations will handle cleanup
+        if let Some(rs) = self.token_senders.get_mut(&seq_id) {
+            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs, error: None };
+            if finish_reason.is_some() {
+                // Slot released before the client sees finish_reason; the
+                // state itself is removed by handle_finished next step.
+                rs.send_final(token);
+            } else {
+                rs.send(token);
             }
         }
 
@@ -2361,15 +2525,31 @@ impl ServingEngineInner {
 
     /// Add a single request to the scheduler.
     fn add_request(&mut self, req: EngineRequest) {
+        // Images never go through speculation (23-12): hybrid models refuse
+        // a spec runtime at build, so this only guards other models.
+        if req.multimodal.is_some() && self.spec_active() {
+            let mut rs = RequestState { sender: req.token_sender, in_flight: req.in_flight };
+            rs.send_final(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+                error: Some("image input is not supported with speculative decoding (start the server with --spec off)".into()),
+            });
+            return;
+        }
         // Extract guided constraint before moving sampling_params into scheduler
         let guided_constraint = req.sampling_params.guided_constraint.clone();
 
         let seq_id = self
             .scheduler
             .add_request(req.prompt_tokens, req.sampling_params);
+        if let Some(seq) = self.scheduler.get_sequence_mut(seq_id) {
+            seq.multimodal = req.multimodal;
+        }
         self.token_senders.insert(seq_id, RequestState {
             sender: req.token_sender,
-            in_flight_counter: req.in_flight_counter,
+            in_flight: req.in_flight,
         });
 
         // Initialize guided decoding state if constraint is present
@@ -2426,6 +2606,9 @@ impl ServingEngineInner {
             if let Some(rt) = &mut self.spec_runtime {
                 rt.on_remove(seq_id);
             }
+            // Waiting/swapped cancellations never reach `output.finished`;
+            // running ones do and are released again there (idempotent).
+            self.model.release_sequence(seq_id);
         }
     }
 
@@ -2444,6 +2627,10 @@ impl ServingEngineInner {
             if let Some(rt) = &mut self.spec_runtime {
                 rt.on_remove(seq_id);
             }
+
+            // Drop per-sequence model state (finish, error or abort).
+            self.model.release_sequence(seq_id);
+            self.mm_attached.remove(&seq_id);
 
             tracing::debug!("Sequence {seq_id} cleaned up");
         }
@@ -2743,6 +2930,8 @@ impl ServingEngineInner {
             is_all_decode: true,
             backend: self.backend.as_ref(),
             kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            seq_ids: None,
+            token_ids: None,
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
@@ -2825,6 +3014,8 @@ impl ServingEngineInner {
             is_all_decode: true,
             backend: self.backend.as_ref(),
             kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            seq_ids: None,
+            token_ids: None,
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
@@ -2891,6 +3082,7 @@ impl ServingEngineInner {
         let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
         let mut max_context_len: usize = 0;
         let mut is_all_decode = true;
+        let mut seq_ids: Vec<SeqId> = Vec::with_capacity(num_seqs);
 
         let kv_cache = self.scheduler.kv_cache();
 
@@ -2941,6 +3133,7 @@ impl ServingEngineInner {
             seq_lens.push(ctx_len);
             arena_context_lens[seq_idx] = ctx_len as u32;
             block_tables.push(table);
+            seq_ids.push(sched.seq_id);
 
             token_offset += sched.num_tokens;
             seq_idx += 1;
@@ -2961,7 +3154,8 @@ impl ServingEngineInner {
         // NOTE: These to_device() calls are outside the capture region and are fine —
         // data originates on CPU (arena slices). We create tensors from Rust Vecs,
         // then transfer to the model's device via H2D copy.
-        let ids_i64: Vec<i64> = arena_input_ids[..token_offset].iter().map(|&x| x as i64).collect();
+        let token_ids: Vec<u32> = arena_input_ids[..token_offset].to_vec();
+        let ids_i64: Vec<i64> = token_ids.iter().map(|&x| x as i64).collect();
         let input_ids = Tensor::new(ids_i64.as_slice(), &Device::Cpu)?.to_device(&self.device)?;
 
         let pos_i64: Vec<i64> = arena_positions[..token_offset].iter().map(|&x| x as i64).collect();
@@ -2988,6 +3182,8 @@ impl ServingEngineInner {
             seq_lens,
             max_context_len,
             is_all_decode,
+            seq_ids,
+            token_ids,
         })
     }
 
@@ -3140,18 +3336,85 @@ impl ServingEngineInner {
         tracing::warn!("Sequence {seq_id} failed: {reason}; its KV blocks are not cached");
         self.moe_metrics.nonfinite_total.fetch_add(1, Ordering::Relaxed);
         self.scheduler.finish_sequence(seq_id, FinishReason::Error);
-        if let Some(rs) = self.token_senders.remove(&seq_id) {
-            let _ = rs.sender.try_send(GeneratedToken {
+        if let Some(mut rs) = self.token_senders.remove(&seq_id) {
+            rs.send_final(GeneratedToken {
                 token_id: 0,
                 finish_reason: Some(FinishReason::Error),
                 logprob: None,
                 top_logprobs: None,
+                error: Some(reason.to_string()),
             });
         }
         self.guided_states.remove(&seq_id);
         if let Some(rt) = &mut self.spec_runtime {
             rt.on_remove(seq_id);
         }
+    }
+
+    /// Attach each scheduled image sequence's images to the model before its
+    /// position-0 chunk runs (first admission and every recompute restart,
+    /// `ModelRunner::attach_multimodal`). A refusal (no vision tower, a
+    /// model without image support, bad image data) or a restart past
+    /// position 0 (a reused cached prefix would skip the image) finishes the
+    /// sequence with `FinishReason::Error` and the message, and drops it from
+    /// this step's batch.
+    fn attach_multimodal_inputs(&mut self, output: &mut SchedulerOutput) {
+        let mut failed: Vec<(SeqId, String)> = Vec::new();
+        for sched in &output.scheduled {
+            let Some(seq) = self.scheduler.get_sequence(sched.seq_id) else { continue };
+            let Some(mm) = seq.multimodal.clone() else { continue };
+            if self.mm_attached.contains(&sched.seq_id) {
+                continue;
+            }
+            debug_assert!(!self.spec_active(), "image request scheduled with a speculative runtime");
+            let start = seq.num_computed_tokens();
+            if start != 0 {
+                failed.push((
+                    sched.seq_id,
+                    format!("image request resumed at position {start} without its images (cached prefixes cannot carry image embeddings)"),
+                ));
+                continue;
+            }
+            match self.model.attach_multimodal(sched.seq_id, mm) {
+                Ok(()) => {
+                    self.mm_attached.insert(sched.seq_id);
+                }
+                Err(e) => failed.push((sched.seq_id, e.to_string())),
+            }
+        }
+        if failed.is_empty() {
+            return;
+        }
+        for (seq_id, msg) in &failed {
+            self.fail_request(*seq_id, msg);
+        }
+        output.scheduled.retain(|s| !failed.iter().any(|(id, _)| *id == s.seq_id));
+    }
+
+    /// Finish a live sequence with `FinishReason::Error` before its forward,
+    /// sending `msg` to the client. Idempotent.
+    fn fail_request(&mut self, seq_id: SeqId, msg: &str) {
+        let live = self.scheduler.get_sequence(seq_id).is_some_and(|s| !s.is_finished());
+        if !live {
+            return;
+        }
+        tracing::warn!("Sequence {seq_id} failed: {msg}");
+        self.scheduler.finish_sequence(seq_id, FinishReason::Error);
+        if let Some(mut rs) = self.token_senders.remove(&seq_id) {
+            rs.send_final(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+                error: Some(msg.to_string()),
+            });
+        }
+        self.guided_states.remove(&seq_id);
+        if let Some(rt) = &mut self.spec_runtime {
+            rt.on_remove(seq_id);
+        }
+        self.model.release_sequence(seq_id);
+        self.mm_attached.remove(&seq_id);
     }
 
     /// Sample a token for each sequence and send results to clients.
@@ -3512,14 +3775,25 @@ pub(crate) fn check_kv_quant_supported(
         return Ok(());
     }
     let mode = spec.mode;
-    if !(device.is_cpu() || device.is_cuda()) {
-        let name = if device.is_metal() { "metal" } else { "this device" };
-        return Err(format!(
-            "quantized KV (--kv int8|k8v4) is only implemented for CUDA and CPU; {name} is not supported"
-        ));
-    }
+    let kind = if device.is_cpu() {
+        KvDeviceKind::Cpu
+    } else if device.is_cuda() {
+        KvDeviceKind::Cuda
+    } else if device.is_metal() {
+        KvDeviceKind::Metal
+    } else {
+        KvDeviceKind::Other
+    };
+    kv_quant_device_rule(mode, kind)?;
     if !model.supports_quantized_kv() {
         let c = model.config();
+        if model.is_hybrid_recurrent() {
+            return Err(format!(
+                "--kv {mode} is not supported for this hybrid recurrent model (qwen4exp: recurrent state outside \
+                 the paged KV cache, {} attention KV layers; quantized KV not validated, QWN4-05); use --kv auto",
+                c.num_layers,
+            ));
+        }
         return Err(format!(
             "--kv {mode} is not supported for this model architecture ({} layers, {} kv heads, \
              head_size {}): this model does not route through PagedAttentionLayer quant dispatch \
@@ -3529,6 +3803,42 @@ pub(crate) fn check_kv_quant_supported(
     }
     let _ = mode;
     Ok(())
+}
+
+/// Device family for the quantized-KV device rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvDeviceKind {
+    Cpu,
+    Cuda,
+    Metal,
+    Other,
+}
+
+/// Which quantized KV modes a device family implements (22-02).
+///
+/// Float KV (`None`) is allowed everywhere. CPU and CUDA implement int8 and
+/// k8v4. Metal implements int8 only (22-01 kernels); k8v4 on Metal is
+/// refused with a pointer to `--kv int8`. Quantized KV stays opt-in: nothing
+/// here makes it a default (`--kv auto` resolves to float).
+pub(crate) fn kv_quant_device_rule(
+    mode: super::quantization::KvQuantMode,
+    kind: KvDeviceKind,
+) -> std::result::Result<(), String> {
+    use super::quantization::KvQuantMode;
+    match (mode, kind) {
+        (KvQuantMode::None, _) => Ok(()),
+        (_, KvDeviceKind::Cpu | KvDeviceKind::Cuda) => Ok(()),
+        (KvQuantMode::Int8, KvDeviceKind::Metal) => Ok(()),
+        (KvQuantMode::K8V4, KvDeviceKind::Metal) => Err(
+            "--kv k8v4 is not implemented on Metal (only int8 KV has Metal kernels); \
+             use --kv int8 or a float KV mode"
+                .to_string(),
+        ),
+        (_, KvDeviceKind::Other) => Err(format!(
+            "quantized KV (--kv {mode}) is only implemented for CUDA, Metal (int8) and CPU; \
+             this device is not supported"
+        )),
+    }
 }
 
 /// Refuse a quantized KV mode the kernel backend does not implement.
@@ -3763,6 +4073,8 @@ mod tests {
             seq_lens: vec![3],
             max_context_len: 3,
             is_all_decode: false,
+            seq_ids: Vec::new(),
+            token_ids: Vec::new(),
         };
 
         let kv_caches = allocate_kv_caches(1, 4, 8, 128, BLOCK_SIZE, DType::F32, &device).unwrap();
@@ -3799,6 +4111,8 @@ mod tests {
             seq_lens: vec![11, 6],
             max_context_len: 11,
             is_all_decode: true,
+            seq_ids: Vec::new(),
+            token_ids: Vec::new(),
         };
 
         let kv_caches = allocate_kv_caches(1, 4, 8, 128, BLOCK_SIZE, DType::F32, &device).unwrap();
@@ -3819,6 +4133,7 @@ mod tests {
             finish_reason: Some(FinishReason::EndOfSequence),
             logprob: None,
             top_logprobs: None,
+            error: None,
         };
         let s = format!("{:?}", token);
         assert!(s.contains("42"));
@@ -4329,8 +4644,18 @@ mod tests {
 mod moe_guard_tests;
 
 #[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_state_tests.rs"]
+mod state_tests;
+
+#[cfg(all(test, feature = "test-fixtures"))]
 #[path = "engine_loop_host_kv_tests.rs"]
 mod host_kv_tests;
+
+// 23-08: qwen4exp per-sequence recurrent state through the engine (CPU;
+// testing/metal_engine.rs reuses the helpers on Metal).
+#[cfg(test)]
+#[path = "engine_loop_qwen4_tests.rs"]
+pub(crate) mod qwen4_tests;
 
 // ─── Quantized-KV plumbing tests (plan 13-02) ───────────────────────────
 
@@ -4603,6 +4928,43 @@ mod kv_quant_engine_tests {
         };
         let out = run_eos_with(1000, vec![1], params);
         assert_eq!(out, vec![(0, None), (0, None), (1, Some(FinishReason::EndOfSequence))]);
+    }
+
+    #[test]
+    fn kv_quant_device_rule_table() {
+        use KvDeviceKind::*;
+        use KvQuantMode::*;
+        for kind in [Cpu, Cuda, Metal, Other] {
+            assert!(kv_quant_device_rule(None, kind).is_ok(), "{kind:?}");
+        }
+        for kind in [Cpu, Cuda, Metal] {
+            assert!(kv_quant_device_rule(Int8, kind).is_ok(), "int8 {kind:?}");
+        }
+        for kind in [Cpu, Cuda] {
+            assert!(kv_quant_device_rule(K8V4, kind).is_ok(), "k8v4 {kind:?}");
+        }
+        let e = kv_quant_device_rule(K8V4, Metal).unwrap_err();
+        assert!(e.contains("k8v4") && e.contains("Metal") && e.contains("--kv int8"), "{e}");
+        for mode in [Int8, K8V4] {
+            let e = kv_quant_device_rule(mode, Other).unwrap_err();
+            assert!(e.contains("only implemented for CUDA, Metal (int8) and CPU"), "{e}");
+        }
+    }
+
+    /// Opt-in proof: neither `--kv auto` nor an explicit float KV dtype can
+    /// resolve to a quantized mode, and the Metal auto serving dtype stays F16.
+    #[test]
+    fn kv_quant_stays_opt_in_on_metal_defaults() {
+        use crate::serving::quantization::{metal_serving_dtype, ServingDType};
+        let c = ShapeModel::new(64, 0, true).config.clone();
+        for kv in [KVCacheDType::Auto, KVCacheDType::F16] {
+            for dt in [DType::F16, DType::F32] {
+                let s = KvCacheSpec::new(kv, dt, &c, 2, 16).unwrap();
+                assert_eq!(s.mode, KvQuantMode::None, "{kv:?} {dt:?}");
+                assert!(!s.is_quantized());
+            }
+        }
+        assert_eq!(metal_serving_dtype(ServingDType::Auto).unwrap(), DType::F16);
     }
 
     #[test]

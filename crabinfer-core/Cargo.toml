@@ -20,16 +20,16 @@ path = "src/bin/uniffi-bindgen.rs"
 [dependencies]
 # Candle - ML framework (fork with iOS Metal shader fixes)
 # Metal features are gated behind the "metal" Cargo feature so Linux builds work.
-candle-core = { git = "https://github.com/lspecian/candle", branch = "ios-metal-fix" }
-candle-nn = { git = "https://github.com/lspecian/candle", branch = "ios-metal-fix" }
-candle-transformers = { git = "https://github.com/lspecian/candle", branch = "ios-metal-fix" }
-candle-metal-kernels = { git = "https://github.com/lspecian/candle", branch = "ios-metal-fix", optional = true }
-candle-flash-attn = { git = "https://github.com/lspecian/candle", branch = "ios-metal-fix", optional = true }
+candle-core = { workspace = true }
+candle-nn = { workspace = true }
+candle-transformers = { workspace = true }
+candle-metal-kernels = { workspace = true, optional = true }
+candle-flash-attn = { workspace = true, optional = true }
 objc2-metal = { version = "0.3.1", optional = true }
 
 # Tokenizer — use fancy-regex (pure Rust) instead of onig (C library)
 # because Oniguruma's ___chkstk_darwin symbol doesn't link on iOS
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 
 # UniFFI for Swift bridge
 uniffi = { version = "0.28", features = ["cli"] }

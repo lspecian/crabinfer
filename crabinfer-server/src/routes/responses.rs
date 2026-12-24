@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crabinfer_core::serving::engine_loop::{EngineError, GeneratedToken};
+use crabinfer_core::serving::engine_loop::{EngineError, TokenReceiver};
 use crabinfer_core::serving::guided::GuidedConstraint;
 use crabinfer_core::serving::sequence::FinishReason;
 
@@ -139,7 +139,7 @@ fn now_secs() -> u64 {
 }
 
 fn system(text: String) -> ChatMessage {
-    ChatMessage { role: "system".into(), content: Some(MessageContent::Text(text)), tool_call_id: None, tool_calls: None, name: None }
+    ChatMessage { role: "system".into(), content: Some(MessageContent::Text(text)), tool_call_id: None, tool_calls: None, name: None, reasoning_content: None }
 }
 
 /// Merge the leading system block into ONE system message: the request's own
@@ -164,7 +164,15 @@ fn merge_leading_system(prepared: Vec<ChatMessage>, injected: usize) -> Vec<Chat
     std::iter::once(system(text)).chain(it).collect()
 }
 
+/// 400 for image parts sent to a vision model outside /v1/chat/completions (23-13).
+pub(crate) const IMAGES_CHAT_ONLY: &str =
+    "image input on this model is supported on /v1/chat/completions (OpenAI image_url parts with data: URLs) only; \
+     this endpoint does not take images";
+
 fn build_job(state: &AppState, req: &ResponsesRequest) -> Result<Job, String> {
+    if state.features().vision && req.has_images() {
+        return Err(IMAGES_CHAT_ONLY.to_string());
+    }
     let tr = translate_request(req)?;
     let fmt: Option<ResponseFormat> = match &tr.guided_format {
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("invalid text.format: {e}"))?),
@@ -219,7 +227,7 @@ impl Fail {
 }
 
 struct Submitted {
-    rx: mpsc::Receiver<GeneratedToken>,
+    rx: TokenReceiver,
     prompt_tokens: u32,
 }
 
@@ -337,9 +345,9 @@ async fn nonstream(state: Arc<AppState>, job: Job, running: RunningGuard) -> Res
     .await;
     let collected = match collected {
         Ok(c) => c,
-        Err(generation::CollectError::Engine) => {
+        Err(generation::CollectError::Engine(reason)) => {
             running.fail();
-            return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+            return Err(ServerError::internal(generation::engine_error_message(reason.as_deref())));
         }
         Err(generation::CollectError::TimedOut { generated }) => {
             drop(rx);
@@ -691,7 +699,7 @@ mod tests {
         system(t.to_string())
     }
     fn user(t: &str) -> ChatMessage {
-        ChatMessage { role: "user".into(), content: Some(MessageContent::Text(t.into())), tool_call_id: None, tool_calls: None, name: None }
+        ChatMessage { role: "user".into(), content: Some(MessageContent::Text(t.into())), tool_call_id: None, tool_calls: None, name: None, reasoning_content: None }
     }
 
     #[test]

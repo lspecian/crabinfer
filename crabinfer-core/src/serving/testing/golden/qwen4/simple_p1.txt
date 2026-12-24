@@ -1,0 +1,5 @@
+Explain how a hash map works, step by step.
+
+A hash map is a data structure that stores key-value pairs and allows for efficient data retrieval. It works through the following steps:
+
+1. **Hash Function**: A hash function takes the key as input and computes a hash value, which is an integer. This hash value determines the index in the underlying array where

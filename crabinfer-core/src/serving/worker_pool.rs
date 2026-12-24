@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokenizers::Tokenizer;
 
 use super::block::BlockHash;
-use super::engine_loop::{EngineError, EngineHandle, GeneratedToken};
+use super::engine_loop::{EngineError, EngineHandle, TokenReceiver};
 use super::sequence::SamplingParams;
 use super::tokenizer_cache::CachedTokenizer;
 
@@ -191,7 +191,7 @@ impl WorkerPool {
         &self,
         prompt_tokens: Vec<u32>,
         sampling_params: SamplingParams,
-    ) -> Result<tokio::sync::mpsc::Receiver<GeneratedToken>, EngineError> {
+    ) -> Result<TokenReceiver, EngineError> {
         let idx = match self.routing_policy {
             RoutingPolicy::RoundRobin => {
                 self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
@@ -209,6 +209,22 @@ impl WorkerPool {
             }
         };
         self.workers[idx].submit(prompt_tokens, sampling_params)
+    }
+
+    /// [`submit`](Self::submit) with the request's images (23-12). Image
+    /// requests skip prefix-aware routing (their pad tokens carry no image
+    /// identity) and go round-robin.
+    pub fn submit_with_multimodal(
+        &self,
+        prompt_tokens: Vec<u32>,
+        sampling_params: SamplingParams,
+        multimodal: Option<std::sync::Arc<crate::serving::models::MultimodalInput>>,
+    ) -> Result<TokenReceiver, EngineError> {
+        if multimodal.is_none() {
+            return self.submit(prompt_tokens, sampling_params);
+        }
+        let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        self.workers[idx].submit_with_multimodal(prompt_tokens, sampling_params, multimodal)
     }
 
     /// Total number of in-flight requests across all workers.
@@ -300,6 +316,11 @@ impl WorkerPool {
     /// Prefix cache hits summed across workers.
     pub fn prefix_cache_hits(&self) -> u64 {
         self.workers.iter().map(|w| w.prefix_cache_hits()).sum()
+    }
+
+    /// Sequences preempted across all workers (monotonic).
+    pub fn preemptions_total(&self) -> u64 {
+        self.workers.iter().map(|w| w.preemptions_total()).sum()
     }
 
     /// Prefix cache misses summed across workers.

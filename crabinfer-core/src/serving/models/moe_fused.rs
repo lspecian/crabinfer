@@ -105,6 +105,9 @@ mod cuda_impl {
                 ExpertWeights::Quantized(_) => {
                     return Err("quantized experts (fused_half needs dense bf16/f16)".to_string())
                 }
+                ExpertWeights::GgufStacked { .. } => {
+                    return Err("GGUF stacked experts (fused_half needs dense bf16/f16)".to_string())
+                }
             };
             let e = gate.len();
             if e == 0 || up.len() != e || down.len() != e {
@@ -424,6 +427,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         f(&ctx)
     }

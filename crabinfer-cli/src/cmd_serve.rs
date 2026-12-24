@@ -1,6 +1,17 @@
 use crabinfer_server::config::{self, CliOverrides};
 use std::path::Path;
 
+/// Overrides for `--dtype` and `--expert-offload` (the rest of [`CliOverrides`]
+/// is defaulted). `--expert-offload` is a plain switch: absent leaves the TOML /
+/// env value. Split out so the clap parse test can check the mapping.
+pub(crate) fn dtype_offload_overrides(dtype: Option<String>, expert_offload: bool) -> CliOverrides {
+    CliOverrides {
+        dtype,
+        expert_offload: if expert_offload { Some(true) } else { None },
+        ..Default::default()
+    }
+}
+
 pub fn run(
     config_path: Option<&str>,
     model: Option<&str>,
@@ -26,6 +37,8 @@ pub fn run(
     kv_cache_dtype: Option<&str>,
     kv: Option<&str>,
     kv_cache_memory_bytes: Option<u64>,
+    dtype: Option<String>,
+    expert_offload: bool,
     max_model_len: Option<usize>,
     chat_template: Option<String>,
     swap_space: Option<f64>,
@@ -41,6 +54,7 @@ pub fn run(
     host_kv: config::HostKvArgs,
     // [17-07 autofit]
     autofit: crabinfer_server::autofit::AutofitArgs,
+    vision: config::VisionArgs,
 ) {
     // 1. Load TOML config
     let toml_cfg = match config::load_config(config_path.map(Path::new)) {
@@ -88,7 +102,6 @@ pub fn run(
         quantization: quantization.map(|s| s.to_string()),
         kv_cache_dtype,
         kv_cache_memory_bytes,
-        dtype: None,
         max_model_len,
         chat_template,
         swap_space,
@@ -107,12 +120,14 @@ pub fn run(
         load_timeout_secs: lifecycle.load_timeout,
         auto_load: lifecycle.auto_load_override(),
 
-        ..Default::default()
+        // --dtype / --expert-offload (20-03)
+        ..dtype_offload_overrides(dtype, expert_offload)
     };
     let mut overrides = overrides;
     host_kv.apply(&mut overrides);
     // [17-07 autofit]
     autofit.apply(&mut overrides);
+    vision.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 
@@ -125,6 +140,14 @@ pub fn run(
     // Validate
     if server_config.model_path.is_empty() {
         eprintln!("Error: --model is required (or set 'model' in crabinfer.toml)");
+        std::process::exit(1);
+    }
+
+    // 23-08: read the GGUF arch from the header; a hybrid recurrent model
+    // (qwen4exp) implies --serving and refused flags fail here, before the
+    // --serving-dependent checks below and before any weight load.
+    if let Err(e) = crabinfer_server::resolve_hybrid_serving(&mut server_config) {
+        eprintln!("Error: {e}");
         std::process::exit(1);
     }
 

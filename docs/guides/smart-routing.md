@@ -45,7 +45,7 @@ CrabInfer's Smart Router gives you a single API that automatically selects betwe
 
 ## Quick Start
 
-### Swift (iOS / macOS)
+### Swift (iOS)
 
 ```swift
 import CrabInfer
@@ -315,6 +315,6 @@ for model in models {
 
 ## Next Steps
 
-- **iOS Integration**: See the [iOS Guide](ios-quickstart.md) for a complete app with routing
+- **iOS Integration**: See the [iOS Guide](ios-quickstart.md) to build and set up the Swift SDK
 - **Server Mode**: Run your own self-hosted provider — see [Server Guide](server-quickstart.md)
 - **Electron App**: Desktop app with routing — see [Electron Guide](electron-quickstart.md)

@@ -7,7 +7,7 @@ struct ModelLoaderSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(modelCatalog) { entry in
+                ForEach(demoModelCatalog) { entry in
                     modelRow(entry)
                 }
 

@@ -19,6 +19,7 @@
 		AA000100000000000000000B /* MessageBubble.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000200000000000000000B /* MessageBubble.swift */; };
 		AA000100000000000000000C /* DeviceInfoBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000200000000000000000C /* DeviceInfoBar.swift */; };
 		AA000100000000000000000D /* ModelLoaderSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000200000000000000000D /* ModelLoaderSheet.swift */; };
+		AA000100000000000000000E /* SmokeRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000200000000000000000E /* SmokeRunner.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -35,11 +36,8 @@
 		AA000200000000000000000B /* MessageBubble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageBubble.swift; sourceTree = "<group>"; };
 		AA000200000000000000000C /* DeviceInfoBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceInfoBar.swift; sourceTree = "<group>"; };
 		AA000200000000000000000D /* ModelLoaderSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelLoaderSheet.swift; sourceTree = "<group>"; };
+		AA000200000000000000000E /* SmokeRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmokeRunner.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
-
-/* Begin PBXFileSystemSynchronizedRootGroup section */
-		2F27DF102F45031000A572EE /* metallibs */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); name = metallibs; path = /Users/lspecian/Development/crabinfer/generated/metallibs; sourceTree = "<absolute>"; };
-/* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		AA0003000000000000000001 /* Frameworks */ = {
@@ -67,7 +65,6 @@
 		AA0004000000000000000002 /* CrabInferDemo */ = {
 			isa = PBXGroup;
 			children = (
-				2F27DF102F45031000A572EE /* metallibs */,
 				AA0002000000000000000001 /* CrabInferDemoApp.swift */,
 				AA0002000000000000000002 /* ContentView.swift */,
 				AA0002000000000000000003 /* InferenceViewModel.swift */,
@@ -76,6 +73,7 @@
 				AA000200000000000000000B /* MessageBubble.swift */,
 				AA000200000000000000000C /* DeviceInfoBar.swift */,
 				AA000200000000000000000D /* ModelLoaderSheet.swift */,
+				AA000200000000000000000E /* SmokeRunner.swift */,
 				AA0002000000000000000005 /* Assets.xcassets */,
 			);
 			path = CrabInferDemo;
@@ -108,13 +106,11 @@
 				AA0006000000000000000001 /* Sources */,
 				AA0003000000000000000001 /* Frameworks */,
 				AA0007000000000000000001 /* Resources */,
+				AA000B000000000000000001 /* Copy CrabInfer metallibs */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-			);
-			fileSystemSynchronizedGroups = (
-				2F27DF102F45031000A572EE /* metallibs */,
 			);
 			name = CrabInferDemo;
 			productName = CrabInferDemo;
@@ -165,6 +161,28 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		AA000B000000000000000001 /* Copy CrabInfer metallibs */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Copy CrabInfer metallibs";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "SRC=\"$SRCROOT/../../generated/metallibs/$PLATFORM_NAME\"\nDST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/metallibs\"\nif ls \"$SRC\"/*.metallib >/dev/null 2>&1; then\n  mkdir -p \"$DST\" && cp \"$SRC\"/*.metallib \"$DST\"/\nelse\n  echo \"warning: no metallibs in $SRC (run ./build.sh); runtime shader compilation will be used\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		AA0006000000000000000001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -179,6 +197,7 @@
 				AA000100000000000000000B /* MessageBubble.swift in Sources */,
 				AA000100000000000000000C /* DeviceInfoBar.swift in Sources */,
 				AA000100000000000000000D /* ModelLoaderSheet.swift in Sources */,
+				AA000100000000000000000E /* SmokeRunner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -238,7 +257,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -296,7 +315,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = iphoneos;
@@ -315,6 +334,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = CrabInfer;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
@@ -346,6 +366,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = CrabInfer;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;

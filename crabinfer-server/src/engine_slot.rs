@@ -74,6 +74,8 @@ pub struct LoadedEngine {
     pub offload: Option<OffloadState>,
     /// Host KV tier sizing (Phase 16); the tier itself lives in the workers.
     pub host_kv: Option<HostKvReport>,
+    /// Capability flags of the effective engine config (23-08, /metrics).
+    pub features: crate::state::ModelFeatures,
 }
 
 impl LoadedEngine {
@@ -92,6 +94,7 @@ impl LoadedEngine {
             tokenizer: Some(self.tokenizer.clone()),
             chat_template_arch: self.model_info.architecture.clone(),
             max_model_len: self.max_model_len,
+            features: self.features,
         }
     }
 }
@@ -311,6 +314,8 @@ pub struct EngineCounterSnapshot {
     pub prefix_hit_tokens: u64,
     pub graph_replays: u64,
     pub prompt_tokens_computed: u64,
+    /// Sequences preempted (blocks freed, recomputed on readmission; 20-03).
+    pub preemptions: u64,
     pub guided_hits: u64,
     pub guided_misses: u64,
     pub guided_evictions: u64,
@@ -339,6 +344,7 @@ impl EngineCounterSnapshot {
             prefix_hit_tokens: pool.prefix_cache_hit_tokens(),
             graph_replays: pool.cuda_graph_replays(),
             prompt_tokens_computed: pool.prompt_tokens_computed(),
+            preemptions: pool.preemptions_total(),
             guided_hits: gc.hits,
             guided_misses: gc.misses,
             guided_evictions: gc.evictions,
@@ -373,6 +379,7 @@ impl EngineCounterSnapshot {
             prefix_hit_tokens: self.prefix_hit_tokens + o.prefix_hit_tokens,
             graph_replays: self.graph_replays + o.graph_replays,
             prompt_tokens_computed: self.prompt_tokens_computed + o.prompt_tokens_computed,
+            preemptions: self.preemptions + o.preemptions,
             guided_hits: self.guided_hits + o.guided_hits,
             guided_misses: self.guided_misses + o.guided_misses,
             guided_evictions: self.guided_evictions + o.guided_evictions,
@@ -1085,8 +1092,9 @@ fn teardown(loaded: Arc<LoadedEngine>, gate: ReleaseGate) -> TeardownResult {
         autofit,
         offload,
         host_kv,
+        features,
     } = loaded;
-    let rest = (model_info, model_id, tokenizer, kv_budget, max_model_len, load_secs, effective_config, autofit, offload, host_kv);
+    let rest = (model_info, model_id, tokenizer, kv_budget, max_model_len, load_secs, effective_config, autofit, offload, host_kv, features);
     // 3. Join the engine threads (the engines drop on their own threads).
     if let Err(e) = pool.shutdown_and_join(JOIN_TIMEOUT) {
         tracing::error!("unload: engine join failed: {e}");

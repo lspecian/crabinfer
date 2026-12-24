@@ -24,6 +24,7 @@ pub fn to_napi_error(e: CrabInferError) -> napi::Error {
         CrabInferError::DownloadFailed { .. } => ("DOWNLOAD_FAILED", e.to_string()),
         CrabInferError::IntegrityCheckFailed { .. } => ("INTEGRITY_CHECK_FAILED", e.to_string()),
         CrabInferError::StorageError { .. } => ("STORAGE_ERROR", e.to_string()),
+        CrabInferError::Suspended => ("SUSPENDED", e.to_string()),
     };
     napi::Error::new(Status::GenericFailure, format!("[{}] {}", code, message))
 }

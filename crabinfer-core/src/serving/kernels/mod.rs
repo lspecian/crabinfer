@@ -19,6 +19,13 @@ pub(crate) mod metal_dispatch;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
 
+#[cfg(feature = "metal")]
+pub(crate) mod metal_kv_quant;
+
+/// Gated DeltaNet scan for Qwen4 recurrent layers (23-06).
+#[cfg(feature = "metal")]
+pub mod metal_gdn;
+
 #[cfg(feature = "cuda")]
 pub mod cuda_backend;
 
@@ -37,15 +44,20 @@ pub use cuda_backend::CudaBackend;
 /// Supported attention head sizes (used by Metal dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadSize {
+    /// Test fixtures only (tiny_llama / tiny_mimo).
+    H16 = 16,
     H64 = 64,
     H128 = 128,
+    H256 = 256,
 }
 
 impl HeadSize {
     pub fn from_usize(n: usize) -> Option<Self> {
         match n {
+            16 => Some(Self::H16),
             64 => Some(Self::H64),
             128 => Some(Self::H128),
+            256 => Some(Self::H256),
             _ => None,
         }
     }

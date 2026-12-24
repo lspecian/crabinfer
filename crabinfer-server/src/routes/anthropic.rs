@@ -35,6 +35,7 @@ fn build_messages(req: &MessagesRequest, state: &AppState) -> Vec<ChatMessage> {
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }
@@ -59,6 +60,11 @@ pub async fn messages(
 ) -> Result<axum::response::Response, ServerError> {
     state.metrics.inc_request();
     let running = RunningGuard(state.clone());
+    if state.features().vision && req.has_images() {
+        state.metrics.inc_error();
+        drop(running);
+        return Err(ServerError::bad_request(super::responses::IMAGES_CHAT_ONLY));
+    }
 
     if req.stream == Some(true) {
         return Ok(messages_stream(state, req, running).await?.into_response());

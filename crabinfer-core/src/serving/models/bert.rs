@@ -1182,6 +1182,8 @@ mod tests {
             is_all_decode: false,
             backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         }
     }
 }

@@ -18,9 +18,24 @@ pub mod mistral;
 pub mod moe;
 pub mod mtp;
 pub(crate) mod moe_fused;
+pub(crate) mod moe_indexed_gguf;
 pub(crate) mod moe_w4a16;
 pub mod phi3;
 pub mod qwen_moe;
+/// Qwen4-35B-A3B (`qwen4exp`): GGUF loader + host PLE table (23-03), layer
+/// math, per-sequence state pool, QSA dense part and the ModelRunner (23-04).
+pub mod qwen4;
+pub mod qwen4_layers;
+pub mod qwen4_ple_table;
+pub mod qwen4_qsa;
+pub mod qwen4_state;
+#[cfg(test)]
+mod qwen4_tests;
+/// Qwen4 vision: preprocessing (4 MP cap) and the Qwen3-VL ViT + merger from
+/// the mmproj GGUF (23-11).
+pub mod qwen4_vision;
+#[cfg(test)]
+pub(crate) mod qwen4_mm_tests;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
@@ -65,6 +80,15 @@ pub struct ForwardContext<'a> {
     /// `PagedAttentionLayer` does. Always None for draft-model forwards
     /// (the draft KV stays in the float serving dtype).
     pub kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>,
+    /// The engine sequence of each segment, in `query_start_loc` order (one
+    /// per row in all-decode batches). Hybrid recurrent models key their
+    /// per-sequence state by it. `None` for forwards not tied to engine
+    /// sequences (unit tests, draft-model forwards, kv_smooth calibration).
+    pub seq_ids: Option<&'a [crate::serving::sequence::SeqId]>,
+    /// Host copy of the flat `input_ids` (len = total tokens, same order),
+    /// so models can hash tokens without a device readback. `None` where
+    /// not available.
+    pub token_ids: Option<&'a [u32]>,
 }
 
 impl<'a> ForwardContext<'a> {
@@ -73,6 +97,102 @@ impl<'a> ForwardContext<'a> {
     pub fn with_kv_quant(mut self, kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>) -> Self {
         self.kv_quant = kv_quant;
         self
+    }
+}
+
+// ─── Multimodal input (23-12) ─────────────────────────────────────────────
+
+/// One image of a request, preprocessed by the server (23-13 calls
+/// `qwen4_vision::preprocess` / `patchify_rgb8`), and where its expanded
+/// `<|image_pad|>` run sits in the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageInput {
+    /// `[grid_thw[1] * grid_thw[2], PATCH_DIM]` row-major f32 patches.
+    pub patches: Vec<f32>,
+    /// Patch grid `[t, gh, gw]` before the 2x2 spatial merge.
+    pub grid_thw: [usize; 3],
+    /// Prompt index of the first expanded `<|image_pad|>`.
+    pub token_offset: usize,
+    /// Expanded `<|image_pad|>` tokens (`t * gh * gw / 4`).
+    pub n_tokens: usize,
+}
+
+impl ImageInput {
+    /// Prompt token range of the image's pads.
+    pub fn span(&self) -> std::ops::Range<usize> {
+        self.token_offset..self.token_offset + self.n_tokens
+    }
+}
+
+/// The images of one request (`Sequence::multimodal`). Kept per request,
+/// not per KV block: a recompute restart at position 0 re-attaches the same
+/// `Arc` ([`ModelRunner::attach_multimodal`]); the model may cache its
+/// encoder output here so the restart does not re-run the vision tower.
+pub struct MultimodalInput {
+    /// In prompt order, non-overlapping.
+    pub images: Vec<ImageInput>,
+    /// Model-owned encoder output, keyed by the encoding model's identity.
+    encoded: std::sync::Mutex<Option<(usize, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
+}
+
+impl std::fmt::Debug for MultimodalInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let spans: Vec<_> = self.images.iter().map(|i| (i.span(), i.grid_thw)).collect();
+        f.debug_struct("MultimodalInput").field("images", &spans).finish()
+    }
+}
+
+impl MultimodalInput {
+    pub fn new(images: Vec<ImageInput>) -> Self {
+        Self { images, encoded: std::sync::Mutex::new(None) }
+    }
+
+    /// Spans non-empty, in prompt order, non-overlapping and inside a
+    /// prompt of `prompt_len` tokens.
+    pub fn check_spans(&self, prompt_len: usize) -> std::result::Result<(), String> {
+        if self.images.is_empty() {
+            return Err("multimodal input without images".into());
+        }
+        let mut end = 0;
+        for (k, im) in self.images.iter().enumerate() {
+            let sp = im.span();
+            if im.n_tokens == 0 {
+                return Err(format!("image {k}: no image tokens"));
+            }
+            if sp.start < end {
+                return Err(format!("image {k}: tokens {sp:?} overlap or precede the previous image (ends at {end})"));
+            }
+            if sp.end > prompt_len {
+                return Err(format!("image {k}: tokens {sp:?} are outside the {prompt_len}-token prompt"));
+            }
+            end = sp.end;
+        }
+        Ok(())
+    }
+
+    /// The cached encoder output of model `owner`, computing it with `f` on
+    /// a miss (or when another model encoded it).
+    pub fn cached<T: std::any::Any + Send + Sync>(
+        &self,
+        owner: usize,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<std::sync::Arc<T>> {
+        let mut g = self.encoded.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((o, v)) = g.as_ref() {
+            if *o == owner {
+                if let Ok(t) = std::sync::Arc::clone(v).downcast::<T>() {
+                    return Ok(t);
+                }
+            }
+        }
+        let t = std::sync::Arc::new(f()?);
+        *g = Some((owner, t.clone() as std::sync::Arc<dyn std::any::Any + Send + Sync>));
+        Ok(t)
+    }
+
+    /// Whether an encoder output is cached (tests).
+    pub fn is_encoded(&self) -> bool {
+        self.encoded.lock().unwrap_or_else(|p| p.into_inner()).is_some()
     }
 }
 
@@ -136,6 +256,36 @@ pub trait ModelRunner: Send + Sync {
     /// Default: [`GraphCapture::Supported`].
     fn graph_capture(&self) -> GraphCapture {
         GraphCapture::Supported
+    }
+
+    /// Whether the model keeps per-sequence recurrent state outside the paged
+    /// KV cache. Prefix cache, speculative decoding, quantized KV and swap
+    /// preemption are unsafe for it (QWN4-05). Default: false.
+    fn is_hybrid_recurrent(&self) -> bool {
+        false
+    }
+
+    /// The sequence finished, was aborted or was preempted for recompute:
+    /// drop any state kept for it. Must be idempotent. Default: no-op.
+    fn release_sequence(&self, _seq_id: crate::serving::sequence::SeqId) {}
+
+    /// Load the vision tower (an mmproj GGUF) so the model accepts images.
+    /// Default: error (the model has no vision path).
+    fn load_vision_tower(&mut self, _mmproj: &std::path::Path) -> Result<()> {
+        Err(candle_core::Error::Msg("model does not accept images (no vision tower for this architecture)".into()))
+    }
+
+    /// Attach a request's images to sequence `seq_id` before its first
+    /// chunk at position 0 runs (the engine calls it on admission and on
+    /// every recompute restart). The model encodes the images and uses the
+    /// embeddings at the expanded `<|image_pad|>` positions. Default: error
+    /// "model does not accept images".
+    fn attach_multimodal(
+        &self,
+        _seq_id: crate::serving::sequence::SeqId,
+        _input: std::sync::Arc<MultimodalInput>,
+    ) -> Result<()> {
+        Err(candle_core::Error::Msg("model does not accept images".into()))
     }
 
     /// Batched forward pass with paged KV cache.
@@ -340,10 +490,25 @@ struct ArchitectureEntry {
 /// Global architecture registry.
 ///
 /// Add new architectures by appending to this array.
-static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[ArchitectureEntry {
-    names: &["llama"],
-    factory: llama_factory,
-}];
+static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
+    ArchitectureEntry { names: &["llama"], factory: llama_factory },
+    ArchitectureEntry { names: &["qwen3moe"], factory: qwen3moe_gguf_factory },
+    ArchitectureEntry { names: &["qwen4exp"], factory: qwen4_gguf_factory },
+];
+
+/// Factory wrapper for Qwen4-35B-A3B GGUF (`general.architecture = qwen4exp`).
+/// The tensor-type allowlist is checked again here: IQ quants (unreadable
+/// by candle) already fail in `Content::read`, which callers should do
+/// through [`qwen4::read_qwen4_gguf`] for the bartowski refusal message.
+fn qwen4_gguf_factory(
+    ct: gguf_file::Content,
+    file: &mut std::fs::File,
+    device: &Device,
+    quantization: QuantizationMethod,
+) -> Result<Box<dyn ModelRunner>> {
+    qwen4::check_tensor_types(&ct)?;
+    Ok(Box::new(qwen4::Qwen4Model::from_gguf(ct, file, device, quantization)?))
+}
 
 /// Factory wrapper for LlamaModel.
 fn llama_factory(
@@ -353,6 +518,17 @@ fn llama_factory(
     quantization: QuantizationMethod,
 ) -> Result<Box<dyn ModelRunner>> {
     let model = llama::LlamaModel::from_gguf(ct, file, device, quantization)?;
+    Ok(Box::new(model))
+}
+
+/// Factory wrapper for Qwen3-MoE GGUF (`general.architecture = qwen3moe`).
+fn qwen3moe_gguf_factory(
+    ct: gguf_file::Content,
+    file: &mut std::fs::File,
+    device: &Device,
+    quantization: QuantizationMethod,
+) -> Result<Box<dyn ModelRunner>> {
+    let model = qwen_moe::SafetensorsQwenMoeModel::from_gguf(ct, file, device, quantization)?;
     Ok(Box::new(model))
 }
 
@@ -680,6 +856,9 @@ mod tests {
     fn test_supported_architectures() {
         let archs = supported_architectures();
         assert!(archs.contains(&"llama"));
+        assert!(archs.contains(&"qwen3moe"));
+        assert!(find_architecture("qwen3moe").is_some());
+        assert!(find_architecture("Qwen3MoE").is_some());
         assert!(!archs.is_empty());
     }
 

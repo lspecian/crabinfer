@@ -952,7 +952,12 @@ impl SafetensorsQwenModel {
 /// Casting rules:
 /// - If the on-disk dtype already matches `dtype`, the tensor is returned as-is.
 /// - If the tensor is stored as a different half-precision format (BF16 vs F16),
-///   the cross-cast is skipped with an INFO log and the original dtype is kept.
+///   the cross-cast is skipped with an INFO log and the original dtype is kept,
+///   except BF16 -> F16 on Metal (below).
+/// - On Metal, a BF16 tensor requested as F16 is cast to F16. Metal serves F16
+///   and refuses BF16 (MTL-03), so keeping BF16 weights made BF16 checkpoints
+///   compute in BF16 while the engine reported "Serving dtype: F16" (22-04).
+///   A weight that does not fit F16 (|x| > 65504) is an error naming `--dtype f32`.
 /// - For all other cases (e.g. F32 → BF16), the cast is applied.
 pub fn load_tensor(
     weights: &HashMap<String, Tensor>,
@@ -960,10 +965,13 @@ pub fn load_tensor(
     device: &Device,
     dtype: DType,
 ) -> Result<Tensor> {
-    let t = weights
+    let src = weights
         .get(name)
-        .ok_or_else(|| candle_core::Error::Msg(format!("missing weight: {name}")))?
-        .to_device(device)?;
+        .ok_or_else(|| candle_core::Error::Msg(format!("missing weight: {name}")))?;
+    if device.is_metal() && src.dtype() == DType::BF16 && dtype == DType::F16 {
+        return metal_bf16_weight_to_f16(src, name, device);
+    }
+    let t = src.to_device(device)?;
 
     let current = t.dtype();
     if current == dtype {
@@ -981,6 +989,21 @@ pub fn load_tensor(
     }
 
     t.to_dtype(dtype)
+}
+
+/// BF16 checkpoint weight -> F16 on a Metal device (see [`load_tensor`]).
+/// The cast runs on the host copy (exact for every BF16 value inside the F16
+/// range); the overflow check runs on the device.
+fn metal_bf16_weight_to_f16(src: &Tensor, name: &str, device: &Device) -> Result<Tensor> {
+    let host = if src.device().is_cpu() { src.clone() } else { src.to_device(&Device::Cpu)? };
+    let t = host.to_dtype(DType::F16)?.to_device(device)?;
+    let max = t.abs()?.max_all()?.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+    if !max.is_finite() && host.to_dtype(DType::F32)?.abs()?.max_all()?.to_scalar::<f32>()?.is_finite() {
+        candle_core::bail!(
+            "weight '{name}' (BF16 on disk) overflows F16 (|x| > 65504); Metal serves F16 activations, use --dtype f32"
+        );
+    }
+    Ok(t)
 }
 
 /// Load a tensor from the weight map, always returning it as FP32.
@@ -2124,6 +2147,10 @@ fn load_offloaded_moe(a: OffloadLoad) -> Result<Box<dyn ModelRunner>> {
     use crate::serving::host_ram::{HostRamAccountant, HostRamConsumer};
 
     let fail = |m: String| -> Result<Box<dyn ModelRunner>> { Err(candle_core::Error::Msg(format!("expert offload: {m}"))) };
+    // 20-03: unified memory; the experts are already in memory the GPU reads.
+    if a.device.is_metal() {
+        return fail("not supported on Metal (unified memory: the experts are already resident in memory the GPU reads directly)".to_string());
+    }
     match a.architecture {
         ModelArchitecture::Qwen2Moe | ModelArchitecture::Qwen3Moe | ModelArchitecture::Olmoe => {}
         other if other.is_moe() => {
@@ -2976,7 +3003,32 @@ mod tests {
         assert_eq!(result.dtype(), DType::BF16);
     }
 
-    // ── MiMo / MTP (Phase 15-02) ─────────────────────────────────────────
+    /// Metal: BF16 -> F16 is applied (MTL-03, 22-04); an F16 overflow is refused.
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_load_tensor_casts_bf16_to_f16() {
+        let Some(metal) = crate::serving::testing::metal_test_device() else { return };
+        let t = Tensor::new(&[1.5f32, -2.25, 1000.0, 0.0], &Device::Cpu).unwrap().to_dtype(DType::BF16).unwrap();
+        let mut weights = HashMap::new();
+        weights.insert("proj.weight".to_string(), t);
+        let r = load_tensor(&weights, "proj.weight", &metal, DType::F16).unwrap();
+        assert_eq!(r.dtype(), DType::F16);
+        assert!(r.device().is_metal());
+        let v: Vec<f32> = r.to_dtype(DType::F32).unwrap().to_device(&Device::Cpu).unwrap().to_vec1().unwrap();
+        assert_eq!(v, vec![1.5, -2.25, 1000.0, 0.0]);
+        // F16 -> BF16 is still not cross-cast (only BF16 checkpoints on Metal change).
+        let h = Tensor::zeros(4, DType::F16, &Device::Cpu).unwrap();
+        weights.insert("h.weight".to_string(), h);
+        assert_eq!(load_tensor(&weights, "h.weight", &metal, DType::BF16).unwrap().dtype(), DType::F16);
+        // A BF16 value beyond the F16 range is an error naming --dtype f32.
+        let big = Tensor::new(&[1.0e5f32, 1.0], &Device::Cpu).unwrap().to_dtype(DType::BF16).unwrap();
+        weights.insert("big.weight".to_string(), big);
+        let e = load_tensor(&weights, "big.weight", &metal, DType::F16).unwrap_err().to_string();
+        assert!(e.contains("overflows F16") && e.contains("--dtype f32"), "{e}");
+    }
+
+    // ── MiMo / MTP (Phase 15-02) ─────────────────────────────────────────    // ── MiMo / MTP (Phase 15-02) ─────────────────────────────────────────
 
     #[test]
     fn test_detect_architecture_mimo() {

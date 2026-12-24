@@ -2,6 +2,7 @@
 //! crabinfer-core directly; there is no Node/napi bridge.
 
 pub mod backend;
+pub mod notify;
 mod commands;
 pub mod settings;
 mod tray;
@@ -11,7 +12,8 @@ use std::sync::Arc;
 use tauri::{Manager, WindowEvent};
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(Arc::new(backend::Backend::new()));
@@ -37,6 +39,7 @@ pub fn run() {
             commands::inference_load,
             commands::inference_unload,
             commands::inference_is_loaded,
+            commands::inference_backend,
             commands::inference_complete,
             commands::inference_stream_start,
             commands::inference_stop,
@@ -52,6 +55,21 @@ pub fn run() {
             commands::settings_get,
             commands::settings_save,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CrabInfer Tauri demo");
+        .build(tauri::generate_context!())
+        .expect("error while building CrabInfer Tauri demo");
+
+    app.run(|handle, event| {
+        // Dock icon click after the window was closed (hidden): bring it back.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+            if !has_visible_windows {
+                if let Some(w) = handle.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (handle, event);
+    });
 }

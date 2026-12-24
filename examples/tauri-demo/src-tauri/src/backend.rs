@@ -15,6 +15,8 @@ use crabinfer_core::engine::{peek_model_metadata, CrabInferEngine};
 use crabinfer_core::provider::ChatMessage as CoreChatMessage;
 use serde::{Deserialize, Serialize};
 
+use crate::notify::StreamEnd;
+
 pub type Result<T> = std::result::Result<T, String>;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -95,6 +97,16 @@ pub struct ResponseStats {
     pub backend: String,
     pub provider: String,
     pub model: String,
+}
+
+/// What `load_model` loaded and why it chose that backend. `backend` is
+/// exactly `"Metal"` or `"CPU"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadInfo {
+    pub backend: String,
+    pub architecture: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,11 +190,43 @@ fn apply_template(architecture: &str, messages: &[ChatMessage]) -> String {
 /// Set `CRABINFER_FORCE_METAL=1` to override.
 const METAL_SAFE_ARCHS: &[&str] = &["qwen2", "qwen3"];
 
+/// Decide Metal vs CPU for a model architecture. Returns `(use_metal, reason)`.
+/// Order matters: without a Metal GPU nothing (not even the force flag) can
+/// select Metal.
+pub fn choose_backend(has_metal: bool, arch: &str, force_metal: bool) -> (bool, String) {
+    if !has_metal {
+        (false, "No Metal GPU detected".to_string())
+    } else if force_metal {
+        (true, "CRABINFER_FORCE_METAL=1".to_string())
+    } else if METAL_SAFE_ARCHS.contains(&arch) {
+        (true, format!("{arch} is Metal-validated"))
+    } else {
+        let name = if arch.is_empty() { "unknown architecture" } else { arch };
+        (false, format!("{name} runs on CPU (not on the Metal-validated list)"))
+    }
+}
+
+/// Short UI label for crabinfer-core's `compute_backend`, which is candle's
+/// `Device` Debug string: `Metal(MetalDevice(DeviceId(N)))` for Metal (pinned
+/// candle `metal_backend/device.rs`), `Cpu`, or `Cuda(...)`. engine.rs keeps
+/// the raw string because iOS/UniFFI consumers read it; only the Tauri layer
+/// normalises it.
+pub fn backend_label(raw: &str) -> &'static str {
+    if raw.starts_with("Metal") {
+        "Metal"
+    } else if raw.starts_with("Cuda") {
+        "CUDA"
+    } else {
+        "CPU"
+    }
+}
+
 // ─── Backend ────────────────────────────────────────────────────────────────
 
 struct Loaded {
     engine: Arc<CrabInferEngine>,
     architecture: String,
+    info: LoadInfo,
 }
 
 #[derive(Default)]
@@ -292,8 +336,13 @@ impl Backend {
 
     // Inference -------------------------------------------------------------
 
-    /// Blocking model load (call from a worker thread).
-    pub fn load_model(&self, model_path: &str) -> Result<()> {
+    /// Blocking model load (call from a worker thread). Returns what was
+    /// loaded and why that backend was chosen.
+    ///
+    /// The previous model is unloaded before the new one loads (to free
+    /// memory), so on Err no model is loaded, even if one was before; the UI
+    /// must re-query `is_loaded`.
+    pub fn load_model(&self, model_path: &str) -> Result<LoadInfo> {
         let device = crabinfer_core::detect_device();
         let ctx_len = if device.recommended_context_length > 0 {
             device.recommended_context_length
@@ -309,12 +358,11 @@ impl Backend {
             }
         };
         let force_metal = std::env::var("CRABINFER_FORCE_METAL").map_or(false, |v| v == "1");
-        let use_metal =
-            device.has_metal_gpu && (force_metal || METAL_SAFE_ARCHS.contains(&arch.as_str()));
+        let (use_metal, reason) = choose_backend(device.has_metal_gpu, &arch, force_metal);
 
-        // model_path is left empty on purpose: CrabInferEngine::new() auto-loads
-        // a non-empty path, and load_model() below would then load it a second
-        // time (the Electron/napi path does exactly that).
+        // model_path stays empty and the explicit load_model() below keeps error
+        // mapping in one place. (load_model is idempotent since CORE-01, so a
+        // non-empty path would no longer double-load.)
         let engine = CrabInferEngine::new(crabinfer_core::EngineConfig {
             model_path: String::new(),
             max_tokens: 2048,
@@ -332,12 +380,24 @@ impl Backend {
         engine.load_model(model_path.to_string()).map_err(err)?;
 
         let architecture = engine.model_info().map(|i| i.architecture).unwrap_or(arch);
+        let info = LoadInfo {
+            backend: if use_metal { "Metal" } else { "CPU" }.into(),
+            architecture: architecture.clone(),
+            reason,
+        };
         eprintln!(
-            "[tauri-demo] Model loaded: arch={architecture}, backend={}",
-            if use_metal { "Metal" } else { "CPU" }
+            "[tauri-demo] Model loaded: arch={architecture}, backend={} ({})",
+            info.backend, info.reason
         );
-        *self.loaded.lock().unwrap() = Some(Loaded { engine: Arc::new(engine), architecture });
-        Ok(())
+        *self.loaded.lock().unwrap() =
+            Some(Loaded { engine: Arc::new(engine), architecture, info: info.clone() });
+        Ok(info)
+    }
+
+    /// What the current model loaded as, or None. Reads the Backend mutex
+    /// only, never the engine's model mutex (same reasoning as `is_loaded`).
+    pub fn load_info(&self) -> Option<LoadInfo> {
+        self.loaded.lock().unwrap().as_ref().map(|l| l.info.clone())
     }
 
     pub fn unload(&self) {
@@ -379,33 +439,50 @@ impl Backend {
     /// every token and exactly once with `done = true` at the end (EOS, stop,
     /// max tokens, or error). The engine lock is not held across tokens, so
     /// `stop()` / `is_loaded()` stay responsive.
+    ///
+    /// Returns why the stream ended (`Eos`, `MaxTokens` or `Stopped`) and the
+    /// full streamed text. An engine error is returned as `Err`; the command
+    /// layer maps that to `StreamEnd::Error`.
     pub fn stream(
         &self,
         messages: &[ChatMessage],
         max_tokens: u32,
         mut on_token: impl FnMut(&str, bool),
-    ) -> Result<()> {
+    ) -> Result<(StreamEnd, String)> {
         let (engine, arch) = self.current()?;
         let prompt = apply_template(&arch, messages);
         self.stop_requested.store(false, Ordering::SeqCst);
 
         engine.reset();
-        let mut result = Ok(());
+        let mut text = String::new();
+        let mut end = StreamEnd::MaxTokens;
+        let mut failure: Option<String> = None;
         for i in 0..max_tokens {
             if self.stop_requested.load(Ordering::SeqCst) {
+                end = StreamEnd::Stopped;
                 break;
             }
             // Prompt is only consumed on the first call (prefill).
             let p = if i == 0 { prompt.clone() } else { String::new() };
             match engine.next_token(p) {
-                Ok(Some(tok)) if !tok.is_end_of_sequence => on_token(&tok.text, false),
-                Ok(_) => break,
+                Ok(Some(tok)) if !tok.is_end_of_sequence => {
+                    text.push_str(&tok.text);
+                    on_token(&tok.text, false);
+                }
+                Ok(_) => {
+                    end = StreamEnd::Eos;
+                    break;
+                }
                 Err(e) => {
-                    result = Err(err(e));
+                    failure = Some(err(e));
                     break;
                 }
             }
         }
+        let result = match failure {
+            Some(e) => Err(e),
+            None => Ok((end, text)),
+        };
         // reset() records streaming stats for runs that ended by stop/max_tokens
         // and clears the KV cache for the next turn.
         engine.reset();
@@ -423,7 +500,7 @@ impl Backend {
             time_to_first_token_ms: s.time_to_first_token_ms,
             total_time_ms: s.total_time_ms,
             peak_memory_bytes: s.peak_memory_bytes,
-            backend: s.compute_backend,
+            backend: backend_label(&s.compute_backend).to_string(),
             provider: "local".into(),
             model: if arch.is_empty() { "loaded".into() } else { arch },
         })
@@ -506,5 +583,87 @@ impl Backend {
             .iter()
             .map(|(k, v)| AgentFact { key: k.clone(), value: v.clone() })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_label_maps_candle_debug_strings() {
+        assert_eq!(backend_label("Metal(MetalDevice(DeviceId(1)))"), "Metal");
+        assert_eq!(backend_label("Metal(MetalDevice(DeviceId(7)))"), "Metal");
+        assert_eq!(backend_label("Cpu"), "CPU");
+        assert_eq!(backend_label("Cuda(CudaDevice(DeviceId(0)))"), "CUDA");
+        assert_eq!(backend_label(""), "CPU");
+    }
+
+    #[test]
+    fn choose_backend_matrix() {
+        let (m, r) = choose_backend(false, "qwen3", true);
+        assert!(!m, "no GPU must win over force: {r}");
+        assert_eq!(r, "No Metal GPU detected");
+
+        let (m, r) = choose_backend(true, "qwen3", false);
+        assert!(m, "{r}");
+        let (m, r) = choose_backend(true, "qwen2", false);
+        assert!(m, "{r}");
+
+        let (m, r) = choose_backend(true, "llama", false);
+        assert!(!m);
+        assert!(r.contains("llama"), "{r}");
+
+        let (m, r) = choose_backend(true, "qwen3moe", false);
+        assert!(!m);
+        assert!(r.contains("qwen3moe"), "{r}");
+
+        let (m, r) = choose_backend(true, "", false);
+        assert!(!m);
+        assert!(r.contains("unknown architecture"), "{r}");
+
+        let (m, r) = choose_backend(true, "llama", true);
+        assert!(m);
+        assert_eq!(r, "CRABINFER_FORCE_METAL=1");
+    }
+
+    #[test]
+    fn load_error_leaves_unloaded() {
+        let b = Backend::new();
+        let r = b.load_model("/nonexistent/crabinfer-test.gguf");
+        assert!(r.is_err());
+        assert!(!r.unwrap_err().is_empty());
+        assert!(!b.is_loaded());
+        assert!(b.load_info().is_none());
+    }
+
+    #[test]
+    fn load_garbage_gguf_errors() {
+        let path = std::env::temp_dir()
+            .join(format!("crabinfer-test-{}-garbage.gguf", std::process::id()));
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let b = Backend::new();
+        let r = b.load_model(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_err());
+        assert!(!r.unwrap_err().is_empty());
+        assert!(!b.is_loaded());
+        assert!(b.load_info().is_none());
+    }
+
+    #[test]
+    fn load_info_serializes_camel_case() {
+        let v = serde_json::to_value(LoadInfo {
+            backend: "Metal".into(),
+            architecture: "qwen3".into(),
+            reason: "qwen3 is Metal-validated".into(),
+        })
+        .unwrap();
+        let obj = v.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["architecture", "backend", "reason"]);
+        assert_eq!(obj["backend"], "Metal");
     }
 }

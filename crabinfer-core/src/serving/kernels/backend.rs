@@ -8,6 +8,20 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use crate::serving::quantization::KvQuantMode;
 
+/// `candle_nn::ops::rms_norm` with the norm weight cast to the activation
+/// dtype when they differ. The loaders keep norm weights FP32 (DTYPE-04, the
+/// CUDA kernels take an FP32 weight), but candle's CPU/Metal rms_norm needs
+/// both operands in one dtype, so F16 activations on Metal failed with
+/// "rmsnorm is not implemented for F16 F32" (20-04). The cast is a
+/// `[hidden]` vector per call.
+pub(crate) fn rms_norm_mixed(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    if weight.dtype() == x.dtype() {
+        candle_nn::ops::rms_norm(x, weight, eps)
+    } else {
+        candle_nn::ops::rms_norm(x, &weight.to_dtype(x.dtype())?, eps)
+    }
+}
+
 /// Abstract interface for the three core paged-attention kernel operations.
 ///
 /// Every GPU backend (Metal, CUDA) and the CPU fallback implement this trait.
@@ -228,7 +242,7 @@ pub trait KernelBackend: Send + Sync {
     /// `[num_rows, hidden_size]`
     fn fused_rmsnorm(&self, x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
         // Default: use candle_nn's rms_norm
-        candle_nn::ops::rms_norm(x, weight, eps)
+        rms_norm_mixed(x, weight, eps)
     }
 
     /// Fused residual add + RMSNorm.
@@ -254,7 +268,7 @@ pub trait KernelBackend: Send + Sync {
     ) -> Result<(Tensor, Tensor)> {
         // Default unfused path: add then normalize
         let x_plus_res = (x + residual)?;
-        let normed = candle_nn::ops::rms_norm(&x_plus_res, weight, eps)?;
+        let normed = rms_norm_mixed(&x_plus_res, weight, eps)?;
         Ok((normed, x_plus_res))
     }
 
@@ -279,7 +293,7 @@ pub trait KernelBackend: Send + Sync {
         linear_weight: &Tensor,
     ) -> Result<Tensor> {
         // Default: unfused path
-        let normed = candle_nn::ops::rms_norm(x, norm_weight, eps)?;
+        let normed = rms_norm_mixed(x, norm_weight, eps)?;
         normed.matmul(&linear_weight.t()?)
     }
 

@@ -10,10 +10,14 @@ use crate::error::ServerError;
 use crate::state::AppState;
 use crate::types::common::ChatMessage;
 use crate::types::openai::{FunctionCall, ResponseFormat, ToolCall, ToolChoice, ToolDefinition};
-use crabinfer_core::serving::engine_loop::GeneratedToken;
+use crabinfer_core::chat_template::ReasoningEffort;
+use crabinfer_core::serving::engine_loop::{GeneratedToken, TokenReceiver};
 use crabinfer_core::serving::guided::GuidedConstraint;
 use crabinfer_core::serving::sequence::{FinishReason, SamplingParams};
+use crabinfer_core::serving::models::qwen4_vision::{self, PreparedImage};
+use crabinfer_core::serving::models::MultimodalInput;
 use crabinfer_core::serving::worker_pool::WorkerPool;
+use std::sync::Arc;
 
 use super::timeout::{Deadline, TimedOut};
 
@@ -24,9 +28,112 @@ use super::timeout::{Deadline, TimedOut};
 /// A templated, tokenized prompt.
 pub(crate) struct BuiltPrompt {
     pub text: String,
+    /// With images: `<|image_pad|>` already expanded (23-13), so
+    /// `tokens.len()` counts the image tokens (`usage.prompt_tokens`).
     pub tokens: Vec<u32>,
     /// System-prefix pin hint (Phase 16), from the leading system messages.
     pub pin_prefix_tokens: Option<usize>,
+    /// The request's images for the engine (None for text-only prompts).
+    pub multimodal: Option<Arc<MultimodalInput>>,
+}
+
+impl BuiltPrompt {
+    /// Submit the prompt (with its images, if any) to `engine`.
+    pub fn submit(self, engine: &WorkerPool, params: SamplingParams) -> Result<TokenReceiver, ServerError> {
+        engine.submit_with_multimodal(self.tokens, params, self.multimodal).map_err(ServerError::from_engine)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request images (23-13, QWN4-07)
+// ---------------------------------------------------------------------------
+
+/// The qwen4 image placeholder token (`ple.image_token_id`; 248056 on the real model).
+const IMAGE_PAD: &str = "<|image_pad|>";
+
+/// Where a request image comes from. HTTP requests only carry `Url`s
+/// (OpenAI `image_url` parts); `File` is for the in-process CLI.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ImageSource {
+    Url(String),
+    File(std::path::PathBuf),
+}
+
+/// The `image_url` parts of `messages`, in prompt order.
+pub(crate) fn message_image_sources(messages: &[ChatMessage]) -> Vec<ImageSource> {
+    messages.iter().flat_map(|m| m.image_urls()).map(|u| ImageSource::Url(u.url.clone())).collect()
+}
+
+/// Decode and preprocess one image (400 on anything the client got wrong).
+fn prepare_request_image(k: usize, src: &ImageSource, max_pixels: u64) -> Result<PreparedImage, ServerError> {
+    let bad = |e: &dyn std::fmt::Display| ServerError::bad_request(format!("image {k}: {e}"));
+    let img = match src {
+        ImageSource::Url(u) if u.trim_start().starts_with("data:") => qwen4_vision::decode_data_url(u.trim()).map_err(|e| bad(&e))?,
+        ImageSource::Url(u) => {
+            let scheme = u.split_once(':').map(|(s, _)| s).unwrap_or("").to_ascii_lowercase();
+            let what = if scheme == "http" || scheme == "https" { format!("an {scheme} URL") } else { "not a data: URL".to_string() };
+            return Err(bad(&format!(
+                "only data: image URLs are supported ({what} was given); send the image inline as data:image/png;base64,... (png, jpeg or webp)"
+            )));
+        }
+        ImageSource::File(p) => qwen4_vision::load_image_file(p).map_err(|e| bad(&e))?,
+    };
+    qwen4_vision::prepare_image(&img, max_pixels).map_err(|e| bad(&e))
+}
+
+/// Turn the prompt's single `<|image_pad|>` per image into the image's pads
+/// and build the engine input. Errors (400): the model has no vision tower,
+/// the template is not qwen4, an image is not a data URL / cannot be decoded,
+/// or the placeholders do not match the images.
+fn attach_images(
+    state: &AppState,
+    engine: &WorkerPool,
+    architecture: &str,
+    tokens: Vec<u32>,
+    sources: &[ImageSource],
+) -> Result<(Vec<u32>, Option<Arc<MultimodalInput>>), ServerError> {
+    if sources.is_empty() {
+        return Ok((tokens, None));
+    }
+    let features = state.features();
+    if !features.vision {
+        return Err(ServerError::bad_request(if features.hybrid_recurrent {
+            "this model does not accept images: it was loaded without its vision tower \
+             (put the mmproj-*.gguf next to the model or pass --mmproj PATH)"
+                .to_string()
+        } else {
+            format!("this model does not accept images ({} has no vision tower; image input needs a Qwen4 model with its mmproj)", state.model_id())
+        }));
+    }
+    if !crate::chat_template::is_qwen4(architecture) {
+        return Err(ServerError::bad_request(format!(
+            "image input needs the qwen4 chat template (the active template is {architecture:?})"
+        )));
+    }
+    let max_pixels = state.max_image_pixels();
+    let t0 = std::time::Instant::now();
+    let images = sources
+        .iter()
+        .enumerate()
+        .map(|(k, s)| prepare_request_image(k, s, max_pixels))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pad = engine
+        .tokenizer()
+        .token_to_id(IMAGE_PAD)
+        .ok_or_else(|| ServerError::internal("the tokenizer has no <|image_pad|> token"))?;
+    for (k, im) in images.iter().enumerate() {
+        tracing::info!(
+            "image {k}: {}x{} -> {}x{} ({} tokens; cap {max_pixels} px)",
+            im.source_size.0,
+            im.source_size.1,
+            im.resized_size.0,
+            im.resized_size.1,
+            im.n_tokens
+        );
+    }
+    let (tokens, mm) = qwen4_vision::expand_image_pads(&tokens, pad, images).map_err(ServerError::bad_request)?;
+    tracing::debug!("images prepared in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+    Ok((tokens, Some(Arc::new(mm))))
 }
 
 /// Apply the chat template to already prepared messages (see
@@ -36,15 +143,50 @@ pub(crate) fn build_prompt(
     engine: &WorkerPool,
     messages: &[ChatMessage],
 ) -> Result<BuiltPrompt, ServerError> {
+    build_prompt_with(state, engine, messages, ReasoningEffort::default())
+}
+
+/// [`build_prompt_images`] with the messages' own `image_url` parts.
+pub(crate) fn build_prompt_with(
+    state: &AppState,
+    engine: &WorkerPool,
+    messages: &[ChatMessage],
+    effort: ReasoningEffort,
+) -> Result<BuiltPrompt, ServerError> {
+    build_prompt_images(state, engine, messages, effort, &message_image_sources(messages))
+}
+
+/// [`build_prompt`] with a reasoning effort (qwen4 family only; other
+/// families render exactly as [`build_prompt`]) and the request's images
+/// (`images` in prompt order, one per image part of `messages`).
+pub(crate) fn build_prompt_images(
+    state: &AppState,
+    engine: &WorkerPool,
+    messages: &[ChatMessage],
+    effort: ReasoningEffort,
+    images: &[ImageSource],
+) -> Result<BuiltPrompt, ServerError> {
     let architecture = super::openai::resolve_architecture(state);
-    let text = apply_chat_template(&architecture, messages);
-    let tokens = engine
-        .encode(&text)
+    let (text, tokens) = if crate::chat_template::is_qwen4(&architecture) {
+        let pieces = crate::chat_template::qwen4_pieces(messages, effort);
+        let text = crabinfer_core::chat_template::qwen4_pieces_to_string(&pieces);
+        let tokens = crate::chat_template::encode_qwen4_pieces(engine.tokenizer(), &pieces, |s| {
+            engine.encode(s).map_err(|e| e.to_string())
+        })
         .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+        (text, tokens)
+    } else {
+        let text = apply_chat_template(&architecture, messages);
+        let tokens = engine
+            .encode(&text)
+            .map_err(|e| ServerError::internal(format!("tokenization failed: {e}")))?;
+        (text, tokens)
+    };
+    let (tokens, multimodal) = attach_images(state, engine, &architecture, tokens, images)?;
     let pin_prefix_tokens = state.system_prefix.hint(&architecture, messages, &tokens, |s| {
         engine.encode(s).map_err(|e| e.to_string())
     });
-    Ok(BuiltPrompt { text, tokens, pin_prefix_tokens })
+    Ok(BuiltPrompt { text, tokens, pin_prefix_tokens, multimodal })
 }
 
 /// The sampling fields every chat-style endpoint sets; callers add the rest
@@ -84,15 +226,24 @@ pub(crate) enum CollectError {
     /// The deadline passed; `generated` tokens had arrived. The caller drops
     /// the receiver, which cancels the sequence.
     TimedOut { generated: usize },
-    /// The engine reported a forward-pass error.
-    Engine,
+    /// The engine reported an error; the reason when it has one for the
+    /// client (`GeneratedToken.error`, e.g. image input refused, 23-12).
+    Engine(Option<String>),
+}
+
+/// Client-facing message for an engine error token.
+pub(crate) fn engine_error_message(reason: Option<&str>) -> String {
+    match reason {
+        Some(r) => format!("inference failed: {r}"),
+        None => "inference failed: model forward pass error (see server logs)".to_string(),
+    }
 }
 
 /// Receive tokens until a finish reason, channel close, engine error or the
 /// deadline. `on_token` sees every token (the error sentinel included) before
 /// it is checked, in arrival order.
 pub(crate) async fn collect(
-    rx: &mut tokio::sync::mpsc::Receiver<GeneratedToken>,
+    rx: &mut TokenReceiver,
     deadline: &Deadline,
     mut on_token: impl FnMut(&GeneratedToken),
 ) -> Result<Collected, CollectError> {
@@ -102,7 +253,7 @@ pub(crate) async fn collect(
             Ok(Some(tok)) => {
                 on_token(&tok);
                 if tok.finish_reason == Some(FinishReason::Error) {
-                    return Err(CollectError::Engine);
+                    return Err(CollectError::Engine(tok.error.clone()));
                 }
                 out.ids.push(tok.token_id);
                 if let Some(reason) = tok.finish_reason {
@@ -165,6 +316,127 @@ impl IncrementalDecoder {
 }
 
 // ---------------------------------------------------------------------------
+// Reasoning / content split (thinking models, qwen4 family)
+// ---------------------------------------------------------------------------
+
+/// End-of-reasoning tag. In the Qwen4 vocab it is a special token, which
+/// `decode` skips, so the split goes by token id; the text match covers
+/// tokenizers where the tag decodes as text.
+pub(crate) const THINK_END: &str = "</think>";
+
+/// A finished reply split at the first `</think>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReasoningSplit {
+    /// Text before `</think>`, trimmed (all of the output if it never closed).
+    pub reasoning: String,
+    /// Text after `</think>`, leading whitespace removed ("" if it never closed).
+    pub content: String,
+    /// Whether `</think>` appeared.
+    pub closed: bool,
+}
+
+/// Split generated `ids` (of a prompt that ended with an open `<think>`) at
+/// the first `end_id` token, else at the first `</think>` in the decoded text.
+pub(crate) fn split_reasoning(ids: &[u32], end_id: Option<u32>, decode: impl Fn(&[u32]) -> String) -> ReasoningSplit {
+    let (reasoning, content, closed) = match end_id.and_then(|e| ids.iter().position(|&i| i == e)) {
+        Some(k) => (decode(&ids[..k]), decode(&ids[k + 1..]), true),
+        None => {
+            let text = decode(ids);
+            match text.find(THINK_END) {
+                Some(i) => (text[..i].to_string(), text[i + THINK_END.len()..].to_string(), true),
+                None => (text, String::new(), false),
+            }
+        }
+    };
+    ReasoningSplit { reasoning: reasoning.trim().to_string(), content: content.trim_start().to_string(), closed }
+}
+
+/// What one streamed token adds to each field (None = nothing).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ReasoningDelta {
+    pub reasoning: Option<String>,
+    pub content: Option<String>,
+}
+
+/// Streaming counterpart of [`split_reasoning`]: text goes to reasoning until
+/// the `</think>` token (or text, even when split across chunks) and to
+/// content after it. Leading whitespace of both fields and the reasoning's
+/// trailing whitespace are dropped, so the concatenated deltas equal the
+/// non-streaming split.
+#[derive(Debug)]
+pub(crate) struct ReasoningStream {
+    end_id: Option<u32>,
+    in_reasoning: bool,
+    /// Reasoning text held back: trailing whitespace and/or a `</think>` prefix.
+    pending: String,
+    reasoning_started: bool,
+    content_started: bool,
+}
+
+impl ReasoningStream {
+    pub fn new(end_id: Option<u32>) -> Self {
+        Self { end_id, in_reasoning: true, pending: String::new(), reasoning_started: false, content_started: false }
+    }
+
+    pub fn push(&mut self, token_id: u32, text: &str) -> ReasoningDelta {
+        let mut out = ReasoningDelta::default();
+        if !self.in_reasoning {
+            out.content = self.content(text);
+            return out;
+        }
+        if Some(token_id) == self.end_id {
+            // The held text is real reasoning (a partial tag that never completed).
+            let held = std::mem::take(&mut self.pending);
+            out.reasoning = self.reasoning(held.trim_end());
+            self.in_reasoning = false;
+            out.content = self.content(text.strip_prefix(THINK_END).unwrap_or(text));
+            return out;
+        }
+        let buf = std::mem::take(&mut self.pending) + text;
+        if let Some(i) = buf.find(THINK_END) {
+            out.reasoning = self.reasoning(buf[..i].trim_end());
+            self.in_reasoning = false;
+            out.content = self.content(&buf[i + THINK_END.len()..]);
+            return out;
+        }
+        // Hold a suffix that may start `</think>`, and the whitespace before it.
+        let tag_hold = (1..THINK_END.len())
+            .rev()
+            .find(|&n| buf.len() >= n && buf.is_char_boundary(buf.len() - n) && THINK_END.starts_with(&buf[buf.len() - n..]))
+            .unwrap_or(0);
+        let body = &buf[..buf.len() - tag_hold];
+        let emit = body.trim_end();
+        self.pending = buf[emit.len()..].to_string();
+        out.reasoning = self.reasoning(emit);
+        out
+    }
+
+    /// Flush at the end of the stream (held reasoning, if `</think>` never came).
+    pub fn finish(&mut self) -> ReasoningDelta {
+        let held = std::mem::take(&mut self.pending);
+        ReasoningDelta { reasoning: if self.in_reasoning { self.reasoning(held.trim_end()) } else { None }, content: None }
+    }
+
+    fn reasoning(&mut self, s: &str) -> Option<String> {
+        let s = if self.reasoning_started { s } else { s.trim_start() };
+        if s.is_empty() {
+            return None;
+        }
+        self.reasoning_started = true;
+        Some(s.to_string())
+    }
+
+    fn content(&mut self, s: &str) -> Option<String> {
+        let s = if self.content_started { s } else { s.trim_start() };
+        if s.is_empty() {
+            return None;
+        }
+        self.content_started = true;
+        Some(s.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Message preparation (tool & response_format injection)
 // ---------------------------------------------------------------------------
 
@@ -194,6 +466,7 @@ pub(crate) fn prepare_messages(
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }
@@ -207,6 +480,7 @@ pub(crate) fn prepare_messages(
                 tool_call_id: None,
                 tool_calls: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }
@@ -227,6 +501,7 @@ pub(crate) fn prepare_messages(
                     tool_call_id: None,
                     tool_calls: None,
                     name: None,
+                    reasoning_content: None,
                 });
             }
             "assistant" if msg.tool_calls.is_some() => {
@@ -246,6 +521,7 @@ pub(crate) fn prepare_messages(
                     tool_call_id: None,
                     tool_calls: None,
                     name: None,
+                    reasoning_content: msg.reasoning_content.clone(),
                 });
             }
             _ => {

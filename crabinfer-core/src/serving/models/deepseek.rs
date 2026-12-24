@@ -2346,6 +2346,8 @@ mod tests {
             is_all_decode: seqs.iter().all(|&(start, n)| n == 1 && start > 0),
             backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         f(&ctx)
     }

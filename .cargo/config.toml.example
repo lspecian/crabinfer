@@ -1,0 +1,8 @@
+# cp .cargo/config.toml.example .cargo/config.toml to build against a local candle checkout (never in CI)
+# Paths are relative to the directory containing .cargo/ (the repo root).
+[patch."https://github.com/lspecian/candle"]
+candle-core = { path = "../candle/candle-core" }
+candle-nn = { path = "../candle/candle-nn" }
+candle-transformers = { path = "../candle/candle-transformers" }
+candle-metal-kernels = { path = "../candle/candle-metal-kernels" }
+candle-flash-attn = { path = "../candle/candle-flash-attn" }

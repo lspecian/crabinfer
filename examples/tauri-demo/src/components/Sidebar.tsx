@@ -12,8 +12,12 @@ interface Props {
   version: string
   agentStatus: AgentStatus | null
   agentFacts: AgentFact[]
+  loadError: string | null
+  onDismissLoadError: () => void
+  downloadErrors: Record<string, string>
+  onDismissDownloadError: (catalogId: string) => void
   onDownload: (catalogId: string) => void
-  onLoad: (modelPath: string) => void
+  onLoad: (modelPath: string) => Promise<unknown>
   onUnload: () => void
   onClearChat: () => void
   onOpenSettings: () => void
@@ -28,6 +32,10 @@ export function Sidebar({
   version,
   agentStatus,
   agentFacts,
+  loadError,
+  onDismissLoadError,
+  downloadErrors,
+  onDismissDownloadError,
   onDownload,
   onLoad,
   onUnload,
@@ -57,6 +65,10 @@ export function Sidebar({
           models={models}
           downloading={downloading}
           modelLoaded={modelLoaded}
+          loadError={loadError}
+          onDismissLoadError={onDismissLoadError}
+          downloadErrors={downloadErrors}
+          onDismissDownloadError={onDismissDownloadError}
           onDownload={onDownload}
           onLoad={onLoad}
           onUnload={onUnload}

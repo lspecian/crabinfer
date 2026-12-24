@@ -30,7 +30,8 @@ use candle_transformers::models::quantized_qwen2::ModelWeights as Qwen2ModelWeig
 use candle_transformers::models::quantized_qwen3::ModelWeights as Qwen3ModelWeights;
 use candle_transformers::models::quantized_qwen3_moe::GGUFQWenMoE as Qwen3MoeModelWeights;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
@@ -64,13 +65,14 @@ impl Model {
     /// Explicitly clear KV caches.
     ///
     /// Phi3, Qwen2, Llama, and Gemma3 auto-reset their KV cache when
-    /// `forward()` is called with `index_pos == 0`, but Qwen3 uses
-    /// `ConcatKvCache` which only appends — it must be cleared explicitly.
+    /// `forward()` is called with `index_pos == 0`, but Qwen3 and Qwen3-MoE
+    /// use `ConcatKvCache`, which only appends: they must be cleared
+    /// explicitly (after the Metal warm-up and before every prefill at 0).
     fn clear_kv_cache(&mut self) {
         match self {
             Model::Qwen3(m) => m.clear_kv_cache(),
-            // Qwen3MoE: clear_kv_cache not yet upstream; silently skip
-            Model::Qwen3Moe(_m) => {},
+            // candle GGUFQWenMoE::clear_kv_cache (fork pin 38147e97+).
+            Model::Qwen3Moe(m) => m.clear_kv_cache(),
             // Other architectures auto-reset on index_pos==0
             _ => {}
         }
@@ -132,6 +134,8 @@ struct StreamingState {
     start_time: Instant,
     /// Time to first token (set after first generation step)
     first_token_time: Option<Duration>,
+    /// Compute backend label captured at prefill so stats never need the model mutex
+    backend_label: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +160,21 @@ struct GenerationGuard<'a>(&'a AtomicBool);
 
 impl Drop for GenerationGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Guard used only by `complete()`: when the call exits (normally, on
+/// cancel or on error) it clears `cancel_requested` so a cancel that lands
+/// late (after the last cancel check) never leaks into the next generation.
+/// Declared before the `GenerationGuard` so it drops after it: a cancel()
+/// that observed `generating == true` just before the call ended is still
+/// wiped instead of cancelling the next generation.
+struct CancelClearGuard<'a>(&'a AtomicBool);
+
+impl Drop for CancelClearGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -175,6 +193,21 @@ pub struct CrabInferEngine {
     /// Prevents concurrent `next_token()` / `complete()` calls from
     /// corrupting KV cache state.
     generating: AtomicBool,
+    /// Lock-free mirror of `model.is_some()` so `is_model_loaded()` never
+    /// blocks behind a prefill that holds the model mutex.
+    model_loaded: AtomicBool,
+    /// Number of real model loads performed by this engine.
+    load_count: AtomicU64,
+    /// Canonicalised path of the currently loaded model (for idempotent loads).
+    loaded_path: Mutex<Option<PathBuf>>,
+    /// Set by `cancel()` (lock-free); consumed by the next cancel check in
+    /// `next_token()` / `complete()`.
+    cancel_requested: AtomicBool,
+    /// Background gate: while set, generation and loads return `Suspended`.
+    suspended: AtomicBool,
+    /// Lock-free mirror of `streaming.is_some()` so `cancel()` can tell a
+    /// live stream (between two `next_token` calls) from an idle engine.
+    stream_active: AtomicBool,
 }
 
 impl CrabInferEngine {
@@ -207,6 +240,12 @@ impl CrabInferEngine {
             streaming: Mutex::new(None),
             metal_device: Mutex::new(None),
             generating: AtomicBool::new(false),
+            model_loaded: AtomicBool::new(false),
+            load_count: AtomicU64::new(0),
+            loaded_path: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            stream_active: AtomicBool::new(false),
         };
 
         // Auto-load model if path provided
@@ -217,13 +256,127 @@ impl CrabInferEngine {
         Ok(engine)
     }
 
+    /// Number of real model loads performed (test/diagnostic aid).
+    #[doc(hidden)]
+    pub fn load_count(&self) -> u64 {
+        self.load_count.load(Ordering::Relaxed)
+    }
+
+    /// Request that the running generation stop.
+    ///
+    /// Lock-free: takes no mutex, so it is safe to call from the main thread
+    /// while a forward pass holds the model mutex. The in-flight `next_token`
+    /// or `complete` call notices it at its next check (at most one more
+    /// token), the stream then ends with `Ok(None)` and `last_stats` is set.
+    /// A no-op when nothing is generating and no stream is active.
+    pub fn cancel(&self) {
+        if self.generating.load(Ordering::SeqCst) || self.stream_active.load(Ordering::SeqCst) {
+            self.cancel_requested.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a cancel is pending (test/diagnostic aid).
+    #[doc(hidden)]
+    pub fn cancel_pending(&self) -> bool {
+        self.cancel_requested.load(Ordering::SeqCst)
+    }
+
+    /// Gate the engine for the app going to the background.
+    ///
+    /// Sets the suspended flag, cancels any generation, and waits (polling,
+    /// no mutex held) up to `timeout_ms` for the in-flight call to return.
+    /// When idle it drains the Metal command queue so no GPU work is left
+    /// running. Never blocks on the model mutex. Returns whether the engine
+    /// went idle within the timeout. While suspended, `next_token`,
+    /// `complete` and `load_model` return `CrabInferError::Suspended`.
+    pub fn suspend(&self, timeout_ms: u32) -> bool {
+        // Store `suspended` before reading `generating` (both SeqCst): a
+        // generation that wins the `generating` CAS after this point sees
+        // `suspended` in its post-CAS check, and one that won it before is
+        // seen by the poll below.
+        self.suspended.store(true, Ordering::SeqCst);
+        self.cancel();
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let idle = loop {
+            if !self.generating.load(Ordering::SeqCst) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        if idle {
+            match self.metal_device.try_lock() {
+                Ok(guard) => {
+                    if let Some(dev @ Device::Metal(_)) = guard.as_ref() {
+                        if let Err(e) = dev.synchronize() {
+                            log_debug!("[CrabInfer] suspend: Metal synchronize failed: {}", e);
+                        }
+                    }
+                }
+                Err(_) => {
+                    log_debug!("[CrabInfer] suspend: metal_device busy, skipped synchronize");
+                }
+            }
+        } else {
+            log_debug!("[CrabInfer] suspend: generation still running after {} ms", timeout_ms);
+        }
+        idle
+    }
+
+    /// Lift the background gate set by `suspend()`. Also clears any pending
+    /// cancel so the next generation runs normally.
+    pub fn resume(&self) {
+        self.suspended.store(false, Ordering::SeqCst);
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether `suspend()` is in effect.
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::SeqCst)
+    }
+
+    /// Mark the stream finished: clear the lock-free mirror and any pending
+    /// cancel so it does not leak into the next generation.
+    fn end_stream_flags(&self) {
+        self.stream_active.store(false, Ordering::SeqCst);
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Load a model. Idempotent: loading the same (canonicalised) path again
+    /// while it is already loaded is a no-op.
     pub fn load_model(&self, model_path: String) -> Result<(), CrabInferError> {
         log_debug!("[CrabInfer] load_model called: {}", model_path);
+
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(CrabInferError::Suspended);
+        }
 
         // Check if file exists
         if !std::path::Path::new(&model_path).exists() {
             log_debug!("[CrabInfer] ERROR: model file not found");
             return Err(CrabInferError::ModelNotFound);
+        }
+
+        let canonical = std::fs::canonicalize(&model_path)
+            .unwrap_or_else(|_| PathBuf::from(&model_path));
+        if self.model_loaded.load(Ordering::Acquire)
+            && self.loaded_path.lock_recover().as_deref() == Some(canonical.as_path())
+        {
+            log_debug!("[CrabInfer] load_model: already loaded from this path, skipping");
+            return Ok(());
+        }
+
+        // Test seam: count loads without real weights.
+        #[cfg(test)]
+        if TEST_STUB_LOADER.with(|c| c.get()) {
+            self.load_count.fetch_add(1, Ordering::Relaxed);
+            *self.loaded_path.lock_recover() = Some(canonical);
+            self.model_loaded.store(true, Ordering::Release);
+            return Ok(());
         }
 
         // Check file size
@@ -255,66 +408,116 @@ impl CrabInferEngine {
             });
         }
 
-        // Pre-flight memory check: read GGUF header to get model metadata,
-        // then use the calibrated multi-component estimator (weights + KV cache
-        // + activations + embedding overhead × 1.35 safety) instead of the old
-        // crude file_size × 1.2 heuristic.
-        let available_mb = {
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
-            {
-                extern "C" { fn os_proc_available_memory() -> u64; }
-                (unsafe { os_proc_available_memory() }) / (1024 * 1024)
-            }
-            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-            { 0u64 } // Skip check on other platforms
+        // Pre-flight memory check: read the GGUF header and compute the
+        // structural peak estimate (`estimate_model_need`, 19-02b). Peak, not
+        // steady state: jetsam kills on the peak footprint, and the dequantize
+        // transient stays in the footprint after the load.
+        //
+        // iOS (device and simulator): budget = min(os_proc_available_memory,
+        // memory_limit_bytes) with a device-available fallback, see
+        // `ios_memory_budget`. macOS: unchanged, only os_proc_available_memory
+        // (memory_limit_bytes is NOT a hard ceiling there; the Tauri demo
+        // passes the device's available memory). os_proc_available_memory
+        // returns 0 for ordinary macOS processes, so the check is skipped
+        // there and the new estimate adds no macOS refusals.
+        #[cfg(target_os = "ios")]
+        let ios_os_avail: u64 = {
+            extern "C" { fn os_proc_available_memory() -> u64; }
+            unsafe { os_proc_available_memory() }
         };
+        #[cfg(target_os = "ios")]
+        let budget: Option<(u64, &'static str)> = {
+            let device_avail = crate::device::detect_device().available_memory_bytes;
+            let b = ios_memory_budget(ios_os_avail, self.config.memory_limit_bytes, device_avail);
+            if b.is_none() {
+                log_debug!("[CrabInfer] iOS memory budget: no source available, skipping pre-flight");
+            }
+            b
+        };
+        #[cfg(target_os = "macos")]
+        let budget: Option<(u64, &'static str)> = {
+            extern "C" { fn os_proc_available_memory() -> u64; }
+            let mb = (unsafe { os_proc_available_memory() }) / (1024 * 1024);
+            (mb > 0).then_some((mb, "os_proc_available_memory"))
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let budget: Option<(u64, &'static str)> = None; // Skip check on other platforms
 
-        if available_mb > 0 {
+        if let Some((available_mb, budget_source)) = budget {
             // If Metal buffers already hold data >= model size, we can expect
             // buffer reuse (memcpy into existing Metal allocations). Only need
             // overhead for tokenizer + GGUF parsing + temporaries.
+            //
+            // Not on iOS: the previous model stays resident until the new one
+            // has loaded (os_proc_available_memory already excludes it),
+            // buffers are only reused at exactly the same size, and the
+            // load transient is allocated again. Use the full estimate.
             let metal_mb = Self::metal_allocated_mb(&self.metal_device);
-            let estimated_need_mb = if metal_mb >= file_size_mb {
+            let warm_reuse = !cfg!(target_os = "ios") && metal_mb >= file_size_mb;
+            let estimated_need_mb = if warm_reuse {
                 log_debug!(
                     "[CrabInfer] Warm reload: Metal already has {} MB (>= model {} MB), expecting buffer reuse",
                     metal_mb, file_size_mb
                 );
                 150 // ~150 MB overhead for tokenizer + GGUF parsing + temps
             } else {
-                // Cold load: use proper estimator with actual model metadata.
-                // peek_model_metadata reads only the GGUF header (~ms).
-                match peek_model_metadata(&model_path, self.config.context_length) {
-                    Ok((info, emb_overhead)) => {
-                        let total_b = info.parameter_count as f64 / 1e9;
-                        let active_b = info.active_parameter_count as f64 / 1e9;
-                        let estimated = MemoryPressureManager::estimate_model_memory_corrected(
-                            total_b as f32,
-                            active_b as f32,
-                            &info.quantization,
-                            self.config.context_length,
-                            emb_overhead,
-                        );
+                // Cold load: structural estimate from the GGUF header (~ms):
+                // weights (embedding kept quantized) + load transient + RoPE + KV
+                // at ctx + scratch + tokenizer + runtime. Gate on the peak.
+                match estimate_model_need(&model_path, self.config.context_length) {
+                    Ok((need, Some(b))) => {
                         log_debug!(
-                            "[CrabInfer] Calibrated estimate: {} MB ({}B params, {}, ctx {}, emb overhead {} MB)",
-                            estimated / (1024 * 1024),
-                            total_b,
-                            info.quantization,
+                            "[CrabInfer] Structural estimate: peak {} MB (weights {} + dense embedding {} + load transient {} + kv {} + decode transient {} + rope {} + scratch {} + tokenizer {} + runtime {}), steady {} MB, ctx {}",
+                            need / (1024 * 1024),
+                            b.weights / (1024 * 1024),
+                            b.embedding_dense / (1024 * 1024),
+                            b.load_transient / (1024 * 1024),
+                            b.kv_cache / (1024 * 1024),
+                            b.decode_transient / (1024 * 1024),
+                            b.rope / (1024 * 1024),
+                            b.scratch / (1024 * 1024),
+                            b.tokenizer / (1024 * 1024),
+                            b.runtime / (1024 * 1024),
+                            b.steady() / (1024 * 1024),
                             self.config.context_length,
-                            emb_overhead / (1024 * 1024),
                         );
-                        (estimated / (1024 * 1024)) as u64
+                        need / (1024 * 1024)
+                    }
+                    Ok((need, None)) => {
+                        log_debug!(
+                            "[CrabInfer] GGUF header lacks shape metadata, parameter-count estimate: {} MB",
+                            need / (1024 * 1024)
+                        );
+                        need / (1024 * 1024)
                     }
                     Err(_) => {
-                        // Fallback if GGUF header can't be read (shouldn't happen
-                        // since we already checked the file exists and size).
-                        (file_size_mb as f64 * 1.3) as u64
+                        // Header unreadable (shouldn't happen: the file exists
+                        // and passed the size check). Small models measured at
+                        // 2.7-5.8x the file size, so do not use a small factor.
+                        (file_size_mb as f64 * 3.0) as u64
                     }
                 }
             };
             log_debug!(
-                "[CrabInfer] Memory check: available={} MB, estimated need={} MB",
-                available_mb, estimated_need_mb
+                "[CrabInfer] Memory check: available={} MB ({}), estimated need={} MB",
+                available_mb, budget_source, estimated_need_mb
             );
+            #[cfg(target_os = "ios")]
+            {
+                log_debug!(
+                    "[CrabInfer] iOS memory budget: os_proc_available={} MB, memory_limit={} MB, using {} MB ({}), need {} MB",
+                    ios_os_avail / (1024 * 1024),
+                    self.config.memory_limit_bytes / (1024 * 1024),
+                    available_mb,
+                    budget_source,
+                    estimated_need_mb
+                );
+                if let Err(e) = preflight_memory_check(estimated_need_mb, available_mb, budget_source) {
+                    log_debug!("[CrabInfer] REFUSING to load: {}", e);
+                    return Err(e);
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
             if estimated_need_mb > available_mb {
                 let reason = format!(
                     "Model needs ~{} MB but only {} MB available. Use a smaller model or quantization.",
@@ -441,9 +644,13 @@ impl CrabInferEngine {
             device,
             eos_token_id,
         });
+        *self.loaded_path.lock_recover() = Some(canonical);
+        self.load_count.fetch_add(1, Ordering::Relaxed);
+        self.model_loaded.store(true, Ordering::Release);
         *self.model_info.lock_recover() = Some(info);
         // Reset streaming state when loading a new model
         *self.streaming.lock_recover() = None;
+        self.stream_active.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -463,10 +670,17 @@ impl CrabInferEngine {
         temperature: f32,
     ) -> Result<String, CrabInferError> {
         // Prevent concurrent generation calls from corrupting KV cache state
-        if self.generating.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if self.generating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(CrabInferError::InferenceFailed);
         }
+        // Declared before the generation guard so it drops after it (see
+        // CancelClearGuard).
+        let _cancel_guard = CancelClearGuard(&self.cancel_requested);
         let _gen_guard = GenerationGuard(&self.generating);
+        // Pairs with suspend(): it stores `suspended` before reading `generating`.
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(CrabInferError::Suspended);
+        }
 
         let mut model_guard = self.model.lock_recover();
         let loaded = model_guard.as_mut().ok_or(CrabInferError::ModelLoadFailed { reason: "no model loaded".into() })?;
@@ -503,6 +717,11 @@ impl CrabInferEngine {
             }
         };
         let mut logits_processor = LogitsProcessor::from_sampling(42, sampling);
+
+        // complete() always prefills at position 0. Qwen3's ConcatKvCache only
+        // appends, so clear it first or a second call fails with a mask shape
+        // mismatch (other architectures reset on index_pos == 0 anyway).
+        loaded.weights.clear_kv_cache();
 
         // Process prompt (prefill)
         let input = Tensor::new(prompt_tokens, &loaded.device)
@@ -558,6 +777,12 @@ impl CrabInferEngine {
         for i in 0..max.saturating_sub(1) {
             // Check for EOS
             if next_token == loaded.eos_token_id {
+                break;
+            }
+
+            // cancel(): stop and return the text produced so far
+            if self.cancel_requested.swap(false, Ordering::SeqCst) {
+                log_debug!("[CrabInfer] complete(): cancelled after {} tokens", generated_count);
                 break;
             }
 
@@ -650,13 +875,31 @@ impl CrabInferEngine {
     /// Call `reset()` to start a new generation.
     pub fn next_token(&self, prompt: String) -> Result<Option<TokenOutput>, CrabInferError> {
         // Prevent concurrent generation calls from corrupting KV cache state
-        if self.generating.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if self.generating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(CrabInferError::InferenceFailed);
         }
         let _gen_guard = GenerationGuard(&self.generating);
+        // Pairs with suspend(): it stores `suspended` before reading `generating`.
+        if self.suspended.load(Ordering::SeqCst) {
+            return Err(CrabInferError::Suspended);
+        }
 
         let mut model_guard = self.model.lock_recover();
         let loaded = model_guard.as_mut().ok_or(CrabInferError::ModelLoadFailed { reason: "no model loaded".into() })?;
+
+        // cancel() landed before this call (or between two calls of a live
+        // stream): end the stream now.
+        if self.cancel_requested.swap(false, Ordering::SeqCst) {
+            let state = self.streaming.lock_recover().take();
+            if let Some(s) = state.as_ref() {
+                self.store_streaming_stats(s);
+            }
+            // Leave a clean KV cache (Qwen3's ConcatKvCache only appends).
+            loaded.weights.clear_kv_cache();
+            self.end_stream_flags();
+            log_debug!("[CrabInfer] next_token: cancelled, stream ended");
+            return Ok(None);
+        }
 
         // Check memory pressure
         {
@@ -664,6 +907,9 @@ impl CrabInferEngine {
             let pressure = mem.check_pressure();
             if matches!(pressure, MemoryPressure::Terminal) {
                 log_debug!("[CrabInfer] Terminal memory pressure, stopping");
+                // The streaming state is kept (unchanged behaviour), so
+                // `stream_active` stays true; only drop a pending cancel.
+                self.cancel_requested.store(false, Ordering::SeqCst);
                 return Ok(None);
             }
         }
@@ -704,6 +950,10 @@ impl CrabInferEngine {
             let logits_processor = LogitsProcessor::from_sampling(42, sampling);
 
             let start_time = Instant::now();
+
+            // New stream prefills at position 0: drop any KV left by an
+            // earlier stream that ended without reset() (Qwen3 only appends).
+            loaded.weights.clear_kv_cache();
 
             log_debug!("[CrabInfer] Starting prefill forward pass...");
             let input = Tensor::new(prompt_tokens.as_slice(), &loaded.device)
@@ -754,7 +1004,17 @@ impl CrabInferEngine {
                 logits_processor,
                 start_time,
                 first_token_time,
+                backend_label: format!("{:?}", loaded.device),
             };
+
+            // cancel() during prefill: do not keep the stream.
+            if self.cancel_requested.swap(false, Ordering::SeqCst) {
+                log_debug!("[CrabInfer] next_token: cancelled during prefill");
+                self.store_streaming_stats(&state);
+                loaded.weights.clear_kv_cache();
+                self.end_stream_flags();
+                return Ok(None);
+            }
 
             // Sample first token
             let token_id = state.logits_processor
@@ -765,7 +1025,8 @@ impl CrabInferEngine {
 
             if token_id == loaded.eos_token_id {
                 log_debug!("[CrabInfer] EOS on first token, stopping");
-                self.store_streaming_stats(&state, &loaded.device);
+                self.store_streaming_stats(&state);
+                self.end_stream_flags();
                 return Ok(None);
             }
 
@@ -781,7 +1042,9 @@ impl CrabInferEngine {
 
             let probability = token_probability(&logits, token_id);
 
+            self.store_streaming_stats(&state);
             *streaming_guard = Some(state);
+            self.stream_active.store(true, Ordering::SeqCst);
 
             return Ok(Some(TokenOutput {
                 text,
@@ -799,8 +1062,9 @@ impl CrabInferEngine {
         let total_len = state.position + gen_count;
         if total_len as u32 >= self.config.context_length {
             log_debug!("[CrabInfer] Context overflow at token {}, stopping", gen_count);
-            self.store_streaming_stats(state, &loaded.device);
+            self.store_streaming_stats(state);
             *streaming_guard = None;
+            self.end_stream_flags();
             return Ok(None);
         }
 
@@ -846,8 +1110,9 @@ impl CrabInferEngine {
         // Check EOS
         if token_id == loaded.eos_token_id {
             log_debug!("[CrabInfer] EOS at token #{}", gen_count + 1);
-            self.store_streaming_stats(state, &loaded.device);
+            self.store_streaming_stats(state);
             *streaming_guard = None;
+            self.end_stream_flags();
             return Ok(Some(TokenOutput {
                 text: String::new(),
                 token_id,
@@ -894,6 +1159,10 @@ impl CrabInferEngine {
 
         let probability = token_probability(&logits, token_id);
 
+        // Refresh live stats so callers that simply stop calling (max tokens,
+        // stop sequence) still get correct stats.
+        self.store_streaming_stats(state);
+
         Ok(Some(TokenOutput {
             text,
             token_id,
@@ -903,7 +1172,7 @@ impl CrabInferEngine {
     }
 
     /// Store stats from a finished streaming session
-    fn store_streaming_stats(&self, state: &StreamingState, device: &Device) {
+    fn store_streaming_stats(&self, state: &StreamingState) {
         let elapsed = state.start_time.elapsed();
         let count = state.generated_tokens.len() as u32;
         let tps = if elapsed.as_secs_f64() > 0.0 {
@@ -921,18 +1190,19 @@ impl CrabInferEngine {
             time_to_first_token_ms: ttft,
             total_time_ms: elapsed.as_secs_f64() * 1000.0,
             peak_memory_bytes: self.memory_manager.lock_recover().peak_usage(),
-            compute_backend: format!("{:?}", device),
+            compute_backend: state.backend_label.clone(),
         });
     }
 
     pub fn reset(&self) {
         // Save stats from the active streaming session before clearing it
-        if let Some(state) = self.streaming.lock_recover().as_ref() {
-            if let Some(loaded) = self.model.lock_recover().as_ref() {
-                self.store_streaming_stats(state, &loaded.device);
-            }
+        // Lock order is always `model` then `streaming`; never take `model`
+        // while holding `streaming`.
+        let state = self.streaming.lock_recover().take();
+        if let Some(s) = state.as_ref() {
+            self.store_streaming_stats(s);
         }
-        *self.streaming.lock_recover() = None;
+        self.end_stream_flags();
         // Clear KV caches for models that don't auto-reset (e.g. Qwen3)
         if let Some(loaded) = self.model.lock_recover().as_mut() {
             loaded.weights.clear_kv_cache();
@@ -986,13 +1256,17 @@ impl CrabInferEngine {
         }
     }
 
+    /// Unload the model. Also clears `last_stats` (stats belong to the model run).
     pub fn unload_model(&self) {
         // Take model out of the mutex, then drop the lock before dropping
         // the model. This ensures heavy Drop work (Candle tensors, Metal
         // buffers) doesn't hold the mutex.
+        self.model_loaded.store(false, Ordering::Release);
+        *self.loaded_path.lock_recover() = None;
         let old_model = self.model.lock_recover().take();
         *self.model_info.lock_recover() = None;
         *self.streaming.lock_recover() = None;
+        self.stream_active.store(false, Ordering::SeqCst);
         *self.last_stats.lock_recover() = None;
 
         if let Some(loaded) = old_model {
@@ -1025,7 +1299,7 @@ impl CrabInferEngine {
     }
 
     pub fn is_model_loaded(&self) -> bool {
-        self.model.lock_recover().is_some()
+        self.model_loaded.load(Ordering::Acquire)
     }
 
     /// Get current Metal GPU memory allocation in bytes.
@@ -1079,6 +1353,61 @@ impl CrabInferEngine {
             log_debug!("[CrabInfer] malloc_zone_pressure_relief freed {} bytes", freed);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// iOS memory pre-flight (pure, unit-tested on the host)
+// ---------------------------------------------------------------------------
+
+/// Memory budget (MB) and its source for the iOS load pre-flight.
+///
+/// Returns the minimum of the non-zero values among
+/// `os_proc_available_memory()` ("iOS per-app limit (os_proc_available_memory)")
+/// and `EngineConfig.memory_limit_bytes` ("EngineConfig.memory_limit_bytes").
+/// If both are 0, falls back to `device_available_bytes`
+/// ("device available memory"); `None` if all three are 0.
+///
+/// The fallback exists for the simulator: there `os_proc_available_memory()`
+/// may return 0, and without the fallback a simulator run with
+/// `memory_limit_bytes == 0` would skip the check entirely. On a device the
+/// os value is always non-zero, so the fallback never applies there. Setting
+/// `memory_limit_bytes` on the simulator lets tests emulate a phone's limit.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn ios_memory_budget(
+    os_available_bytes: u64,
+    memory_limit_bytes: u64,
+    device_available_bytes: u64,
+) -> Option<(u64, &'static str)> {
+    const MB: u64 = 1024 * 1024;
+    const OS: &str = "iOS per-app limit (os_proc_available_memory)";
+    const LIMIT: &str = "EngineConfig.memory_limit_bytes";
+    const DEVICE: &str = "device available memory";
+    match (os_available_bytes, memory_limit_bytes) {
+        (0, 0) if device_available_bytes == 0 => None,
+        (0, 0) => Some((device_available_bytes / MB, DEVICE)),
+        (os, 0) => Some((os / MB, OS)),
+        (0, lim) => Some((lim / MB, LIMIT)),
+        (os, lim) if lim < os => Some((lim / MB, LIMIT)),
+        (os, _) => Some((os / MB, OS)),
+    }
+}
+
+/// Refuse a load whose structural peak estimate exceeds the budget.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn preflight_memory_check(
+    need_mb: u64,
+    budget_mb: u64,
+    source: &str,
+) -> Result<(), CrabInferError> {
+    if need_mb > budget_mb {
+        return Err(CrabInferError::OutOfMemory {
+            reason: format!(
+                "Model needs about {} MB but only {} MB is available to this app ({}). Choose a smaller model or quantization; see the iOS quickstart device table.",
+                need_mb, budget_mb, source
+            ),
+        });
+    }
+    Ok(())
 }
 
 // Stress test lives in a separate file for clarity.
@@ -1571,6 +1900,40 @@ pub fn peek_model_metadata(
     Ok((info, emb_overhead))
 }
 
+/// Peak memory need (bytes) for loading `model_path` with `context_length`,
+/// from the GGUF header only.
+///
+/// Uses the structural estimate ([`crate::memory_estimate`]) and returns its
+/// breakdown. If the header lacks the shape metadata, falls back to the
+/// parameter-count estimator (`estimate_model_memory_corrected`) and
+/// returns `None` for the breakdown.
+pub fn estimate_model_need(
+    model_path: &str,
+    context_length: u32,
+) -> Result<(u64, Option<crate::memory_estimate::MemoryBreakdown>), CrabInferError> {
+    let mut file = std::fs::File::open(model_path).map_err(|e| CrabInferError::ModelLoadFailed {
+        reason: format!("cannot open: {}", e),
+    })?;
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let content = gguf_file::Content::read(&mut file).map_err(|e| CrabInferError::ModelLoadFailed {
+        reason: format!("invalid GGUF: {}", e),
+    })?;
+    if let Some(shape) = crate::memory_estimate::shape_from_gguf(&content) {
+        let b = crate::memory_estimate::estimate(&shape, context_length);
+        return Ok((b.peak(), Some(b)));
+    }
+    let info = extract_model_info(&content, model_path, file_size, context_length);
+    let emb_overhead = compute_embedding_overhead(&content.tensor_infos, &info.quantization);
+    let need = MemoryPressureManager::estimate_model_memory_corrected(
+        info.parameter_count as f32 / 1e9,
+        info.active_parameter_count as f32 / 1e9,
+        &info.quantization,
+        context_length,
+        emb_overhead,
+    );
+    Ok((need, None))
+}
+
 // ---------------------------------------------------------------------------
 // Tokenizer loading
 // ---------------------------------------------------------------------------
@@ -1664,8 +2027,344 @@ fn token_probability(logits: &Tensor, token_id: u32) -> f32 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+thread_local! {
+    /// When set, `load_model` skips real weight loading and only records the load.
+    static TEST_STUB_LOADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn stub_tempfile(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("crabinfer-test-{}-{}", std::process::id(), name));
+        std::fs::write(&p, b"stub").unwrap();
+        p
+    }
+
+    fn test_state(n_tokens: usize, with_ttft: bool) -> StreamingState {
+        StreamingState {
+            prompt_tokens: vec![1, 2, 3],
+            generated_tokens: vec![7; n_tokens],
+            position: 3,
+            logits_processor: LogitsProcessor::new(42, None, None),
+            start_time: Instant::now() - Duration::from_millis(50),
+            first_token_time: if with_ttft { Some(Duration::from_millis(10)) } else { None },
+            backend_label: "Cpu".to_string(),
+        }
+    }
+
+    fn assert_stats(engine: &CrabInferEngine, n: u32) {
+        let s = engine.last_stats().expect("stats present");
+        assert_eq!(s.tokens_generated, n);
+        assert!(s.tokens_per_second > 0.0);
+        assert!(s.time_to_first_token_ms > 0.0);
+    }
+
+    #[test]
+    fn new_with_path_then_load_model_same_path_loads_once() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let p = stub_tempfile("once");
+        let mut cfg = test_config();
+        cfg.model_path = p.to_string_lossy().into_owned();
+        let engine = CrabInferEngine::new(cfg).unwrap();
+        assert_eq!(engine.load_count(), 1, "new() auto-loads");
+        assert!(engine.is_model_loaded());
+        engine.load_model(p.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(engine.load_count(), 1);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn load_model_different_path_reloads() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let a = stub_tempfile("a");
+        let b = stub_tempfile("b");
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.load_model(a.to_string_lossy().into_owned()).unwrap();
+        engine.load_model(b.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(engine.load_count(), 2);
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
+    }
+
+    #[test]
+    fn is_model_loaded_tracks_load_and_unload() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let p = stub_tempfile("track");
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        assert!(!engine.is_model_loaded());
+        engine.load_model(p.to_string_lossy().into_owned()).unwrap();
+        assert!(engine.is_model_loaded());
+        engine.unload_model();
+        assert!(!engine.is_model_loaded());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn is_model_loaded_does_not_block_on_model_mutex() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _g = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let mut ok = false;
+        for _ in 0..2 {
+            let t = Instant::now();
+            let _ = engine.is_model_loaded();
+            if t.elapsed() < Duration::from_millis(10) {
+                ok = true;
+                break;
+            }
+        }
+        h.join().unwrap();
+        assert!(ok, "is_model_loaded blocked on the model mutex");
+    }
+
+    #[test]
+    fn stats_stored_on_eos_like_path() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.store_streaming_stats(&test_state(5, true));
+        assert_stats(&engine, 5);
+        assert_eq!(engine.last_stats().unwrap().compute_backend, "Cpu");
+    }
+
+    #[test]
+    fn reset_stores_stats_without_model() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        *engine.streaming.lock().unwrap() = Some(test_state(3, true));
+        engine.reset();
+        assert!(engine.streaming.lock().unwrap().is_none());
+        assert_stats(&engine, 3);
+    }
+
+    #[test]
+    fn reset_does_not_deadlock_with_model_then_streaming_holder() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        *engine.streaming.lock().unwrap() = Some(test_state(4, true));
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let a = std::thread::spawn(move || {
+            let _m = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let _s = e2.streaming.lock().unwrap();
+        });
+        rx.recv().unwrap();
+        let e3 = engine.clone();
+        let (dtx, drx) = std::sync::mpsc::channel();
+        let b = std::thread::spawn(move || {
+            e3.reset();
+            dtx.send(()).unwrap();
+        });
+        drx.recv_timeout(Duration::from_secs(2)).expect("reset deadlocked");
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_stats(&engine, 4);
+    }
+
+
+    // ---- cancel / suspend / resume (19-02) ----
+
+    #[test]
+    fn cancel_when_idle_is_noop() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.cancel();
+        assert!(!engine.cancel_pending());
+    }
+
+    #[test]
+    fn cancel_during_live_stream_between_calls_is_kept() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.stream_active.store(true, Ordering::SeqCst);
+        engine.cancel();
+        assert!(engine.cancel_pending(), "cancel between two next_token calls must persist");
+        // Stream ends (EOS / overflow path) -> flag cleared.
+        engine.end_stream_flags();
+        assert!(!engine.cancel_pending());
+        assert!(!engine.stream_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancel_while_generating_is_lock_free() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        engine.generating.store(true, Ordering::SeqCst);
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _g = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let mut ok = false;
+        for _ in 0..2 {
+            let t = Instant::now();
+            engine.cancel();
+            if t.elapsed() < Duration::from_millis(10) {
+                ok = true;
+                break;
+            }
+        }
+        assert!(engine.cancel_pending());
+        h.join().unwrap();
+        engine.generating.store(false, Ordering::SeqCst);
+        assert!(ok, "cancel blocked on the model mutex");
+    }
+
+    #[test]
+    fn late_cancel_does_not_leak_into_next_generation() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        assert!(engine
+            .generating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok());
+        {
+            // Same declaration order as complete().
+            let _cancel_guard = CancelClearGuard(&engine.cancel_requested);
+            let _gen_guard = GenerationGuard(&engine.generating);
+            // cancel lands after complete()'s last per-iteration check
+            engine.cancel();
+            assert!(engine.cancel_pending());
+        }
+        assert!(!engine.generating.load(Ordering::SeqCst));
+        assert!(!engine.cancel_pending(), "late cancel leaked past complete() exit");
+    }
+
+    #[test]
+    fn suspend_gates_generation_and_load_until_resume() {
+        TEST_STUB_LOADER.with(|c| c.set(true));
+        let p = stub_tempfile("suspend");
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        assert!(engine.suspend(50), "idle engine suspends immediately");
+        assert!(engine.is_suspended());
+        assert!(matches!(engine.next_token("hi".into()), Err(CrabInferError::Suspended)));
+        assert!(matches!(engine.complete("hi".into(), 4, 0.0), Err(CrabInferError::Suspended)));
+        assert!(matches!(
+            engine.load_model(p.to_string_lossy().into_owned()),
+            Err(CrabInferError::Suspended)
+        ));
+        assert_eq!(engine.load_count(), 0);
+        // The Suspended rejection must release `generating`.
+        assert!(!engine.generating.load(Ordering::SeqCst));
+        engine.resume();
+        assert!(!engine.is_suspended());
+        assert!(!engine.cancel_pending());
+        engine.load_model(p.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(engine.load_count(), 1);
+        // Without real weights next_token gets past the gate and fails on the model.
+        assert!(!matches!(engine.next_token("hi".into()), Err(CrabInferError::Suspended)));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn suspend_times_out_when_generation_never_finishes() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.generating.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(!engine.suspend(50));
+        let dt = t.elapsed();
+        assert!(dt >= Duration::from_millis(50), "returned early: {:?}", dt);
+        assert!(dt < Duration::from_millis(1000), "took too long: {:?}", dt);
+        assert!(engine.cancel_pending(), "suspend cancels the running generation");
+        engine.generating.store(false, Ordering::SeqCst);
+        engine.resume();
+    }
+
+    #[test]
+    fn suspended_next_token_does_not_take_model_lock() {
+        let engine = Arc::new(CrabInferEngine::new(test_config()).unwrap());
+        engine.suspended.store(true, Ordering::SeqCst);
+        let e2 = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _g = e2.model.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        rx.recv().unwrap();
+        let t = Instant::now();
+        let r = engine.next_token("hi".into());
+        let dt = t.elapsed();
+        let r2 = engine.complete("hi".into(), 4, 0.0);
+        let dt2 = t.elapsed();
+        h.join().unwrap();
+        assert!(matches!(r, Err(CrabInferError::Suspended)));
+        assert!(matches!(r2, Err(CrabInferError::Suspended)));
+        assert!(dt < Duration::from_millis(100), "next_token blocked on model mutex: {:?}", dt);
+        assert!(dt2 < Duration::from_millis(200), "complete blocked on model mutex: {:?}", dt2);
+    }
+
+    #[test]
+    fn reset_clears_cancel_and_stream_flags() {
+        let engine = CrabInferEngine::new(test_config()).unwrap();
+        engine.stream_active.store(true, Ordering::SeqCst);
+        engine.cancel();
+        engine.reset();
+        assert!(!engine.cancel_pending());
+        assert!(!engine.stream_active.load(Ordering::SeqCst));
+    }
+
+    // ---- iOS memory pre-flight (19-02) ----
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn ios_budget_limit_smaller_than_os_wins() {
+        let (mb, src) = ios_memory_budget(3000 * MIB, 1000 * MIB, 8000 * MIB).unwrap();
+        assert_eq!(mb, 1000);
+        assert!(src.contains("memory_limit_bytes"));
+        let (mb, src) = ios_memory_budget(1000 * MIB, 3000 * MIB, 8000 * MIB).unwrap();
+        assert_eq!(mb, 1000);
+        assert!(src.contains("os_proc_available_memory"));
+    }
+
+    #[test]
+    fn ios_budget_simulator_zero_os_uses_limit() {
+        let (mb, src) = ios_memory_budget(0, 256 * MIB, 8000 * MIB).unwrap();
+        assert_eq!(mb, 256);
+        assert!(src.contains("memory_limit_bytes"));
+    }
+
+    #[test]
+    fn ios_budget_falls_back_to_device_then_none() {
+        let (mb, src) = ios_memory_budget(0, 0, 4096 * MIB).unwrap();
+        assert_eq!(mb, 4096);
+        assert_eq!(src, "device available memory");
+        assert!(ios_memory_budget(0, 0, 0).is_none());
+        let (mb, _) = ios_memory_budget(2048 * MIB, 0, 0).unwrap();
+        assert_eq!(mb, 2048);
+    }
+
+    #[test]
+    fn preflight_refuses_when_need_exceeds_budget() {
+        match preflight_memory_check(900, 256, "EngineConfig.memory_limit_bytes") {
+            Err(CrabInferError::OutOfMemory { reason }) => {
+                assert!(reason.contains("900"), "{reason}");
+                assert!(reason.contains("256"), "{reason}");
+                assert!(reason.contains("MB"), "{reason}");
+                assert!(reason.contains("EngineConfig.memory_limit_bytes"), "{reason}");
+            }
+            other => panic!("expected OutOfMemory, got {:?}", other),
+        }
+        assert!(preflight_memory_check(256, 256, "x").is_ok());
+        assert!(preflight_memory_check(100, 256, "x").is_ok());
+    }
+
+    #[test]
+    fn out_of_memory_display_has_single_period() {
+        let err = preflight_memory_check(900, 256, "x").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("device table. Try a smaller model"), "{msg}");
+        assert!(!msg.contains(".."), "{msg}");
+        let plain = CrabInferError::OutOfMemory { reason: "no room".into() }.to_string();
+        assert!(plain.starts_with("Out of memory: no room. Try"), "{plain}");
+    }
 
     fn test_config() -> EngineConfig {
         EngineConfig {
@@ -1754,5 +2453,112 @@ mod tests {
         let engine = CrabInferEngine::new(test_config()).unwrap();
         // No Metal device active — should return 0
         assert_eq!(engine.metal_allocated_bytes(), 0);
+    }
+
+    // ── 21-03: qwen3moe KV reset (19-02c deferred item 12) ──────────────
+
+    /// Logits of `ids` at position 0, flattened.
+    fn qwen3moe_logits(m: &mut Model, ids: &[u32], dev: &Device) -> candle_core::Result<Vec<f32>> {
+        let x = Tensor::new(ids, dev)?.unsqueeze(0)?;
+        m.forward(&x, 0)?.to_dtype(candle_core::DType::F32)?.flatten_all()?.to_vec1()
+    }
+
+    fn load_qwen3moe(path: &std::path::Path, dev: &Device) -> Model {
+        let mut f = std::fs::File::open(path).unwrap();
+        let ct = gguf_file::Content::read(&mut f).unwrap();
+        Model::Qwen3Moe(Qwen3MoeModelWeights::from_gguf(ct, &mut f, dev, candle_core::DType::F32).unwrap())
+    }
+
+    /// Forward, clear, forward the same ids at position 0: bitwise equal
+    /// logits. A fresh model without the clear must error or differ (the
+    /// check is sensitive to the reset).
+    fn assert_qwen3moe_clear_resets(path: &std::path::Path, dev: &Device) {
+        let ids: Vec<u32> = (3..12).collect();
+        let mut m = load_qwen3moe(path, dev);
+        let first = qwen3moe_logits(&mut m, &ids, dev).unwrap();
+        m.clear_kv_cache();
+        let second = qwen3moe_logits(&mut m, &ids, dev).unwrap();
+        assert!(first.iter().all(|v| v.is_finite()));
+        assert!(
+            first.iter().zip(&second).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "logits after clear_kv_cache differ from the first forward"
+        );
+        let mut stale = load_qwen3moe(path, dev);
+        let a = qwen3moe_logits(&mut stale, &ids, dev).unwrap();
+        match qwen3moe_logits(&mut stale, &ids, dev) {
+            Err(_) => {}
+            Ok(b) => assert!(a != b, "without clear_kv_cache the second forward must see the stale cache"),
+        }
+    }
+
+    fn qwen3moe_engine(dir: &std::path::Path, use_metal: bool) -> CrabInferEngine {
+        let cfg = EngineConfig {
+            model_path: String::new(),
+            max_tokens: 64,
+            temperature: 0.0,
+            top_p: 0.9,
+            context_length: 512,
+            use_metal,
+            memory_limit_bytes: 0,
+            metallib_path: String::new(),
+        };
+        let engine = CrabInferEngine::new(cfg).unwrap();
+        engine.load_model(dir.join("model.gguf").to_string_lossy().into_owned()).unwrap();
+        engine
+    }
+
+    /// Two greedy `complete()` calls in a row give the same text (the
+    /// second prefill at position 0 must not see the first one's KV, nor the
+    /// warm-up's on Metal).
+    fn assert_two_completions(engine: &CrabInferEngine) {
+        let prompt = "the quick brown fox".to_string();
+        let a = engine.complete(prompt.clone(), 8, 0.0).expect("first complete()");
+        let b = engine.complete(prompt, 8, 0.0).expect("second complete()");
+        assert_eq!(a, b, "second completion differs");
+        assert!(!a.is_empty());
+    }
+
+    #[test]
+    fn qwen3moe_dense_clear_kv_cache_resets() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, FixtureVariant, TinyQwen3MoeGgufParams};
+        let d = tempfile::tempdir().unwrap();
+        let s = write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::with_variant(FixtureVariant::DenseFfn)).unwrap();
+        assert_qwen3moe_clear_resets(&s.gguf_path, &Device::Cpu);
+    }
+
+    #[test]
+    fn qwen3moe_dense_engine_two_completions() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, FixtureVariant, TinyQwen3MoeGgufParams};
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::with_variant(FixtureVariant::DenseFfn)).unwrap();
+        let engine = qwen3moe_engine(d.path(), false);
+        assert_two_completions(&engine);
+    }
+
+    /// MoE path (candle `FusedMoeGGUF` -> `indexed_moe_forward`, Metal only).
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_qwen3moe_clear_kv_cache_resets() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, TinyQwen3MoeGgufParams};
+        let Some(metal) = crate::serving::testing::metal_test_device() else { return };
+        let d = tempfile::tempdir().unwrap();
+        let s = write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::default()).unwrap();
+        assert_qwen3moe_clear_resets(&s.gguf_path, &metal);
+    }
+
+    /// The `crabinfer run` scenario: Metal load (with its warm-up forward),
+    /// then two prompts.
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs an Apple GPU (scripts/metal-local.sh)"]
+    fn metal_qwen3moe_engine_two_completions() {
+        use crate::serving::testing::tiny_qwen_moe_gguf::{write_tiny_qwen3moe_gguf, TinyQwen3MoeGgufParams};
+        let Some(_metal) = crate::serving::testing::metal_test_device() else { return };
+        let d = tempfile::tempdir().unwrap();
+        write_tiny_qwen3moe_gguf(d.path(), &TinyQwen3MoeGgufParams::default()).unwrap();
+        let engine = qwen3moe_engine(d.path(), true);
+        assert_eq!(engine.model.lock_recover().as_ref().map(|l| l.device.is_metal()), Some(true), "engine fell back to CPU");
+        assert_two_completions(&engine);
     }
 }

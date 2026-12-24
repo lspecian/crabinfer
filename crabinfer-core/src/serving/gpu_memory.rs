@@ -84,12 +84,35 @@ pub fn max_logits_rows(max_num_batched_tokens: usize, max_num_seqs: usize) -> us
     max_num_seqs.max(verify_rows).min(max_num_batched_tokens).max(1)
 }
 
+/// Where a [`MemoryBudget`]'s `total` / `used_now` came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetSource {
+    /// Measured CUDA VRAM (total and used right now).
+    CudaVram,
+    /// Metal: `MTLDevice.recommendedMaxWorkingSetSize` and `currentAllocatedSize`.
+    MetalWorkingSet,
+    /// Legacy `min(RAM/4, 8 GiB)` heuristic (CPU, or a failed device query).
+    RamHeuristic,
+}
+
+impl BudgetSource {
+    /// Short label for logs (`source=...`).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::CudaVram => "cuda-vram",
+            Self::MetalWorkingSet => "metal-working-set",
+            Self::RamHeuristic => "ram-heuristic",
+        }
+    }
+}
+
 /// Memory budget for KV cache, measured after weights are loaded.
 ///
 /// `kv_bytes = total * fraction - used_now - activation_reserve` (saturating).
 #[derive(Debug, Clone)]
 pub struct MemoryBudget {
-    /// Total memory of the device (VRAM on CUDA, system RAM otherwise).
+    /// Total memory of the device (VRAM on CUDA, the GPU working-set limit on
+    /// Metal, the RAM heuristic otherwise).
     pub total: usize,
     /// Memory already in use right now (weights etc.), measured after load.
     pub used_now: usize,
@@ -100,6 +123,8 @@ pub struct MemoryBudget {
     /// Pinned KV byte budget (`--kv-cache-memory-bytes`). When set,
     /// [`kv_bytes`](Self::kv_bytes) returns it instead of the derived value.
     pub kv_bytes_override: Option<usize>,
+    /// Where `total` / `used_now` came from.
+    pub source: BudgetSource,
 }
 
 /// Result of splitting a [`MemoryBudget`] across workers (and a draft model).
@@ -134,8 +159,9 @@ impl MemoryBudget {
     }
 
     /// Build a budget from the live device. On CUDA uses measured VRAM (total
-    /// and used right now); elsewhere keeps the legacy RAM heuristic
-    /// (`min(RAM/4, 8 GiB)`) expressed as a budget.
+    /// and used right now); on Metal the GPU working-set limit and the current
+    /// allocation (see [`metal_budget`]); elsewhere keeps the legacy RAM
+    /// heuristic (`min(RAM/4, 8 GiB)`) expressed as a budget.
     pub fn from_device(
         device: &candle_core::Device,
         fraction: f64,
@@ -150,8 +176,12 @@ impl MemoryBudget {
                     fraction,
                     activation_reserve,
                     kv_bytes_override: None,
+                    source: BudgetSource::CudaVram,
                 };
             }
+        }
+        if let Some((ws, alloc)) = metal_memory(device) {
+            return metal_budget(ws, alloc, fraction, activation_reserve);
         }
         let _ = device;
         let ram = query_system_memory();
@@ -166,6 +196,7 @@ impl MemoryBudget {
             fraction: 1.0,
             activation_reserve: 0,
             kv_bytes_override: None,
+            source: BudgetSource::RamHeuristic,
         }
     }
 
@@ -205,8 +236,11 @@ impl MemoryBudget {
     }
 }
 
-/// Free memory on `device` after a stream sync (CUDA only; `None` elsewhere).
-/// Queries the device's own context, so no extra context or handle is created.
+/// Free memory on `device` after a sync (CUDA and Metal; `None` elsewhere).
+///
+/// CUDA: driver free VRAM, queried on the device's own context (no extra
+/// context or handle is created). Metal: working-set limit minus the current
+/// allocation, after waiting for queued work so freed pool buffers are dropped.
 pub fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
     #[cfg(feature = "cuda")]
     if let candle_core::Device::Cuda(d) = device {
@@ -214,6 +248,69 @@ pub fn device_free_bytes(device: &candle_core::Device) -> Option<usize> {
         device.synchronize().ok()?;
         d.cuda_stream().context().bind_to_thread().ok()?;
         return result::mem_get_info().ok().map(|(free, _total)| free);
+    }
+    if let Some((ws, alloc)) = metal_memory(device) {
+        return Some(ws.saturating_sub(alloc));
+    }
+    let _ = device;
+    None
+}
+
+/// KV budget on Metal (unified memory): `total` is the GPU working-set limit
+/// (`MTLDevice.recommendedMaxWorkingSetSize`), `used_now` the current GPU
+/// allocation (weights etc.), so `kv_bytes()` = `working_set * fraction -
+/// allocated - activation_reserve` (saturating). Pure, for tests.
+pub fn metal_budget(
+    working_set: usize,
+    allocated: usize,
+    fraction: f64,
+    activation_reserve: usize,
+) -> MemoryBudget {
+    MemoryBudget {
+        total: working_set.max(1),
+        used_now: allocated,
+        fraction,
+        activation_reserve,
+        kv_bytes_override: None,
+        source: BudgetSource::MetalWorkingSet,
+    }
+}
+
+/// `(working_set, allocated)` for a Metal device after waiting for queued
+/// work (so buffers freed by finished command buffers are dropped first);
+/// `None` for other devices or if the wait fails.
+#[cfg(feature = "metal")]
+pub fn metal_memory(device: &candle_core::Device) -> Option<(usize, usize)> {
+    if let candle_core::Device::Metal(d) = device {
+        d.wait_until_completed().ok()?;
+        return Some((d.metal_device().recommended_max_working_set_size(), d.current_allocated_size()));
+    }
+    None
+}
+
+/// Non-Metal build: always `None`.
+#[cfg(not(feature = "metal"))]
+pub fn metal_memory(_device: &candle_core::Device) -> Option<(usize, usize)> {
+    None
+}
+
+/// Live GPU allocation in bytes (Metal: `currentAllocatedSize`; `None`
+/// elsewhere). Does not sync, so it is safe to call from `/metrics`.
+pub fn device_allocated_bytes(device: &candle_core::Device) -> Option<usize> {
+    #[cfg(feature = "metal")]
+    if let candle_core::Device::Metal(d) = device {
+        return Some(d.current_allocated_size());
+    }
+    let _ = device;
+    None
+}
+
+/// GPU working-set limit in bytes (Metal: `recommendedMaxWorkingSetSize`;
+/// `None` elsewhere). Does not sync.
+pub fn device_working_set_bytes(device: &candle_core::Device) -> Option<usize> {
+    #[cfg(feature = "metal")]
+    if let candle_core::Device::Metal(d) = device {
+        return Some(d.metal_device().recommended_max_working_set_size());
     }
     let _ = device;
     None
@@ -385,12 +482,13 @@ pub fn profile_gpu_memory_for_block_bytes(
 /// Query total device memory for the given device.
 ///
 /// - For CUDA: queries GPU VRAM via cudarc/nvidia-smi
-/// - For Metal/CPU: queries system physical RAM
+/// - For Metal: the GPU working-set limit (`recommendedMaxWorkingSetSize`)
+/// - For CPU: queries system physical RAM
 fn query_device_memory(device: &candle_core::Device) -> usize {
     match device {
         #[cfg(feature = "cuda")]
         candle_core::Device::Cuda(_) => query_cuda_memory(),
-        _ => query_system_memory(),
+        _ => device_working_set_bytes(device).unwrap_or_else(query_system_memory),
     }
 }
 
@@ -641,7 +739,7 @@ mod tests {
     const GIB: usize = 1024 * 1024 * 1024;
 
     fn budget(total: usize, frac: f64, used: usize, reserve: usize) -> MemoryBudget {
-        MemoryBudget { total, used_now: used, fraction: frac, activation_reserve: reserve, kv_bytes_override: None }
+        MemoryBudget { total, used_now: used, fraction: frac, activation_reserve: reserve, kv_bytes_override: None, source: BudgetSource::CudaVram }
     }
 
     #[test]
@@ -718,6 +816,7 @@ mod tests {
             fraction: 0.9,
             activation_reserve: 256 << 20,
             kv_bytes_override: None,
+            source: BudgetSource::CudaVram,
         };
         let bpb = 98_304;
         let plain = b.split(bpb, 1, None);
@@ -730,5 +829,87 @@ mod tests {
         let big = b.split_capped(bpb, 1, None, Some(1 << 30));
         assert_eq!(big.blocks_per_worker, plain.blocks_per_worker);
         assert_eq!(b.split_capped(bpb, 1, None, None).blocks_per_worker, plain.blocks_per_worker);
+    }
+
+    #[test]
+    fn budget_source_labels() {
+        assert_eq!(BudgetSource::CudaVram.label(), "cuda-vram");
+        assert_eq!(BudgetSource::MetalWorkingSet.label(), "metal-working-set");
+        assert_eq!(BudgetSource::RamHeuristic.label(), "ram-heuristic");
+        assert_eq!(MemoryBudget::from_device(&candle_core::Device::Cpu, 0.9, 0).source, BudgetSource::RamHeuristic);
+        assert_eq!(metal_memory(&candle_core::Device::Cpu), None);
+        assert_eq!(device_allocated_bytes(&candle_core::Device::Cpu), None);
+        assert_eq!(device_working_set_bytes(&candle_core::Device::Cpu), None);
+        assert_eq!(device_free_bytes(&candle_core::Device::Cpu), None);
+    }
+
+    #[test]
+    fn metal_budget_pure() {
+        // 128 GB-class Mac: 96 GiB working set, 40 GiB of weights, 0.9, 1 GiB reserve.
+        let b = metal_budget(96 * GIB, 40 * GIB, 0.9, GIB);
+        assert_eq!(b.source, BudgetSource::MetalWorkingSet);
+        assert_eq!(b.total, 96 * GIB);
+        assert_eq!(b.used_now, 40 * GIB);
+        let expected = (96.0 * GIB as f64 * 0.9) as usize - 40 * GIB - GIB;
+        assert_eq!(b.kv_bytes(), expected);
+        let gib = b.kv_bytes() as f64 / GIB as f64;
+        assert!((gib - 45.4).abs() < 0.01, "{gib}");
+        // Weights above working_set * fraction -> no KV budget.
+        assert_eq!(metal_budget(16 * GIB, 15 * GIB, 0.9, 0).kv_bytes(), 0);
+        assert_eq!(metal_budget(16 * GIB, 20 * GIB, 0.9, GIB).kv_bytes(), 0);
+        // A zero working set never divides by zero.
+        assert_eq!(metal_budget(0, 0, 0.9, 0).total, 1);
+    }
+
+    #[test]
+    fn split_capped_metal_cap() {
+        // Small model on a big Mac: the uncapped split would take tens of GB;
+        // the demand cap (max_num_seqs full-length sequences) bounds it.
+        let b = metal_budget(96 * GIB, 2 * GIB, 0.9, GIB);
+        let bpb = 196_608; // 0.5B-class F16 block
+        let plain = b.split(bpb, 1, None);
+        assert_eq!(plain.blocks_per_worker, MAX_BLOCKS_PER_WORKER, "uncapped hits the per-worker clamp");
+        let cap = offload_kv_blocks(64, 4096, 16);
+        let capped = b.split_capped(bpb, 1, None, Some(cap));
+        assert_eq!(capped.blocks_per_worker, cap.min(plain.blocks_per_worker));
+        assert_eq!(capped.blocks_per_worker, 16_384);
+        assert_eq!(capped.kv_bytes, cap * bpb);
+        assert!(capped.kv_bytes < plain.kv_bytes);
+        // Budget below demand: the cap does not bind.
+        let tight = metal_budget(8 * GIB, 6 * GIB, 0.9, GIB);
+        let t = tight.split_capped(bpb, 1, None, Some(cap));
+        assert_eq!(t.blocks_per_worker, tight.split(bpb, 1, None).blocks_per_worker);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+    fn metal_memory_reports_working_set() {
+        let Some(metal) = crate::serving::testing::metal_test_device() else {
+            return;
+        };
+        // Keep a 64 MiB tensor alive so the allocation is non-zero.
+        let n = 64 * 1024 * 1024 / 4;
+        let t = candle_core::Tensor::zeros(n, candle_core::DType::F32, &metal).unwrap();
+        let (ws, alloc) = metal_memory(&metal).expect("metal_memory on a Metal device");
+        let ram = query_system_memory();
+        eprintln!(
+            "metal working_set={:.2} GiB allocated={:.3} GiB physical_ram={:.2} GiB",
+            ws as f64 / GIB as f64,
+            alloc as f64 / GIB as f64,
+            ram as f64 / GIB as f64,
+        );
+        assert!(alloc >= 64 * 1024 * 1024, "allocated {alloc}");
+        assert!(alloc < ws, "allocated {alloc} >= working set {ws}");
+        assert!(ws <= ram, "working set {ws} > RAM {ram}");
+        let b = MemoryBudget::from_device(&metal, 0.9, 0);
+        assert_eq!(b.source, BudgetSource::MetalWorkingSet);
+        assert_eq!(b.total, ws);
+        assert_eq!(device_working_set_bytes(&metal), Some(ws));
+        assert!(device_allocated_bytes(&metal).unwrap() >= 64 * 1024 * 1024);
+        assert_eq!(query_device_memory(&metal), ws);
+        let free = device_free_bytes(&metal).unwrap();
+        assert!(free < ws && free > 0, "free {free}");
+        drop(t);
     }
 }

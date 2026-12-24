@@ -410,6 +410,8 @@ pub fn calibrate_k_absmax(
             is_all_decode: false,
             backend: backend.as_ref(),
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         let _ = model.forward(&ids, &ctx)?;
         start += len;

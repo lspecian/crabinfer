@@ -10,6 +10,7 @@ pub mod chat_template;
 pub mod device;
 pub mod engine;
 pub mod memory_pressure;
+pub mod memory_estimate;
 pub mod prompt;
 pub mod conversation;
 pub mod facts;
@@ -132,7 +133,9 @@ pub enum CrabInferError {
     ModelNotFound,
     #[error("Failed to load model: {reason}. Check that the file is a valid GGUF and the architecture is supported (Llama, Phi3, Qwen2/3, Gemma).")]
     ModelLoadFailed { reason: String },
-    #[error("Out of memory: {reason}. Try a smaller model, reduce context_length, or call unload_model() first.")]
+    // The reason may already end in a period (the iOS pre-flight text does);
+    // trim it so the message never reads "..table.. Try".
+    #[error("Out of memory: {}. Try a smaller model, reduce context_length, or call unload_model() first.", .reason.trim_end_matches('.'))]
     OutOfMemory { reason: String },
     #[error("Metal GPU not available. Set use_metal=false to use CPU inference, or ensure you are running on Apple Silicon.")]
     MetalNotAvailable,
@@ -164,6 +167,8 @@ pub enum CrabInferError {
     IntegrityCheckFailed { reason: String },
     #[error("Storage error: {reason}. Ensure the directory exists, is writable, and has sufficient disk space.")]
     StorageError { reason: String },
+    #[error("Engine is suspended because the app is in the background. Call resume() when the app returns to the foreground.")]
+    Suspended,
 }
 
 // === Top-level functions exported to Swift ===
@@ -182,17 +187,16 @@ pub fn detect_device() -> DeviceInfo {
 
 /// Estimate peak memory usage for a GGUF model before loading.
 ///
-/// Reads only the GGUF header (fast, ~ms) and returns estimated peak
-/// memory in bytes using the calibrated multi-component model
-/// (weights + KV cache + activations + embedding inflation × 1.35 safety).
+/// Reads only the GGUF header (fast, ~ms) and returns the estimated peak
+/// footprint in bytes (load + generation to `context_length`). This is the
+/// same number the iOS load pre-flight gates on. The estimate is built from
+/// the model's structure: quantized weights (the token embedding stays
+/// quantized) + the load transient + RoPE + KV cache at `context_length` +
+/// scratch + tokenizer + runtime (see `memory_estimate`).
+/// Long-prompt prefill scratch is not included.
 #[uniffi::export]
 pub fn estimate_model_memory(model_path: String, context_length: u32) -> Result<u64, CrabInferError> {
-    let (info, emb_overhead) = engine::peek_model_metadata(&model_path, context_length)?;
-    let total_b = info.parameter_count as f32 / 1e9;
-    let active_b = info.active_parameter_count as f32 / 1e9;
-    Ok(memory_pressure::MemoryPressureManager::estimate_model_memory_corrected(
-        total_b, active_b, &info.quantization, context_length, emb_overhead,
-    ))
+    engine::estimate_model_need(&model_path, context_length).map(|(need, _)| need)
 }
 
 // === Model catalog functions exported to Swift ===
@@ -286,6 +290,15 @@ pub struct CrabInferEngine {
     inner: engine::CrabInferEngine,
 }
 
+// Not exported over FFI.
+impl CrabInferEngine {
+    /// Whether a cancel is pending (test/diagnostic aid, not part of the Swift API).
+    #[doc(hidden)]
+    pub fn cancel_pending(&self) -> bool {
+        self.inner.cancel_pending()
+    }
+}
+
 #[uniffi::export]
 impl CrabInferEngine {
     #[uniffi::constructor]
@@ -338,6 +351,40 @@ impl CrabInferEngine {
 
     pub fn is_model_loaded(&self) -> bool {
         self.inner.is_model_loaded()
+    }
+
+    /// Stop the running generation within at most a couple of tokens.
+    ///
+    /// Lock-free and safe to call from the main thread while a token is being
+    /// generated on another thread. The streaming loop then gets `None` from
+    /// `next_token` (and `complete` returns the text produced so far);
+    /// `last_stats` is set. A no-op when nothing is generating.
+    pub fn cancel(&self) {
+        self.inner.cancel()
+    }
+
+    /// Prepare for the app going to the background: cancel any generation,
+    /// wait up to `timeout_ms` for the in-flight forward pass to finish and
+    /// drain the Metal queue. Returns true if the engine went idle in time.
+    ///
+    /// Safe to call from the main thread while a token is being generated;
+    /// never blocks on the model lock. While suspended, `next_token`,
+    /// `complete` and `load_model` fail with `CrabInferError::Suspended`.
+    pub fn suspend(&self, timeout_ms: u32) -> bool {
+        self.inner.suspend(timeout_ms)
+    }
+
+    /// Lift the gate set by `suspend()` when the app returns to the
+    /// foreground. Safe to call from the main thread while a token is being
+    /// generated (it only flips atomic flags).
+    pub fn resume(&self) {
+        self.inner.resume()
+    }
+
+    /// Whether `suspend()` is in effect. Lock-free; safe to call from the
+    /// main thread while a token is being generated.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.is_suspended()
     }
 
     /// Register a listener for memory pressure changes.

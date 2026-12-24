@@ -257,7 +257,7 @@ fn guided_invariant(eng: &ServingEngineInner) -> std::result::Result<(), String>
 /// after every step.
 fn run(eng: &mut ServingEngineInner, h: &EngineHandle, reqs: &[Req]) -> Run {
     let n = reqs.len();
-    let mut rxs: Vec<Option<tokio::sync::mpsc::Receiver<_>>> = (0..n).map(|_| None).collect();
+    let mut rxs: Vec<Option<crate::serving::engine_loop::TokenReceiver>> = (0..n).map(|_| None).collect();
     let mut out = Out { tokens: vec![Vec::new(); n], finish: vec![None; n] };
     let mut top: Vec<Vec<Vec<(u32, f32)>>> = vec![Vec::new(); n];
     let (mut steps, mut mixed_steps) = (0, 0);

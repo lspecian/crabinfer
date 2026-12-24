@@ -117,6 +117,16 @@ pub enum AnthropicBlock {
     Unknown,
 }
 
+impl MessagesRequest {
+    /// Any `image` block in the messages (23-13: image input is served on
+    /// /v1/chat/completions; here an image would become the text `[image]`).
+    pub fn has_images(&self) -> bool {
+        self.messages.iter().any(|m| {
+            matches!(&m.content, AnthropicContent::Blocks(b) if b.iter().any(|x| matches!(x, AnthropicBlock::Image { .. })))
+        })
+    }
+}
+
 impl AnthropicContent {
     /// Deterministically flatten to plain text. Blocks are joined by "\n".
     ///
@@ -161,6 +171,7 @@ impl AnthropicMessage {
             tool_call_id: None,
             tool_calls: None,
             name: None,
+            reasoning_content: None,
         }
     }
 }

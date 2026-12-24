@@ -55,3 +55,6 @@ docs/build/*
 .mcp.json
 node_modules
 .planning/
+
+# Local candle override (copy of .cargo/config.toml.example)
+/.cargo/config.toml

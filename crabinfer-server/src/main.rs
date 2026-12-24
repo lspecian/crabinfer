@@ -244,6 +244,9 @@ struct Cli {
     // --auto-fit, --auto-fit-target-ctx (17-07)
     #[command(flatten)]
     autofit: crabinfer_server::autofit::AutofitArgs,
+    // 23-13: --mmproj, --max-image-pixels
+    #[command(flatten)]
+    vision: config::VisionArgs,
 
 }
 
@@ -340,6 +343,7 @@ async fn main() {
     cli.host_kv.apply(&mut overrides);
     // [17-07 autofit]
     cli.autofit.apply(&mut overrides);
+    cli.vision.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 
@@ -352,6 +356,13 @@ async fn main() {
     // Validate: model path is required (from TOML, env, or CLI)
     if server_config.model_path.is_empty() {
         eprintln!("Error: --model is required (or set 'model' in crabinfer.toml)");
+        std::process::exit(1);
+    }
+
+    // 23-08: a hybrid recurrent GGUF (qwen4exp) implies --serving; refused
+    // flags fail here, before any weight load.
+    if let Err(e) = crabinfer_server::resolve_hybrid_serving(&mut server_config) {
+        eprintln!("Error: {e}");
         std::process::exit(1);
     }
 

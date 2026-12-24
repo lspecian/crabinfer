@@ -56,6 +56,15 @@ pub static FA2_VARLEN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// suffix, mixed batches) through `gather_kv_quant`. Test/diagnostic counter.
 pub static KV_QUANT_MULTI_ROW_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of the per-sequence candle fallback in `gather_context` (a
+    /// backend without a native `gather_kv`) on this thread. Thread-local so
+    /// tests using mock backends on other test threads cannot disturb the
+    /// count; forward-level tests run the model on the test thread.
+    pub(crate) static GATHER_FALLBACK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 // ─── PagedAttentionLayer ──────────────────────────────────────────────────
 
 /// Shared attention layer that dispatches to paged attention for decode
@@ -171,6 +180,36 @@ impl PagedAttentionLayer {
             &k, ctx.positions, &self.cos, &self.sin,
             self.num_kv_heads, self.head_size, self.cos.dims()[1] * 2, self.rope_style,
         )?;
+        self.attend_roped(&q, &k, &v, ctx, layer_idx, allow_fa2)
+    }
+
+    /// [`Self::forward`] for Q/K that the caller already rotated (Qwen4 applies
+    /// its own partial / M-RoPE): `q` `[T, num_heads, head_size]`, `k`/`v`
+    /// `[T, num_kv_heads, head_size]`. Writes K/V to the paged cache and
+    /// attends exactly as `forward` does after its RoPE step.
+    pub(crate) fn forward_roped(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        ctx: &ForwardContext,
+        layer_idx: usize,
+    ) -> Result<Tensor> {
+        self.attend_roped(q, k, v, ctx, layer_idx, true)
+    }
+
+    /// Cache write + attention after RoPE (shared by `forward_impl` and
+    /// `forward_roped`).
+    fn attend_roped(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        ctx: &ForwardContext,
+        layer_idx: usize,
+        allow_fa2: bool,
+    ) -> Result<Tensor> {
+        let (q, k, v) = (q.clone(), k.clone(), v.clone());
         // K smoothing warmup calibration (13-06b): only during the startup
         // calibration prefill on this thread; never during serving or capture.
         if crate::serving::kv_smooth::calibrating() {
@@ -381,7 +420,7 @@ impl PagedAttentionLayer {
     /// Gather every sequence's context `[0, seq_lens[i])` from the paged
     /// cache as `[sum(seq_lens), Hkv, D]` in `out_dtype`.
     ///
-    /// Backends without a native `gather_kv` (Metal, test mocks) fall back to
+    /// Backends without a native `gather_kv` (test mocks) fall back to
     /// the per-sequence candle gather shared with DeepSeek MLA.
     fn gather_context(
         &self,
@@ -418,6 +457,8 @@ impl PagedAttentionLayer {
         ) {
             Ok(kv) => Ok(kv),
             Err(e) if e.to_string().contains("gather_kv not supported") => {
+                #[cfg(test)]
+                GATHER_FALLBACK_CALLS.with(|c| c.set(c.get() + 1));
                 let mut ks = Vec::with_capacity(ctx.seq_lens.len());
                 let mut vs = Vec::with_capacity(ctx.seq_lens.len());
                 for (i, &n) in ctx.seq_lens.iter().enumerate() {
@@ -959,6 +1000,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         layer
             .forward(
@@ -1186,6 +1229,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         let got = layer
             .forward(

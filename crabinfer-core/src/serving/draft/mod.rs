@@ -104,6 +104,10 @@ pub struct SpecConfig {
     pub max_num_batched_tokens: usize,
     /// Adaptive selector constants (`SpecMode::Auto`, 15-05).
     pub selector: SelectorConfig,
+    /// Sources `SpecMode::Auto` never uses (dropped in [`SpecRuntime::new`]).
+    /// Empty by default; the server sets `[Mtp]` on Metal, where MTP loses
+    /// its A/B against no speculation (22-05). `Fixed(kind)` ignores it.
+    pub auto_exclude: Vec<DraftKind>,
 }
 
 impl Default for SpecConfig {
@@ -116,6 +120,7 @@ impl Default for SpecConfig {
             max_verify_rows: 32,
             max_num_batched_tokens: 2048,
             selector: SelectorConfig::default(),
+            auto_exclude: Vec::new(),
         }
     }
 }
@@ -147,6 +152,10 @@ pub struct RowsMeta {
     pub query_start_loc: Vec<usize>,
     pub seq_lens: Vec<usize>,
     pub is_all_decode: bool,
+    /// Engine sequence per sequence entry (`query_start_loc` order). Empty
+    /// when the rows are not tied to engine sequences (draft-model batches);
+    /// otherwise one per entry. Callers push into it directly.
+    pub seq_ids: Vec<SeqId>,
 }
 
 impl RowsMeta {
@@ -198,16 +207,18 @@ impl RowsMeta {
             || self.query_start_loc.len() != n_seqs + 1
             || self.positions.len() != self.input_ids.len()
             || self.slots.len() != self.input_ids.len()
+            || !(self.seq_ids.is_empty() || self.seq_ids.len() == n_seqs)
         {
             candle_core::bail!(
-                "RowsMeta inconsistent: rows={} positions={} slots={} seqs={} ctx={} seq_lens={} qsl={}",
+                "RowsMeta inconsistent: rows={} positions={} slots={} seqs={} ctx={} seq_lens={} qsl={} seq_ids={}",
                 self.input_ids.len(),
                 self.positions.len(),
                 self.slots.len(),
                 n_seqs,
                 self.context_lens.len(),
                 self.seq_lens.len(),
-                self.query_start_loc.len()
+                self.query_start_loc.len(),
+                self.seq_ids.len()
             );
         }
         let cpu = &Device::Cpu;
@@ -234,6 +245,8 @@ impl RowsMeta {
             seq_lens: self.seq_lens.clone(),
             max_context_len: self.seq_lens.iter().copied().max().unwrap_or(0),
             is_all_decode: self.is_all_decode,
+            seq_ids: self.seq_ids.clone(),
+            token_ids: self.input_ids.clone(),
         })
     }
 
@@ -250,6 +263,12 @@ impl RowsMeta {
             out.seq_lens.push(self.seq_lens[r]);
             out.block_tables.push(self.block_tables[r].clone());
             out.query_start_loc.push(i + 1);
+            if let Some(&id) = self.seq_ids.get(r) {
+                out.seq_ids.push(id);
+            }
+        }
+        if out.seq_ids.len() != rows.len() {
+            out.seq_ids.clear();
         }
         out
     }
@@ -482,7 +501,19 @@ impl SpecRuntime {
     /// `Fixed(kind)` -> `FixedPolicy(kind)`; `Auto` -> [`DraftSelector`]
     /// (adaptive per-request source and depth); `Off` -> a policy that never
     /// drafts.
+    ///
+    /// Under `Auto`, sources listed in `config.auto_exclude` are dropped
+    /// first (no catch-up cost); if that removes MTP, the MTP gauge that
+    /// `MtpDraft::new` set is cleared.
     pub fn new(config: SpecConfig, sources: Vec<Box<dyn DraftSource>>, metrics: Arc<SpecMetrics>) -> Self {
+        let mut sources = sources;
+        if config.mode == SpecMode::Auto && !config.auto_exclude.is_empty() {
+            let had_mtp = sources.iter().any(|s| s.kind() == DraftKind::Mtp);
+            sources.retain(|s| !config.auto_exclude.contains(&s.kind()));
+            if had_mtp && !sources.iter().any(|s| s.kind() == DraftKind::Mtp) {
+                metrics.set_mtp_enabled(false);
+            }
+        }
         let policy: Box<dyn SourcePolicy> = match config.mode {
             SpecMode::Off => Box::new(FixedPolicy::new(DraftKind::None, 0)),
             SpecMode::Fixed(k) => Box::new(FixedPolicy::new(k, config.num_draft_tokens)),
@@ -1212,5 +1243,45 @@ mod tests {
         let all = |_: SeqId, _: DraftKind| Some(SkipReason::Logprobs);
         assert_eq!(rt.choose_ks(&[2], &all), vec![(DraftKind::None, 0)]);
         assert_eq!(metrics.snapshot().skipped(SkipReason::Logprobs), 1);
+    }
+
+    /// `--spec auto` with `auto_exclude = [Mtp]` (Metal, 22-05) drops the
+    /// MTP source before the policy sees it, and clears the gauge that
+    /// `MtpDraft::new` set. An explicit `--spec mtp` ignores the exclusion.
+    #[test]
+    fn auto_exclude_drops_mtp_source() {
+        let srcs = || -> Vec<Box<dyn DraftSource>> {
+            vec![Box::new(Fake(DraftKind::Ngram, 4)), Box::new(Fake(DraftKind::Mtp, 1))]
+        };
+        let metrics = Arc::new(SpecMetrics::new());
+        metrics.set_mtp_enabled(true); // as MtpDraft::new does in engine_loop
+        let cfg = SpecConfig { mode: SpecMode::Auto, auto_exclude: vec![DraftKind::Mtp], ..SpecConfig::default() };
+        let mut rt = SpecRuntime::new(cfg, srcs(), metrics.clone());
+        assert_eq!(rt.available(), vec![DraftKind::Ngram]);
+        assert!(rt.source_mut(DraftKind::Mtp).is_none());
+        assert!(!metrics.snapshot().mtp_enabled);
+        assert_ne!(rt.choose_ks(&[1], &|_, _| None)[0].0, DraftKind::Mtp);
+
+        // Explicit opt-in keeps MTP (and its gauge).
+        let metrics = Arc::new(SpecMetrics::new());
+        metrics.set_mtp_enabled(true);
+        let cfg = SpecConfig {
+            mode: SpecMode::Fixed(DraftKind::Mtp),
+            auto_exclude: vec![DraftKind::Mtp],
+            ..SpecConfig::default()
+        };
+        let mut rt = SpecRuntime::new(cfg, srcs(), metrics.clone());
+        assert_eq!(rt.available(), vec![DraftKind::Ngram, DraftKind::Mtp]);
+        assert!(metrics.snapshot().mtp_enabled);
+        assert_eq!(rt.choose_ks(&[1], &|_, _| None), vec![(DraftKind::Mtp, 1)]);
+
+        // Default config excludes nothing.
+        assert!(SpecConfig::default().auto_exclude.is_empty());
+        let metrics = Arc::new(SpecMetrics::new());
+        metrics.set_mtp_enabled(true);
+        let cfg = SpecConfig { mode: SpecMode::Auto, ..SpecConfig::default() };
+        let rt = SpecRuntime::new(cfg, srcs(), metrics.clone());
+        assert_eq!(rt.available(), vec![DraftKind::Ngram, DraftKind::Mtp]);
+        assert!(metrics.snapshot().mtp_enabled);
     }
 }

@@ -177,6 +177,23 @@ pub fn pinned_gauge_text() -> String {
     )
 }
 
+/// GPU memory gauges: weights taken by the load (startup), the Metal
+/// working-set limit (startup; 0 off Metal) and the live GPU allocation
+/// (Metal `currentAllocatedSize`, read without a sync; 0 off Metal).
+pub fn gpu_memory_gauge_text(weights_vram_bytes: u64, working_set_bytes: u64, allocated_bytes: u64) -> String {
+    format!(
+        "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 on CPU).\n\
+         # TYPE crabinfer_model_weights_vram_bytes gauge\n\
+         crabinfer_model_weights_vram_bytes {weights_vram_bytes}\n\
+         # HELP crabinfer_gpu_working_set_bytes Metal recommendedMaxWorkingSetSize used for the KV budget (0 off Metal).\n\
+         # TYPE crabinfer_gpu_working_set_bytes gauge\n\
+         crabinfer_gpu_working_set_bytes {working_set_bytes}\n\
+         # HELP crabinfer_gpu_allocated_bytes Live Metal GPU allocation, currentAllocatedSize (0 off Metal).\n\
+         # TYPE crabinfer_gpu_allocated_bytes gauge\n\
+         crabinfer_gpu_allocated_bytes {allocated_bytes}\n"
+    )
+}
+
 /// KV mode and bytes-per-block gauges (from the startup KvBudgetReport).
 pub fn kv_mode_gauge_text(kv_mode: &str, bytes_per_block: u64) -> String {
     format!(
@@ -338,6 +355,65 @@ pub fn fa2_varlen_gauge_text(calls: u64) -> String {
     )
 }
 
+/// Capability gauges (23-08, QWN4-05), emitted for every model so the gate
+/// and dashboards see 0/1 everywhere.
+pub fn model_features_text(f: &crate::state::ModelFeatures) -> String {
+    format!(
+        "# HELP crabinfer_hybrid_recurrent 1 if the model keeps recurrent state outside the paged KV cache (qwen4exp).\n\
+         # TYPE crabinfer_hybrid_recurrent gauge\n\
+         crabinfer_hybrid_recurrent {}\n\
+         # HELP crabinfer_prefix_cache_enabled 1 if the engine runs with the prefix cache on.\n\
+         # TYPE crabinfer_prefix_cache_enabled gauge\n\
+         crabinfer_prefix_cache_enabled {}\n\
+         # HELP crabinfer_spec_enabled 1 if speculative decoding is enabled (--spec resolves to anything but off).\n\
+         # TYPE crabinfer_spec_enabled gauge\n\
+         crabinfer_spec_enabled {}\n",
+        f.hybrid_recurrent as u8, f.prefix_cache_enabled as u8, f.spec_enabled as u8,
+    )
+}
+
+#[cfg(test)]
+mod model_features_tests {
+    use crate::state::ModelFeatures;
+
+    #[test]
+    fn hybrid_gate_metrics_render_three_gauges() {
+        let qwen4 = ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false, vision: false };
+        let t = super::model_features_text(&qwen4);
+        for (name, v) in [("crabinfer_hybrid_recurrent", 1), ("crabinfer_prefix_cache_enabled", 0), ("crabinfer_spec_enabled", 0)] {
+            assert!(t.contains(&format!("# HELP {name} ")), "{name} HELP\n{t}");
+            assert!(t.contains(&format!("# TYPE {name} gauge\n")), "{name} TYPE\n{t}");
+            assert!(t.contains(&format!("\n{name} {v}\n")), "{name} value\n{t}");
+        }
+        let dense = ModelFeatures { hybrid_recurrent: false, prefix_cache_enabled: true, spec_enabled: true, vision: false };
+        let t = super::model_features_text(&dense);
+        assert!(t.contains("crabinfer_hybrid_recurrent 0\n"));
+        assert!(t.contains("crabinfer_prefix_cache_enabled 1\n"));
+        assert!(t.contains("crabinfer_spec_enabled 1\n"));
+    }
+}
+
+/// Prometheus text for `crabinfer_preemptions_total` (20-03).
+pub fn preemptions_metric_text(preemptions: u64) -> String {
+    format!(
+        "# HELP crabinfer_preemptions_total Sequences preempted (blocks freed, recomputed on readmission).\n\
+         # TYPE crabinfer_preemptions_total counter\n\
+         crabinfer_preemptions_total {preemptions}\n"
+    )
+}
+
+#[cfg(test)]
+mod preemption_metrics_tests {
+    #[test]
+    fn metrics_exposes_preemptions_total() {
+        let t = super::preemptions_metric_text(7);
+        assert!(t.contains("# HELP crabinfer_preemptions_total "));
+        assert!(t.contains("# TYPE crabinfer_preemptions_total counter\n"));
+        assert!(t.contains("crabinfer_preemptions_total 7\n"));
+        assert!(super::preemptions_metric_text(0).contains("crabinfer_preemptions_total 0\n"));
+    }
+}
+
 pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     let m = &state.metrics;
     let requests_total = m.requests_total.load(Ordering::Relaxed);
@@ -373,6 +449,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     );
 
     out.push_str(&pinned_gauge_text());
+    // 23-08: capability gauges (every model, every slot state).
+    out.push_str(&model_features_text(&state.features()));
     // [17-07 autofit]
     out.push_str(&crate::autofit::metrics_text(&state));
 
@@ -428,11 +506,12 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                     b.budget_bytes
                 ));
                 out.push_str(&kv_mode_gauge_text(&b.kv_mode, b.bytes_per_block));
-                out.push_str(&format!(
-                    "# HELP crabinfer_model_weights_vram_bytes GPU memory taken by the model load, before the KV pool (0 off CUDA).\n\
-                     # TYPE crabinfer_model_weights_vram_bytes gauge\n\
-                     crabinfer_model_weights_vram_bytes {}\n",
-                    b.weights_vram_bytes
+                let gpu_allocated = crabinfer_core::serving::gpu_memory::device_allocated_bytes(&loaded.device)
+                    .unwrap_or(0) as u64;
+                out.push_str(&gpu_memory_gauge_text(
+                    b.weights_vram_bytes,
+                    b.device_working_set_bytes,
+                    gpu_allocated,
                 ));
             }
             out.push_str(&format!(
@@ -479,6 +558,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
                 &state.host_ram.snapshot(),
                 c.prompt_tokens_computed,
             ));
+            // Recompute preemptions (20-03; retired + live across unloads).
+            out.push_str(&preemptions_metric_text(c.preemptions));
             // FA2 varlen prefill calls (13-01 counter; 0 without flash-attn).
             out.push_str(&fa2_varlen_gauge_text(
                 crabinfer_core::serving::models::attention::FA2_VARLEN_CALLS
@@ -885,7 +966,10 @@ mod offload_metrics_tests {
     }
 }
 
-const MOE_EXECUTOR_LABELS: [&str; 5] = ["per_token", "grouped", "fused_half", "indexed_w4a16", "offloaded"];
+/// One label per `ExecutorKind::ALL` entry, in the same order (the array
+/// length is checked at compile time).
+const MOE_EXECUTOR_LABELS: [&str; crabinfer_core::serving::models::moe::ExecutorKind::ALL.len()] =
+    ["per_token", "grouped", "fused_half", "indexed_w4a16", "offloaded", "indexed_gguf"];
 
 /// Prometheus text for the MoE counters (12-06, MOE-07).
 fn moe_metrics_text(m: &crabinfer_core::serving::engine_loop::MoeMetricsSnapshot) -> String {
@@ -938,6 +1022,24 @@ mod moe_metrics_tests {
         // Labels line up with ExecutorKind::ALL.
         assert_eq!(ExecutorKind::ALL[1], ExecutorKind::Grouped);
         assert_eq!(ExecutorKind::ALL[3], ExecutorKind::IndexedW4A16);
+        assert_eq!(ExecutorKind::ALL[5], ExecutorKind::IndexedGguf);
+        assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"indexed_gguf\"} 0\n"));
+    }
+
+    #[test]
+    fn moe_labels_cover_all_executors() {
+        assert_eq!(MOE_EXECUTOR_LABELS.len(), ExecutorKind::ALL.len());
+        // Every label is distinct, and the IndexedGguf slot carries "indexed_gguf".
+        let mut seen = std::collections::HashSet::new();
+        for l in MOE_EXECUTOR_LABELS {
+            assert!(seen.insert(l), "duplicate MoE executor label {l}");
+        }
+        let idx = crabinfer_core::serving::engine_loop::moe_kind_index(ExecutorKind::IndexedGguf);
+        assert_eq!(MOE_EXECUTOR_LABELS[idx], "indexed_gguf");
+        let mut m = MoeMetricsSnapshot::default();
+        m.executor_calls[idx] = 48;
+        let t = moe_metrics_text(&m);
+        assert!(t.contains("crabinfer_moe_executor_calls_total{executor=\"indexed_gguf\"} 48\n"));
     }
 }
 
@@ -965,6 +1067,24 @@ mod kv_mode_tests {
         assert!(t.contains("crabinfer_kv_cache_dtype{dtype=\"int8\"} 1\n"), "{t}");
         assert!(t.contains("# TYPE crabinfer_kv_bytes_per_block gauge"));
         assert!(t.contains("crabinfer_kv_bytes_per_block 4352\n"), "{t}");
+    }
+
+    #[test]
+    fn metrics_exposes_gpu_memory_gauges() {
+        let t = gpu_memory_gauge_text(1 << 30, 96 << 30, 3 << 30);
+        for name in ["crabinfer_model_weights_vram_bytes", "crabinfer_gpu_working_set_bytes", "crabinfer_gpu_allocated_bytes"] {
+            assert!(t.contains(&format!("# HELP {name} ")), "{name}\n{t}");
+            assert!(t.contains(&format!("# TYPE {name} gauge\n")), "{name}\n{t}");
+        }
+        assert!(t.contains("crabinfer_model_weights_vram_bytes 1073741824\n"), "{t}");
+        assert!(t.contains("crabinfer_gpu_working_set_bytes 103079215104\n"), "{t}");
+        assert!(t.contains("crabinfer_gpu_allocated_bytes 3221225472\n"), "{t}");
+        assert!(t.contains("(0 on CPU)"), "{t}");
+        assert!(!t.contains("0 off CUDA"), "{t}");
+        // Off Metal both new series render as 0 (stable scrapes).
+        let cpu = gpu_memory_gauge_text(0, 0, 0);
+        assert!(cpu.contains("crabinfer_gpu_working_set_bytes 0\n"));
+        assert!(cpu.contains("crabinfer_gpu_allocated_bytes 0\n"));
     }
 }
 

@@ -337,8 +337,9 @@ impl CudaGraphExecHandle {
         }
 
         let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        // cudarc 0.19.10 binds this C enum as a newtype struct.
         let flags = sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
-            as u64;
+            .0 as u64;
         if let Err(e) = cu_check(
             unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, flags) },
             "cuGraphInstantiate",
