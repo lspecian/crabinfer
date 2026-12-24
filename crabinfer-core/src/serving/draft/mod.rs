@@ -152,6 +152,10 @@ pub struct RowsMeta {
     pub query_start_loc: Vec<usize>,
     pub seq_lens: Vec<usize>,
     pub is_all_decode: bool,
+    /// Engine sequence per sequence entry (`query_start_loc` order). Empty
+    /// when the rows are not tied to engine sequences (draft-model batches);
+    /// otherwise one per entry. Callers push into it directly.
+    pub seq_ids: Vec<SeqId>,
 }
 
 impl RowsMeta {
@@ -203,16 +207,18 @@ impl RowsMeta {
             || self.query_start_loc.len() != n_seqs + 1
             || self.positions.len() != self.input_ids.len()
             || self.slots.len() != self.input_ids.len()
+            || !(self.seq_ids.is_empty() || self.seq_ids.len() == n_seqs)
         {
             candle_core::bail!(
-                "RowsMeta inconsistent: rows={} positions={} slots={} seqs={} ctx={} seq_lens={} qsl={}",
+                "RowsMeta inconsistent: rows={} positions={} slots={} seqs={} ctx={} seq_lens={} qsl={} seq_ids={}",
                 self.input_ids.len(),
                 self.positions.len(),
                 self.slots.len(),
                 n_seqs,
                 self.context_lens.len(),
                 self.seq_lens.len(),
-                self.query_start_loc.len()
+                self.query_start_loc.len(),
+                self.seq_ids.len()
             );
         }
         let cpu = &Device::Cpu;
@@ -239,6 +245,8 @@ impl RowsMeta {
             seq_lens: self.seq_lens.clone(),
             max_context_len: self.seq_lens.iter().copied().max().unwrap_or(0),
             is_all_decode: self.is_all_decode,
+            seq_ids: self.seq_ids.clone(),
+            token_ids: self.input_ids.clone(),
         })
     }
 
@@ -255,6 +263,12 @@ impl RowsMeta {
             out.seq_lens.push(self.seq_lens[r]);
             out.block_tables.push(self.block_tables[r].clone());
             out.query_start_loc.push(i + 1);
+            if let Some(&id) = self.seq_ids.get(r) {
+                out.seq_ids.push(id);
+            }
+        }
+        if out.seq_ids.len() != rows.len() {
+            out.seq_ids.clear();
         }
         out
     }

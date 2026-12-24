@@ -335,6 +335,8 @@ mod cuda_tests {
             is_all_decode: n == 1 && start_pos > 0,
             backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         model.forward(&inp.ids, &ctx).unwrap()
     }
@@ -460,6 +462,8 @@ mod cuda_tests {
                     is_all_decode: true,
                     backend: backend.as_ref(),
                     kv_quant: None,
+                    seq_ids: None,
+                    token_ids: None,
                 };
                 model.forward(&bufs.ids, &ctx)
             };
@@ -904,6 +908,8 @@ mod cuda_tests {
                     is_all_decode: false,
                     backend: backend.as_ref(),
                     kv_quant: None,
+                    seq_ids: None,
+                    token_ids: None,
                 };
                 layer
                     .forward_impl(
@@ -1286,6 +1292,8 @@ mod cuda_tests {
                     is_all_decode: false,
                     backend: backend.as_ref(),
                     kv_quant: Some(KvQuantView::new(KvQuantMode::Int8, &scales)),
+                    seq_ids: None,
+                    token_ids: None,
                 };
                 layer
                     .forward_impl(
@@ -1874,6 +1882,8 @@ pub(crate) mod context_prefill {
                     is_all_decode: n == 1 && start > 0,
                     backend: backend.as_ref(),
                     kv_quant: None,
+                    seq_ids: None,
+                    token_ids: None,
                 };
                 let logits = model.forward(&ids_t, &ctx).unwrap();
                 let l: Vec<Vec<f32>> = logits.to_dtype(DType::F32).unwrap().to_vec2().unwrap();
@@ -2100,6 +2110,8 @@ pub(crate) mod int8 {
             is_all_decode,
             backend,
             kv_quant: kv.view(),
+            seq_ids: None,
+            token_ids: None,
         }
     }
 

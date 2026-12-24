@@ -54,6 +54,7 @@ pub fn run(
     host_kv: config::HostKvArgs,
     // [17-07 autofit]
     autofit: crabinfer_server::autofit::AutofitArgs,
+    vision: config::VisionArgs,
 ) {
     // 1. Load TOML config
     let toml_cfg = match config::load_config(config_path.map(Path::new)) {
@@ -126,6 +127,7 @@ pub fn run(
     host_kv.apply(&mut overrides);
     // [17-07 autofit]
     autofit.apply(&mut overrides);
+    vision.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 
@@ -138,6 +140,14 @@ pub fn run(
     // Validate
     if server_config.model_path.is_empty() {
         eprintln!("Error: --model is required (or set 'model' in crabinfer.toml)");
+        std::process::exit(1);
+    }
+
+    // 23-08: read the GGUF arch from the header; a hybrid recurrent model
+    // (qwen4exp) implies --serving and refused flags fail here, before the
+    // --serving-dependent checks below and before any weight load.
+    if let Err(e) = crabinfer_server::resolve_hybrid_serving(&mut server_config) {
+        eprintln!("Error: {e}");
         std::process::exit(1);
     }
 

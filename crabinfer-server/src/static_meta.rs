@@ -51,11 +51,26 @@ pub fn resolve_static_meta(cfg: &ServerConfig) -> Result<StaticModelMeta, String
     } else {
         cfg.max_model_len.unwrap_or(native_max)
     };
+    // 23-08: the same hybrid overrides the loader applies (prefix cache and
+    // speculation off for qwen4exp), so /metrics agrees before the first load.
+    let features = {
+        let hybrid_arch = if is_safetensors { None } else { crate::gguf_architecture(path) }
+            .filter(|a| crate::is_hybrid_arch(a));
+        let mut eff = cfg.clone();
+        if let Some(a) = hybrid_arch.as_deref() {
+            crate::check_hybrid_serving_flags(cfg, a)?.apply(&mut eff);
+        }
+        let mut f = crate::state::ModelFeatures::from_config(&eff, hybrid_arch.is_some());
+        // 23-13: the loader loads the mmproj resolve_mmproj picks.
+        f.vision = crate::resolve_mmproj(cfg)?.is_some();
+        f
+    };
     Ok(StaticModelMeta {
         model_id,
         tokenizer: Some(Arc::new(CachedTokenizer::new(tokenizer, TOKENIZER_CACHE))),
         chat_template_arch: arch,
         max_model_len,
+        features,
     })
 }
 

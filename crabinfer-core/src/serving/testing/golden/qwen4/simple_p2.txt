@@ -1,0 +1,5 @@
+The capital of France is Paris. The capital of France is not London. Therefore, the capital of France is not London.
+
+This is a valid deductive argument. It follows the logical form of **modus tollens** (or more precisely, a simple syllogism):
+
+1. Paris is the capital of France. (If something

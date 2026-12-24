@@ -4,6 +4,7 @@ mod cmd_bench;
 mod cmd_chat;
 mod cmd_connect; // [17-08 connect]
 mod cmd_info;
+mod cmd_inproc;
 mod cmd_mcp;
 mod cmd_models;
 mod cmd_run;
@@ -61,6 +62,29 @@ enum Commands {
         /// Stream tokens as they are generated
         #[arg(long)]
         stream: bool,
+
+        /// Qwen4 models: apply the chat template to --prompt (one user message)
+        /// instead of completing it as raw text
+        #[arg(long)]
+        chat: bool,
+
+        /// Qwen4 models: reasoning effort, one of xhigh, high, low, off
+        /// (none = off, medium = high). Default high. Ignored for other models.
+        #[arg(long, value_name = "EFFORT")]
+        reasoning_effort: Option<String>,
+
+        /// Qwen4 models: do not print the reasoning (thinking) text
+        #[arg(long)]
+        hide_reasoning: bool,
+
+        /// Attach an image (png, jpeg, webp) to the prompt; repeatable.
+        /// Implies --chat. Needs a vision model (Qwen4 with its mmproj).
+        #[arg(long = "image", value_name = "PATH")]
+        images: Vec<std::path::PathBuf>,
+
+        // 23-13: --mmproj, --max-image-pixels
+        #[command(flatten)]
+        vision: crabinfer_server::config::VisionArgs,
     },
 
     /// Interactive chat REPL
@@ -84,6 +108,19 @@ enum Commands {
         /// Force CPU-only (skip Metal)
         #[arg(long)]
         cpu: bool,
+
+        /// Qwen4 models: reasoning effort, one of xhigh, high, low, off
+        /// (none = off, medium = high). Default high. Ignored for other models.
+        #[arg(long, value_name = "EFFORT")]
+        reasoning_effort: Option<String>,
+
+        /// Qwen4 models: do not print the reasoning (thinking) text
+        #[arg(long)]
+        hide_reasoning: bool,
+
+        // 23-13: --mmproj, --max-image-pixels (images: /image PATH in the REPL)
+        #[command(flatten)]
+        vision: crabinfer_server::config::VisionArgs,
     },
 
     /// Run CPU vs Metal benchmarks
@@ -326,6 +363,9 @@ enum Commands {
         // --auto-fit, --auto-fit-target-ctx (17-07)
         #[command(flatten)]
         autofit: crabinfer_server::autofit::AutofitArgs,
+        // 23-13: --mmproj, --max-image-pixels
+        #[command(flatten)]
+        vision: crabinfer_server::config::VisionArgs,
 
     },
     // [17-08 connect]
@@ -432,9 +472,11 @@ enum McpAction {
 }
 
 fn main() {
+    // Logs go to stderr so `run` / `chat` keep stdout for the model's text.
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
@@ -453,14 +495,36 @@ fn main() {
             context_length,
             cpu,
             stream,
-        } => cmd_run::run(&model, &prompt, max_tokens, temperature, top_p, context_length, cpu, stream),
+            chat,
+            reasoning_effort,
+            hide_reasoning,
+            images,
+            vision,
+        } => cmd_run::run(
+            &model,
+            &prompt,
+            max_tokens,
+            temperature,
+            top_p,
+            context_length,
+            cpu,
+            stream,
+            chat,
+            reasoning_effort.as_deref(),
+            hide_reasoning,
+            &images,
+            &vision,
+        ),
         Commands::Chat {
             model,
             max_tokens,
             temperature,
             context_length,
             cpu,
-        } => cmd_chat::run(&model, max_tokens, temperature, context_length, cpu),
+            reasoning_effort,
+            hide_reasoning,
+            vision,
+        } => cmd_chat::run(&model, max_tokens, temperature, context_length, cpu, reasoning_effort.as_deref(), hide_reasoning, &vision),
         Commands::Bench {
             model,
             prompt,
@@ -557,7 +621,7 @@ fn main() {
             host_kv,
             // [17-07 autofit]
             autofit,
-
+            vision,
         } => cmd_serve::run(
             config.as_deref(),
             model.as_deref(),
@@ -601,7 +665,7 @@ fn main() {
             host_kv,
             // [17-07 autofit]
             autofit,
-
+            vision,
         ),
         // [17-08 connect]
         Commands::Connect(args) => std::process::exit(cmd_connect::run(args)),

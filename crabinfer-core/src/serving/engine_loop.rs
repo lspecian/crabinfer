@@ -58,6 +58,9 @@ pub struct GeneratedToken {
     pub logprob: Option<f32>,
     /// Top log probabilities at this position (if top_logprobs requested).
     pub top_logprobs: Option<Vec<TokenLogprob>>,
+    /// With `finish_reason == Error`: the reason, when the engine has one
+    /// for the client (e.g. image input refused by the model, 23-12).
+    pub error: Option<String>,
 }
 
 /// Receiver of one request's token stream ([`EngineHandle::submit`]).
@@ -388,6 +391,9 @@ pub enum EngineError {
         prompt_tokens: usize,
         max_model_len: usize,
     },
+    /// The request is malformed (e.g. image spans outside the prompt).
+    /// Servers map this to HTTP 400.
+    InvalidRequest(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -400,6 +406,7 @@ impl std::fmt::Display for EngineError {
                 "This model's maximum context length is {max_model_len} tokens. However, your \
                  request has {prompt_tokens} input tokens. Please reduce the length of the input."
             ),
+            EngineError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
         }
     }
 }
@@ -747,7 +754,7 @@ impl EngineHandle {
         tokenizer: Tokenizer,
         eos_token_id: u32,
         device: Device,
-        config: ServingEngineConfig,
+        mut config: ServingEngineConfig,
         spec: Option<SpecSetup>,
     ) -> CandleResult<(ServingEngineInner, Self)> {
         // 20-03: on Metal the "host" KV tier would copy blocks within the same
@@ -758,6 +765,34 @@ impl EngineHandle {
                 "host KV tier is not supported on Metal (unified memory); preemption recomputes instead"
                     .into(),
             ));
+        }
+
+        // 23-08 (QWN4-05), defence in depth for callers other than the server:
+        // a hybrid recurrent model keeps state the KV blocks do not carry, so
+        // a prefix-cache hit, a draft rollback or a swapped/restored block
+        // would silently corrupt it. Speculation and the host tier are
+        // refused; the prefix cache is forced off (the default config has it on).
+        if model.is_hybrid_recurrent() {
+            if let Some(s) = spec.as_ref().filter(|s| s.config.mode != SpecMode::Off || s.draft.is_some()) {
+                return Err(candle_core::Error::Msg(format!(
+                    "speculative decoding is not supported for hybrid recurrent models (spec mode {:?}): draft rollback \
+                     needs recurrent-state snapshots (QWN4-09)",
+                    s.config.mode
+                )));
+            }
+            if config.host_kv.is_some() {
+                return Err(candle_core::Error::Msg(
+                    "the host KV tier is not supported for hybrid recurrent models: restored KV blocks would not \
+                     carry the recurrent state (QWN4-05)"
+                        .into(),
+                ));
+            }
+            if config.enable_prefix_cache {
+                tracing::warn!(
+                    "hybrid recurrent model: prefix cache forced off (the recurrent state is not cached with KV blocks, QWN4-09)"
+                );
+                config.enable_prefix_cache = false;
+            }
         }
 
         // Extract the embedding table before the model is moved into the
@@ -1173,6 +1208,7 @@ impl EngineHandle {
             guided_cache_size: guided_cache_size.clone(),
             moe_metrics: moe_metrics.clone(),
             poisoned: std::collections::HashSet::new(),
+            mm_attached: std::collections::HashSet::new(),
             host_kv,
             prompt_tokens_computed: prompt_tokens_computed.clone(),
             _live: live.clone(),
@@ -1297,8 +1333,26 @@ impl EngineHandle {
     pub fn submit(
         &self,
         prompt_tokens: Vec<u32>,
-        mut sampling_params: SamplingParams,
+        sampling_params: SamplingParams,
     ) -> Result<TokenReceiver, EngineError> {
+        self.submit_with_multimodal(prompt_tokens, sampling_params, None)
+    }
+
+    /// [`submit`](Self::submit) with the request's images (23-12):
+    /// `prompt_tokens` already carries the expanded `<|image_pad|>` runs at
+    /// the images' spans. Spans outside the prompt (or overlapping) are
+    /// [`EngineError::InvalidRequest`]; a model that cannot take images
+    /// finishes the request with `FinishReason::Error` and the model's
+    /// message in [`GeneratedToken::error`].
+    pub fn submit_with_multimodal(
+        &self,
+        prompt_tokens: Vec<u32>,
+        mut sampling_params: SamplingParams,
+        multimodal: Option<Arc<crate::serving::models::MultimodalInput>>,
+    ) -> Result<TokenReceiver, EngineError> {
+        if let Some(mm) = &multimodal {
+            mm.check_spans(prompt_tokens.len()).map_err(EngineError::InvalidRequest)?;
+        }
         if prompt_tokens.len() >= self.max_model_len {
             return Err(EngineError::PromptTooLong {
                 prompt_tokens: prompt_tokens.len(),
@@ -1330,6 +1384,7 @@ impl EngineHandle {
             sampling_params,
             token_sender: tx,
             in_flight: Some(in_flight),
+            multimodal,
         };
         self.request_tx
             .send(request)
@@ -1691,6 +1746,8 @@ struct EngineRequest {
     token_sender: TokenSender,
     /// In-flight slot, released when this request finishes.
     in_flight: Option<InFlightGuard>,
+    /// The request's images (23-12).
+    multimodal: Option<Arc<crate::serving::models::MultimodalInput>>,
 }
 
 /// One `EngineHandle::submit` admission slot. Dropping it decrements the
@@ -1726,6 +1783,11 @@ pub(crate) struct BatchInput {
     pub(crate) max_context_len: usize,
     /// Whether all sequences are in decode mode (1 token each).
     pub(crate) is_all_decode: bool,
+    /// Engine sequence per `query_start_loc` segment (empty when the batch
+    /// is not tied to engine sequences, e.g. draft-model forwards).
+    pub(crate) seq_ids: Vec<SeqId>,
+    /// Host copy of `input_ids`.
+    pub(crate) token_ids: Vec<u32>,
 }
 
 impl BatchInput {
@@ -1750,6 +1812,8 @@ impl BatchInput {
             is_all_decode: self.is_all_decode,
             backend,
             kv_quant: None,
+            seq_ids: (!self.seq_ids.is_empty()).then_some(&self.seq_ids[..]),
+            token_ids: Some(&self.token_ids),
         }
     }
 }
@@ -1914,6 +1978,9 @@ pub(crate) struct ServingEngineInner {
     /// forward (filled by `forward_target`, consumed by sampling and by
     /// `register_completed_blocks_guarded`).
     poisoned: std::collections::HashSet<SeqId>,
+    /// Image sequences attached to the model for their current run (23-12):
+    /// cleared on preemption (the restart re-attaches) and on finish.
+    mm_attached: std::collections::HashSet<SeqId>,
     /// Host KV tier (16-04): one tier per engine (per worker). With
     /// `--workers N` each worker owns a tier sized budget/N; chosen over one
     /// pool-wide tier so there are no cross-worker stream invariants, at the
@@ -2038,7 +2105,7 @@ impl ServingEngineInner {
         }
 
         // 4. Run one scheduling step
-        let output = self.scheduler.schedule();
+        let mut output = self.scheduler.schedule();
 
         // Update KV cache usage metrics
         let total = self.scheduler.num_total_blocks();
@@ -2070,6 +2137,14 @@ impl ServingEngineInner {
                 .fetch_add(output.preempted.len() as u64, Ordering::Relaxed);
         }
 
+        // Preempted sequences lose their KV and restart from position 0, so
+        // any per-sequence model state (hybrid recurrent models) is invalid.
+        // Swap-out preemption reports here too; hybrid models refuse swap.
+        for &seq_id in &output.preempted {
+            self.model.release_sequence(seq_id);
+            self.mm_attached.remove(&seq_id);
+        }
+
         // Preempted sequences lose their KV; reset every draft source.
         if let Some(rt) = &mut self.spec_runtime {
             for &seq_id in &output.preempted {
@@ -2080,6 +2155,10 @@ impl ServingEngineInner {
         // 5. Clean up finished sequences (also when nothing else is
         // scheduled: the last sequence's cleanup used to be skipped).
         self.handle_finished(&output);
+
+        // 5b. Images (23-12): attach before a sequence's position-0 chunk
+        // (admission and every recompute restart); refused ones leave the batch.
+        self.attach_multimodal_inputs(&mut output);
 
         if output.is_empty() {
             if blocking {
@@ -2138,6 +2217,7 @@ impl ServingEngineInner {
                         finish_reason: Some(FinishReason::Error),
                         logprob: None,
                         top_logprobs: None,
+                        error: Some(format!("forward pass failed: {e}")),
                     });
                 }
                 self.guided_states.remove(&sched.seq_id);
@@ -2322,7 +2402,7 @@ impl ServingEngineInner {
             self.finish_offload_request(seq_id, true);
         }
         if let Some(rs) = self.token_senders.get_mut(&seq_id) {
-            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
+            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs, error: None };
             if finish_reason.is_some() {
                 // Slot released before the client sees finish_reason; the
                 // state itself is removed by handle_finished next step.
@@ -2445,12 +2525,28 @@ impl ServingEngineInner {
 
     /// Add a single request to the scheduler.
     fn add_request(&mut self, req: EngineRequest) {
+        // Images never go through speculation (23-12): hybrid models refuse
+        // a spec runtime at build, so this only guards other models.
+        if req.multimodal.is_some() && self.spec_active() {
+            let mut rs = RequestState { sender: req.token_sender, in_flight: req.in_flight };
+            rs.send_final(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+                error: Some("image input is not supported with speculative decoding (start the server with --spec off)".into()),
+            });
+            return;
+        }
         // Extract guided constraint before moving sampling_params into scheduler
         let guided_constraint = req.sampling_params.guided_constraint.clone();
 
         let seq_id = self
             .scheduler
             .add_request(req.prompt_tokens, req.sampling_params);
+        if let Some(seq) = self.scheduler.get_sequence_mut(seq_id) {
+            seq.multimodal = req.multimodal;
+        }
         self.token_senders.insert(seq_id, RequestState {
             sender: req.token_sender,
             in_flight: req.in_flight,
@@ -2510,6 +2606,9 @@ impl ServingEngineInner {
             if let Some(rt) = &mut self.spec_runtime {
                 rt.on_remove(seq_id);
             }
+            // Waiting/swapped cancellations never reach `output.finished`;
+            // running ones do and are released again there (idempotent).
+            self.model.release_sequence(seq_id);
         }
     }
 
@@ -2528,6 +2627,10 @@ impl ServingEngineInner {
             if let Some(rt) = &mut self.spec_runtime {
                 rt.on_remove(seq_id);
             }
+
+            // Drop per-sequence model state (finish, error or abort).
+            self.model.release_sequence(seq_id);
+            self.mm_attached.remove(&seq_id);
 
             tracing::debug!("Sequence {seq_id} cleaned up");
         }
@@ -2827,6 +2930,8 @@ impl ServingEngineInner {
             is_all_decode: true,
             backend: self.backend.as_ref(),
             kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            seq_ids: None,
+            token_ids: None,
         };
 
         let _logits = self.model.forward(&input_ids, &ctx)?;
@@ -2909,6 +3014,8 @@ impl ServingEngineInner {
             is_all_decode: true,
             backend: self.backend.as_ref(),
             kv_quant: target_kv_quant(self.kv_quant_mode, &self.kv_scales, &self.kv_k_smooth),
+            seq_ids: None,
+            token_ids: None,
         };
 
         let forward_result = self.model.forward(&input_ids, &ctx);
@@ -2975,6 +3082,7 @@ impl ServingEngineInner {
         let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(num_seqs);
         let mut max_context_len: usize = 0;
         let mut is_all_decode = true;
+        let mut seq_ids: Vec<SeqId> = Vec::with_capacity(num_seqs);
 
         let kv_cache = self.scheduler.kv_cache();
 
@@ -3025,6 +3133,7 @@ impl ServingEngineInner {
             seq_lens.push(ctx_len);
             arena_context_lens[seq_idx] = ctx_len as u32;
             block_tables.push(table);
+            seq_ids.push(sched.seq_id);
 
             token_offset += sched.num_tokens;
             seq_idx += 1;
@@ -3045,7 +3154,8 @@ impl ServingEngineInner {
         // NOTE: These to_device() calls are outside the capture region and are fine —
         // data originates on CPU (arena slices). We create tensors from Rust Vecs,
         // then transfer to the model's device via H2D copy.
-        let ids_i64: Vec<i64> = arena_input_ids[..token_offset].iter().map(|&x| x as i64).collect();
+        let token_ids: Vec<u32> = arena_input_ids[..token_offset].to_vec();
+        let ids_i64: Vec<i64> = token_ids.iter().map(|&x| x as i64).collect();
         let input_ids = Tensor::new(ids_i64.as_slice(), &Device::Cpu)?.to_device(&self.device)?;
 
         let pos_i64: Vec<i64> = arena_positions[..token_offset].iter().map(|&x| x as i64).collect();
@@ -3072,6 +3182,8 @@ impl ServingEngineInner {
             seq_lens,
             max_context_len,
             is_all_decode,
+            seq_ids,
+            token_ids,
         })
     }
 
@@ -3230,12 +3342,79 @@ impl ServingEngineInner {
                 finish_reason: Some(FinishReason::Error),
                 logprob: None,
                 top_logprobs: None,
+                error: Some(reason.to_string()),
             });
         }
         self.guided_states.remove(&seq_id);
         if let Some(rt) = &mut self.spec_runtime {
             rt.on_remove(seq_id);
         }
+    }
+
+    /// Attach each scheduled image sequence's images to the model before its
+    /// position-0 chunk runs (first admission and every recompute restart,
+    /// `ModelRunner::attach_multimodal`). A refusal (no vision tower, a
+    /// model without image support, bad image data) or a restart past
+    /// position 0 (a reused cached prefix would skip the image) finishes the
+    /// sequence with `FinishReason::Error` and the message, and drops it from
+    /// this step's batch.
+    fn attach_multimodal_inputs(&mut self, output: &mut SchedulerOutput) {
+        let mut failed: Vec<(SeqId, String)> = Vec::new();
+        for sched in &output.scheduled {
+            let Some(seq) = self.scheduler.get_sequence(sched.seq_id) else { continue };
+            let Some(mm) = seq.multimodal.clone() else { continue };
+            if self.mm_attached.contains(&sched.seq_id) {
+                continue;
+            }
+            debug_assert!(!self.spec_active(), "image request scheduled with a speculative runtime");
+            let start = seq.num_computed_tokens();
+            if start != 0 {
+                failed.push((
+                    sched.seq_id,
+                    format!("image request resumed at position {start} without its images (cached prefixes cannot carry image embeddings)"),
+                ));
+                continue;
+            }
+            match self.model.attach_multimodal(sched.seq_id, mm) {
+                Ok(()) => {
+                    self.mm_attached.insert(sched.seq_id);
+                }
+                Err(e) => failed.push((sched.seq_id, e.to_string())),
+            }
+        }
+        if failed.is_empty() {
+            return;
+        }
+        for (seq_id, msg) in &failed {
+            self.fail_request(*seq_id, msg);
+        }
+        output.scheduled.retain(|s| !failed.iter().any(|(id, _)| *id == s.seq_id));
+    }
+
+    /// Finish a live sequence with `FinishReason::Error` before its forward,
+    /// sending `msg` to the client. Idempotent.
+    fn fail_request(&mut self, seq_id: SeqId, msg: &str) {
+        let live = self.scheduler.get_sequence(seq_id).is_some_and(|s| !s.is_finished());
+        if !live {
+            return;
+        }
+        tracing::warn!("Sequence {seq_id} failed: {msg}");
+        self.scheduler.finish_sequence(seq_id, FinishReason::Error);
+        if let Some(mut rs) = self.token_senders.remove(&seq_id) {
+            rs.send_final(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+                error: Some(msg.to_string()),
+            });
+        }
+        self.guided_states.remove(&seq_id);
+        if let Some(rt) = &mut self.spec_runtime {
+            rt.on_remove(seq_id);
+        }
+        self.model.release_sequence(seq_id);
+        self.mm_attached.remove(&seq_id);
     }
 
     /// Sample a token for each sequence and send results to clients.
@@ -3608,6 +3787,13 @@ pub(crate) fn check_kv_quant_supported(
     kv_quant_device_rule(mode, kind)?;
     if !model.supports_quantized_kv() {
         let c = model.config();
+        if model.is_hybrid_recurrent() {
+            return Err(format!(
+                "--kv {mode} is not supported for this hybrid recurrent model (qwen4exp: recurrent state outside \
+                 the paged KV cache, {} attention KV layers; quantized KV not validated, QWN4-05); use --kv auto",
+                c.num_layers,
+            ));
+        }
         return Err(format!(
             "--kv {mode} is not supported for this model architecture ({} layers, {} kv heads, \
              head_size {}): this model does not route through PagedAttentionLayer quant dispatch \
@@ -3887,6 +4073,8 @@ mod tests {
             seq_lens: vec![3],
             max_context_len: 3,
             is_all_decode: false,
+            seq_ids: Vec::new(),
+            token_ids: Vec::new(),
         };
 
         let kv_caches = allocate_kv_caches(1, 4, 8, 128, BLOCK_SIZE, DType::F32, &device).unwrap();
@@ -3923,6 +4111,8 @@ mod tests {
             seq_lens: vec![11, 6],
             max_context_len: 11,
             is_all_decode: true,
+            seq_ids: Vec::new(),
+            token_ids: Vec::new(),
         };
 
         let kv_caches = allocate_kv_caches(1, 4, 8, 128, BLOCK_SIZE, DType::F32, &device).unwrap();
@@ -3943,6 +4133,7 @@ mod tests {
             finish_reason: Some(FinishReason::EndOfSequence),
             logprob: None,
             top_logprobs: None,
+            error: None,
         };
         let s = format!("{:?}", token);
         assert!(s.contains("42"));
@@ -4453,8 +4644,18 @@ mod tests {
 mod moe_guard_tests;
 
 #[cfg(all(test, feature = "test-fixtures"))]
+#[path = "engine_loop_state_tests.rs"]
+mod state_tests;
+
+#[cfg(all(test, feature = "test-fixtures"))]
 #[path = "engine_loop_host_kv_tests.rs"]
 mod host_kv_tests;
+
+// 23-08: qwen4exp per-sequence recurrent state through the engine (CPU;
+// testing/metal_engine.rs reuses the helpers on Metal).
+#[cfg(test)]
+#[path = "engine_loop_qwen4_tests.rs"]
+pub(crate) mod qwen4_tests;
 
 // ─── Quantized-KV plumbing tests (plan 13-02) ───────────────────────────
 

@@ -1,6 +1,7 @@
 use crabinfer_core::engine::CrabInferEngine;
 use crabinfer_core::EngineConfig;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     model: &str,
     prompt: &str,
@@ -10,7 +11,29 @@ pub fn run(
     context_length: u32,
     cpu: bool,
     stream: bool,
+    chat: bool,
+    reasoning_effort: Option<&str>,
+    hide_reasoning: bool,
+    images: &[std::path::PathBuf],
+    vision: &crabinfer_server::config::VisionArgs,
 ) {
+    // 23-10: hybrid recurrent GGUFs (qwen4exp) run on the in-process serving
+    // engine (always streamed); everything else stays on engine.rs.
+    if crate::cmd_inproc::is_hybrid_model(model) {
+        let effort = crate::cmd_inproc::parse_effort(reasoning_effort);
+        let opts = crate::cmd_inproc::RunOpts { chat, effort, hide_reasoning, images, vision };
+        crate::cmd_inproc::run(model, prompt, max_tokens, temperature, top_p, context_length, cpu, &opts);
+        return;
+    }
+    if !images.is_empty() {
+        eprintln!("Error: {}", crate::cmd_inproc::IMAGE_NEEDS_VISION);
+        std::process::exit(2);
+    }
+    crate::cmd_inproc::warn_effort_ignored(reasoning_effort);
+    if chat {
+        eprintln!("Warning: --chat applies to models on the serving engine (Qwen4); running the raw prompt");
+    }
+
     let config = EngineConfig {
         model_path: String::new(),
         max_tokens,

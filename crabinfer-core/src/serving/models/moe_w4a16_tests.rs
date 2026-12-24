@@ -386,6 +386,8 @@ pub(super) mod gpu {
             max_context_len: 1,
             is_all_decode: false,
             backend: be,
+            seq_ids: None,
+            token_ids: None,
         };
         f(&ctx)
     }

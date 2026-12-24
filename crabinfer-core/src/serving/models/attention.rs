@@ -180,6 +180,36 @@ impl PagedAttentionLayer {
             &k, ctx.positions, &self.cos, &self.sin,
             self.num_kv_heads, self.head_size, self.cos.dims()[1] * 2, self.rope_style,
         )?;
+        self.attend_roped(&q, &k, &v, ctx, layer_idx, allow_fa2)
+    }
+
+    /// [`Self::forward`] for Q/K that the caller already rotated (Qwen4 applies
+    /// its own partial / M-RoPE): `q` `[T, num_heads, head_size]`, `k`/`v`
+    /// `[T, num_kv_heads, head_size]`. Writes K/V to the paged cache and
+    /// attends exactly as `forward` does after its RoPE step.
+    pub(crate) fn forward_roped(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        ctx: &ForwardContext,
+        layer_idx: usize,
+    ) -> Result<Tensor> {
+        self.attend_roped(q, k, v, ctx, layer_idx, true)
+    }
+
+    /// Cache write + attention after RoPE (shared by `forward_impl` and
+    /// `forward_roped`).
+    fn attend_roped(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        ctx: &ForwardContext,
+        layer_idx: usize,
+        allow_fa2: bool,
+    ) -> Result<Tensor> {
+        let (q, k, v) = (q.clone(), k.clone(), v.clone());
         // K smoothing warmup calibration (13-06b): only during the startup
         // calibration prefill on this thread; never during serving or capture.
         if crate::serving::kv_smooth::calibrating() {
@@ -970,6 +1000,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         layer
             .forward(
@@ -1197,6 +1229,8 @@ mod tests {
             is_all_decode: false,
             backend: &backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         let got = layer
             .forward(

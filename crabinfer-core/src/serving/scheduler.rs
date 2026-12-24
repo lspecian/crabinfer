@@ -1739,6 +1739,7 @@ impl Scheduler {
             sampling_params: parent.sampling_params.clone(),
             arrival_order,
             pending_output: VecDeque::new(),
+            multimodal: parent.multimodal.clone(),
         };
 
         self.sequences.insert(child_id, child);

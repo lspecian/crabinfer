@@ -169,6 +169,11 @@ pub struct Sequence {
 
     /// Tokens waiting to be sent to the client.
     pub pending_output: VecDeque<u32>,
+
+    /// The request's images (23-12), kept for the whole request: the engine
+    /// re-attaches them to the model whenever the sequence (re)starts at
+    /// position 0, so they survive recompute preemption.
+    pub multimodal: Option<std::sync::Arc<super::models::MultimodalInput>>,
 }
 
 impl Sequence {
@@ -190,6 +195,7 @@ impl Sequence {
             sampling_params,
             arrival_order,
             pending_output: VecDeque::new(),
+            multimodal: None,
         }
     }
 

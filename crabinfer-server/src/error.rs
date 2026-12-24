@@ -82,7 +82,7 @@ impl ServerError {
         use crabinfer_core::serving::engine_loop::EngineError;
         match e {
             EngineError::Overloaded => Self::too_many_requests("server is overloaded, try again later"),
-            EngineError::PromptTooLong { .. } => Self::bad_request(e.to_string()),
+            EngineError::PromptTooLong { .. } | EngineError::InvalidRequest(_) => Self::bad_request(e.to_string()),
             _ => Self::internal(format!("engine error: {e}")),
         }
     }

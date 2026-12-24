@@ -1490,6 +1490,17 @@ impl Module for MaybeQuantizedLinear {
                 candle_core::quantized::QMatMul::QTensor(_) if xs.dtype() != DType::F32 => {
                     qmm.forward(&xs.to_dtype(DType::F32)?)?.to_dtype(xs.dtype())
                 }
+                // candle cc239bac Metal: the quantized mm path (inputs with
+                // more than one row, `QMetalStorage::fwd`) rebuilds the input
+                // layout from offset 0 and drops the storage start offset, so
+                // a `narrow`ed row block (e.g. one sequence of a batch) reads
+                // the rows at the start of the buffer instead. Hand it a fresh
+                // tensor (23-08; the 1-row mv path keeps the offset).
+                candle_core::quantized::QMatMul::QTensor(_)
+                    if xs.device().is_metal() && xs.layout().start_offset() != 0 =>
+                {
+                    qmm.forward(&xs.force_contiguous()?)
+                }
                 // Dense weights kept in a different precision than the
                 // activations (e.g. FP32 lm_head per DTYPE-04 behind BF16
                 // layers): compute in the weight's dtype. The output follows

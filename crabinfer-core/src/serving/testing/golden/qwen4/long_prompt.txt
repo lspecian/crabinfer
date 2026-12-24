@@ -1,0 +1,70 @@
+Operations Manual for the Kestrel Point Tidal Observatory (written for the CrabInfer long-context test)
+
+1. Purpose of this document.
+This manual describes how the Kestrel Point Tidal Observatory is built, powered, staffed and maintained. It is meant for new technicians who arrive at the station without prior experience of coastal instrumentation. Each section covers one subsystem. Read the sections in order the first time; afterwards, use the numbered headings as a reference. Where a procedure has a safety implication, the text says so explicitly, and the procedure must not be shortened even when the weather is calm and the work seems routine.
+
+2. Location and access.
+The observatory sits on a granite headland roughly eleven kilometres north of the fishing village of Marrow Cove. A single gravel track connects the station to the coastal road. In winter the track floods at two low points, near the old quarry and beside the reed marsh, so the logistics team schedules fuel and food deliveries for the week after each spring tide. Visitors must sign the paper register in the entrance hall, because the electronic badge reader loses power whenever the main inverter is switched to maintenance bypass.
+
+3. History of the site.
+A wooden tide pole was first erected on the headland in 1887 by the harbour authority, which needed reliable soundings for the new deep-water quay. The pole was replaced by a float-and-wheel recorder in 1923, and that recorder produced paper charts until 1979. The present concrete building dates from 1981. Digital loggers arrived in 1996, and the radar gauge that now provides the primary water level was installed in 2014. Many of the original paper charts are archived in the basement in fireproof cabinets, sorted by year and labelled in the hand of the keeper who drew them.
+
+4. Power supply.
+The station draws power from three sources. A grid connection supplies most of the load in normal conditions. A bank of forty lithium iron phosphate cells provides about eighteen hours of autonomy if the grid fails. A diesel generator rated at twelve kilowatts starts automatically when the battery state of charge drops below thirty percent. The generator must be test-run for twenty minutes on the first Monday of every month. Record the run time, the oil pressure and the exhaust temperature in the green logbook, and report any reading outside the printed range to the chief engineer the same day.
+
+5. The radar water-level gauge.
+The primary gauge is a downward-looking pulse radar mounted on a steel arm eight metres above mean sea level. It measures the distance to the water surface ten times per second and reports a one-minute average. Because the radar beam spreads, floating debris and sea spray can create false echoes. The gauge firmware rejects echoes that move faster than physically plausible, but technicians should still inspect the arm after every storm. Gull nests on the arm are a recurring problem in April and May; remove them only after confirming with the wildlife officer that no eggs are present.
+
+6. The pressure transducer backup.
+A submerged pressure transducer bolted to the quay wall provides an independent water level. It measures absolute pressure, so the logger subtracts the barometric pressure recorded in the instrument hut to obtain the hydrostatic head. Water density changes with temperature and salinity, which means the backup reading drifts from the radar by up to two centimetres over a season. A monthly comparison between the two instruments is required; if the difference exceeds four centimetres, the transducer must be recovered by a diver and cleaned of barnacles and weed.
+
+7. Meteorological sensors.
+The mast on the roof carries an ultrasonic anemometer, a temperature and humidity probe inside a ventilated radiation shield, a tipping-bucket rain gauge and a barometer. Wind data are used to correct the tide predictions for storm surge. The rain gauge funnel clogs with salt crust and leaves, so it must be rinsed with fresh water every fortnight. Never climb the mast when the wind speed exceeds fifteen metres per second, and never climb alone: a second person must stay at the base with a radio for the whole duration of the work.
+
+8. Data logging and formats.
+All instruments feed a pair of redundant loggers in the equipment rack. Each logger writes one comma-separated file per day, named with the station code KPT, the year, the month and the day. The first column is the timestamp in coordinated universal time, never local time, because local time jumps twice a year and creates duplicate or missing rows. The remaining columns follow a fixed order documented on the laminated card taped to the rack. Do not reorder columns, rename files or open the live file in a spreadsheet program, which can lock it and stop the logger from writing.
+
+9. Telemetry.
+Every ten minutes the active logger sends the latest readings to the national tide centre over a cellular modem. If the cellular link is down for more than an hour, the logger falls back to a low-bandwidth satellite terminal that transmits a compressed summary every thirty minutes. The satellite terminal has a monthly data allowance, and exceeding it is expensive. For that reason, firmware updates and bulk file transfers must only be scheduled when the cellular link is healthy, and the satellite terminal should be disabled during any planned maintenance that takes the modem offline.
+
+10. Clock discipline.
+Accurate timestamps matter more than most newcomers expect. A timing error of one minute produces a level error of several centimetres during the fastest part of the flood tide. Both loggers synchronise to a GPS receiver with an active antenna on the roof. If the GPS signal is lost, the loggers free-run on their internal oscillators, which drift by about half a second per day. The monitoring dashboard turns amber after six hours without GPS lock and red after forty-eight hours; a red clock alarm is treated as a data-quality incident and must be logged.
+
+11. Calibration procedure.
+Twice a year, in March and September, the survey team levels the radar gauge against the station benchmarks. There are three benchmarks: a brass plug set into the granite beside the door, a bolt in the quay wall and a pillar in the car park. The levelling run starts and ends on the brass plug, and the closure error must be below three millimetres. After levelling, the team lowers a calibrated tape to the water surface at slack tide and compares the result with the radar reading. Offsets are entered into the logger configuration with a dated comment.
+
+12. Tide prediction.
+The observatory publishes predicted high and low waters for the coming year. Predictions come from harmonic analysis of at least nineteen years of hourly levels, which captures the slow cycle of the lunar nodes. The analysis resolves more than sixty tidal constituents, but four dominate at Kestrel Point: the principal lunar semidiurnal, the principal solar semidiurnal, the larger lunar elliptic and the lunisolar diurnal constituent. The shallow approach to the quay distorts the tide, so the flood is shorter than the ebb, and overtides must be included for the predicted times to be accurate within ten minutes.
+
+13. Storm surge monitoring.
+During onshore gales the observed level can exceed the prediction by more than a metre. The difference between observed and predicted level, called the residual, is plotted live on the dashboard. When the residual passes forty centimetres and the forecast shows rising wind, the duty technician phones the harbour master and the regional flood office. The phone numbers are printed on the red card next to the dashboard screen. Email alone is not sufficient for a surge warning, because the flood office does not monitor email outside working hours.
+
+14. Water quality sampling.
+Since 2009 the station has also collected water samples for the university marine laboratory. Every Tuesday at high water a technician fills four bottles from the end of the quay: two for salinity, one for dissolved nutrients and one for chlorophyll. The nutrient bottle must be filtered within thirty minutes and frozen. The chlorophyll sample is filtered in dim light, wrapped in foil and stored in the dedicated freezer marked with a blue sticker. Do not store food in that freezer under any circumstances, because opening it frequently warms the samples.
+
+15. Seismic and acoustic instruments.
+A broadband seismometer in the basement vault records ground motion for the national seismic network. It is sensitive enough to detect waves breaking on the headland, which appear as a noise band between one tenth and one third of a hertz. A hydrophone moored two hundred metres offshore listens for whales and for ship traffic. The hydrophone cable runs through a protective conduit under the slipway. Keep heavy vehicles off the slipway: in 2017 a loaded trailer crushed the conduit and the hydrophone was silent for five months.
+
+16. Building maintenance.
+Salt air corrodes everything. External door hinges are greased monthly, and the roof hatch seal is replaced every two years. Stainless fasteners must not be mixed with galvanised ones, because the contact causes galvanic corrosion within a single winter. The ventilation system has coarse salt filters that are washed every four weeks and fine filters that are replaced every three months. Inside the equipment room, the dehumidifier must keep the relative humidity below fifty percent; if its tank fills and it shuts off, condensation forms on the rack within a day.
+
+17. Staffing and shifts.
+The station is staffed by three technicians on a rotating schedule of seven days on and seven days off, with a handover on Wednesday afternoons. The handover includes a walk-through of the building, a review of open issues in the logbook and a test call to the tide centre. One technician is always on call outside working hours. The on-call phone must be carried at all times, kept charged and tested at the start of each shift by calling the automated test line, which replies with the current date and time.
+
+18. Safety on the quay.
+Most accidents at coastal stations happen on wet quays, not on masts. Wear the issued boots with steel toe caps and wet-grip soles. Wear a life jacket whenever you are within two metres of the quay edge, even for a quick reading. The quay has two ladders and three throw-line stations, each with a lifebuoy. Check the throw lines weekly for frayed rope. In fog, do not work on the quay at all unless a second person is present, because a fall into the water would not be seen from the building.
+
+19. Common faults and their causes.
+Experience has produced a short list of faults that account for most outages. Flat readings from the radar usually mean a frozen logger serial port rather than a broken gauge; restarting the port service fixes it. Sudden steps of exactly one hour in a data file mean that someone set a logger to local time. Missing telemetry with healthy logs points to an expired modem contract or a failed antenna connector. Spikes in the pressure transducer during calm weather almost always come from boats tying up against the quay wall directly above the sensor.
+
+20. Spare parts inventory.
+The store room holds spares for every critical component: one radar gauge, two loggers, a cellular modem, a GPS receiver, two batteries for the satellite terminal, a pressure transducer and cable, and a complete set of meteorological sensors. Each spare carries a tag with its serial number and the date it was last tested. When a spare is used, the technician orders a replacement the same day through the procurement portal and records the order number on the tag, so that the shelf is never empty for long.
+
+21. Records and audits.
+An external auditor visits once a year. The auditor checks the logbooks, the calibration records, the generator test history and a random sample of daily data files. The auditor also compares a week of published levels with the raw logger files to confirm that no correction was applied without a written justification. Keep all records legible, dated and signed. Corrections to the paper logbook are made by striking a single line through the error, never by erasing it, so that the original entry remains readable.
+
+22. Training of new staff.
+A new technician spends the first two weeks shadowing an experienced colleague. During that time the trainee performs each routine task at least twice under supervision: the generator test, the rain gauge cleaning, the water sampling, the clock check and the monthly comparison of the two water-level instruments. At the end of the second week the trainee completes a written test covering the safety rules in sections 7, 13 and 18. Only after passing that test may the trainee join the on-call rota.
+
+23. Summary.
+The Kestrel Point Tidal Observatory combines instruments of very different ages and purposes, from the brass benchmark in the granite to the radar gauge on its steel arm. What keeps the station reliable is not any single device but the discipline of the routine checks described above. If you remember only one thing from this manual, remember that

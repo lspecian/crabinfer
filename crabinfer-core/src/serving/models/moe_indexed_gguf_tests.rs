@@ -250,6 +250,8 @@ fn metal_indexed_gguf_smoke() {
         is_all_decode: false,
         backend: backend.as_ref(),
         kv_quant: None,
+        seq_ids: None,
+        token_ids: None,
     };
     for t in [1usize, 9] {
         let logits = rng.tensor(&[t, e], 2.0);
@@ -296,6 +298,8 @@ fn with_metal_ctx<R>(dev: &Device, f: impl FnOnce(&super::super::ForwardContext)
         is_all_decode: false,
         backend: backend.as_ref(),
         kv_quant: None,
+        seq_ids: None,
+        token_ids: None,
     };
     f(&ctx)
 }

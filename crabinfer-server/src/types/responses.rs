@@ -357,11 +357,27 @@ fn msg(role: &str, text: String) -> ChatMessage {
         tool_call_id: None,
         tool_calls: None,
         name: None,
+        reasoning_content: None,
     }
 }
 
 fn is_system_role(role: &str) -> bool {
     matches!(role, "developer" | "system")
+}
+
+impl ResponsesRequest {
+    /// Any `input_image` part in the input messages (23-13: image input is
+    /// served on /v1/chat/completions; here an image would become the text
+    /// `[image]`).
+    pub fn has_images(&self) -> bool {
+        match &self.input {
+            ResponsesInput::Text(_) => false,
+            ResponsesInput::Items(items) => items.iter().any(|i| {
+                matches!(i, InputItem::Message { content: MessageContentIn::Parts(p), .. }
+                    if p.iter().any(|c| matches!(c, ContentPartIn::InputImage)))
+            }),
+        }
+    }
 }
 
 /// Translate a Responses request into chat messages, tools and sampling params.
@@ -462,6 +478,7 @@ fn translate_input(req: &ResponsesRequest) -> Vec<ChatMessage> {
                     tool_call_id: Some(call_id.clone()),
                     tool_calls: None,
                     name: call_names.get(call_id).cloned(),
+                    reasoning_content: None,
                 });
             }
             InputItem::Other => {}
@@ -490,6 +507,7 @@ fn push_tool_call(out: &mut Vec<ChatMessage>, call_id: &str, name: &str, argumen
         tool_call_id: None,
         tool_calls: Some(vec![call]),
         name: None,
+        reasoning_content: None,
     });
 }
 

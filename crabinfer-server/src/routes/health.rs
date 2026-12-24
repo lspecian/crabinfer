@@ -355,6 +355,44 @@ pub fn fa2_varlen_gauge_text(calls: u64) -> String {
     )
 }
 
+/// Capability gauges (23-08, QWN4-05), emitted for every model so the gate
+/// and dashboards see 0/1 everywhere.
+pub fn model_features_text(f: &crate::state::ModelFeatures) -> String {
+    format!(
+        "# HELP crabinfer_hybrid_recurrent 1 if the model keeps recurrent state outside the paged KV cache (qwen4exp).\n\
+         # TYPE crabinfer_hybrid_recurrent gauge\n\
+         crabinfer_hybrid_recurrent {}\n\
+         # HELP crabinfer_prefix_cache_enabled 1 if the engine runs with the prefix cache on.\n\
+         # TYPE crabinfer_prefix_cache_enabled gauge\n\
+         crabinfer_prefix_cache_enabled {}\n\
+         # HELP crabinfer_spec_enabled 1 if speculative decoding is enabled (--spec resolves to anything but off).\n\
+         # TYPE crabinfer_spec_enabled gauge\n\
+         crabinfer_spec_enabled {}\n",
+        f.hybrid_recurrent as u8, f.prefix_cache_enabled as u8, f.spec_enabled as u8,
+    )
+}
+
+#[cfg(test)]
+mod model_features_tests {
+    use crate::state::ModelFeatures;
+
+    #[test]
+    fn hybrid_gate_metrics_render_three_gauges() {
+        let qwen4 = ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false, vision: false };
+        let t = super::model_features_text(&qwen4);
+        for (name, v) in [("crabinfer_hybrid_recurrent", 1), ("crabinfer_prefix_cache_enabled", 0), ("crabinfer_spec_enabled", 0)] {
+            assert!(t.contains(&format!("# HELP {name} ")), "{name} HELP\n{t}");
+            assert!(t.contains(&format!("# TYPE {name} gauge\n")), "{name} TYPE\n{t}");
+            assert!(t.contains(&format!("\n{name} {v}\n")), "{name} value\n{t}");
+        }
+        let dense = ModelFeatures { hybrid_recurrent: false, prefix_cache_enabled: true, spec_enabled: true, vision: false };
+        let t = super::model_features_text(&dense);
+        assert!(t.contains("crabinfer_hybrid_recurrent 0\n"));
+        assert!(t.contains("crabinfer_prefix_cache_enabled 1\n"));
+        assert!(t.contains("crabinfer_spec_enabled 1\n"));
+    }
+}
+
 /// Prometheus text for `crabinfer_preemptions_total` (20-03).
 pub fn preemptions_metric_text(preemptions: u64) -> String {
     format!(
@@ -411,6 +449,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> String {
     );
 
     out.push_str(&pinned_gauge_text());
+    // 23-08: capability gauges (every model, every slot state).
+    out.push_str(&model_features_text(&state.features()));
     // [17-07 autofit]
     out.push_str(&crate::autofit::metrics_text(&state));
 

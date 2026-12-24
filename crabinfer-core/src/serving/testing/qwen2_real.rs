@@ -76,6 +76,8 @@ pub(crate) fn greedy_serving(
             is_all_decode: n == 1 && start > 0,
             backend,
             kv_quant: None,
+            seq_ids: None,
+            token_ids: None,
         };
         let logits = model.forward(&ids_t, &ctx).unwrap();
         let last: Vec<f32> = logits.get(n - 1).unwrap().to_dtype(DType::F32).unwrap().to_vec1().unwrap();

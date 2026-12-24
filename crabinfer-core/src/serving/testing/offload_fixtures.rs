@@ -161,6 +161,8 @@ pub(crate) mod run {
             max_context_len: start + n,
             is_all_decode: n == 1 && start > 0,
             backend,
+            seq_ids: None,
+            token_ids: None,
         };
         f(&ctx)
     }

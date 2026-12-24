@@ -84,9 +84,41 @@ pub struct ChatMessage {
     /// Some clients send this alongside tool_call_id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Reasoning of an earlier assistant turn (the `reasoning_content` a
+    /// thinking model returned). Rendered by the qwen4 family as
+    /// `<think>{reasoning}</think>{content}`; other families ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
+    /// Content parts in message order as the Qwen4 template sees them: text
+    /// parts and one image marker per image part. 23-13 fills the images in
+    /// (the marker is `<|vision_start|><|image_pad|><|vision_end|>`).
+    pub fn qwen4_parts(&self) -> Vec<crabinfer_core::chat_template::Qwen4Part> {
+        use crabinfer_core::chat_template::Qwen4Part;
+        match &self.content {
+            None => vec![],
+            Some(MessageContent::Text(s)) => vec![Qwen4Part::Text(s.clone())],
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text { text } => Qwen4Part::Text(text.clone()),
+                    ContentPart::ImageUrl { .. } => Qwen4Part::Image,
+                })
+                .collect(),
+        }
+    }
+
+    /// This message as a Qwen4 template turn (content parts plus reasoning history).
+    pub fn qwen4_turn(&self) -> crabinfer_core::chat_template::Qwen4Turn {
+        crabinfer_core::chat_template::Qwen4Turn {
+            role: self.role.clone(),
+            parts: self.qwen4_parts(),
+            reasoning: if self.role == "assistant" { self.reasoning_content.clone() } else { None },
+        }
+    }
+
     /// Get content as a string, defaulting to empty.
     /// For multimodal messages, concatenates all text parts.
     pub fn content_str(&self) -> String {
@@ -232,6 +264,7 @@ mod tests {
             tool_call_id: None,
             tool_calls: None,
             name: None,
+            reasoning_content: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""content":"Hello""#));
