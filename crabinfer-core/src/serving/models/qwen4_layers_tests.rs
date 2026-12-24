@@ -385,7 +385,9 @@ fn qwen4_layer_qsa_dense_part_and_softplus() {
     }
     assert_eq!((two.n_tokens, two.n_blocks(), two.tail_len()), (14, 3, 2));
     assert!(max_abs(one.pooled.as_ref().unwrap(), two.pooled.as_ref().unwrap()) < 1e-5);
-    assert!(max_abs(one.raw_tail.as_ref().unwrap(), two.raw_tail.as_ref().unwrap()) < 1e-6);
+    // Chunked vs whole matmuls take different gemm blockings on x86 (CI Linux), so the
+    // raw tail gets the same 1e-5 float-reassociation bound as the pooled keys.
+    assert!(max_abs(one.raw_tail.as_ref().unwrap(), two.raw_tail.as_ref().unwrap()) < 1e-5);
     // block 1's pooled key = rope(rmsnorm(mean(k_raw[4..8])) * k_norm, pos 4)
     let raw = xr.matmul(&idx.k_proj.t().unwrap()).unwrap();
     let mean = (raw.narrow(0, 4, 4).unwrap().sum_keepdim(0).unwrap() / 4.0).unwrap();
