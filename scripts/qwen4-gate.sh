@@ -35,7 +35,8 @@
 #      CHECK_WAIT (300), CONTENDED_WAIT (120), OUT ($HOME/.crabinfer/qwen4-gate/<timestamp>),
 #      SKIP_BUILD=1, SKIP_GGUF_SHA=1 (prepare: size-only for the GGUF), PORT (18494; OrbStack holds
 #      18080), SMOKE_PORT (18490), BIN (target/release/crabinfer), READY_TIMEOUT (900),
-#      LOCK_DIR (/private/tmp/claude-501/qwen4-real.lock; empty = no lock).
+#      LOCK_DIR (/private/tmp/claude-501/qwen4-real.lock; empty = no lock),
+#      SKIP_PREGATE=1 / SKIP_ARMS=R,S,C,L (development only: skipped arms make the verdict FAIL).
 # Output: progress lines, then a key=value summary block; last lines verdict=..., Phase 23 gate: ...
 # bash 3.2 compatible (macOS /bin/bash).
 set -euo pipefail
@@ -448,7 +449,7 @@ build_ctx_prompt() {
 
 # timed_runs <label> <body file>: RUNS streamed requests; sets R_MEDIAN R_RUNS R_ITL R_TTFT R_PTOK R_BASIS.
 timed_runs() {
-  local label="$1" bf="$2" clean=0 attempt=0 max_attempts=$((RUNS * 4))
+  local label="$1" bf="$2" clean=0 attempt=0 max_attempts=$((RUNS * 4)) unquiet=0
   local toks="" itls="" ttfts="" all_toks="" all_itls="" all_ttfts="" ptok=""
   while [ "$clean" -lt "$RUNS" ] && [ "$attempt" -lt "$max_attempts" ]; do
     attempt=$((attempt + 1))
@@ -494,12 +495,14 @@ timed_runs() {
       echo "[$label] try $attempt timing mismatch: sse=$tok itl=$itl"
     fi
     clean=$((clean + 1))
-    local st="clean"; [ "$qok" = "1" ] || st="contended"
+    local st="clean"; [ "$qok" = "1" ] || { st="contended"; unquiet=$((unquiet + 1)); }
     echo "[$label] run $clean (try $attempt, $st): sse_tok_s=$tok itl_tok_s=${itl:-n/a} n=$n usage=${u:-n/a} ttft_ms=$ttft prompt_tokens=${ptok:-?} load $l0 -> $l1 (max $lmax) $bgs finish=$(echo "$js" | jq -r '.finish')"
     RUN_LOG+=("$label try$attempt status=$st sse_tok_s=$tok itl_tok_s=${itl:-n/a} n=$n ttft_ms=$ttft prompt_tokens=${ptok:-?} load_start=$l0 load_end=$l1 load_max=$lmax $bgs")
     toks="$toks $tok"; itls="$itls ${itl:-}"; ttfts="$ttfts $ttft"
   done
-  R_BASIS=clean
+  # basis: quiet = every kept run passed its quiet check; unquiet = kept runs below LOAD_ABORT but
+  # started without a quiet machine; contended = fewer than RUNS runs stayed below LOAD_ABORT.
+  R_BASIS=quiet; [ "$unquiet" -eq 0 ] || R_BASIS="unquiet ($unquiet of $clean runs)"
   if [ "$clean" -lt "$RUNS" ]; then
     CONTENDED=1
     warn "$label: only $clean clean runs of $RUNS after $attempt attempts (load > $LOAD_ABORT); median over all runs, labelled contended"
@@ -571,11 +574,13 @@ gate_main() {
 
   # --- 2. Arm R: real model vs llama.cpp, in process ---
   take_lock
+  local rc=0
+  if arm_on R; then
   quiet_check arm-r 0
   kv loadavg_1m_arm_r "$(loadavg1)"
   echo "[arm R] cargo test real_qwen4 (23-07 + 23-11 mmproj)"
   f="$OUT/arm-r.txt"
-  local rc=0 t0 t1
+  local t0 t1
   t0=$(date +%s)
   CRABINFER_TEST_MODEL="$MODEL" CRABINFER_TEST_MMPROJ="$MMPROJ" CRABINFER_REQUIRE_METAL=1 \
     cargo test -p crabinfer-core --features metal,providers --locked --lib real_qwen4 -- --ignored --nocapture --test-threads=1 \
@@ -632,8 +637,10 @@ gate_main() {
   kv ref_mmproj_f16_vs_f32 "$(grep -m1 -oE 'F16 vs F32: max abs diff .*' "$f" || true)"
   kv ref_mmproj_4mp "$(grep -m1 -oE 'real_qwen4_mmproj_encode_4mp F16: .*' "$f" || true)"
   [ "$rc" = "0" ] || soft_fail "Arm R: real_qwen4 tests failed (rc=$rc: ${failed_tests:-see $f})"
+  else rc=skipped; kv arm_r skipped; fi
 
   # --- 3. Arm S: serve ---
+  if arm_on S; then
   quiet_check arm-s-start 0
   start_server
   kv load_s "$LOAD_S"
@@ -709,8 +716,10 @@ gate_main() {
   kv gpu_allocated_bytes_after "$(metrics_snapshot | metric_raw crabinfer_gpu_allocated_bytes)"
   kv rss_mb_after "$(rss_mb "$SERVER_PID")"
   stop_server
+  else kv arm_s skipped; fi
 
   # --- 4. Arm C: chat + image + refusals (scripts/qwen4-smoke.sh MODE=all) ---
+  if arm_on C; then
   quiet_check arm-c 0
   kv loadavg_1m_arm_c "$(loadavg1)"
   echo "[arm C] MODE=all scripts/qwen4-smoke.sh"
@@ -735,9 +744,12 @@ gate_main() {
   kv smoke_rc "$src"
   [ "$(kv_of smoke "$f")" = "PASS" ] || soft_fail "Arm C: smoke=$(kv_of smoke "$f") ($f)"
   [ "$(kv_of smoke_image "$f")" = "PASS" ] || soft_fail "Arm C: smoke_image=$(kv_of smoke_image "$f") ($f)"
+  else kv arm_c skipped; fi
 
   # --- 5. Arm L: llama.cpp on the same file (our server is stopped) ---
-  if command -v llama-bench >/dev/null; then
+  if ! arm_on L; then
+    kv arm_l skipped
+  elif command -v llama-bench >/dev/null; then
     quiet_check arm-l 1
     local lb0 lb1 lq="$QUIET_OK"
     lb0=$(loadavg1)
@@ -792,6 +804,8 @@ gate_main() {
   emit_summary
   [ "$VERDICT" = "PASS" ]
 }
+# SKIP_ARMS (development only, e.g. SKIP_ARMS=R,C): skipped arms leave their keys empty -> verdict FAIL
+arm_on() { case ",${SKIP_ARMS:-}," in *",$1,"*) echo "[arm $1] skipped (SKIP_ARMS)"; warn "arm $1 skipped (SKIP_ARMS)"; return 1 ;; esac; return 0; }
 # last value of a key recorded with kv
 kv_of_summary() {
   local s v=""
