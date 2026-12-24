@@ -9,7 +9,10 @@
 //!   engines, with no prefix-cache hit (also when the caller asks for the
 //!   prefix cache: the engine forces it off for hybrid models);
 //! - more requests than state slots reuse released slots cleanly;
-//! - int8 KV, speculation and the host KV tier are refused at engine build.
+//! - int8 KV, speculation and the host KV tier are refused at engine build;
+//! - (23-12) image requests: equal to the direct forward / llama.cpp golden,
+//!   re-attached after recompute preemption, refused cleanly without a
+//!   vision tower.
 //!
 //! The helpers are `pub(crate)` so `testing/metal_engine.rs` runs the same
 //! engine on Metal (`metal_qwen4_fixture_engine`).
@@ -22,7 +25,7 @@ use tokenizers::Tokenizer;
 use super::*;
 use crate::serving::models::moe::{ExecutorChoice, ExecutorKind};
 use crate::serving::models::qwen4::{read_qwen4_gguf, Qwen4Model};
-use crate::serving::models::{ForwardContext, ModelConfig, ModelRunner};
+use crate::serving::models::{ForwardContext, ModelConfig, ModelRunner, MultimodalInput};
 use crate::serving::quantization::{QuantizationMethod, ServingDType};
 use crate::serving::sequence::{FinishReason, SamplingParams, SeqId};
 use crate::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
@@ -31,11 +34,15 @@ pub(crate) const BLOCK: usize = 16;
 
 /// Segment lengths (`query_start_loc` deltas) of every forward.
 type BatchLog = Arc<Mutex<Vec<Vec<usize>>>>;
+/// `attach_multimodal` calls per sequence.
+type AttachLog = Arc<Mutex<std::collections::HashMap<SeqId, usize>>>;
 
-/// Delegates to the wrapped runner and records each forward's segment lengths.
+/// Delegates to the wrapped runner and records each forward's segment
+/// lengths and every `attach_multimodal` call.
 struct Recording {
     inner: Box<dyn ModelRunner>,
     log: BatchLog,
+    attaches: AttachLog,
 }
 
 impl Recording {
@@ -55,6 +62,13 @@ impl ModelRunner for Recording {
     fn release_sequence(&self, seq_id: SeqId) {
         self.inner.release_sequence(seq_id)
     }
+    fn load_vision_tower(&mut self, mmproj: &std::path::Path) -> CandleResult<()> {
+        self.inner.load_vision_tower(mmproj)
+    }
+    fn attach_multimodal(&self, seq_id: SeqId, input: Arc<MultimodalInput>) -> CandleResult<()> {
+        *self.attaches.lock().unwrap().entry(seq_id).or_default() += 1;
+        self.inner.attach_multimodal(seq_id, input)
+    }
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> CandleResult<Tensor> {
         self.record(ctx);
         self.inner.forward(input_ids, ctx)
@@ -64,7 +78,7 @@ impl ModelRunner for Recording {
         self.inner.forward_rows(input_ids, ctx, rows)
     }
     fn clone_model(&self) -> Box<dyn ModelRunner> {
-        Box::new(Recording { inner: self.inner.clone_model(), log: self.log.clone() })
+        Box::new(Recording { inner: self.inner.clone_model(), log: self.log.clone(), attaches: self.attaches.clone() })
     }
     fn num_layers(&self) -> usize {
         self.inner.num_layers()
@@ -124,6 +138,7 @@ pub(crate) struct Fx {
     pub eng: ServingEngineInner,
     pub handle: EngineHandle,
     log: BatchLog,
+    attaches: AttachLog,
 }
 
 /// The fixture model (Grouped MoE executor, `slots` state slots) and its tokenizer.
@@ -148,11 +163,20 @@ pub(crate) fn load(dev: &Device, p: &TinyQwen4Params, slots: usize) -> (Box<dyn 
 /// A fresh engine on `dev`. EOS is disabled (`u32::MAX`) so every request
 /// runs to `max_tokens`.
 pub(crate) fn engine_on(dev: &Device, p: &TinyQwen4Params, slots: usize, c: ServingEngineConfig) -> Fx {
-    let (inner, tok, tmp) = load(dev, p, slots);
+    engine_vision_on(dev, p, slots, c, false)
+}
+
+/// [`engine_on`], with the tiny mmproj loaded as the vision tower when `vision`.
+pub(crate) fn engine_vision_on(dev: &Device, p: &TinyQwen4Params, slots: usize, c: ServingEngineConfig, vision: bool) -> Fx {
+    let (mut inner, tok, tmp) = load(dev, p, slots);
+    if vision {
+        inner.load_vision_tower(&crate::serving::models::qwen4_mm_tests::mmproj(tmp.path())).unwrap();
+    }
     let log: BatchLog = Arc::new(Mutex::new(Vec::new()));
-    let model: Box<dyn ModelRunner> = Box::new(Recording { inner, log: log.clone() });
+    let attaches: AttachLog = Arc::new(Mutex::new(Default::default()));
+    let model: Box<dyn ModelRunner> = Box::new(Recording { inner, log: log.clone(), attaches: attaches.clone() });
     let (eng, handle) = EngineHandle::build_engine(model, tok, u32::MAX, dev.clone(), c, None).unwrap();
-    Fx { _tmp: tmp, eng, handle, log }
+    Fx { _tmp: tmp, eng, handle, log, attaches }
 }
 
 fn engine(slots: usize, c: ServingEngineConfig) -> Fx {
@@ -357,4 +381,154 @@ fn engine_qwen4_refuses_int8() {
     let (model, tok, _tmp) = load(&Device::Cpu, &TinyQwen4Params::dense_f32(), 4);
     let off = SpecSetup { config: SpecConfig { mode: SpecMode::Off, ..SpecConfig::default() }, draft: None };
     assert!(EngineHandle::build_engine(model, tok, u32::MAX, Device::Cpu, cfg(64, 256, 4), Some(off)).is_ok());
+}
+
+// ─── Images (23-12) ──────────────────────────────────────────────────────
+
+/// One request's result.
+#[derive(Debug, Clone, PartialEq)]
+struct Outcome {
+    ids: Vec<u32>,
+    finish: Option<FinishReason>,
+    error: Option<String>,
+}
+
+/// Submit every request at once (text or image) and step until all finished.
+fn drive_mm(fx: &mut Fx, reqs: &[(Vec<u32>, Option<Arc<MultimodalInput>>)], params: &SamplingParams) -> Vec<Outcome> {
+    let mut rxs: Vec<_> = reqs
+        .iter()
+        .map(|(p, mm)| fx.handle.submit_with_multimodal(p.clone(), params.clone(), mm.clone()).unwrap())
+        .collect();
+    let mut out = vec![Outcome { ids: Vec::new(), finish: None, error: None }; reqs.len()];
+    for _ in 0..20_000 {
+        fx.eng.step_once();
+        for (i, rx) in rxs.iter_mut().enumerate() {
+            while let Ok(t) = rx.try_recv() {
+                if t.finish_reason != Some(FinishReason::Error) {
+                    out[i].ids.push(t.token_id);
+                }
+                if let Some(r) = t.finish_reason {
+                    out[i].finish = Some(r);
+                    out[i].error = t.error.clone();
+                }
+            }
+        }
+        if out.iter().all(|o| o.finish.is_some()) {
+            for _ in 0..3 {
+                fx.eng.step_once();
+            }
+            return out;
+        }
+    }
+    panic!("requests did not finish: {out:?}");
+}
+
+fn mm_one(im: &crate::serving::models::ImageInput) -> Option<Arc<MultimodalInput>> {
+    Some(Arc::new(MultimodalInput::new(vec![im.clone()])))
+}
+
+fn ok_ids(o: &[Outcome]) -> Vec<Vec<u32>> {
+    o.iter()
+        .enumerate()
+        .map(|(i, o)| {
+            assert_eq!((o.finish, &o.error), (Some(FinishReason::MaxTokens), &None), "request {i}");
+            o.ids.clone()
+        })
+        .collect()
+}
+
+/// The fixture image prompt through the engine gives the direct forward's
+/// greedy tokens (Task 1 asserts they are llama-mtmd-cli's): one-shot, and
+/// under a 24-token budget that splits the 64-token image span across
+/// chunks while a text request rides along; the text request equals its
+/// solo run. One attach per image sequence.
+#[test]
+fn engine_qwen4_mm_matches_direct_forward() {
+    use crate::serving::models::qwen4_mm_tests::{golden_mm_prompt, LLAMACPP_MM_GREEDY};
+    let (ids, im) = golden_mm_prompt();
+    let params = greedy(LLAMACPP_MM_GREEDY.len());
+    let p = TinyQwen4Params::dense_f32();
+    let mut fx = engine_vision_on(&Device::Cpu, &p, 4, cfg(64, 256, 4), true);
+    let one = ok_ids(&drive_mm(&mut fx, &[(ids.clone(), mm_one(&im))], &params));
+    assert_eq!(one[0], LLAMACPP_MM_GREEDY, "engine one-shot vs the direct forward");
+
+    let txt = prompt(30, 11, 5);
+    let mut fx = engine_vision_on(&Device::Cpu, &p, 4, cfg(64, 24, 4), true);
+    let both = ok_ids(&drive_mm(&mut fx, &[(txt.clone(), None), (ids.clone(), mm_one(&im))], &params));
+    assert_eq!(both[1], LLAMACPP_MM_GREEDY, "engine chunked image vs the direct forward");
+    assert_eq!(both[0], solo(std::slice::from_ref(&txt), &params)[0], "text request next to an image request");
+    let log = fx.log.lock().unwrap().clone();
+    assert!(log.iter().filter(|l| l.iter().any(|&n| n > 1)).count() >= 4, "the image prompt was not chunked: {log:?}");
+    let att = fx.attaches.lock().unwrap().clone();
+    assert_eq!(att.values().copied().collect::<Vec<_>>(), vec![1], "{att:?}");
+    assert_eq!(fx.handle.preemptions_total(), 0);
+}
+
+/// Recompute preemption of image requests: every request (3 image, 2 text)
+/// gives the unpreempted tokens, and a preempted image sequence was
+/// attached again at its restart.
+#[test]
+fn engine_qwen4_mm_preemption_reattaches() {
+    use crate::serving::models::qwen4_mm_tests::{image_prompt, text};
+    const MAX_TOKENS: usize = 40;
+    let mk = |a: usize, gh: usize, gw: usize, b: usize, seed: u64| {
+        let (ids, im) = image_prompt(&text(a, 7 + seed as usize, 3), gh, gw, &text(b, 5, seed as usize), seed);
+        (ids, mm_one(&im))
+    };
+    let reqs: Vec<(Vec<u32>, Option<Arc<MultimodalInput>>)> =
+        vec![(prompt(24, 7, 3), None), mk(5, 8, 8, 6, 1), mk(3, 4, 6, 9, 2), (prompt(26, 17, 1), None), mk(4, 8, 4, 12, 3)];
+    let blocks_for = |len: usize| (len + MAX_TOKENS).div_ceil(BLOCK);
+    let max_one = reqs.iter().map(|r| blocks_for(r.0.len())).max().unwrap();
+    let all: usize = reqs.iter().map(|r| blocks_for(r.0.len())).sum();
+    let pool = max_one + 3;
+    assert!(pool * 2 < all);
+    let params = greedy(MAX_TOKENS);
+    let p = TinyQwen4Params::dense_f32();
+    let reference: Vec<Vec<u32>> = reqs
+        .iter()
+        .map(|r| {
+            let mut fx = engine_vision_on(&Device::Cpu, &p, 4, cfg(64, 256, 4), true);
+            let o = ok_ids(&drive_mm(&mut fx, std::slice::from_ref(r), &params));
+            assert_eq!(fx.handle.preemptions_total(), 0);
+            o[0].clone()
+        })
+        .collect();
+    let mut fx = engine_vision_on(&Device::Cpu, &p, 8, cfg(pool, 256, 8), true);
+    let got = ok_ids(&drive_mm(&mut fx, &reqs, &params));
+    assert!(fx.handle.preemptions_total() > 0, "a {pool}-block pool must preempt");
+    assert_eq!(got, reference, "preempted image run != unpreempted");
+    let att = fx.attaches.lock().unwrap().clone();
+    assert_eq!(att.len(), 3, "one attach entry per image request: {att:?}");
+    assert!(att.values().any(|&c| c >= 2), "no image sequence was re-attached after preemption: {att:?}");
+    // The encoder ran once per request: the restart reused the request's cached output.
+    assert!(reqs.iter().filter_map(|r| r.1.as_ref()).all(|m| m.is_encoded()));
+    eprintln!("engine_qwen4_mm_preemption_reattaches: {} preemptions, attaches {att:?}", fx.handle.preemptions_total());
+}
+
+/// Without a vision tower an image request finishes with `Error` and the
+/// model's message, the text request next to it is unaffected; spans
+/// outside the prompt are refused at submit.
+#[test]
+fn engine_qwen4_mm_rejected_without_tower() {
+    use crate::serving::models::qwen4_mm_tests::image_prompt;
+    let (ids, im) = image_prompt(&prompt(5, 7, 3), 8, 8, &prompt(6, 5, 1), 4);
+    let txt = prompt(30, 11, 5);
+    let params = greedy(10);
+    let mut fx = engine_vision_on(&Device::Cpu, &TinyQwen4Params::dense_f32(), 4, cfg(64, 256, 4), false);
+    let out = drive_mm(&mut fx, &[(ids.clone(), mm_one(&im)), (txt.clone(), None)], &params);
+    assert_eq!(out[0].finish, Some(FinishReason::Error));
+    assert!(out[0].ids.is_empty(), "{:?}", out[0]);
+    let e = out[0].error.clone().unwrap_or_default();
+    assert!(e.contains("vision tower") && e.contains("mmproj"), "{e}");
+    assert_eq!(ok_ids(&out[1..]), solo(std::slice::from_ref(&txt), &params));
+    assert_eq!(fx.handle.in_flight_count(), 0);
+    // The engine keeps serving after the refusal.
+    assert_eq!(drive(&mut fx, std::slice::from_ref(&txt), &params), solo(std::slice::from_ref(&txt), &params));
+
+    let mut bad = im.clone();
+    bad.token_offset = ids.len() - 3;
+    match fx.handle.submit_with_multimodal(ids.clone(), params.clone(), mm_one(&bad)) {
+        Err(EngineError::InvalidRequest(m)) => assert!(m.contains("outside"), "{m}"),
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
 }

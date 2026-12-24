@@ -533,14 +533,14 @@ fn qsa_theta10() -> TinyQwen4Params {
 /// ((5x + y) % 256, 3x % 256, 2y % 256)); 256x256 is inside both resize
 /// bounds, so llama.cpp and crabinfer encode it unresized as a 16x16 patch
 /// grid (8x8 = 64 image tokens).
-fn golden_image() -> image::DynamicImage {
+pub(crate) fn golden_image() -> image::DynamicImage {
     let img = image::RgbImage::from_fn(256, 256, |x, y| image::Rgb([((5 * x + y) % 256) as u8, ((3 * x) % 256) as u8, ((2 * y) % 256) as u8]));
     image::DynamicImage::ImageRgb8(img)
 }
 
 /// `<|im_start|>user\n<|vision_start|>[64 pads]<|vision_end|>Hi<|im_end|>\n<|im_start|>assistant\n`
 /// (llama-mtmd-cli `--chat-template chatml -p Hi --image`), and the image.
-fn golden_mm_prompt() -> (Vec<u32>, ImageInput) {
+pub(crate) fn golden_mm_prompt() -> (Vec<u32>, ImageInput) {
     use super::qwen4_vision::{patchify_rgb8, resize_for_vision, DEFAULT_MAX_IMAGE_PIXELS};
     let r = resize_for_vision(&golden_image(), DEFAULT_MAX_IMAGE_PIXELS).unwrap();
     assert_eq!(r.grid_thw, [1, 16, 16]);
@@ -569,7 +569,7 @@ fn golden_mm_prompt() -> (Vec<u32>, ImageInput) {
 /// `\n</think>\xd0\xdaN[x\xafa\n\n` (the cli's own newlines around the
 /// output; the fixture tokenizer is byte-level, ids 0..255 = bytes,
 /// 260 = `</think>`).
-const LLAMACPP_MM_GREEDY: [u32; 8] = [260, 0xd0, 0xda, b'N' as u32, b'[' as u32, b'x' as u32, 0xaf, b'a' as u32];
+pub(crate) const LLAMACPP_MM_GREEDY: [u32; 8] = [260, 0xd0, 0xda, b'N' as u32, b'[' as u32, b'x' as u32, 0xaf, b'a' as u32];
 
 /// The image prompt's greedy tokens equal llama-mtmd-cli's (llama.cpp's
 /// M-RoPE positions, merge and PLE image token on the same fixture), also

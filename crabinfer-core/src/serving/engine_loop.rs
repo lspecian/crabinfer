@@ -58,6 +58,9 @@ pub struct GeneratedToken {
     pub logprob: Option<f32>,
     /// Top log probabilities at this position (if top_logprobs requested).
     pub top_logprobs: Option<Vec<TokenLogprob>>,
+    /// With `finish_reason == Error`: the reason, when the engine has one
+    /// for the client (e.g. image input refused by the model, 23-12).
+    pub error: Option<String>,
 }
 
 /// Receiver of one request's token stream ([`EngineHandle::submit`]).
@@ -388,6 +391,9 @@ pub enum EngineError {
         prompt_tokens: usize,
         max_model_len: usize,
     },
+    /// The request is malformed (e.g. image spans outside the prompt).
+    /// Servers map this to HTTP 400.
+    InvalidRequest(String),
 }
 
 impl std::fmt::Display for EngineError {
@@ -400,6 +406,7 @@ impl std::fmt::Display for EngineError {
                 "This model's maximum context length is {max_model_len} tokens. However, your \
                  request has {prompt_tokens} input tokens. Please reduce the length of the input."
             ),
+            EngineError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
         }
     }
 }
@@ -1201,6 +1208,7 @@ impl EngineHandle {
             guided_cache_size: guided_cache_size.clone(),
             moe_metrics: moe_metrics.clone(),
             poisoned: std::collections::HashSet::new(),
+            mm_attached: std::collections::HashSet::new(),
             host_kv,
             prompt_tokens_computed: prompt_tokens_computed.clone(),
             _live: live.clone(),
@@ -1325,8 +1333,26 @@ impl EngineHandle {
     pub fn submit(
         &self,
         prompt_tokens: Vec<u32>,
-        mut sampling_params: SamplingParams,
+        sampling_params: SamplingParams,
     ) -> Result<TokenReceiver, EngineError> {
+        self.submit_with_multimodal(prompt_tokens, sampling_params, None)
+    }
+
+    /// [`submit`](Self::submit) with the request's images (23-12):
+    /// `prompt_tokens` already carries the expanded `<|image_pad|>` runs at
+    /// the images' spans. Spans outside the prompt (or overlapping) are
+    /// [`EngineError::InvalidRequest`]; a model that cannot take images
+    /// finishes the request with `FinishReason::Error` and the model's
+    /// message in [`GeneratedToken::error`].
+    pub fn submit_with_multimodal(
+        &self,
+        prompt_tokens: Vec<u32>,
+        mut sampling_params: SamplingParams,
+        multimodal: Option<Arc<crate::serving::models::MultimodalInput>>,
+    ) -> Result<TokenReceiver, EngineError> {
+        if let Some(mm) = &multimodal {
+            mm.check_spans(prompt_tokens.len()).map_err(EngineError::InvalidRequest)?;
+        }
         if prompt_tokens.len() >= self.max_model_len {
             return Err(EngineError::PromptTooLong {
                 prompt_tokens: prompt_tokens.len(),
@@ -1358,6 +1384,7 @@ impl EngineHandle {
             sampling_params,
             token_sender: tx,
             in_flight: Some(in_flight),
+            multimodal,
         };
         self.request_tx
             .send(request)
@@ -1719,6 +1746,8 @@ struct EngineRequest {
     token_sender: TokenSender,
     /// In-flight slot, released when this request finishes.
     in_flight: Option<InFlightGuard>,
+    /// The request's images (23-12).
+    multimodal: Option<Arc<crate::serving::models::MultimodalInput>>,
 }
 
 /// One `EngineHandle::submit` admission slot. Dropping it decrements the
@@ -1949,6 +1978,9 @@ pub(crate) struct ServingEngineInner {
     /// forward (filled by `forward_target`, consumed by sampling and by
     /// `register_completed_blocks_guarded`).
     poisoned: std::collections::HashSet<SeqId>,
+    /// Image sequences attached to the model for their current run (23-12):
+    /// cleared on preemption (the restart re-attaches) and on finish.
+    mm_attached: std::collections::HashSet<SeqId>,
     /// Host KV tier (16-04): one tier per engine (per worker). With
     /// `--workers N` each worker owns a tier sized budget/N; chosen over one
     /// pool-wide tier so there are no cross-worker stream invariants, at the
@@ -2073,7 +2105,7 @@ impl ServingEngineInner {
         }
 
         // 4. Run one scheduling step
-        let output = self.scheduler.schedule();
+        let mut output = self.scheduler.schedule();
 
         // Update KV cache usage metrics
         let total = self.scheduler.num_total_blocks();
@@ -2110,6 +2142,7 @@ impl ServingEngineInner {
         // Swap-out preemption reports here too; hybrid models refuse swap.
         for &seq_id in &output.preempted {
             self.model.release_sequence(seq_id);
+            self.mm_attached.remove(&seq_id);
         }
 
         // Preempted sequences lose their KV; reset every draft source.
@@ -2122,6 +2155,10 @@ impl ServingEngineInner {
         // 5. Clean up finished sequences (also when nothing else is
         // scheduled: the last sequence's cleanup used to be skipped).
         self.handle_finished(&output);
+
+        // 5b. Images (23-12): attach before a sequence's position-0 chunk
+        // (admission and every recompute restart); refused ones leave the batch.
+        self.attach_multimodal_inputs(&mut output);
 
         if output.is_empty() {
             if blocking {
@@ -2180,6 +2217,7 @@ impl ServingEngineInner {
                         finish_reason: Some(FinishReason::Error),
                         logprob: None,
                         top_logprobs: None,
+                        error: Some(format!("forward pass failed: {e}")),
                     });
                 }
                 self.guided_states.remove(&sched.seq_id);
@@ -2364,7 +2402,7 @@ impl ServingEngineInner {
             self.finish_offload_request(seq_id, true);
         }
         if let Some(rs) = self.token_senders.get_mut(&seq_id) {
-            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs };
+            let token = GeneratedToken { token_id, finish_reason, logprob, top_logprobs, error: None };
             if finish_reason.is_some() {
                 // Slot released before the client sees finish_reason; the
                 // state itself is removed by handle_finished next step.
@@ -2487,12 +2525,28 @@ impl ServingEngineInner {
 
     /// Add a single request to the scheduler.
     fn add_request(&mut self, req: EngineRequest) {
+        // Images never go through speculation (23-12): hybrid models refuse
+        // a spec runtime at build, so this only guards other models.
+        if req.multimodal.is_some() && self.spec_active() {
+            let mut rs = RequestState { sender: req.token_sender, in_flight: req.in_flight };
+            rs.send_final(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+                error: Some("image input is not supported with speculative decoding (start the server with --spec off)".into()),
+            });
+            return;
+        }
         // Extract guided constraint before moving sampling_params into scheduler
         let guided_constraint = req.sampling_params.guided_constraint.clone();
 
         let seq_id = self
             .scheduler
             .add_request(req.prompt_tokens, req.sampling_params);
+        if let Some(seq) = self.scheduler.get_sequence_mut(seq_id) {
+            seq.multimodal = req.multimodal;
+        }
         self.token_senders.insert(seq_id, RequestState {
             sender: req.token_sender,
             in_flight: req.in_flight,
@@ -2576,6 +2630,7 @@ impl ServingEngineInner {
 
             // Drop per-sequence model state (finish, error or abort).
             self.model.release_sequence(seq_id);
+            self.mm_attached.remove(&seq_id);
 
             tracing::debug!("Sequence {seq_id} cleaned up");
         }
@@ -3287,12 +3342,79 @@ impl ServingEngineInner {
                 finish_reason: Some(FinishReason::Error),
                 logprob: None,
                 top_logprobs: None,
+                error: Some(reason.to_string()),
             });
         }
         self.guided_states.remove(&seq_id);
         if let Some(rt) = &mut self.spec_runtime {
             rt.on_remove(seq_id);
         }
+    }
+
+    /// Attach each scheduled image sequence's images to the model before its
+    /// position-0 chunk runs (first admission and every recompute restart,
+    /// `ModelRunner::attach_multimodal`). A refusal (no vision tower, a
+    /// model without image support, bad image data) or a restart past
+    /// position 0 (a reused cached prefix would skip the image) finishes the
+    /// sequence with `FinishReason::Error` and the message, and drops it from
+    /// this step's batch.
+    fn attach_multimodal_inputs(&mut self, output: &mut SchedulerOutput) {
+        let mut failed: Vec<(SeqId, String)> = Vec::new();
+        for sched in &output.scheduled {
+            let Some(seq) = self.scheduler.get_sequence(sched.seq_id) else { continue };
+            let Some(mm) = seq.multimodal.clone() else { continue };
+            if self.mm_attached.contains(&sched.seq_id) {
+                continue;
+            }
+            debug_assert!(!self.spec_active(), "image request scheduled with a speculative runtime");
+            let start = seq.num_computed_tokens();
+            if start != 0 {
+                failed.push((
+                    sched.seq_id,
+                    format!("image request resumed at position {start} without its images (cached prefixes cannot carry image embeddings)"),
+                ));
+                continue;
+            }
+            match self.model.attach_multimodal(sched.seq_id, mm) {
+                Ok(()) => {
+                    self.mm_attached.insert(sched.seq_id);
+                }
+                Err(e) => failed.push((sched.seq_id, e.to_string())),
+            }
+        }
+        if failed.is_empty() {
+            return;
+        }
+        for (seq_id, msg) in &failed {
+            self.fail_request(*seq_id, msg);
+        }
+        output.scheduled.retain(|s| !failed.iter().any(|(id, _)| *id == s.seq_id));
+    }
+
+    /// Finish a live sequence with `FinishReason::Error` before its forward,
+    /// sending `msg` to the client. Idempotent.
+    fn fail_request(&mut self, seq_id: SeqId, msg: &str) {
+        let live = self.scheduler.get_sequence(seq_id).is_some_and(|s| !s.is_finished());
+        if !live {
+            return;
+        }
+        tracing::warn!("Sequence {seq_id} failed: {msg}");
+        self.scheduler.finish_sequence(seq_id, FinishReason::Error);
+        if let Some(mut rs) = self.token_senders.remove(&seq_id) {
+            rs.send_final(GeneratedToken {
+                token_id: 0,
+                finish_reason: Some(FinishReason::Error),
+                logprob: None,
+                top_logprobs: None,
+                error: Some(msg.to_string()),
+            });
+        }
+        self.guided_states.remove(&seq_id);
+        if let Some(rt) = &mut self.spec_runtime {
+            rt.on_remove(seq_id);
+        }
+        self.model.release_sequence(seq_id);
+        self.mm_attached.remove(&seq_id);
     }
 
     /// Sample a token for each sequence and send results to clients.
@@ -4011,6 +4133,7 @@ mod tests {
             finish_reason: Some(FinishReason::EndOfSequence),
             logprob: None,
             top_logprobs: None,
+            error: None,
         };
         let s = format!("{:?}", token);
         assert!(s.contains("42"));

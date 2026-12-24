@@ -35,7 +35,7 @@ mod qwen4_tests;
 /// the mmproj GGUF (23-11).
 pub mod qwen4_vision;
 #[cfg(test)]
-mod qwen4_mm_tests;
+pub(crate) mod qwen4_mm_tests;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;

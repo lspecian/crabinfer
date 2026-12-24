@@ -211,6 +211,22 @@ impl WorkerPool {
         self.workers[idx].submit(prompt_tokens, sampling_params)
     }
 
+    /// [`submit`](Self::submit) with the request's images (23-12). Image
+    /// requests skip prefix-aware routing (their pad tokens carry no image
+    /// identity) and go round-robin.
+    pub fn submit_with_multimodal(
+        &self,
+        prompt_tokens: Vec<u32>,
+        sampling_params: SamplingParams,
+        multimodal: Option<std::sync::Arc<crate::serving::models::MultimodalInput>>,
+    ) -> Result<TokenReceiver, EngineError> {
+        if multimodal.is_none() {
+            return self.submit(prompt_tokens, sampling_params);
+        }
+        let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        self.workers[idx].submit_with_multimodal(prompt_tokens, sampling_params, multimodal)
+    }
+
     /// Total number of in-flight requests across all workers.
     pub fn in_flight_count(&self) -> usize {
         self.workers.iter().map(|w| w.in_flight_count()).sum()
