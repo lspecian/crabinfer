@@ -378,14 +378,14 @@ mod model_features_tests {
 
     #[test]
     fn hybrid_gate_metrics_render_three_gauges() {
-        let qwen4 = ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false };
+        let qwen4 = ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false, vision: false };
         let t = super::model_features_text(&qwen4);
         for (name, v) in [("crabinfer_hybrid_recurrent", 1), ("crabinfer_prefix_cache_enabled", 0), ("crabinfer_spec_enabled", 0)] {
             assert!(t.contains(&format!("# HELP {name} ")), "{name} HELP\n{t}");
             assert!(t.contains(&format!("# TYPE {name} gauge\n")), "{name} TYPE\n{t}");
             assert!(t.contains(&format!("\n{name} {v}\n")), "{name} value\n{t}");
         }
-        let dense = ModelFeatures { hybrid_recurrent: false, prefix_cache_enabled: true, spec_enabled: true };
+        let dense = ModelFeatures { hybrid_recurrent: false, prefix_cache_enabled: true, spec_enabled: true, vision: false };
         let t = super::model_features_text(&dense);
         assert!(t.contains("crabinfer_hybrid_recurrent 0\n"));
         assert!(t.contains("crabinfer_prefix_cache_enabled 1\n"));

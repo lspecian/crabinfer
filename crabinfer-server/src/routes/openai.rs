@@ -45,6 +45,7 @@ pub async fn list_models(
             status,
             loaded,
             max_model_len,
+            vision: state.slot.as_ref().map(|_| state.features().vision),
         }],
     })
 }
@@ -145,11 +146,15 @@ async fn serving_chat_completions(
 
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
     let thinking = request_thinking(state, engine, req)?;
-    let built = generation::build_prompt_with(state, engine, &messages, thinking.effort)?;
+    // A refused image (400) or tokenization failure ends the request here.
+    let built = generation::build_prompt_with(state, engine, &messages, thinking.effort).inspect_err(|_| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+    })?;
     let prompt = &built.text;
     tracing::debug!("Chat prompt ({} chars): {:?}", prompt.len(), &prompt[..prompt.len().min(200)]);
-    let prompt_tokens = built.tokens;
-    let prompt_token_count = prompt_tokens.len() as u32;
+    // Image tokens included (23-13: the pads are expanded).
+    let prompt_token_count = built.tokens.len() as u32;
     tracing::debug!("Encoded {} tokens", prompt_token_count);
     let pin_prefix_tokens = built.pin_prefix_tokens;
 
@@ -173,7 +178,10 @@ async fn serving_chat_completions(
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
+    let mut rx = built.submit(engine, params).inspect_err(|_| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+    })?;
 
     // Collect all generated tokens with timeout
     let mut token_logprobs: Vec<TokenLogprobInfo> = Vec::new();
@@ -207,10 +215,10 @@ async fn serving_chat_completions(
     .await;
     let collected = match collected {
         Ok(c) => c,
-        Err(generation::CollectError::Engine) => {
+        Err(generation::CollectError::Engine(reason)) => {
             state.metrics.inc_error();
             state.metrics.dec_running();
-            return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+            return Err(ServerError::internal(generation::engine_error_message(reason.as_deref())));
         }
         Err(generation::CollectError::TimedOut { generated }) => {
             // Dropping rx cancels the sequence on the engine's next step.
@@ -457,11 +465,14 @@ async fn serving_chat_completions_stream(
     let engine = &lease.pool;
     let messages = prepare_messages(&req.messages, &req.tools, &req.tool_choice, &req.response_format);
     let thinking = request_thinking(&state, engine, &req)?;
-    let built = generation::build_prompt_with(&state, engine, &messages, thinking.effort)?;
+    let built = generation::build_prompt_with(&state, engine, &messages, thinking.effort).inspect_err(|_| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+    })?;
     let model_id = state.model_id();
 
-    let prompt_tokens = built.tokens;
-    let prompt_token_count = prompt_tokens.len() as u32;
+    // Image tokens included (23-13: the pads are expanded).
+    let prompt_token_count = built.tokens.len() as u32;
     let pin_prefix_tokens = built.pin_prefix_tokens;
 
     let max_tokens = (req.max_tokens.unwrap_or(256) as usize).min(MAX_TOKENS_CAP);
@@ -488,7 +499,10 @@ async fn serving_chat_completions_stream(
 
     let request_start = Instant::now();
 
-    let mut rx = engine.submit(prompt_tokens, params).map_err(ServerError::from_engine)?;
+    let mut rx = built.submit(engine, params).inspect_err(|_| {
+        state.metrics.inc_error();
+        state.metrics.dec_running();
+    })?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -549,8 +563,13 @@ async fn serving_chat_completions_stream(
                     }
                     last_token_time = now_inst;
                     // An engine error carries a sentinel token, not output.
-                    let text = if tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error) {
-                        tracing::error!("streaming request failed: model forward pass error");
+                    let failed = tok.finish_reason == Some(crabinfer_core::serving::sequence::FinishReason::Error);
+                    let text = if failed {
+                        let msg = generation::engine_error_message(tok.error.as_deref());
+                        tracing::error!("streaming request failed: {msg}");
+                        // The reason reaches the client as an error event (23-13).
+                        let body = serde_json::json!({"error": {"message": msg, "type": "server_error", "code": 500}});
+                        let _ = tx.send(Ok(Event::default().data(body.to_string()))).await;
                         String::new()
                     } else {
                         detok.decode(&[tok.token_id]).unwrap_or_default()
@@ -1676,5 +1695,260 @@ mod qwen4_reasoning_tests {
         let (s, sse) = post(&state, chat(st)).await;
         assert_eq!(s, StatusCode::OK);
         assert!(!sse.contains("reasoning_content"), "{sse}");
+    }
+
+    // ── 23-13: image input on the tiny qwen4exp fixture + tiny mmproj (CPU) ──
+
+    const SHAPES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/validation/assets/qwen4/shapes.png");
+
+    /// Tiny qwen4 GGUF with the tiny mmproj next to it as `mmproj-tiny.gguf`.
+    fn write_vision_fixture(dir: &std::path::Path) -> std::path::PathBuf {
+        use crabinfer_core::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
+        use crabinfer_core::serving::testing::tiny_qwen4_mmproj::{write_tiny_qwen4_mmproj, TinyQwen4MmprojParams};
+        let spec = write_tiny_qwen4_gguf(dir, &TinyQwen4Params::dense_f32()).unwrap();
+        let mm = write_tiny_qwen4_mmproj(dir, &TinyQwen4MmprojParams::default()).unwrap();
+        std::fs::rename(&mm, dir.join("mmproj-tiny.gguf")).unwrap();
+        spec.gguf_path
+    }
+
+    fn vision_state(dir: &std::path::Path, max_image_pixels: Option<u64>) -> Arc<AppState> {
+        let gguf = write_vision_fixture(dir);
+        let mut c = crate::ServerConfig {
+            model_path: gguf.to_string_lossy().into_owned(),
+            serving: true,
+            cpu: true,
+            enforce_eager: true,
+            max_num_batched_tokens: 256,
+            max_model_len: Some(1024),
+            dtype: "f32".into(),
+            ..crate::ServerConfig::default()
+        };
+        if let Some(n) = max_image_pixels {
+            c.max_image_pixels = n;
+        }
+        crate::resolve_hybrid_serving(&mut c).unwrap();
+        crate::build_state(&c).unwrap()
+    }
+
+    fn image_msg(url: &str) -> Value {
+        json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "Describe this image."}
+        ]}])
+    }
+
+    fn shapes_url() -> String {
+        crabinfer_core::serving::testing::tiny_qwen4_mmproj::file_data_url(std::path::Path::new(SHAPES), "image/png").unwrap()
+    }
+
+    fn built(state: &Arc<AppState>, messages: Value) -> Result<generation::BuiltPrompt, crate::error::ServerError> {
+        let msgs: Vec<crate::types::common::ChatMessage> = serde_json::from_value(messages).unwrap();
+        let lease = state.slot.as_ref().unwrap().try_admit().unwrap();
+        generation::build_prompt_with(state, &lease.pool, &msgs, ReasoningEffort::Off)
+    }
+
+    async fn post_to(state: &Arc<AppState>, uri: &str, body: Value) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = crate::routes::create_router(state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 24).await.unwrap()).into_owned())
+    }
+
+    /// A data: PNG (shapes.png, 512x384) reaches the engine as one image of
+    /// 192 tokens at its expanded pad run; the request succeeds, streaming
+    /// too, and usage counts the image tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen4_image_data_png_request() {
+        use crabinfer_core::serving::testing::tiny_qwen4_gguf::IMAGE_PAD_ID;
+        let d = tempfile::tempdir().unwrap();
+        let state = vision_state(d.path(), None);
+        assert!(state.features().vision);
+        let b = built(&state, image_msg(&shapes_url())).unwrap();
+        let mm = b.multimodal.as_ref().expect("one image");
+        assert_eq!(mm.images.len(), 1);
+        let im = &mm.images[0];
+        assert_eq!((im.grid_thw, im.n_tokens), ([1, 24, 32], 192));
+        assert_eq!(im.patches.len(), 24 * 32 * crabinfer_core::serving::models::qwen4_vision::PATCH_DIM);
+        assert!(b.tokens[im.span()].iter().all(|&t| t == IMAGE_PAD_ID));
+        assert_eq!(b.tokens.iter().filter(|&&t| t == IMAGE_PAD_ID).count(), 192);
+        let text_only = built(&state, json!([{"role": "user", "content": "Describe this image."}])).unwrap();
+        assert!(text_only.multimodal.is_none());
+        // + <|vision_start|> + 192 pads + <|vision_end|>
+        assert_eq!(b.tokens.len(), text_only.tokens.len() + 194);
+
+        let body = json!({"model": "m", "messages": image_msg(&shapes_url()), "max_tokens": 4, "temperature": 0.0, "reasoning_effort": "off"});
+        let (s, r) = post(&state, body.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        let v: Value = serde_json::from_str(&r).unwrap();
+        assert_eq!(v["usage"]["prompt_tokens"].as_u64(), Some(b.tokens.len() as u64), "{r}");
+        assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+        let mut st = body;
+        st["stream"] = json!(true);
+        st["stream_options"] = json!({"include_usage": true});
+        let (s, sse) = post(&state, st).await;
+        assert_eq!(s, StatusCode::OK, "{sse}");
+        assert!(!sse.contains("\"error\""), "{sse}");
+        assert!(sse.contains(&format!("\"prompt_tokens\":{}", b.tokens.len())), "{sse}");
+        // /v1/models tells clients the model takes images.
+        let req = Request::builder().uri("/v1/models").body(Body::empty()).unwrap();
+        let resp = crate::routes::create_router(state.clone()).oneshot(req).await.unwrap();
+        let m: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(m["data"][0]["vision"], json!(true), "{m}");
+    }
+
+    /// --max-image-pixels caps the resized area (aspect kept): 3000x2000
+    /// under 1 MP gives <= 1024 image tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen4_image_oversized_downscaled() {
+        use crabinfer_core::serving::testing::tiny_qwen4_mmproj::synthetic_png_data_url;
+        let d = tempfile::tempdir().unwrap();
+        let state = vision_state(d.path(), Some(1_048_576));
+        assert_eq!(state.max_image_pixels(), 1_048_576);
+        let b = built(&state, image_msg(&synthetic_png_data_url(3000, 2000))).unwrap();
+        let im = &b.multimodal.as_ref().unwrap().images[0];
+        let (gh, gw) = (im.grid_thw[1], im.grid_thw[2]);
+        let (h, w) = (gh * 16, gw * 16);
+        assert!(im.n_tokens <= 1024, "{} tokens", im.n_tokens);
+        assert!((h * w) as u64 <= 1_048_576, "{w}x{h}");
+        assert!(w > h, "landscape stays landscape: {w}x{h}");
+        let ratio = w as f64 / h as f64;
+        assert!((ratio - 1.5).abs() < 0.1, "aspect {ratio}");
+        eprintln!("qwen4_image_oversized: 3000x2000 -> {w}x{h}, {} tokens", im.n_tokens);
+    }
+
+    /// Unsupported inputs get a 400 with a clear message, never a silent drop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen4_image_rejections() {
+        let d = tempfile::tempdir().unwrap();
+        let state = vision_state(d.path(), None);
+        let req = |url: &str| json!({"model": "m", "messages": image_msg(url), "max_tokens": 2, "temperature": 0.0});
+        let cases = [
+            ("https://example.com/cat.png", "only data: image URLs are supported"),
+            ("http://example.com/cat.png", "only data: image URLs are supported"),
+            ("data:image/png;base64,@@@*not base64*", "bad base64"),
+            ("data:image/gif;base64,R0lGODlh", "unsupported image media type"),
+            ("data:image/png;base64,aGVsbG8gd29ybGQ=", "undecodable"),
+        ];
+        for (url, want) in cases {
+            for stream in [false, true] {
+                let mut b = req(url);
+                b["stream"] = json!(stream);
+                let (s, r) = post(&state, b).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{url} stream={stream}: {r}");
+                assert!(r.contains(want), "{url}: want {want:?} in {r}");
+            }
+        }
+        // Image parts on the other endpoints of a vision model: 400, not "[image]" text.
+        let (s, r) = post_to(
+            &state,
+            "/v1/responses",
+            json!({"model": "m", "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": shapes_url()}, {"type": "input_text", "text": "hi"}]}]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert!(r.contains("/v1/chat/completions"), "{r}");
+        let (s, r) = post_to(
+            &state,
+            "/v1/messages",
+            json!({"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
+                {"type": "text", "text": "hi"}]}]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert!(r.contains("/v1/chat/completions"), "{r}");
+
+        // The same qwen4 model without its mmproj: 400 naming the missing tower.
+        let d2 = tempfile::tempdir().unwrap();
+        let plain = fixture_state(d2.path());
+        assert!(!plain.features().vision);
+        let (s, r) = post(&plain, req(&shapes_url())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert!(r.contains("does not accept images") && r.contains("--mmproj"), "{r}");
+
+        // A llama model: 400 (before 23-13 the image was silently dropped).
+        let d3 = tempfile::tempdir().unwrap();
+        crabinfer_core::serving::testing::tiny_llama::write_tiny_llama(d3.path()).unwrap();
+        let c = crate::ServerConfig {
+            model_path: d3.path().to_string_lossy().into_owned(),
+            serving: true,
+            cpu: true,
+            enforce_eager: true,
+            max_num_batched_tokens: 256,
+            ..crate::ServerConfig::default()
+        };
+        let llama = crate::build_state(&c).unwrap();
+        let (s, r) = post(&llama, req(&shapes_url())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert!(r.contains("this model does not accept images"), "{r}");
+        // Text-only requests are unaffected.
+        let (s, r) = post(&llama, chat(json!({}))).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+    }
+
+    /// mmproj discovery: the single sibling `mmproj*.gguf`; several without
+    /// --mmproj is an error; `--mmproj none` and explicit paths.
+    #[test]
+    fn qwen4_image_mmproj_discovery() {
+        let d = tempfile::tempdir().unwrap();
+        let gguf = write_vision_fixture(d.path());
+        let cfg = |mmproj: Option<&str>| crate::ServerConfig {
+            model_path: gguf.to_string_lossy().into_owned(),
+            mmproj: mmproj.map(str::to_string),
+            ..crate::ServerConfig::default()
+        };
+        let sibling = d.path().join("mmproj-tiny.gguf");
+        assert_eq!(crate::resolve_mmproj(&cfg(None)).unwrap(), Some(sibling.clone()));
+        assert_eq!(crate::resolve_mmproj(&cfg(Some("none"))).unwrap(), None);
+        assert_eq!(crate::resolve_mmproj(&cfg(Some(sibling.to_str().unwrap()))).unwrap(), Some(sibling.clone()));
+        let e = crate::resolve_mmproj(&cfg(Some("/nonexistent/mmproj.gguf"))).unwrap_err();
+        assert!(e.contains("no such file"), "{e}");
+        std::fs::copy(&sibling, d.path().join("mmproj-other-f32.gguf")).unwrap();
+        let e = crate::resolve_mmproj(&cfg(None)).unwrap_err();
+        assert!(e.contains("several mmproj files") && e.contains("--mmproj"), "{e}");
+        assert_eq!(crate::resolve_mmproj(&cfg(Some(sibling.to_str().unwrap()))).unwrap(), Some(sibling.clone()));
+        // The load fails fast on the ambiguity, before any weight load.
+        let mut c = cfg(None);
+        c.serving = true;
+        c.cpu = true;
+        let e = crate::build_state(&c).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("several mmproj files"), "{e}");
+        // No mmproj next to the model: vision off, no error.
+        let d2 = tempfile::tempdir().unwrap();
+        use crabinfer_core::serving::testing::tiny_qwen4_gguf::{write_tiny_qwen4_gguf, TinyQwen4Params};
+        let spec = write_tiny_qwen4_gguf(d2.path(), &TinyQwen4Params::dense_f32()).unwrap();
+        let c2 = crate::ServerConfig { model_path: spec.gguf_path.to_string_lossy().into_owned(), ..crate::ServerConfig::default() };
+        assert_eq!(crate::resolve_mmproj(&c2).unwrap(), None);
+        // --mmproj on a non-qwen4 model is refused.
+        let d3 = tempfile::tempdir().unwrap();
+        crabinfer_core::serving::testing::tiny_llama::write_tiny_llama(d3.path()).unwrap();
+        let c3 = crate::ServerConfig {
+            model_path: d3.path().to_string_lossy().into_owned(),
+            mmproj: Some(sibling.to_string_lossy().into_owned()),
+            ..crate::ServerConfig::default()
+        };
+        assert!(crate::resolve_mmproj(&c3).unwrap_err().contains("only Qwen4"));
+    }
+
+    /// --max-image-pixels: flag parse, TOML and the default.
+    #[test]
+    fn qwen4_image_max_pixels_config() {
+        use crate::config::{apply_cli_overrides, parse_max_image_pixels, CliOverrides, CrabInferConfig};
+        assert_eq!(crate::ServerConfig::default().max_image_pixels, 4_194_304);
+        assert_eq!(CrabInferConfig::default().to_server_config().max_image_pixels, 4_194_304);
+        let t: CrabInferConfig = toml::from_str("max_image_pixels = 1048576\nmmproj = \"none\"").unwrap();
+        let mut sc = t.to_server_config();
+        assert_eq!((sc.max_image_pixels, sc.mmproj.as_deref()), (1_048_576, Some("none")));
+        apply_cli_overrides(&mut sc, &CliOverrides { max_image_pixels: Some(2_000_000), ..Default::default() });
+        assert_eq!(sc.max_image_pixels, 2_000_000);
+        assert_eq!(parse_max_image_pixels("1_048_576"), Ok(1_048_576));
+        assert!(parse_max_image_pixels("1000").is_err());
+        assert!(parse_max_image_pixels("4MP").is_err());
     }
 }

@@ -315,6 +315,120 @@ pub fn preprocess(img: &image::DynamicImage, max_pixels: u64, device: &Device) -
     Ok((Tensor::from_vec(patches, (n, PATCH_DIM), device)?, grid))
 }
 
+// ─── Request images (23-13): decoding, preparation, pad expansion ─────────
+//
+// The server and the CLI never name `image::` types: they hand a data URL
+// or a file path to these functions and get [`PreparedImage`]s back, then
+// [`expand_image_pads`] builds the engine's [`MultimodalInput`].
+
+/// Media types a `data:` image URL may carry.
+pub const DATA_URL_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/jpg", "image/webp"];
+
+/// Decode a `data:image/(png|jpeg|webp);base64,...` URL. Errors name the
+/// problem: not a data URL, unsupported media type, not base64, bad base64,
+/// undecodable image.
+pub fn decode_data_url(url: &str) -> Result<image::DynamicImage> {
+    use base64::Engine;
+    let rest = url
+        .strip_prefix("data:")
+        .ok_or_else(|| err(format!("not a data URL (expected data:image/png|jpeg|webp;base64,...; got {:?})", head(url))))?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| err("malformed data URL: no ',' between the media type and the data"))?;
+    let mut fields = meta.split(';');
+    let media = fields.next().unwrap_or("").trim().to_ascii_lowercase();
+    if !DATA_URL_MEDIA_TYPES.contains(&media.as_str()) {
+        return Err(err(format!(
+            "unsupported image media type {media:?} in data URL (supported: image/png, image/jpeg, image/webp)"
+        )));
+    }
+    if !fields.any(|f| f.trim().eq_ignore_ascii_case("base64")) {
+        return Err(err("data URL is not base64-encoded (expected ';base64,')"));
+    }
+    let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| err(format!("bad base64 in data URL: {e}")))?;
+    image::load_from_memory(&bytes).map_err(|e| err(format!("undecodable {media} image: {e}")))
+}
+
+fn head(s: &str) -> String {
+    let mut h: String = s.chars().take(32).collect();
+    if s.chars().count() > 32 {
+        h.push_str("...");
+    }
+    h
+}
+
+/// Read an image file (png, jpeg or webp).
+pub fn load_image_file(path: &std::path::Path) -> Result<image::DynamicImage> {
+    let bytes = std::fs::read(path).map_err(|e| err(format!("cannot read image {}: {e}", path.display())))?;
+    image::load_from_memory(&bytes).map_err(|e| err(format!("undecodable image {}: {e}", path.display())))
+}
+
+/// One image ready for the engine: [`ImageInput`] without its prompt offset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedImage {
+    /// `[gh * gw, PATCH_DIM]` row-major f32 patches.
+    pub patches: Vec<f32>,
+    /// `[1, gh, gw]`.
+    pub grid_thw: [usize; 3],
+    /// `<|image_pad|>` tokens this image expands to.
+    pub n_tokens: usize,
+    /// Decoded size `(width, height)`.
+    pub source_size: (usize, usize),
+    /// Resized size `(width, height)` (multiples of 32).
+    pub resized_size: (usize, usize),
+}
+
+impl PreparedImage {
+    /// The engine's [`ImageInput`] for pads starting at `token_offset`.
+    pub fn into_input(self, token_offset: usize) -> crate::serving::models::ImageInput {
+        crate::serving::models::ImageInput { patches: self.patches, grid_thw: self.grid_thw, token_offset, n_tokens: self.n_tokens }
+    }
+}
+
+/// Resize (under `max_pixels`, aspect kept) and patchify one image.
+pub fn prepare_image(img: &image::DynamicImage, max_pixels: u64) -> Result<PreparedImage> {
+    let (sw, sh) = (img.width() as usize, img.height() as usize);
+    let ResizedImage { rgb, height, width, grid_thw } = resize_for_vision(img, max_pixels)?;
+    let patches = patchify_rgb8(&rgb, width, height)?;
+    Ok(PreparedImage { patches, grid_thw, n_tokens: n_image_tokens(grid_thw), source_size: (sw, sh), resized_size: (width, height) })
+}
+
+/// Expand each single `pad_id` in `tokens` (one per image, in prompt
+/// order, as the qwen4 template emits `<|vision_start|><|image_pad|><|vision_end|>`)
+/// to the image's `n_tokens` pads. Returns the expanded prompt and the
+/// engine input, with each image's `token_offset` at its first pad. Errors
+/// when the pad count differs from the image count.
+pub fn expand_image_pads(
+    tokens: &[u32],
+    pad_id: u32,
+    images: Vec<PreparedImage>,
+) -> std::result::Result<(Vec<u32>, crate::serving::models::MultimodalInput), String> {
+    let pads = tokens.iter().filter(|&&t| t == pad_id).count();
+    if pads != images.len() {
+        return Err(format!("the prompt has {pads} image placeholder(s) for {} image(s)", images.len()));
+    }
+    let extra: usize = images.iter().map(|i| i.n_tokens.saturating_sub(1)).sum();
+    let mut out = Vec::with_capacity(tokens.len() + extra);
+    let mut images = images.into_iter();
+    let mut inputs = Vec::new();
+    for &t in tokens {
+        if t == pad_id {
+            let im = images.next().expect("pad count checked");
+            let n = im.n_tokens;
+            inputs.push(im.into_input(out.len()));
+            out.extend(std::iter::repeat(pad_id).take(n));
+        } else {
+            out.push(t);
+        }
+    }
+    let mm = crate::serving::models::MultimodalInput::new(inputs);
+    mm.check_spans(out.len())?;
+    Ok((out, mm))
+}
+
 // ─── Vision model (Qwen3-VL ViT + qwen3vl_merger, no deepstack) ──────────
 //
 // Adapted from candle-transformers `models/qwen3_vl/vision.rs` (+
@@ -1218,5 +1332,104 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// 23-13: data URL / file decoding, `prepare_image` and pad expansion (CPU).
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    const SHAPES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/validation/assets/qwen4/shapes.png");
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn msg(r: Result<image::DynamicImage>) -> String {
+        r.map(|_| ()).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn qwen4_vision_decode_shapes_png_round_trip() {
+        let bytes = std::fs::read(SHAPES).unwrap();
+        let url = format!("data:image/png;base64,{}", b64(&bytes));
+        let a = decode_data_url(&url).unwrap();
+        let b = load_image_file(std::path::Path::new(SHAPES)).unwrap();
+        assert_eq!((a.width(), a.height()), (512, 384));
+        assert_eq!(a.to_rgb8().as_raw(), b.to_rgb8().as_raw());
+        // Media type case, extra parameters and line-wrapped base64 are accepted.
+        let wrapped: String = b64(&bytes).as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\n");
+        let c = decode_data_url(&format!("data:IMAGE/PNG;name=s.png;base64,{wrapped}")).unwrap();
+        assert_eq!(c.to_rgb8().as_raw(), b.to_rgb8().as_raw());
+        // prepare_image = preprocess, without a device.
+        let p = prepare_image(&a, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!((p.grid_thw, p.n_tokens, p.source_size, p.resized_size), ([1, 24, 32], 192, (512, 384), (512, 384)));
+        let (t, g) = preprocess(&a, DEFAULT_MAX_IMAGE_PIXELS, &Device::Cpu).unwrap();
+        assert_eq!(g, p.grid_thw);
+        assert_eq!(t.flatten_all().unwrap().to_vec1::<f32>().unwrap(), p.patches);
+        // jpeg and webp decode through the same path.
+        for fmt in [image::ImageFormat::Jpeg, image::ImageFormat::WebP] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(b.to_rgb8()).write_to(&mut buf, fmt).unwrap();
+            let mime = if fmt == image::ImageFormat::Jpeg { "jpeg" } else { "webp" };
+            let d = decode_data_url(&format!("data:image/{mime};base64,{}", b64(buf.get_ref()))).unwrap();
+            assert_eq!((d.width(), d.height()), (512, 384), "{mime}");
+        }
+    }
+
+    #[test]
+    fn qwen4_vision_decode_not_a_data_url() {
+        for u in ["https://example.com/a.png", "http://x/y.jpg", "file:///etc/passwd", "iVBORw0KGgo="] {
+            assert!(msg(decode_data_url(u)).contains("not a data URL"), "{u}");
+        }
+        assert!(msg(decode_data_url("data:image/png;base64")).contains("malformed data URL"));
+    }
+
+    #[test]
+    fn qwen4_vision_decode_unsupported_media_type() {
+        for m in ["image/gif", "text/plain", "application/octet-stream", ""] {
+            let e = msg(decode_data_url(&format!("data:{m};base64,AAAA")));
+            assert!(e.contains("unsupported image media type"), "{m}: {e}");
+        }
+        let e = msg(decode_data_url("data:image/png,rawbytes"));
+        assert!(e.contains("not base64-encoded"), "{e}");
+    }
+
+    #[test]
+    fn qwen4_vision_decode_bad_base64() {
+        let e = msg(decode_data_url("data:image/png;base64,@@@not*base64!!"));
+        assert!(e.contains("bad base64"), "{e}");
+    }
+
+    #[test]
+    fn qwen4_vision_decode_undecodable_image() {
+        let e = msg(decode_data_url(&format!("data:image/png;base64,{}", b64(b"this is not a png at all"))));
+        assert!(e.contains("undecodable image/png image"), "{e}");
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.png");
+        std::fs::write(&p, b"junk").unwrap();
+        assert!(msg(load_image_file(&p)).contains("undecodable image"));
+        assert!(msg(load_image_file(&d.path().join("missing.png"))).contains("cannot read image"));
+    }
+
+    #[test]
+    fn qwen4_vision_decode_expand_pads() {
+        const PAD: u32 = 9;
+        let im = |n: usize| PreparedImage {
+            patches: vec![0.0; n * 4 * PATCH_DIM],
+            grid_thw: [1, 2 * n, 2],
+            n_tokens: n,
+            source_size: (1, 1),
+            resized_size: (1, 1),
+        };
+        let (ids, mm) = expand_image_pads(&[1, 2, PAD, 3, 4, PAD, 5], PAD, vec![im(3), im(2)]).unwrap();
+        assert_eq!(ids, vec![1, 2, PAD, PAD, PAD, 3, 4, PAD, PAD, 5]);
+        let spans: Vec<_> = mm.images.iter().map(|i| i.span()).collect();
+        assert_eq!(spans, vec![2..5, 7..9]);
+        let e = expand_image_pads(&[1, PAD, 2], PAD, vec![im(1), im(1)]).map(|_| ()).unwrap_err();
+        assert!(e.contains("1 image placeholder(s) for 2 image(s)"), "{e}");
+        assert!(expand_image_pads(&[1, 2], PAD, vec![]).is_err(), "no images: no multimodal input");
     }
 }

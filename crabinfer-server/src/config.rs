@@ -56,6 +56,10 @@ pub struct CrabInferConfig {
     pub dtype: Option<String>,
     pub max_model_len: Option<usize>,
     pub chat_template: Option<String>,
+    /// Qwen4 vision tower (mmproj GGUF) path; `none` disables image input (23-13).
+    pub mmproj: Option<String>,
+    /// Images larger than this many pixels are downscaled (default 4194304 = 4 MP).
+    pub max_image_pixels: Option<u64>,
     pub swap_space: Option<f64>,
     pub workers: Option<usize>,
     pub enable_lora: Option<bool>,
@@ -153,6 +157,10 @@ pub struct CliOverrides {
     pub dtype: Option<String>,
     pub max_model_len: Option<usize>,
     pub chat_template: Option<String>,
+    /// `--mmproj PATH|none` (23-13).
+    pub mmproj: Option<String>,
+    /// `--max-image-pixels N` (23-13).
+    pub max_image_pixels: Option<u64>,
     pub swap_space: Option<f64>,
     pub workers: Option<usize>,
     pub enable_lora: Option<bool>,
@@ -256,6 +264,8 @@ impl CrabInferConfig {
         merge!(dtype);
         merge!(max_model_len);
         merge!(chat_template);
+        merge!(mmproj);
+        merge!(max_image_pixels);
         merge!(swap_space);
         merge!(workers);
         merge!(enable_lora);
@@ -328,6 +338,10 @@ impl CrabInferConfig {
             dtype: self.dtype.clone().unwrap_or_else(|| "auto".to_string()),
             max_model_len: self.max_model_len,
             chat_template: self.chat_template.clone(),
+            mmproj: self.mmproj.clone(),
+            max_image_pixels: self
+                .max_image_pixels
+                .unwrap_or(crabinfer_core::serving::models::qwen4_vision::DEFAULT_MAX_IMAGE_PIXELS),
             swap_space: self.swap_space.unwrap_or(0.0),
             workers: self.workers.unwrap_or(1),
             enable_lora: self.enable_lora.unwrap_or(false),
@@ -575,6 +589,16 @@ pub fn apply_env_overrides(config: &mut ServerConfig) {
     if let Ok(v) = env::var("CRABINFER_SPEC") {
         config.spec = Some(v);
     }
+    // 23-13: vision tower and image cap.
+    if let Ok(v) = env::var("CRABINFER_MMPROJ") {
+        config.mmproj = Some(v);
+    }
+    if let Ok(v) = env::var("CRABINFER_MAX_IMAGE_PIXELS") {
+        match parse_max_image_pixels(&v) {
+            Ok(n) => config.max_image_pixels = n,
+            Err(e) => tracing::warn!("ignoring CRABINFER_MAX_IMAGE_PIXELS={v:?}: {e}"),
+        }
+    }
     if let Ok(v) = env::var("CRABINFER_SPEC_DWELL") {
         match v.trim().parse::<usize>() {
             Ok(d) => config.spec_dwell = d,
@@ -631,6 +655,12 @@ pub fn apply_cli_overrides(config: &mut ServerConfig, overrides: &CliOverrides) 
     }
     if let Some(v) = overrides.request_timeout_secs {
         config.request_timeout_secs = v;
+    }
+    if overrides.mmproj.is_some() {
+        config.mmproj = overrides.mmproj.clone();
+    }
+    if let Some(v) = overrides.max_image_pixels {
+        config.max_image_pixels = v;
     }
     if let Some(ref v) = overrides.model {
         config.model_path = v.clone();
@@ -878,6 +908,38 @@ impl HostKvArgs {
         o.pin_prefix_max_tokens = self.pin_prefix_max_tokens;
         o.auto_pin_prefix = self.no_auto_pin_prefix.then_some(false);
     }
+}
+
+// ─── Image input (23-13) ───────────────────────────────────────────────────
+
+/// `--mmproj` / `--max-image-pixels` (serve, run, chat).
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct VisionArgs {
+    /// Qwen4 vision tower (mmproj GGUF). Default: the single mmproj-*.gguf next to the model; `none` turns image input off
+    #[arg(long, value_name = "PATH|none")]
+    pub mmproj: Option<String>,
+
+    /// Images larger than this many pixels are downscaled, keeping aspect ratio (default 4194304 = 4 MP)
+    #[arg(long, value_name = "N", value_parser = parse_max_image_pixels)]
+    pub max_image_pixels: Option<u64>,
+}
+
+impl VisionArgs {
+    /// Copy the passed flags into `o`.
+    pub fn apply(&self, o: &mut CliOverrides) {
+        o.mmproj = self.mmproj.clone();
+        o.max_image_pixels = self.max_image_pixels;
+    }
+}
+
+/// `--max-image-pixels`: an integer >= the processor minimum (65,536 px).
+pub fn parse_max_image_pixels(s: &str) -> Result<u64, String> {
+    use crabinfer_core::serving::models::qwen4_vision::MIN_IMAGE_PIXELS;
+    let n: u64 = s.trim().replace('_', "").parse().map_err(|_| format!("expected an integer pixel count, got {s:?}"))?;
+    if n < MIN_IMAGE_PIXELS {
+        return Err(format!("must be at least {MIN_IMAGE_PIXELS} (the image processor's minimum), got {n}"));
+    }
+    Ok(n)
 }
 
 // ─── Expert offload (Phase 14) ────────────────────────────────────────────

@@ -484,4 +484,8 @@ pub struct ModelObject {
     /// Context window (vLLM model card field); the same in every state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<usize>,
+    /// Serving mode (23-13): whether the model accepts image content parts
+    /// (a vision tower is loaded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }

@@ -162,6 +162,28 @@ pub fn write_tiny_qwen4_mmproj(dir: &Path, p: &TinyQwen4MmprojParams) -> Result<
     Ok(path)
 }
 
+/// `data:image/png;base64,...` of a synthetic `width x height` RGB image
+/// (a deterministic gradient), for request tests in crates without the
+/// `image` / `base64` dependencies (23-13).
+pub fn synthetic_png_data_url(width: u32, height: u32) -> String {
+    let img = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x * 255 / width.max(1)) as u8, (y * 255 / height.max(1)) as u8, ((x ^ y) & 0xff) as u8])
+    });
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut buf, image::ImageFormat::Png).expect("png encode");
+    bytes_data_url("image/png", buf.get_ref())
+}
+
+/// `data:<media>;base64,...` of a file's bytes.
+pub fn file_data_url(path: &Path, media: &str) -> std::io::Result<String> {
+    Ok(bytes_data_url(media, &std::fs::read(path)?))
+}
+
+fn bytes_data_url(media: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!("data:{media};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

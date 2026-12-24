@@ -60,7 +60,10 @@ pub fn resolve_static_meta(cfg: &ServerConfig) -> Result<StaticModelMeta, String
         if let Some(a) = hybrid_arch.as_deref() {
             crate::check_hybrid_serving_flags(cfg, a)?.apply(&mut eff);
         }
-        crate::state::ModelFeatures::from_config(&eff, hybrid_arch.is_some())
+        let mut f = crate::state::ModelFeatures::from_config(&eff, hybrid_arch.is_some());
+        // 23-13: the loader loads the mmproj resolve_mmproj picks.
+        f.vision = crate::resolve_mmproj(cfg)?.is_some();
+        f
     };
     Ok(StaticModelMeta {
         model_id,

@@ -350,6 +350,9 @@ enum Commands {
         // --auto-fit, --auto-fit-target-ctx (17-07)
         #[command(flatten)]
         autofit: crabinfer_server::autofit::AutofitArgs,
+        // 23-13: --mmproj, --max-image-pixels
+        #[command(flatten)]
+        vision: crabinfer_server::config::VisionArgs,
 
     },
     // [17-08 connect]
@@ -600,7 +603,7 @@ fn main() {
             host_kv,
             // [17-07 autofit]
             autofit,
-
+            vision,
         } => cmd_serve::run(
             config.as_deref(),
             model.as_deref(),
@@ -644,7 +647,7 @@ fn main() {
             host_kv,
             // [17-07 autofit]
             autofit,
-
+            vision,
         ),
         // [17-08 connect]
         Commands::Connect(args) => std::process::exit(cmd_connect::run(args)),

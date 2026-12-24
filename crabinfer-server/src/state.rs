@@ -75,6 +75,14 @@ impl AppState {
         self.meta(|m| m.features).unwrap_or_default()
     }
 
+    /// Image area cap of the loaded engine (`--max-image-pixels`, 23-13).
+    pub fn max_image_pixels(&self) -> u64 {
+        self.slot
+            .as_ref()
+            .and_then(|s| s.peek(|e| e.effective_config.max_image_pixels))
+            .unwrap_or(crabinfer_core::serving::models::qwen4_vision::DEFAULT_MAX_IMAGE_PIXELS)
+    }
+
     /// Save the expert profile (OFFL-05) of the loaded engine. `Ok(None)`
     /// when unloaded, without offload or without a profile path.
     pub fn save_expert_profile(&self) -> std::io::Result<Option<std::path::PathBuf>> {
@@ -110,6 +118,9 @@ pub struct ModelFeatures {
     pub prefix_cache_enabled: bool,
     /// The engine resolves speculative decoding to anything but off.
     pub spec_enabled: bool,
+    /// A vision tower is loaded: image content parts are accepted (23-13).
+    /// Not a /metrics flag; exposed on /v1/models.
+    pub vision: bool,
 }
 
 impl ModelFeatures {
@@ -120,7 +131,7 @@ impl ModelFeatures {
             .resolve_spec_mode()
             .map(|m| m != crabinfer_core::serving::draft::SpecMode::Off)
             .unwrap_or(false);
-        Self { hybrid_recurrent, prefix_cache_enabled: !cfg.disable_prefix_cache, spec_enabled: spec_on }
+        Self { hybrid_recurrent, prefix_cache_enabled: !cfg.disable_prefix_cache, spec_enabled: spec_on, vision: false }
     }
 }
 

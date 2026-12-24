@@ -244,6 +244,9 @@ struct Cli {
     // --auto-fit, --auto-fit-target-ctx (17-07)
     #[command(flatten)]
     autofit: crabinfer_server::autofit::AutofitArgs,
+    // 23-13: --mmproj, --max-image-pixels
+    #[command(flatten)]
+    vision: config::VisionArgs,
 
 }
 
@@ -340,6 +343,7 @@ async fn main() {
     cli.host_kv.apply(&mut overrides);
     // [17-07 autofit]
     cli.autofit.apply(&mut overrides);
+    cli.vision.apply(&mut overrides);
 
     config::apply_cli_overrides(&mut server_config, &overrides);
 

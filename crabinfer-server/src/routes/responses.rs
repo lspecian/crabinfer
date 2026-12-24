@@ -164,7 +164,15 @@ fn merge_leading_system(prepared: Vec<ChatMessage>, injected: usize) -> Vec<Chat
     std::iter::once(system(text)).chain(it).collect()
 }
 
+/// 400 for image parts sent to a vision model outside /v1/chat/completions (23-13).
+pub(crate) const IMAGES_CHAT_ONLY: &str =
+    "image input on this model is supported on /v1/chat/completions (OpenAI image_url parts with data: URLs) only; \
+     this endpoint does not take images";
+
 fn build_job(state: &AppState, req: &ResponsesRequest) -> Result<Job, String> {
+    if state.features().vision && req.has_images() {
+        return Err(IMAGES_CHAT_ONLY.to_string());
+    }
     let tr = translate_request(req)?;
     let fmt: Option<ResponseFormat> = match &tr.guided_format {
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("invalid text.format: {e}"))?),
@@ -337,9 +345,9 @@ async fn nonstream(state: Arc<AppState>, job: Job, running: RunningGuard) -> Res
     .await;
     let collected = match collected {
         Ok(c) => c,
-        Err(generation::CollectError::Engine) => {
+        Err(generation::CollectError::Engine(reason)) => {
             running.fail();
-            return Err(ServerError::internal("inference failed: model forward pass error (see server logs)"));
+            return Err(ServerError::internal(generation::engine_error_message(reason.as_deref())));
         }
         Err(generation::CollectError::TimedOut { generated }) => {
             drop(rx);

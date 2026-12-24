@@ -78,6 +78,13 @@ pub struct ServerConfig {
     /// Chat template override. Architecture name (e.g., "chatml", "llama3")
     /// or path to a template file. None = auto-detect from model metadata.
     pub chat_template: Option<String>,
+    /// Vision tower (mmproj GGUF) of a Qwen4 model (`--mmproj`, 23-13). None =
+    /// the single `mmproj*.gguf` next to the model, if any; `"none"` = no
+    /// image input. See [`resolve_mmproj`].
+    pub mmproj: Option<String>,
+    /// Images above this many pixels are downscaled, aspect kept
+    /// (`--max-image-pixels`, default 4,194,304 = 4 MP).
+    pub max_image_pixels: u64,
     /// CPU swap space for KV cache in GiB (0.0 = disabled). Default: 0.0.
     /// When > 0, preempted sequences have their KV cache blocks swapped to
     /// pinned CPU memory instead of being discarded.
@@ -611,6 +618,63 @@ pub fn resolve_hybrid_serving(config: &mut ServerConfig) -> Result<Option<Hybrid
     check_hybrid_serving_flags(config, &arch).map(Some)
 }
 
+// ─── vision tower (23-13, QWN4-07) ────────────────────────────────────────
+
+/// The mmproj (vision tower GGUF) to load for `config`, 23-13:
+/// - `--mmproj none` (any case): `Ok(None)`, image input off;
+/// - `--mmproj PATH`: that file (an error if it does not exist, or the
+///   model is not a hybrid/vision-capable arch);
+/// - otherwise, for a hybrid arch (qwen4exp) GGUF: the single `mmproj*.gguf`
+///   in the model's directory; `Ok(None)` when there is none, an error
+///   naming the candidates when there are several;
+/// - any other model: `Ok(None)`.
+pub fn resolve_mmproj(config: &ServerConfig) -> Result<Option<std::path::PathBuf>, String> {
+    let model = std::path::Path::new(&config.model_path);
+    let vision_arch = model.is_file() && gguf_architecture(model).is_some_and(|a| is_hybrid_arch(&a));
+    match config.mmproj.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("none") => Ok(None),
+        Some(v) => {
+            let p = std::path::PathBuf::from(v);
+            if !vision_arch {
+                return Err(format!(
+                    "--mmproj {v}: only Qwen4 (qwen4exp) GGUF models take a vision tower; {} is not one",
+                    config.model_path
+                ));
+            }
+            if !p.is_file() {
+                return Err(format!("--mmproj {v}: no such file"));
+            }
+            Ok(Some(p))
+        }
+        None if vision_arch => {
+            let dir = model.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+                .map_err(|e| format!("{}: cannot list the model directory for an mmproj: {e}", dir.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file() && p.as_path() != model && is_mmproj_name(p))
+                .collect();
+            found.sort();
+            match found.len() {
+                0 => Ok(None),
+                1 => Ok(found.pop()),
+                _ => Err(format!(
+                    "several mmproj files next to the model ({}); pick one with --mmproj PATH (or --mmproj none)",
+                    found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                )),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// `mmproj*.gguf` (case-insensitive), e.g. `mmproj-Qwen4-35B-A3B-f16.gguf`.
+fn is_mmproj_name(p: &std::path::Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let n = n.to_ascii_lowercase();
+        n.starts_with("mmproj") && n.ends_with(".gguf")
+    })
+}
+
 /// `auto` host KV budget: `min(8 GiB, 0.4 * (available - floor))` rounded
 /// down to 256 MiB; 0 when that is under 512 MiB.
 pub fn auto_host_kv_budget(available: u64, floor: u64) -> u64 {
@@ -1004,6 +1068,8 @@ impl Default for ServerConfig {
             dtype: "auto".to_string(),
             max_model_len: None,
             chat_template: None,
+            mmproj: None,
+            max_image_pixels: crabinfer_core::serving::models::qwen4_vision::DEFAULT_MAX_IMAGE_PIXELS,
             swap_space: 0.0,
             workers: 1,
             enable_lora: false,
@@ -1428,7 +1494,10 @@ fn load_serving_pool(
     // ── Load model + tokenizer + model info (branching on format) ──
     let mut gguf_chat_arch: Option<String> = None;
     let mut hybrid_state: Option<HybridStateInfo> = None;
-    let (model, mut model_info, model_id, tokenizer, eos_token_ids) = if is_safetensors {
+    // 23-13: resolve the vision tower before any weight load (a bad
+    // --mmproj or several candidates fail fast).
+    let mmproj = resolve_mmproj(config)?;
+    let (mut model, mut model_info, model_id, tokenizer, eos_token_ids) = if is_safetensors {
         tracing::info!("Detected HuggingFace safetensors directory");
         tracing::info!("Loading paged-attention model from safetensors...");
 
@@ -1649,6 +1718,29 @@ fn load_serving_pool(
             }
         }
     }
+
+    // ── 23-13 vision tower: on the model device before the weights are
+    // measured (it counts as weights for the KV budget) and before any
+    // worker clone (clone_model shares it).
+    let vision = match mmproj.as_deref() {
+        Some(p) => {
+            let t0 = std::time::Instant::now();
+            model.load_vision_tower(p).map_err(|e| format!("Failed to load the vision tower {}: {e}", p.display()))?;
+            tracing::info!(
+                "Vision tower loaded from {} in {:.2}s (image input on; images above {} px are downscaled)",
+                p.display(),
+                t0.elapsed().as_secs_f64(),
+                config.max_image_pixels
+            );
+            true
+        }
+        None => {
+            if hybrid.hybrid {
+                tracing::info!("No vision tower (no mmproj*.gguf next to the model, or --mmproj none): image input off");
+            }
+            false
+        }
+    };
 
     // Weights only: measured before the draft model and the KV pool exist.
     let weights_vram_bytes = match (vram_free_before_load, crabinfer_core::serving::gpu_memory::device_free_bytes(&device)) {
@@ -2089,6 +2181,7 @@ fn load_serving_pool(
 
     // /metrics capability flags from the effective engine config (23-08).
     let features = state::ModelFeatures {
+        vision,
         hybrid_recurrent: hybrid.hybrid,
         prefix_cache_enabled: engine_config.enable_prefix_cache,
         spec_enabled: spec_config.mode != crabinfer_core::serving::draft::SpecMode::Off,
@@ -3591,7 +3684,7 @@ mod hybrid_gate_tests {
         assert_eq!(eff.resolve_spec_mode().unwrap(), crabinfer_core::serving::draft::SpecMode::Off);
         assert_eq!(eff.max_num_seqs, SLOTS);
         let f = state::ModelFeatures::from_config(&eff, true);
-        assert_eq!(f, state::ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false });
+        assert_eq!(f, state::ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false, vision: false });
         // `--spec auto` explicitly and `--spec off` behave like the default.
         for s in ["auto", "AUTO", "off"] {
             let c = ServerConfig { spec: Some(s.into()), ..Default::default() };
@@ -3787,7 +3880,7 @@ mod hybrid_gate_tests {
         let slots = hybrid_state_slots().unwrap();
         assert_eq!(
             loaded.features,
-            state::ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false }
+            state::ModelFeatures { hybrid_recurrent: true, prefix_cache_enabled: false, spec_enabled: false, vision: false }
         );
         assert_eq!(loaded.static_meta().features, loaded.features);
         let eff = &loaded.effective_config;
