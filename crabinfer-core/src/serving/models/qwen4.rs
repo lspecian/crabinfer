@@ -49,7 +49,8 @@ use super::qwen4_layers::{
 use super::qwen4_ple_table::{PleHashConfig, PleTable, PLE_TABLE_TENSOR};
 use super::qwen4_qsa::{IndexerLayerState, QsaConfig, RopePositions};
 use super::qwen4_state::{state_slots_from_env, Qwen4StatePool, StateLayout};
-use super::{select_rows, ForwardContext, GraphCapture, ModelConfig, ModelRunner};
+use super::qwen4_vision::{n_image_tokens, Qwen4Vision, PATCH_DIM, SPATIAL_MERGE};
+use super::{select_rows, ForwardContext, GraphCapture, ModelConfig, ModelRunner, MultimodalInput};
 use crate::serving::quantization::{MaybeQuantizedLinear, QuantizationMethod};
 
 pub const ARCH: &str = "qwen4exp";
@@ -1005,16 +1006,109 @@ struct Qwen4Core {
     device: Device,
 }
 
+// ─── Images (23-12): M-RoPE layout + embeddings of one sequence ───────────
+
+/// Qwen3-VL / Qwen3.5 3-D RoPE positions of a prompt with images
+/// (transformers `get_rope_index` + `get_vision_position_ids`; llama.cpp
+/// `mtmd_image_tokens_get_decoder_pos` (`MTMD_POS_TYPE_MROPE`) and
+/// `mtmd_image_tokens_get_n_pos` agree):
+/// - text tokens get `t = h = w = p`, `p` running;
+/// - an image with merged grid `(T, H, W)` whose first pad is at running
+///   position `s` gives its `k`-th token (row-major over `(T, H, W)`)
+///   `(s + k / (H W), s + (k / W) % H, s + k % W)`;
+/// - the next text token continues at the image's max + 1 =
+///   `s + max(T, H, W)` (llama.cpp: `n_pos = max(nx, ny)` for still images).
+///
+/// Token index `i` (KV slot, causality) and RoPE position differ by a shift
+/// that only changes at images, so decode tokens past the prompt need no
+/// table: `rope = i + tail_shift` (transformers' `mrope_position_deltas`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MropeLayout {
+    /// `(first token index, tokens, merged grid (T, H, W), rope start s)`, in prompt order.
+    spans: Vec<(usize, usize, [usize; 3], usize)>,
+    /// `rope - index` after the last image (<= 0).
+    tail_shift: i64,
+}
+
+impl MropeLayout {
+    /// `images`: `(first token index, merged grid (T, H, W))` in prompt order
+    /// (non-overlapping; the token count is `T * H * W`).
+    pub fn new(images: &[(usize, [usize; 3])]) -> Self {
+        let mut shift: i64 = 0;
+        let mut spans = Vec::with_capacity(images.len());
+        for &(start, g) in images {
+            let n = g[0] * g[1] * g[2];
+            let s = (start as i64 + shift) as usize;
+            spans.push((start, n, g, s));
+            let next = s + g[0].max(g[1]).max(g[2]);
+            shift = next as i64 - (start + n) as i64;
+        }
+        Self { spans, tail_shift: shift }
+    }
+
+    /// `(image k, offset j)` when token index `idx` is an image token.
+    pub fn image_at(&self, idx: usize) -> Option<(usize, usize)> {
+        self.spans.iter().enumerate().find_map(|(k, &(start, n, _, _))| (idx >= start && idx < start + n).then(|| (k, idx - start)))
+    }
+
+    /// M-RoPE `(t, h, w)` of token index `idx` (prompt or generated).
+    pub fn position(&self, idx: usize) -> [usize; 3] {
+        let mut shift: i64 = 0;
+        for &(start, n, g, s) in &self.spans {
+            if idx < start {
+                break;
+            }
+            if idx < start + n {
+                let j = idx - start;
+                return [s + j / (g[1] * g[2]), s + (j / g[2]) % g[1], s + j % g[2]];
+            }
+            shift = (s + g[0].max(g[1]).max(g[2])) as i64 - (start + n) as i64;
+        }
+        let p = (idx as i64 + shift) as usize;
+        [p; 3]
+    }
+
+    pub fn tail_shift(&self) -> i64 {
+        self.tail_shift
+    }
+
+    /// Token ranges of the images.
+    pub fn spans(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.spans.iter().map(|&(start, n, _, _)| start..start + n)
+    }
+}
+
+/// The images of one sequence as the forward consumes them: the M-RoPE
+/// layout and each image's `[n_tokens, hidden]` F32 embeddings on the model
+/// device (merger output, row k = the k-th `<|image_pad|>`).
+pub struct Qwen4MmSeq {
+    pub layout: MropeLayout,
+    pub embeddings: Vec<Tensor>,
+}
+
+/// Image dtype of the vision tower: `CRABINFER_QWEN4_VISION_DTYPE=f16`, else F32.
+fn vision_dtype_from_env() -> DType {
+    match std::env::var("CRABINFER_QWEN4_VISION_DTYPE").ok().as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("f16") => DType::F16,
+        _ => DType::F32,
+    }
+}
+
 /// Qwen4-35B-A3B on the serving engine: paged KV for the attention layers,
 /// model-owned recurrent state per sequence ([`Qwen4StatePool`]).
 pub struct Qwen4Model {
     core: Arc<Qwen4Core>,
+    /// The vision tower (`load_vision_tower`), shared by clones.
+    vision: Option<Arc<Qwen4Vision>>,
     /// Per layer; outside `core` so a clone gets its own stats sink.
     moe: Vec<MoeBlock>,
     moe_stats: Arc<MoeStats>,
     pool: Qwen4StatePool,
     /// Node capture for per-layer comparison (test / debug only; `None` in production).
     capture: Mutex<Option<NodeCapture>>,
+    /// Tests: run text-only batches through the 3-D (M-RoPE) path too.
+    #[cfg(test)]
+    force_mrope: std::sync::atomic::AtomicBool,
 }
 
 fn need_ids() -> candle_core::Error {
@@ -1117,7 +1211,16 @@ impl Qwen4Model {
             lm_head,
             device: device.clone(),
         };
-        Ok(Self { core: Arc::new(core), moe, moe_stats, pool, capture: Mutex::new(None) })
+        Ok(Self {
+            core: Arc::new(core),
+            vision: None,
+            moe,
+            moe_stats,
+            pool,
+            capture: Mutex::new(None),
+            #[cfg(test)]
+            force_mrope: Default::default(),
+        })
     }
 
     pub fn qwen4_config(&self) -> &Qwen4Config {
@@ -1126,6 +1229,113 @@ impl Qwen4Model {
 
     pub fn state_pool(&self) -> &Qwen4StatePool {
         &self.pool
+    }
+
+    /// [`ModelRunner::load_vision_tower`] with an explicit vision dtype.
+    pub fn load_vision_tower_as(&mut self, mmproj: &std::path::Path, dtype: DType) -> Result<()> {
+        let c = &self.core.cfg;
+        if self.core.qsa.mrope_axes.is_none() {
+            return Err(fail(format!("rope.dimension_sections {:?} is not an interleaved M-RoPE layout; images unsupported", c.rope_sections)));
+        }
+        let v = Qwen4Vision::from_mmproj(mmproj, &self.core.device, dtype)?;
+        if v.config().out_hidden_size != c.hidden {
+            return Err(fail(format!(
+                "mmproj {} projects to {} values per token, the language model's hidden size is {}",
+                mmproj.display(),
+                v.config().out_hidden_size,
+                c.hidden
+            )));
+        }
+        tracing::info!("qwen4exp vision tower loaded from {} ({dtype:?})", mmproj.display());
+        self.vision = Some(Arc::new(v));
+        Ok(())
+    }
+
+    /// Tests: route text-only batches through the 3-D rope path as well.
+    #[cfg(test)]
+    pub(crate) fn force_mrope(&self, on: bool) {
+        self.force_mrope.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn has_vision_tower(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// The key [`MultimodalInput::cached`] stores this model's encoder output under.
+    pub fn mm_cache_key(&self) -> usize {
+        Arc::as_ptr(&self.core) as *const u8 as usize
+    }
+
+    /// Attach already-encoded image embeddings (one `[n_tokens, hidden]`
+    /// tensor per image) at `images` `(first token index, merged grid)` to
+    /// `seq_id` (what [`ModelRunner::attach_multimodal`] does after the
+    /// encoder; also a test hook).
+    pub fn attach_embeddings(&self, seq_id: crate::serving::sequence::SeqId, images: &[(usize, [usize; 3])], embeddings: Vec<Tensor>) -> Result<()> {
+        let c = &self.core.cfg;
+        if images.len() != embeddings.len() {
+            return Err(fail(format!("{} image spans, {} embeddings", images.len(), embeddings.len())));
+        }
+        let layout = MropeLayout::new(images);
+        let mut end = 0;
+        let mut embs = Vec::with_capacity(embeddings.len());
+        for (k, (sp, e)) in layout.spans().zip(embeddings).enumerate() {
+            if sp.start < end || sp.is_empty() {
+                return Err(fail(format!("image {k}: token span {sp:?} is empty or overlaps the previous image")));
+            }
+            end = sp.end;
+            if e.dims() != [sp.len(), c.hidden] {
+                return Err(fail(format!("image {k}: embeddings {:?}, expected [{}, {}]", e.dims(), sp.len(), c.hidden)));
+            }
+            embs.push(e.to_device(&self.core.device)?.to_dtype(DType::F32)?.contiguous()?);
+        }
+        self.pool.attach_mm(seq_id, Arc::new(Qwen4MmSeq { layout, embeddings: embs }))
+    }
+
+    /// Replace the embeddings of the image rows of a chunk (sequence `i`'s
+    /// rows `qsl[i]..qsl[i + 1]` at token indices from `starts[i]`) with the
+    /// attached image embeddings; a chunk may start or end inside a span.
+    /// The rows must hold `<|image_pad|>` (`ple.image_token_id`, which the
+    /// PLE n-gram hash then sees, as in transformers), and no pad may sit
+    /// outside a span.
+    fn merge_images(&self, emb: &Tensor, token_ids: &[u32], qsl: &[usize], starts: &[usize], mms: &[Option<Arc<Qwen4MmSeq>>]) -> Result<Tensor> {
+        let pad = self.core.cfg.ple.image_token_id;
+        let mut pieces = Vec::new();
+        let mut text_from = 0usize;
+        for (i, mm) in mms.iter().enumerate() {
+            let Some(mm) = mm else { continue };
+            let (a, b, s0) = (qsl[i], qsl[i + 1], starts[i]);
+            for (r, &tok) in token_ids.iter().enumerate().take(b).skip(a) {
+                let idx = s0 + r - a;
+                let in_span = mm.layout.image_at(idx).is_some();
+                if in_span != (tok == pad) {
+                    return Err(fail(if in_span {
+                        format!("position {idx} is inside an image span but holds token {tok} (expected <|image_pad|> {pad})")
+                    } else {
+                        format!("<|image_pad|> {pad} at position {idx} is outside every attached image span")
+                    }));
+                }
+            }
+            for (k, sp) in mm.layout.spans().enumerate() {
+                let (lo, hi) = (sp.start.max(s0), sp.end.min(s0 + b - a));
+                if lo >= hi {
+                    continue;
+                }
+                let (r_lo, r_hi) = (a + lo - s0, a + hi - s0);
+                if r_lo > text_from {
+                    pieces.push(emb.narrow(0, text_from, r_lo - text_from)?);
+                }
+                pieces.push(mm.embeddings[k].narrow(0, lo - sp.start, hi - lo)?);
+                text_from = r_hi;
+            }
+        }
+        if pieces.is_empty() {
+            return Ok(emb.clone());
+        }
+        let n = emb.dims()[0];
+        if text_from < n {
+            pieces.push(emb.narrow(0, text_from, n - text_from)?);
+        }
+        Tensor::cat(&pieces, 0)
     }
 
     /// Turn node capture on for `names` (llama.cpp node names, full like
@@ -1182,9 +1392,35 @@ impl Qwen4Model {
             .collect::<Result<_>>()?;
         let mut states = pool.states_mut(&slots)?;
 
+        // Images (23-12): attached per sequence; text-only batches skip all of it.
+        let mms: Vec<Option<Arc<Qwen4MmSeq>>> = states.iter().map(|s| s.mm.clone()).collect();
+        let has_mm = mms.iter().any(Option::is_some);
+
         // Embeddings and the host PLE rows (one upload each).
         let emb = core.embed.lookup(token_ids, dev)?;
+        let emb = if has_mm { self.merge_images(&emb, token_ids, qsl, &starts, &mms)? } else { emb };
         rec(cap, || "model.input_embed".into(), &emb)?;
+        // M-RoPE positions: every row of a batch with images (text rows
+        // t = h = w = index); text-only batches keep the 1-D path.
+        #[cfg(test)]
+        let use_3d = has_mm || self.force_mrope.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let use_3d = has_mm;
+        let thw: Option<Vec<[usize; 3]>> = use_3d.then(|| {
+            (0..n_seqs)
+                .flat_map(|i| {
+                    let mm = mms[i].clone();
+                    (starts[i]..ctx.seq_lens[i]).map(move |idx| match &mm {
+                        Some(m) => m.layout.position(idx),
+                        None => [idx; 3],
+                    })
+                })
+                .collect()
+        });
+        let rope_pos = match &thw {
+            Some(t) => RopePositions::ThreeD { index: &pos, thw: t },
+            None => RopePositions::Linear(&pos),
+        };
         let mut ple_host = Vec::with_capacity(n * c.hidden);
         for (i, st) in states.iter_mut().enumerate() {
             let toks = &token_ids[qsl[i]..qsl[i + 1]];
@@ -1218,7 +1454,7 @@ impl Qwen4Model {
                     let kv = layer.kv_index.ok_or_else(|| fail(format!("layer {il}: attention without a KV index")))?;
                     let mut idx: Vec<&mut IndexerLayerState> =
                         states.iter_mut().map(|s| s.indexer_mut(il)).collect::<Result<_>>()?;
-                    a.forward(&mixed, ctx, RopePositions::Linear(&pos), kv, &core.qsa, &mut idx, il, cap)?
+                    a.forward(&mixed, ctx, rope_pos, kv, &core.qsa, &mut idx, il, cap)?
                 }
             };
             let mut inject = inject;
@@ -1263,6 +1499,49 @@ impl ModelRunner for Qwen4Model {
         self.pool.release(seq_id);
     }
 
+    /// Loads the mmproj vision tower on the model device
+    /// (`CRABINFER_QWEN4_VISION_DTYPE=f16` for F16, default F32).
+    fn load_vision_tower(&mut self, mmproj: &std::path::Path) -> Result<()> {
+        self.load_vision_tower_as(mmproj, vision_dtype_from_env())
+    }
+
+    /// Validates the images, encodes them (once per request: the output is
+    /// cached in `input`, so a recompute restart reuses it) and stores the
+    /// embeddings + M-RoPE layout in the sequence's state slot.
+    fn attach_multimodal(&self, seq_id: crate::serving::sequence::SeqId, input: Arc<MultimodalInput>) -> Result<()> {
+        let vis = self.vision.as_ref().ok_or_else(|| {
+            fail("image input needs the vision tower: this qwen4exp model was loaded without its mmproj (load_vision_tower / --mmproj)")
+        })?;
+        input.check_spans(usize::MAX).map_err(fail)?;
+        let mut images = Vec::with_capacity(input.images.len());
+        for (k, im) in input.images.iter().enumerate() {
+            let [t, gh, gw] = im.grid_thw;
+            if t != 1 || gh == 0 || gw == 0 || !gh.is_multiple_of(SPATIAL_MERGE) || !gw.is_multiple_of(SPATIAL_MERGE) {
+                return Err(fail(format!("image {k}: grid_thw {:?} (still images: t = 1, h and w multiples of {SPATIAL_MERGE})", im.grid_thw)));
+            }
+            if im.n_tokens != n_image_tokens(im.grid_thw) {
+                return Err(fail(format!("image {k}: {} <|image_pad|> tokens, grid {:?} needs {}", im.n_tokens, im.grid_thw, n_image_tokens(im.grid_thw))));
+            }
+            if im.patches.len() != gh * gw * PATCH_DIM {
+                return Err(fail(format!("image {k}: {} patch values, grid {:?} needs {}", im.patches.len(), im.grid_thw, gh * gw * PATCH_DIM)));
+            }
+            images.push((im.token_offset, [t, gh / SPATIAL_MERGE, gw / SPATIAL_MERGE]));
+        }
+        let dev = self.core.device.clone();
+        let embs = input.cached(self.mm_cache_key(), || {
+            input
+                .images
+                .iter()
+                .map(|im| {
+                    let n = im.grid_thw[1] * im.grid_thw[2];
+                    let p = Tensor::from_slice(&im.patches, (n, PATCH_DIM), &dev)?;
+                    vis.encode(&p, im.grid_thw)?.to_dtype(DType::F32)
+                })
+                .collect::<Result<Vec<Tensor>>>()
+        })?;
+        self.attach_embeddings(seq_id, &images, (*embs).clone())
+    }
+
     fn forward(&self, input_ids: &Tensor, ctx: &ForwardContext) -> Result<Tensor> {
         self.forward_impl(input_ids, ctx, None)
     }
@@ -1275,11 +1554,14 @@ impl ModelRunner for Qwen4Model {
         let moe_stats = MoeStats::new();
         Box::new(Self {
             core: Arc::clone(&self.core),
+            vision: self.vision.clone(),
             moe: self.moe.iter().map(|b| b.with_stats(Arc::clone(&moe_stats))).collect(),
             moe_stats,
             // each worker engine has its own SeqId space
             pool: self.pool.fresh(),
             capture: Mutex::new(None),
+            #[cfg(test)]
+            force_mrope: Default::default(),
         })
     }
 

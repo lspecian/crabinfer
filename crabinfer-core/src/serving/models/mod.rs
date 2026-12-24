@@ -34,6 +34,8 @@ mod qwen4_tests;
 /// Qwen4 vision: preprocessing (4 MP cap) and the Qwen3-VL ViT + merger from
 /// the mmproj GGUF (23-11).
 pub mod qwen4_vision;
+#[cfg(test)]
+mod qwen4_mm_tests;
 pub mod vision;
 
 use candle_core::quantized::gguf_file;
@@ -95,6 +97,102 @@ impl<'a> ForwardContext<'a> {
     pub fn with_kv_quant(mut self, kv_quant: Option<crate::serving::quantization::KvQuantView<'a>>) -> Self {
         self.kv_quant = kv_quant;
         self
+    }
+}
+
+// ─── Multimodal input (23-12) ─────────────────────────────────────────────
+
+/// One image of a request, preprocessed by the server (23-13 calls
+/// `qwen4_vision::preprocess` / `patchify_rgb8`), and where its expanded
+/// `<|image_pad|>` run sits in the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageInput {
+    /// `[grid_thw[1] * grid_thw[2], PATCH_DIM]` row-major f32 patches.
+    pub patches: Vec<f32>,
+    /// Patch grid `[t, gh, gw]` before the 2x2 spatial merge.
+    pub grid_thw: [usize; 3],
+    /// Prompt index of the first expanded `<|image_pad|>`.
+    pub token_offset: usize,
+    /// Expanded `<|image_pad|>` tokens (`t * gh * gw / 4`).
+    pub n_tokens: usize,
+}
+
+impl ImageInput {
+    /// Prompt token range of the image's pads.
+    pub fn span(&self) -> std::ops::Range<usize> {
+        self.token_offset..self.token_offset + self.n_tokens
+    }
+}
+
+/// The images of one request (`Sequence::multimodal`). Kept per request,
+/// not per KV block: a recompute restart at position 0 re-attaches the same
+/// `Arc` ([`ModelRunner::attach_multimodal`]); the model may cache its
+/// encoder output here so the restart does not re-run the vision tower.
+pub struct MultimodalInput {
+    /// In prompt order, non-overlapping.
+    pub images: Vec<ImageInput>,
+    /// Model-owned encoder output, keyed by the encoding model's identity.
+    encoded: std::sync::Mutex<Option<(usize, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
+}
+
+impl std::fmt::Debug for MultimodalInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let spans: Vec<_> = self.images.iter().map(|i| (i.span(), i.grid_thw)).collect();
+        f.debug_struct("MultimodalInput").field("images", &spans).finish()
+    }
+}
+
+impl MultimodalInput {
+    pub fn new(images: Vec<ImageInput>) -> Self {
+        Self { images, encoded: std::sync::Mutex::new(None) }
+    }
+
+    /// Spans non-empty, in prompt order, non-overlapping and inside a
+    /// prompt of `prompt_len` tokens.
+    pub fn check_spans(&self, prompt_len: usize) -> std::result::Result<(), String> {
+        if self.images.is_empty() {
+            return Err("multimodal input without images".into());
+        }
+        let mut end = 0;
+        for (k, im) in self.images.iter().enumerate() {
+            let sp = im.span();
+            if im.n_tokens == 0 {
+                return Err(format!("image {k}: no image tokens"));
+            }
+            if sp.start < end {
+                return Err(format!("image {k}: tokens {sp:?} overlap or precede the previous image (ends at {end})"));
+            }
+            if sp.end > prompt_len {
+                return Err(format!("image {k}: tokens {sp:?} are outside the {prompt_len}-token prompt"));
+            }
+            end = sp.end;
+        }
+        Ok(())
+    }
+
+    /// The cached encoder output of model `owner`, computing it with `f` on
+    /// a miss (or when another model encoded it).
+    pub fn cached<T: std::any::Any + Send + Sync>(
+        &self,
+        owner: usize,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<std::sync::Arc<T>> {
+        let mut g = self.encoded.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((o, v)) = g.as_ref() {
+            if *o == owner {
+                if let Ok(t) = std::sync::Arc::clone(v).downcast::<T>() {
+                    return Ok(t);
+                }
+            }
+        }
+        let t = std::sync::Arc::new(f()?);
+        *g = Some((owner, t.clone() as std::sync::Arc<dyn std::any::Any + Send + Sync>));
+        Ok(t)
+    }
+
+    /// Whether an encoder output is cached (tests).
+    pub fn is_encoded(&self) -> bool {
+        self.encoded.lock().unwrap_or_else(|p| p.into_inner()).is_some()
     }
 }
 
@@ -170,6 +268,25 @@ pub trait ModelRunner: Send + Sync {
     /// The sequence finished, was aborted or was preempted for recompute:
     /// drop any state kept for it. Must be idempotent. Default: no-op.
     fn release_sequence(&self, _seq_id: crate::serving::sequence::SeqId) {}
+
+    /// Load the vision tower (an mmproj GGUF) so the model accepts images.
+    /// Default: error (the model has no vision path).
+    fn load_vision_tower(&mut self, _mmproj: &std::path::Path) -> Result<()> {
+        Err(candle_core::Error::Msg("model does not accept images (no vision tower for this architecture)".into()))
+    }
+
+    /// Attach a request's images to sequence `seq_id` before its first
+    /// chunk at position 0 runs (the engine calls it on admission and on
+    /// every recompute restart). The model encodes the images and uses the
+    /// embeddings at the expanded `<|image_pad|>` positions. Default: error
+    /// "model does not accept images".
+    fn attach_multimodal(
+        &self,
+        _seq_id: crate::serving::sequence::SeqId,
+        _input: std::sync::Arc<MultimodalInput>,
+    ) -> Result<()> {
+        Err(candle_core::Error::Msg("model does not accept images".into()))
+    }
 
     /// Batched forward pass with paged KV cache.
     ///

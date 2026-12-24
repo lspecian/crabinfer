@@ -461,6 +461,8 @@ pub(crate) struct Qwen4Attention {
     pub eps: f32,
     pub cos: Tensor,
     pub sin: Tensor,
+    /// Interleaved M-RoPE axis per frequency pair (`qwen4_qsa::mrope_axes`).
+    pub mrope_axes: Option<Vec<u8>>,
 }
 
 impl Qwen4Attention {
@@ -474,17 +476,27 @@ impl Qwen4Attention {
             head_dim: c.head_dim,
             rope_dim: c.rope_dim,
             eps: c.rms_eps,
+            mrope_axes: qwen4_qsa::mrope_axes(&c.rope_sections, c.rope_dim / 2),
             cos,
             sin,
         }
     }
 
     /// RoPE of `[N, heads, d]` rows. Text (`Linear`) positions: 1-D NeoX
-    /// RoPE through `ctx.positions` (interleaved M-RoPE with t = h = w);
-    /// `ThreeD` is 23-12's hook.
-    fn rope(&self, x: &Tensor, heads: usize, positions: RopePositions<'_>, ctx: &ForwardContext) -> Result<Tensor> {
-        positions.linear()?;
-        ctx.backend.fused_rope(&x.contiguous()?, ctx.positions, &self.cos, &self.sin, heads, self.head_dim, self.rope_dim, RopeStyle::Neox)
+    /// RoPE through `ctx.positions` (interleaved M-RoPE with t = h = w).
+    /// `ThreeD` (a batch with image tokens): the per-row M-RoPE tables
+    /// `tables` (`qwen4_qsa::mrope_tables`, built once for q and k) through
+    /// the same backend op at rows `0..N`, so a text row gets the 1-D values
+    /// bit for bit.
+    fn rope(&self, x: &Tensor, heads: usize, tables: Option<&(Tensor, Tensor)>, ctx: &ForwardContext) -> Result<Tensor> {
+        let x = x.contiguous()?;
+        match tables {
+            None => ctx.backend.fused_rope(&x, ctx.positions, &self.cos, &self.sin, heads, self.head_dim, self.rope_dim, RopeStyle::Neox),
+            Some((c, s)) => {
+                let rows = Tensor::arange(0u32, x.dims()[0] as u32, x.device())?;
+                ctx.backend.fused_rope(&x, &rows, c, s, heads, self.head_dim, self.rope_dim, RopeStyle::Neox)
+            }
+        }
     }
 
     /// The whole batch `x` `[N, hidden]` (the layer's mixed input). `positions`
@@ -510,14 +522,13 @@ impl Qwen4Attention {
             candle_core::bail!("qwen4 attention: {} states / {} positions for {n_seqs} sequences / {n} rows", idx_states.len(), positions.len());
         }
         // QSA: append this chunk's raw / pooled indexer keys (dense or not).
-        let lin = positions.linear()?;
         let mut k_raw = Vec::with_capacity(n_seqs);
         for (i, st) in idx_states.iter_mut().enumerate() {
             let (a, b) = (qsl[i], qsl[i + 1]);
             if b == a {
                 continue;
             }
-            k_raw.push(qwen4_qsa::append_indexer_keys(qsa, &self.w.indexer, &x.narrow(0, a, b - a)?, RopePositions::Linear(&lin[a..b]), st)?);
+            k_raw.push(qwen4_qsa::append_indexer_keys(qsa, &self.w.indexer, &x.narrow(0, a, b - a)?, positions.slice(a, b), st)?);
         }
         if cap.is_some() && !k_raw.is_empty() {
             rec(cap, || format!("indexer_k_raw-{il}"), &Tensor::cat(&k_raw, 0)?)?;
@@ -530,8 +541,17 @@ impl Qwen4Attention {
         let q = rms_gamma(&q, &self.w.q_norm, self.eps)?; // Qcur_normed
         let k = rms_gamma(&self.w.k.forward(x)?.reshape((n, nkv, hd))?, &self.w.k_norm, self.eps)?;
         let v = self.w.v.forward(x)?.reshape((n, nkv, hd))?.contiguous()?;
-        let q = self.rope(&q, nh, positions, ctx)?;
-        let k = self.rope(&k, nkv, positions, ctx)?;
+        let tables = match positions {
+            RopePositions::Linear(_) => None,
+            RopePositions::ThreeD { thw, .. } => {
+                let axes = self.mrope_axes.as_deref().ok_or_else(|| {
+                    candle_core::Error::Msg("qwen4 attention: rope.dimension_sections is not an interleaved M-RoPE layout".into())
+                })?;
+                Some(qwen4_qsa::mrope_tables(&self.cos, &self.sin, thw, axes)?)
+            }
+        };
+        let q = self.rope(&q, nh, tables.as_ref(), ctx)?;
+        let k = self.rope(&k, nkv, tables.as_ref(), ctx)?;
 
         // Dense (exact while every sequence is within the QSA bound): the
         // paged path writes K/V and attends causally over the whole context.
@@ -565,7 +585,7 @@ impl Qwen4Attention {
                         &self.w.indexer,
                         &x.narrow(0, a, b - a)?,
                         &q.narrow(0, a, b - a)?,
-                        RopePositions::Linear(&lin[a..b]),
+                        positions.slice(a, b),
                         idx_states[i],
                         ctx,
                         i,

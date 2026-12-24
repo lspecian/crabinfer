@@ -31,30 +31,132 @@ use crate::serving::kernels::backend::{rope_reference, RopeStyle};
 /// `q_norm`, `k_norm`, all F32; loaded by 23-03 as [`Qwen4Indexer`]).
 pub(crate) type IndexerWeights = Qwen4Indexer;
 
-/// RoPE positions of a chunk's rows. 23-04 uses `Linear` only (text:
-/// t = h = w, where interleaved M-RoPE equals 1-D NeoX RoPE); 23-12 adds the
-/// image path's `ThreeD` `(t, h, w)` positions.
+/// RoPE positions of a chunk's rows. `Linear`: text (t = h = w, where
+/// interleaved M-RoPE equals 1-D NeoX RoPE). `ThreeD` (23-12): a batch with
+/// image tokens; `index` is every row's token index in its sequence (KV
+/// slot, causality, QSA block visibility: all in token order) and `thw` its
+/// Qwen3-VL M-RoPE position `(t, h, w)` (t = h = w for text rows).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RopePositions<'a> {
     Linear(&'a [usize]),
-    ThreeD(&'a [[usize; 3]]),
+    ThreeD { index: &'a [usize], thw: &'a [[usize; 3]] },
 }
 
-impl RopePositions<'_> {
+impl<'a> RopePositions<'a> {
     pub(crate) fn len(&self) -> usize {
-        match self {
-            RopePositions::Linear(p) => p.len(),
-            RopePositions::ThreeD(p) => p.len(),
+        self.index().len()
+    }
+
+    /// Token index of every row (= the RoPE position for `Linear`).
+    pub(crate) fn index(&self) -> &'a [usize] {
+        match *self {
+            RopePositions::Linear(p) => p,
+            RopePositions::ThreeD { index, .. } => index,
         }
     }
 
-    /// The text (1-D) positions; 3-D positions are 23-12's.
-    pub(crate) fn linear(&self) -> Result<&[usize]> {
-        match self {
-            RopePositions::Linear(p) => Ok(p),
-            RopePositions::ThreeD(_) => {
-                Err(candle_core::Error::Msg("qwen4: 3-D (M-RoPE) positions arrive with plan 23-12".into()))
+    /// Rows `a..b`.
+    pub(crate) fn slice(&self, a: usize, b: usize) -> Self {
+        match *self {
+            RopePositions::Linear(p) => RopePositions::Linear(&p[a..b]),
+            RopePositions::ThreeD { index, thw } => RopePositions::ThreeD { index: &index[a..b], thw: &thw[a..b] },
+        }
+    }
+
+    /// The M-RoPE `(t, h, w)` of row `i`.
+    pub(crate) fn thw(&self, i: usize) -> [usize; 3] {
+        match *self {
+            RopePositions::Linear(p) => [p[i]; 3],
+            RopePositions::ThreeD { thw, .. } => thw[i],
+        }
+    }
+}
+
+/// Interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`, Qwen3-VL / Qwen3.5): the
+/// position axis (0 = t, 1 = h, 2 = w) of each of the `half` frequency
+/// pairs, from `rope.dimension_sections`. ggml-cpu `ggml_mrope_cache_init`
+/// with `is_imrope`: `sector = pair % sum(sections)`; `sector % 3 == 1 &&
+/// sector < 3 * s[1]` -> h, `sector % 3 == 2 && sector < 3 * s[2]` -> w,
+/// `sector % 3 == 0 && sector < 3 * s[0]` -> t, otherwise the fourth axis.
+/// transformers `apply_interleaved_mrope` is the same map (h at pairs
+/// `1, 4, .. < 3 * s[1]`, w at `2, 5, .. < 3 * s[2]`, t elsewhere). The real
+/// file's [11, 11, 10, 0] gives t at 0, 3, .. 30, h at 1, 4, .. 31 and w at
+/// 2, 5, .. 29. `None` when a pair would use the fourth axis (not a
+/// Qwen3-VL layout; images are then refused).
+pub(crate) fn mrope_axes(sections: &[i64], half: usize) -> Option<Vec<u8>> {
+    let s: Vec<usize> = (0..4).map(|i| sections.get(i).copied().unwrap_or(0).max(0) as usize).collect();
+    let total: usize = s.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    (0..half)
+        .map(|i| {
+            let sector = i % total;
+            if sector % 3 == 1 && sector < 3 * s[1] {
+                Some(1)
+            } else if sector % 3 == 2 && sector < 3 * s[2] {
+                Some(2)
+            } else if sector % 3 == 0 && sector < 3 * s[0] {
+                Some(0)
+            } else {
+                None
             }
+        })
+        .collect()
+}
+
+/// Per-row RoPE tables `[T, half]` for M-RoPE positions: row `r`, pair `i`
+/// reads the 1-D table at the position of pair `i`'s axis,
+/// `cos[thw[r][axis(i)], i]` (gathered, so a text row's values are the
+/// 1-D table row bit for bit).
+pub(crate) fn mrope_tables(cos: &Tensor, sin: &Tensor, thw: &[[usize; 3]], axes: &[u8]) -> Result<(Tensor, Tensor)> {
+    let half = cos.dims()[1];
+    if axes.len() != half {
+        candle_core::bail!("qwen4 M-RoPE: {} section axes for {half} frequency pairs (rope.dimension_sections not a 3-D layout)", axes.len());
+    }
+    let max_pos = cos.dims()[0];
+    let mut idx = Vec::with_capacity(thw.len() * half);
+    for p in thw {
+        for (i, &a) in axes.iter().enumerate() {
+            let pos = p[a as usize];
+            if pos >= max_pos {
+                candle_core::bail!("qwen4 M-RoPE: position {pos} past the {max_pos}-row RoPE table");
+            }
+            idx.push((pos * half + i) as u32);
+        }
+    }
+    let n = thw.len();
+    let idx = Tensor::from_vec(idx, n * half, cos.device())?;
+    let g = |t: &Tensor| t.flatten_all()?.index_select(&idx, 0)?.reshape((n, half));
+    Ok((g(cos)?, g(sin)?))
+}
+
+/// NeoX RoPE of `[n, heads, d]` rows at `positions` over the first
+/// `rope_dim` dims: 1-D table rows for `Linear`, interleaved M-RoPE for
+/// `ThreeD` ([`mrope_tables`], then the same `rope_reference`).
+pub(crate) fn rope_any(
+    x: &Tensor,
+    positions: RopePositions<'_>,
+    cos: &Tensor,
+    sin: &Tensor,
+    rope_dim: usize,
+    axes: Option<&[u8]>,
+) -> Result<Tensor> {
+    let d = x.dims()[2];
+    match positions {
+        RopePositions::Linear(p) => {
+            let pos: Vec<u32> = p.iter().map(|&p| p as u32).collect();
+            let pos = Tensor::new(pos.as_slice(), x.device())?;
+            rope_reference(x, &pos, cos, sin, d, rope_dim, RopeStyle::Neox)
+        }
+        RopePositions::ThreeD { thw, .. } => {
+            let axes = axes.ok_or_else(|| {
+                candle_core::Error::Msg("qwen4: rope.dimension_sections is not an interleaved M-RoPE layout; 3-D positions unsupported".into())
+            })?;
+            let (c, s) = mrope_tables(cos, sin, thw, axes)?;
+            let n = thw.len() as u32;
+            let ar = Tensor::arange(0u32, n, x.device())?;
+            rope_reference(x, &ar, &c, &s, d, rope_dim, RopeStyle::Neox)
         }
     }
 }
@@ -78,6 +180,9 @@ pub(crate) struct QsaConfig {
     /// RoPE tables `[max_pos, rope_dim / 2]` (shared with the attention layers).
     pub cos: Tensor,
     pub sin: Tensor,
+    /// Interleaved M-RoPE axis per frequency pair ([`mrope_axes`]); `None`
+    /// = 1-D positions only.
+    pub mrope_axes: Option<Vec<u8>>,
 }
 
 impl QsaConfig {
@@ -91,6 +196,7 @@ impl QsaConfig {
             rms_eps: cfg.rms_eps,
             rope_dim: cfg.rope_dim,
             rope_theta: cfg.rope_theta,
+            mrope_axes: mrope_axes(&cfg.rope_sections, cfg.rope_dim / 2),
             cos,
             sin,
         }
@@ -123,8 +229,11 @@ pub(crate) fn dense_ok(total_len: usize, cfg: &QsaConfig) -> bool {
 pub(crate) struct IndexerLayerState {
     /// Raw keys of the incomplete tail block `[r, d_idx]`, `r < compress_ratio`.
     pub raw_tail: Option<Tensor>,
-    /// Positions of the tail rows (the first one ropes the pooled key).
+    /// Token indices of the tail rows.
     pub tail_pos: Vec<usize>,
+    /// M-RoPE positions of the tail rows (the first one ropes the pooled
+    /// key: llama.cpp `new_pool_pos` = the block's first member's position).
+    pub tail_thw: Vec<[usize; 3]>,
     /// Pooled keys of the complete blocks `[n_blocks, d_idx]` (normed + roped).
     pub pooled: Option<Tensor>,
     /// Tokens appended so far.
@@ -143,10 +252,18 @@ impl IndexerLayerState {
 /// `rope(x)` for `[n, heads, d]` rows at host `positions` (NeoX pairs over
 /// the first `rope_dim` dims), using the shared tables.
 pub(crate) fn rope_rows(x: &Tensor, positions: &[usize], cfg: &QsaConfig) -> Result<Tensor> {
-    let d = x.dims()[2];
-    let pos: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
-    let pos = Tensor::new(pos.as_slice(), x.device())?;
-    rope_reference(x, &pos, &cfg.cos, &cfg.sin, d, cfg.rope_dim, RopeStyle::Neox)
+    rope_any(x, RopePositions::Linear(positions), &cfg.cos, &cfg.sin, cfg.rope_dim, cfg.mrope_axes.as_deref())
+}
+
+/// [`rope_rows`] at M-RoPE positions; rows whose `t = h = w` everywhere
+/// take the 1-D path (same values).
+pub(crate) fn rope_rows_thw(x: &Tensor, thw: &[[usize; 3]], cfg: &QsaConfig) -> Result<Tensor> {
+    if thw.iter().all(|p| p[0] == p[1] && p[1] == p[2]) {
+        let lin: Vec<usize> = thw.iter().map(|p| p[0]).collect();
+        return rope_rows(x, &lin, cfg);
+    }
+    let index: Vec<usize> = (0..thw.len()).collect();
+    rope_any(x, RopePositions::ThreeD { index: &index, thw }, &cfg.cos, &cfg.sin, cfg.rope_dim, cfg.mrope_axes.as_deref())
 }
 
 /// Append one chunk's raw indexer keys (`x_rows` `[T, hidden]` = the layer's
@@ -161,7 +278,7 @@ pub(crate) fn append_indexer_keys(
     positions: RopePositions<'_>,
     state: &mut IndexerLayerState,
 ) -> Result<Tensor> {
-    let pos = positions.linear()?;
+    let pos = positions.index();
     let t = x_rows.dims()[0];
     if pos.len() != t {
         candle_core::bail!("qwen4 indexer: {} positions for {t} rows", pos.len());
@@ -178,6 +295,8 @@ pub(crate) fn append_indexer_keys(
     };
     let mut all_pos = std::mem::take(&mut state.tail_pos);
     all_pos.extend_from_slice(pos);
+    let mut all_thw = std::mem::take(&mut state.tail_thw);
+    all_thw.extend((0..t).map(|i| positions.thw(i)));
     let n = all.dims()[0];
     let complete = n / r;
     if complete > 0 {
@@ -186,8 +305,8 @@ pub(crate) fn append_indexer_keys(
         let blocks = all.narrow(0, 0, complete * r)?.reshape((complete, r, d))?;
         let mean = (blocks.sum(1)? / r as f64)?;
         let normed = candle_nn::ops::rms_norm(&mean.contiguous()?, &w.k_norm, cfg.rms_eps)?;
-        let first: Vec<usize> = (0..complete).map(|b| all_pos[b * r]).collect();
-        let roped = rope_rows(&normed.reshape((complete, 1, d))?, &first, cfg)?.reshape((complete, d))?;
+        let first: Vec<[usize; 3]> = (0..complete).map(|b| all_thw[b * r]).collect();
+        let roped = rope_rows_thw(&normed.reshape((complete, 1, d))?, &first, cfg)?.reshape((complete, d))?;
         state.pooled = Some(match &state.pooled {
             Some(p) => Tensor::cat(&[p, &roped], 0)?,
             None => roped,
@@ -196,6 +315,7 @@ pub(crate) fn append_indexer_keys(
     let rest = n - complete * r;
     state.raw_tail = if rest > 0 { Some(all.narrow(0, complete * r, rest)?.contiguous()?) } else { None };
     state.tail_pos = all_pos.split_off(complete * r);
+    state.tail_thw = all_thw.split_off(complete * r);
     state.n_tokens += t;
     Ok(k_raw)
 }
@@ -242,11 +362,11 @@ fn visible_blocks(p: usize, r: usize, n_blocks: usize) -> usize {
 
 /// Indexer queries `q_i = rope(rmsnorm(Wq_i x) * q_norm)` `[T, n_idx_heads, d_idx]`
 /// (llama.cpp `indexer_q`).
-pub(crate) fn indexer_queries(cfg: &QsaConfig, w: &IndexerWeights, x_rows: &Tensor, positions: &[usize]) -> Result<Tensor> {
+pub(crate) fn indexer_queries(cfg: &QsaConfig, w: &IndexerWeights, x_rows: &Tensor, positions: RopePositions<'_>) -> Result<Tensor> {
     let t = x_rows.dims()[0];
     let q = x_rows.matmul(&w.q_proj.t()?)?.reshape((t, cfg.n_idx_heads, cfg.d_idx))?;
     let q = candle_nn::ops::rms_norm(&q.contiguous()?, &w.q_norm, cfg.rms_eps)?;
-    rope_rows(&q, positions, cfg)
+    rope_any(&q, positions, &cfg.cos, &cfg.sin, cfg.rope_dim, cfg.mrope_axes.as_deref())
 }
 
 /// Block scores `[T, n_blocks]`: `sum_h relu(q_h . k_pool) * scale`, `-inf`
@@ -487,7 +607,8 @@ pub(crate) fn select_and_attend(
     seq_index: usize,
     kv_index: usize,
 ) -> candle_core::Result<Tensor> {
-    let pos = positions.linear()?;
+    // Token indices: causality / block visibility; `positions` ropes the indexer queries.
+    let pos = positions.index();
     let t = x_rows.dims()[0];
     let r = cfg.compress_ratio;
     if r == 0 {
@@ -510,7 +631,7 @@ pub(crate) fn select_and_attend(
     let need_scores = nb > cfg.max_blocks();
     let (q_idx, scores) = match &state.pooled {
         Some(pooled) if need_scores || tracing => {
-            let q_idx = indexer_queries(cfg, w, x_rows, pos)?;
+            let q_idx = indexer_queries(cfg, w, x_rows, positions)?;
             let s = block_scores(cfg, &q_idx, pooled, pos)?;
             (Some(q_idx), Some(s))
         }
@@ -859,6 +980,7 @@ mod tests {
             rope_theta: 1e7,
             cos,
             sin,
+            mrope_axes: None,
         }
     }
 

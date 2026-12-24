@@ -14,14 +14,20 @@
 //! - `release` (engine `release_sequence`: finish, abort, preemption) drops
 //!   the slot; it is idempotent;
 //! - a full pool is an error naming the capacity (23-08 clamps
-//!   `max_num_seqs` to it).
+//!   `max_num_seqs` to it);
+//! - images (23-12): [`Qwen4StatePool::attach_mm`] allocates the slot (as a
+//!   position-0 acquire) and stores the request's image data; a later reset
+//!   at position 0 keeps it (the engine re-attaches on every restart
+//!   anyway), `release` drops it with the slot.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use candle_core::{DType, Device, Result, Tensor};
 
-use super::qwen4::{Qwen4Config, Qwen4LayerKind};
+use std::sync::Arc;
+
+use super::qwen4::{Qwen4Config, Qwen4LayerKind, Qwen4MmSeq};
 use super::qwen4_qsa::IndexerLayerState;
 use crate::serving::sequence::SeqId;
 
@@ -154,6 +160,8 @@ pub(crate) struct SeqState {
     pub ple: PleState,
     /// Tokens processed (the position the next chunk must start at).
     pub next_pos: usize,
+    /// The sequence's images (embeddings, spans, M-RoPE layout), if any.
+    pub mm: Option<Arc<Qwen4MmSeq>>,
 }
 
 impl SeqState {
@@ -172,7 +180,7 @@ impl SeqState {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Self { layers, ple: PleState { conv: z(l.ple_hist_rows, l.ple_conv_dim)?, history: Vec::new() }, next_pos: 0 })
+        Ok(Self { layers, ple: PleState { conv: z(l.ple_hist_rows, l.ple_conv_dim)?, history: Vec::new() }, next_pos: 0, mm: None })
     }
 
     pub(crate) fn gdn_mut(&mut self, il: usize) -> Result<&mut GdnLayerState> {
@@ -202,7 +210,10 @@ impl PoolSlots {
     pub(crate) fn acquire(&mut self, seq_id: SeqId, first_pos: usize, layout: &StateLayout, device: &Device) -> Result<usize> {
         if let Some(&slot) = self.map.get(&seq_id) {
             if first_pos == 0 {
-                self.slots[slot] = Some(SeqState::zeros(layout, device)?);
+                let mm = self.slots[slot].as_mut().and_then(|s| s.mm.take());
+                let mut fresh = SeqState::zeros(layout, device)?;
+                fresh.mm = mm;
+                self.slots[slot] = Some(fresh);
                 return Ok(slot);
             }
             let have = self.slots[slot].as_ref().map(|s| s.next_pos).unwrap_or(0);
@@ -305,6 +316,23 @@ impl Qwen4StatePool {
     /// Slot of `seq_id` for a chunk starting at `first_pos`.
     pub fn acquire(&self, seq_id: SeqId, first_pos: usize) -> Result<usize> {
         self.lock().acquire(seq_id, first_pos, &self.layout, &self.device)
+    }
+
+    /// Allocate (or reset, as a position-0 chunk) `seq_id`'s slot and store
+    /// its image data for the forward.
+    pub(crate) fn attach_mm(&self, seq_id: SeqId, mm: Arc<Qwen4MmSeq>) -> Result<()> {
+        let mut g = self.lock();
+        let slot = g.acquire(seq_id, 0, &self.layout, &self.device)?;
+        if let Some(st) = g.slots[slot].as_mut() {
+            st.mm = Some(mm);
+        }
+        Ok(())
+    }
+
+    /// Whether `seq_id` holds image data (tests).
+    pub fn has_mm(&self, seq_id: SeqId) -> bool {
+        let g = self.lock();
+        g.map.get(&seq_id).and_then(|&s| g.slots[s].as_ref()).is_some_and(|s| s.mm.is_some())
     }
 
     /// Drop `seq_id`'s state (idempotent).
