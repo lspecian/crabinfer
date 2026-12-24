@@ -4,8 +4,10 @@
 
 use crabinfer_core::chat_template::ReasoningEffort;
 use crabinfer_server::inproc::{Event, InProcessChat, InprocParams, Stats};
+use crabinfer_server::config::VisionArgs;
 use crabinfer_server::types::common::ChatMessage;
 use std::io::Write;
+use std::path::PathBuf;
 
 /// Whether `model` is a local GGUF file whose arch needs the serving engine.
 pub fn is_hybrid_model(model: &str) -> bool {
@@ -32,9 +34,13 @@ pub fn warn_effort_ignored(v: Option<&str>) {
     }
 }
 
-/// Load `model` on the serving engine in this process (Metal unless `cpu`).
-pub fn load(model: &str, context_length: u32, cpu: bool) -> InProcessChat {
-    let config = crabinfer_server::ServerConfig {
+/// `--image` on a model without a vision tower.
+pub const IMAGE_NEEDS_VISION: &str = "--image needs a vision model (Qwen4 with mmproj)";
+
+/// Load `model` on the serving engine in this process (Metal unless `cpu`),
+/// with `--mmproj` / `--max-image-pixels` from `vision` (23-13).
+pub fn load(model: &str, context_length: u32, cpu: bool, vision: &VisionArgs) -> InProcessChat {
+    let mut config = crabinfer_server::ServerConfig {
         model_path: model.to_string(),
         cpu,
         context_length,
@@ -43,16 +49,20 @@ pub fn load(model: &str, context_length: u32, cpu: bool) -> InProcessChat {
         max_num_seqs: 1,
         ..crabinfer_server::ServerConfig::default()
     };
+    let mut o = crabinfer_server::config::CliOverrides::default();
+    vision.apply(&mut o);
+    crabinfer_server::config::apply_cli_overrides(&mut config, &o);
     eprintln!("Loading model (serving engine, in-process): {model}");
     match InProcessChat::load(config) {
         Ok(c) => {
             eprintln!(
-                "Model: {} ({}, {} backend, loaded in {:.1}s{})",
+                "Model: {} ({}, {} backend, loaded in {:.1}s{}{})",
                 c.model_id(),
                 c.chat_arch(),
                 c.backend(),
                 c.load_secs(),
-                c.gpu_allocated_bytes().map(|b| format!(", GPU {} MB", b >> 20)).unwrap_or_default()
+                c.gpu_allocated_bytes().map(|b| format!(", GPU {} MB", b >> 20)).unwrap_or_default(),
+                if c.vision() { ", vision" } else { "" }
             );
             c
         }
@@ -145,8 +155,19 @@ pub fn print_stats(chat: &InProcessChat, s: &Stats, short: bool) {
     );
 }
 
+/// `crabinfer run` options beyond sampling.
+pub struct RunOpts<'a> {
+    /// Apply the chat template (implied by `images`).
+    pub chat: bool,
+    pub effort: ReasoningEffort,
+    pub hide_reasoning: bool,
+    /// `--image` files, attached before the prompt text.
+    pub images: &'a [PathBuf],
+    pub vision: &'a VisionArgs,
+}
+
 /// `crabinfer run` on the serving engine: a raw completion, or with `chat`
-/// a single user message through the chat template.
+/// (or images) a single user message through the chat template.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     model: &str,
@@ -156,16 +177,28 @@ pub fn run(
     top_p: f32,
     context_length: u32,
     cpu: bool,
-    chat: bool,
-    effort: ReasoningEffort,
-    hide_reasoning: bool,
+    opts: &RunOpts,
 ) {
-    let engine = load(model, context_length, cpu);
-    let params = InprocParams { max_tokens: max_tokens as usize, temperature, top_p, reasoning: effort };
-    let mut printer = Printer::new(hide_reasoning);
-    let res = if chat {
+    let engine = load(model, context_length, cpu, opts.vision);
+    if !opts.images.is_empty() && !engine.vision() {
+        eprintln!("Error: {}; no vision tower was loaded (put the mmproj-*.gguf next to the model or pass --mmproj PATH)", IMAGE_NEEDS_VISION);
+        std::process::exit(2);
+    }
+    for p in opts.images {
+        match engine.image_info(p) {
+            Ok(((w, h), n)) => eprintln!("image attached: {} {w}x{h} -> {n} tokens", p.display()),
+            Err(e) => {
+                eprintln!("Error: --image {}: {e}", p.display());
+                std::process::exit(2);
+            }
+        }
+    }
+    let params = InprocParams { max_tokens: max_tokens as usize, temperature, top_p, reasoning: opts.effort };
+    let mut printer = Printer::new(opts.hide_reasoning);
+    let res = if opts.chat || !opts.images.is_empty() {
         let msgs = [InProcessChat::message("user", prompt)];
-        engine.stream_chat(&msgs, &params, |e| printer.on_event(e))
+        let images = if opts.images.is_empty() { vec![] } else { vec![opts.images.to_vec()] };
+        engine.stream_chat_with_images(&msgs, &images, &params, |e| printer.on_event(e))
     } else {
         engine.stream_completion(prompt, &params, |e| printer.on_event(e))
     };
@@ -192,11 +225,16 @@ pub fn chat_repl(
     cpu: bool,
     effort: ReasoningEffort,
     hide_reasoning: bool,
+    vision: &VisionArgs,
 ) {
-    let engine = load(model, context_length, cpu);
+    let engine = load(model, context_length, cpu, vision);
     let params = InprocParams { max_tokens: max_tokens as usize, temperature, top_p: 0.9, reasoning: effort };
     eprintln!();
-    eprintln!("Reasoning effort: {}. Type a message to chat. Commands: /help, /reset, /quit", effort.as_str());
+    eprintln!(
+        "Reasoning effort: {}. Type a message to chat. Commands: /help, /reset, /quit{}",
+        effort.as_str(),
+        if engine.vision() { ", /image PATH" } else { "" }
+    );
     eprintln!();
 
     let mut rl = match rustyline::DefaultEditor::new() {
@@ -207,6 +245,10 @@ pub fn chat_repl(
         }
     };
     let mut history: Vec<ChatMessage> = Vec::new();
+    // Image files of each history message (re-sent every turn: the template renders them).
+    let mut history_images: Vec<Vec<PathBuf>> = Vec::new();
+    // `/image PATH` files waiting for the next user message.
+    let mut pending: Vec<PathBuf> = Vec::new();
     loop {
         let input = match rl.readline(">>> ") {
             Ok(line) => line,
@@ -224,11 +266,14 @@ pub fn chat_repl(
             "/quit" | "/exit" => break,
             "/reset" => {
                 history.clear();
+                history_images.clear();
+                pending.clear();
                 eprintln!("[Conversation reset]");
                 continue;
             }
             "/help" => {
                 eprintln!("Commands:");
+                eprintln!("  /image PATH — Attach an image (png, jpeg, webp) to the next message");
                 eprintln!("  /reset  — Clear conversation history");
                 eprintln!("  /quit   — Exit chat");
                 eprintln!("  /exit   — Exit chat");
@@ -237,11 +282,20 @@ pub fn chat_repl(
             }
             _ => {}
         }
+        if let Some(arg) = image_command(trimmed) {
+            let _ = rl.add_history_entry(trimmed);
+            match attach_image(&engine, arg) {
+                Ok(p) => pending.push(p),
+                Err(e) => eprintln!("{e}"),
+            }
+            continue;
+        }
         let _ = rl.add_history_entry(trimmed);
         history.push(InProcessChat::message("user", trimmed));
+        history_images.push(std::mem::take(&mut pending));
 
         let mut printer = Printer::new(hide_reasoning);
-        match engine.stream_chat(&history, &params, |e| printer.on_event(e)) {
+        match engine.stream_chat_with_images(&history, &history_images, &params, |e| printer.on_event(e)) {
             Ok(stats) => {
                 println!();
                 print_stats(&engine, &stats, true);
@@ -253,7 +307,36 @@ pub fn chat_repl(
             let mut m = InProcessChat::message("assistant", &printer.content);
             m.reasoning_content = Some(printer.reasoning).filter(|r| !r.is_empty());
             history.push(m);
+            history_images.push(Vec::new());
         }
+    }
+}
+
+/// The argument of a `/image PATH` command (None for anything else).
+fn image_command(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("/image")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// Check and describe a `/image` file: "image attached: WxH -> N tokens".
+fn attach_image(engine: &InProcessChat, arg: &str) -> Result<PathBuf, String> {
+    if arg.is_empty() {
+        return Err("usage: /image PATH".into());
+    }
+    if !engine.vision() {
+        return Err(format!("{IMAGE_NEEDS_VISION}: no vision tower was loaded (mmproj-*.gguf next to the model, or --mmproj PATH)"));
+    }
+    let p = PathBuf::from(shellexpand_home(arg));
+    let ((w, h), n) = engine.image_info(&p).map_err(|e| format!("/image {arg}: {e}"))?;
+    eprintln!("image attached: {w}x{h} -> {n} tokens");
+    Ok(p)
+}
+
+/// `~/x` -> `$HOME/x` (the REPL gets raw text, not a shell word).
+fn shellexpand_home(s: &str) -> String {
+    match (s.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => s.to_string(),
     }
 }
 
@@ -268,6 +351,15 @@ mod tests {
         assert_eq!(parse_effort(Some("none")), ReasoningEffort::Off);
         assert_eq!(parse_effort(Some("LOW")), ReasoningEffort::Low);
         assert_eq!(parse_effort(Some("medium")), ReasoningEffort::High);
+    }
+
+    #[test]
+    fn image_command_parses() {
+        assert_eq!(image_command("/image a.png"), Some("a.png"));
+        assert_eq!(image_command("/image   ~/x y.jpg "), Some("~/x y.jpg"));
+        assert_eq!(image_command("/image"), Some(""));
+        assert_eq!(image_command("/images"), None);
+        assert_eq!(image_command("describe /image x"), None);
     }
 
     #[test]

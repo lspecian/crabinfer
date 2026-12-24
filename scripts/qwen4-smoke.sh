@@ -20,13 +20,32 @@
 #  7. CLI: `run` (raw completion) contains "Paris"; `chat --reasoning-effort off` answers 4.
 #  8. Regression: `run` on a small non-qwen4 GGUF still goes through engine.rs.
 #
-# Env: MODEL, PORT (18490), BIN (./target/release/crabinfer), OUT (scratch dir),
+# MODE=image (23-13, QWN4-07; the mmproj-*.gguf next to the model is loaded by default):
+#  I1. serve: img_shapes.req.json-shaped request (shapes.png base64-encoded here, thinking off,
+#      temperature 0, max_tokens 512): content must mention blue, red, circle, yellow and
+#      left/right -> img_shapes=ok; prompt_tokens (reference 221) and TTFT (image prefill).
+#  I2. mathv-1327.jpg (~/.crabinfer/qwen4-ref/img, not in the repo) if present: square and
+#      circle -> img_math=ok, else img_math=skipped.
+#  I3. A long image prompt (shapes.png + ~2.7k tokens of text, past the 2,051-token dense QSA
+#      bound) on the default GPU decode path and, after a restart, CRABINFER_QWEN4_QSA=host:
+#      same keywords -> img_long_gpu=ok / img_long_host=ok.
+#  I4. CLI: `run --image shapes.png --prompt "Describe this image." --reasoning-effort off`
+#      -> cli_image=ok.
+#  Last line smoke_image=PASS|FAIL.
+#
+# Env: MODE (text | image | all; default text), MODEL, PORT (18490), BIN (./target/release/crabinfer), OUT (scratch dir),
 #      MAX_MODEL_LEN (32768), GEN_TOKENS (256), LOAD_MAX (8), LEGACY_MODEL,
 #      LOCK_DIR (/private/tmp/claude-501/qwen4-real.lock; empty = no lock), READY_TIMEOUT (900),
 #      NEAR_TIE (0.1).
 # Output: key=value lines, last line smoke=PASS|FAIL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+MODE="${MODE:-text}"
+case "$MODE" in text|image|all) ;; *) echo "smoke=FAIL"; echo "error=MODE must be text, image or all (got $MODE)"; exit 1 ;; esac
+want() { [ "$MODE" = all ] || [ "$MODE" = "$1" ]; }
+SHAPES=docs/validation/assets/qwen4/shapes.png
+MATH_IMG="${MATH_IMG:-$HOME/.crabinfer/qwen4-ref/img/mathv-1327.jpg}"
 
 MODEL="${MODEL:-$HOME/Library/Application Support/CrabInfer/models/qwen4-35b-a3b-q4km/Qwen4-35B-A3B-Q4_K_M.gguf}"
 PORT="${PORT:-18490}"
@@ -215,7 +234,9 @@ CONTENDED=0
 echo "qwen4-smoke: model=$MODEL port=$PORT bin=$BIN out=$OUT"
 kv git_sha "$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- crabinfer-core crabinfer-server crabinfer-cli || echo -dirty)"
 kv loadavg_1m_start "$(loadavg1)"
+kv mode "$MODE"
 
+if want text; then
 # 1. negative controls ------------------------------------------------------------------------
 expect_refusal refuse_spec "QWN4-09" --spec ngram
 expect_refusal refuse_int8 "QWN4-05" --kv int8
@@ -402,6 +423,99 @@ if [ -f "$LEGACY_MODEL" ]; then
 else
   kv legacy_run "skipped: no model"
 fi
+
+fi # want text
+
+# --- MODE=image (23-13, QWN4-07) -----------------------------------------------------------------
+IMG_FAILS=0
+if want image; then
+IMG_FAIL0=${#FAILS[@]}
+# has_keywords <text> <word>... : every word (case-insensitive), plus "left" or "right".
+has_keywords() {
+  local t w; t=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); shift
+  for w in "$@"; do case "$t" in *"$w"*) ;; *) echo "missing:$w"; return 1 ;; esac; done
+  case "$t" in *left*|*right*) ;; *) echo "missing:left|right"; return 1 ;; esac
+}
+# image_body <out> <image file> <media type> <text file> <max_tokens>: image part first, then text.
+image_body() {
+  local out="$1" img="$2" media="$3" txt="$4" n="$5"
+  base64 < "$img" | tr -d '\n' > "$out.b64"
+  jq -nc --arg m "$MODEL_ID" --arg media "$media" --rawfile b "$out.b64" --rawfile t "$txt" --argjson n "$n" \
+    '{model:$m, temperature:0, max_tokens:$n, seed:1, chat_template_kwargs:{enable_thinking:false},
+      messages:[{role:"user", content:[{type:"image_url", image_url:{url:("data:" + $media + ";base64," + $b)}},
+                                       {type:"text", text:$t}]}]}' > "$out"
+}
+# image_check <key> <body file> <words...>: streamed (TTFT = image prefill + first token).
+image_check() {
+  local key="$1" bf="$2" js text miss; shift 2
+  js=$(python3 -I -c "$STREAM_PY" "$BASE" "$bf") || js=""
+  [ -n "$js" ] || { kv "$key" "fail:request"; fail "$key: streaming request failed"; return 0; }
+  echo "$js" > "$OUT/$key.json"
+  text=$(echo "$js" | jq -r '.text')
+  printf '%s\n' "$text" > "$OUT/$key.txt"
+  kv "${key}_prompt_tokens" "$(echo "$js" | jq -r '.prompt_tokens // "n/a"')"
+  kv "${key}_ttft_ms" "$(echo "$js" | jq -r '.ttft_ms // "n/a"')"
+  kv "${key}_gen" "$(echo "$js" | jq -r '"\(.n) tokens, \(.decode_tok_s) tok/s, finish \(.finish)"')"
+  echo "${key}_text=$(echo "$text" | tr '\n' ' ' | cut -c1-600)"
+  if miss=$(has_keywords "$text" "$@"); then kv "$key" ok; else kv "$key" "fail:$miss"; fail "$key: $miss"; fi
+}
+
+printf 'Describe this image.' > "$OUT/describe.txt"
+python3 -I - "$GOLDEN/long_prompt.txt" "$OUT/long_image.txt" <<'PY'
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+open(sys.argv[2], "w", encoding="utf-8").write(
+    t + "\n\nIgnore the story above. Describe the image instead: the background colour, and the shapes on the "
+    "left and on the right with their colours.")
+PY
+
+if start_server img1; then
+  kv img_load_s "$READY_S"
+  MODEL_ID=$(curl -sf "$BASE/v1/models" | jq -r '.data[0].id')
+  kv img_vision "$(curl -sf "$BASE/v1/models" | jq -r '.data[0].vision')"
+  strip_ansi < "$OUT/img1.log" | grep -E "Vision tower|vision tower|image" | sed 's/^/[log] /' | head -5 || true
+  kv gpu_allocated_bytes_vision "$(metric crabinfer_gpu_allocated_bytes)"
+  image_body "$OUT/img_shapes.body.json" "$SHAPES" image/png "$OUT/describe.txt" 512
+  image_check img_shapes "$OUT/img_shapes.body.json" blue red circle yellow
+  if [ -f "$MATH_IMG" ]; then
+    image_body "$OUT/img_math.body.json" "$MATH_IMG" image/jpeg "$OUT/describe.txt" 512
+    image_check img_math "$OUT/img_math.body.json" square circle
+  else
+    kv img_math skipped
+  fi
+  image_body "$OUT/img_long.body.json" "$SHAPES" image/png "$OUT/long_image.txt" 256
+  image_check img_long_gpu "$OUT/img_long.body.json" blue red circle yellow
+  # http(s) image URLs are refused (400), never silently dropped.
+  code=$(curl -s -o "$OUT/img_http.json" -w '%{http_code}' "$BASE/v1/chat/completions" -H 'content-type: application/json' \
+    -d "$(jq -nc --arg m "$MODEL_ID" '{model:$m, max_tokens:8, messages:[{role:"user", content:[{type:"image_url", image_url:{url:"https://example.com/a.png"}}, {type:"text", text:"hi"}]}]}')")
+  if [ "$code" = 400 ]; then kv img_http_400 ok; else kv img_http_400 "fail:$code"; fail "http image URL: HTTP $code"; fi
+  stop_server
+else
+  kv img_shapes "fail:not-ready"; fail "img1: not ready"
+fi
+
+# I3b. the host QSA decode path (CRABINFER_QWEN4_QSA=host) on the same long image prompt.
+export CRABINFER_QWEN4_QSA=host
+if start_server img2; then
+  image_check img_long_host "$OUT/img_long.body.json" blue red circle yellow
+  stop_server
+else
+  kv img_long_host "fail:not-ready"; fail "img2 (host QSA): not ready"
+fi
+unset CRABINFER_QWEN4_QSA
+
+# I4. CLI ------------------------------------------------------------------------------------------
+set +e
+"$BIN" run --model "$MODEL" --image "$SHAPES" --prompt "Describe this image." --reasoning-effort off \
+  --max-tokens 256 --temperature 0 >"$OUT/cli_image.out" 2>"$OUT/cli_image.err"; rc=$?
+set -e
+echo "cli_image_text=$(tr '\n' ' ' < "$OUT/cli_image.out" | cut -c1-600)"
+echo "cli_image_stats=$(grep -E 'image attached|tok/s|prompt' "$OUT/cli_image.err" | tr '\n' ' ' || true)"
+if [ "$rc" = 0 ] && miss=$(has_keywords "$(cat "$OUT/cli_image.out")" blue red circle yellow); then kv cli_image ok
+else kv cli_image "fail:rc=$rc ${miss:-}"; fail "cli image: rc=$rc ${miss:-}"; fi
+IMG_FAILS=$(( ${#FAILS[@]} - IMG_FAIL0 ))
+if [ "$IMG_FAILS" -eq 0 ]; then echo "smoke_image=PASS"; else echo "smoke_image=FAIL"; fi
+fi # want image
 
 kv loadavg_1m_end "$(loadavg1)"
 kv contended "$CONTENDED"

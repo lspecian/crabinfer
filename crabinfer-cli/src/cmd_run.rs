@@ -14,13 +14,20 @@ pub fn run(
     chat: bool,
     reasoning_effort: Option<&str>,
     hide_reasoning: bool,
+    images: &[std::path::PathBuf],
+    vision: &crabinfer_server::config::VisionArgs,
 ) {
     // 23-10: hybrid recurrent GGUFs (qwen4exp) run on the in-process serving
     // engine (always streamed); everything else stays on engine.rs.
     if crate::cmd_inproc::is_hybrid_model(model) {
         let effort = crate::cmd_inproc::parse_effort(reasoning_effort);
-        crate::cmd_inproc::run(model, prompt, max_tokens, temperature, top_p, context_length, cpu, chat, effort, hide_reasoning);
+        let opts = crate::cmd_inproc::RunOpts { chat, effort, hide_reasoning, images, vision };
+        crate::cmd_inproc::run(model, prompt, max_tokens, temperature, top_p, context_length, cpu, &opts);
         return;
+    }
+    if !images.is_empty() {
+        eprintln!("Error: {}", crate::cmd_inproc::IMAGE_NEEDS_VISION);
+        std::process::exit(2);
     }
     crate::cmd_inproc::warn_effort_ignored(reasoning_effort);
     if chat {

@@ -19,9 +19,13 @@ use crabinfer_core::chat_template::ReasoningEffort;
 use crabinfer_core::serving::sequence::{FinishReason, SamplingParams};
 
 use crate::engine_slot::EngineLease;
-use crate::routes::generation::{self, IncrementalDecoder, ReasoningDelta, ReasoningStream};
+use crabinfer_core::serving::models::MultimodalInput;
+use std::path::PathBuf;
+
+use crate::routes::generation::{self, ImageSource, IncrementalDecoder, ReasoningDelta, ReasoningStream};
 use crate::state::AppState;
 use crate::types::common::{ChatMessage, MessageContent};
+use crate::types::openai::{ContentPart, ImageUrl};
 use crate::ServerConfig;
 
 /// Sampling settings of one in-process request.
@@ -43,7 +47,10 @@ impl Default for InprocParams {
 /// Numbers of one finished request.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
+    /// Image tokens included.
     pub prompt_tokens: usize,
+    /// Expanded `<|image_pad|>` tokens of the prompt (23-13).
+    pub image_tokens: usize,
     pub completion_tokens: usize,
     /// Submit to first generated token.
     pub ttft_ms: f64,
@@ -160,17 +167,73 @@ impl InProcessChat {
         &self,
         messages: &[ChatMessage],
         params: &InprocParams,
+        on_event: impl FnMut(Event),
+    ) -> Result<Stats, String> {
+        self.stream_chat_with_images(messages, &[], params, on_event)
+    }
+
+    /// [`stream_chat`](Self::stream_chat) with image files: `images[i]` are
+    /// attached to `messages[i]` before its text (as the reference request
+    /// puts the image part first). `images` is empty or one entry per
+    /// message. The files go through the server's image path (decode,
+    /// `--max-image-pixels` resize, pad expansion); `image_url` parts already
+    /// in a message are kept (after the files).
+    pub fn stream_chat_with_images(
+        &self,
+        messages: &[ChatMessage],
+        images: &[Vec<PathBuf>],
+        params: &InprocParams,
         mut on_event: impl FnMut(Event),
     ) -> Result<Stats, String> {
+        if !images.is_empty() && images.len() != messages.len() {
+            return Err(format!("{} image lists for {} messages", images.len(), messages.len()));
+        }
+        let mut msgs = Vec::with_capacity(messages.len());
+        let mut sources = Vec::new();
+        for (i, m) in messages.iter().enumerate() {
+            let files = images.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            sources.extend(files.iter().cloned().map(ImageSource::File));
+            sources.extend(m.image_urls().into_iter().map(|u| ImageSource::Url(u.url.clone())));
+            if files.is_empty() {
+                msgs.push(m.clone());
+                continue;
+            }
+            let mut parts: Vec<ContentPart> = files
+                .iter()
+                .map(|p| ContentPart::ImageUrl { image_url: ImageUrl { url: format!("file:{}", p.display()), detail: "auto".into() } })
+                .collect();
+            match &m.content {
+                Some(MessageContent::Text(t)) => parts.push(ContentPart::Text { text: t.clone() }),
+                Some(MessageContent::Parts(ps)) => parts.extend(ps.iter().cloned()),
+                None => {}
+            }
+            msgs.push(ChatMessage { content: Some(MessageContent::Parts(parts)), ..m.clone() });
+        }
         let lease = self.lease()?;
         let qwen4 = self.is_qwen4();
         let effort = if qwen4 { params.reasoning } else { ReasoningEffort::default() };
-        let messages = generation::prepare_messages(messages, &None, &None, &None);
-        let built = generation::build_prompt_with(&self.state, &lease.pool, &messages, effort).map_err(|e| e.message)?;
+        let msgs = generation::prepare_messages(&msgs, &None, &None, &None);
+        let built =
+            generation::build_prompt_images(&self.state, &lease.pool, &msgs, effort, &sources).map_err(|e| e.message)?;
         let splitter = (qwen4 && effort.thinks())
             .then(|| ReasoningStream::new(lease.pool.tokenizer().token_to_id(generation::THINK_END)));
         let sp = generation::sampling_params(params.temperature, params.top_p, params.max_tokens, None, "", built.pin_prefix_tokens);
-        self.drive(lease, built.tokens, sp, splitter, &mut on_event)
+        self.drive(lease, built.tokens, built.multimodal, sp, splitter, &mut on_event)
+    }
+
+    /// Whether the model accepts images (a vision tower is loaded).
+    pub fn vision(&self) -> bool {
+        self.state.features().vision
+    }
+
+    /// Size of an image file and its token count under this model's
+    /// `--max-image-pixels`: `((width, height), image tokens)`.
+    pub fn image_info(&self, path: &std::path::Path) -> Result<((usize, usize), usize), String> {
+        use crabinfer_core::serving::models::qwen4_vision;
+        let img = qwen4_vision::load_image_file(path).map_err(|e| e.to_string())?;
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let (_, grid) = qwen4_vision::target_size(h, w, self.state.max_image_pixels()).map_err(|e| e.to_string())?;
+        Ok(((w, h), qwen4_vision::n_image_tokens(grid)))
     }
 
     /// Stream a raw completion of `prompt` (no chat template; all text is
@@ -184,7 +247,7 @@ impl InProcessChat {
             max_tokens: params.max_tokens,
             ..SamplingParams::default()
         };
-        self.drive(lease, tokens, sp, None, &mut on_event)
+        self.drive(lease, tokens, None, sp, None, &mut on_event)
     }
 
     fn lease(&self) -> Result<EngineLease, String> {
@@ -196,26 +259,31 @@ impl InProcessChat {
         &self,
         lease: EngineLease,
         prompt: Vec<u32>,
+        multimodal: Option<Arc<MultimodalInput>>,
         sp: SamplingParams,
         splitter: Option<ReasoningStream>,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Stats, String> {
         let prompt_tokens = prompt.len();
+        let image_tokens = multimodal.as_ref().map_or(0, |m| m.images.iter().map(|i| i.n_tokens).sum());
         let start = Instant::now();
-        let mut rx = lease.pool.submit(prompt, sp).map_err(|e| e.to_string())?;
+        let mut rx = lease.pool.submit_with_multimodal(prompt, sp, multimodal).map_err(|e| e.to_string())?;
         let detok = lease.detokenizer();
         let decode = |ids: &[u32]| detok.decode(ids).unwrap_or_default();
         let end_id = splitter.as_ref().and_then(|_| lease.pool.tokenizer().token_to_id(generation::THINK_END));
         let mut router = TokenRouter { splitter, end_id };
 
         let mut dec = IncrementalDecoder::default();
-        let mut stats = Stats { prompt_tokens, load_secs: self.load_secs, ..Stats::default() };
+        let mut stats = Stats { prompt_tokens, image_tokens, load_secs: self.load_secs, ..Stats::default() };
         let (mut first, mut last) = (None::<Instant>, None::<Instant>);
         // Blocking receive: the CLI is sync and the engine runs on its own threads.
         while let Some(tok) = rx.blocking_recv() {
             let now = Instant::now();
             if tok.finish_reason == Some(FinishReason::Error) {
-                return Err("inference failed: model forward pass error (see the log)".into());
+                return Err(match tok.error {
+                    Some(r) => format!("inference failed: {r}"),
+                    None => "inference failed: model forward pass error (see the log)".into(),
+                });
             }
             first.get_or_insert(now);
             last = Some(now);
@@ -418,5 +486,47 @@ mod tests {
         r.token(END, "b", &mut |e| events.push(e));
         r.finish("c", &mut |e| events.push(e));
         assert_eq!(events, vec![Event::Content("a".into()), Event::Content("b".into()), Event::Content("c".into())]);
+    }
+
+    /// 23-13: an image file through the CLI path equals the same image as a
+    /// data URL through the server path (same prompt, same greedy ids), and
+    /// the stats count the 192 image tokens.
+    #[test]
+    fn qwen4_image_inproc_file_equals_data_url() {
+        use crabinfer_core::serving::testing::tiny_qwen4_mmproj::{file_data_url, write_tiny_qwen4_mmproj, TinyQwen4MmprojParams};
+        let shapes = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/validation/assets/qwen4/shapes.png"));
+        let d = tempfile::tempdir().unwrap();
+        let spec = write_tiny_qwen4_gguf(d.path(), &TinyQwen4Params::dense_f32()).unwrap();
+        let mm = write_tiny_qwen4_mmproj(d.path(), &TinyQwen4MmprojParams::default()).unwrap();
+        std::fs::rename(&mm, d.path().join("mmproj-tiny.gguf")).unwrap();
+        let chat = InProcessChat::load(ServerConfig {
+            model_path: spec.gguf_path.to_string_lossy().into_owned(),
+            cpu: true,
+            enforce_eager: true,
+            max_num_batched_tokens: 256,
+            max_model_len: Some(1024),
+            dtype: "f32".into(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        assert!(chat.vision());
+        assert_eq!(chat.image_info(&shapes).unwrap(), ((512, 384), 192));
+        let p = greedy(6, ReasoningEffort::Off);
+        let text = [InProcessChat::message("user", "Describe this image.")];
+        let a = chat.stream_chat_with_images(&text, &[vec![shapes.clone()]], &p, |_| {}).unwrap();
+        let plain = chat.stream_chat(&text, &p, |_| {}).unwrap();
+        assert_eq!(a.image_tokens, 192);
+        assert_eq!(a.prompt_tokens, plain.prompt_tokens + 194);
+        let url = file_data_url(&shapes, "image/png").unwrap();
+        let msg: ChatMessage = serde_json::from_value(serde_json::json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "Describe this image."}]}))
+        .unwrap();
+        let b = chat.stream_chat(&[msg], &p, |_| {}).unwrap();
+        assert_eq!((a.prompt_tokens, &a.token_ids), (b.prompt_tokens, &b.token_ids), "file vs data URL");
+        // Errors come back as messages: a missing file, an image list per message.
+        let e = chat.stream_chat_with_images(&text, &[vec![d.path().join("missing.png")]], &p, |_| {}).unwrap_err();
+        assert!(e.contains("cannot read image"), "{e}");
+        let e = chat.stream_chat_with_images(&text, &[vec![], vec![]], &p, |_| {}).unwrap_err();
+        assert!(e.contains("image lists"), "{e}");
     }
 }

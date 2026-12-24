@@ -76,6 +76,15 @@ enum Commands {
         /// Qwen4 models: do not print the reasoning (thinking) text
         #[arg(long)]
         hide_reasoning: bool,
+
+        /// Attach an image (png, jpeg, webp) to the prompt; repeatable.
+        /// Implies --chat. Needs a vision model (Qwen4 with its mmproj).
+        #[arg(long = "image", value_name = "PATH")]
+        images: Vec<std::path::PathBuf>,
+
+        // 23-13: --mmproj, --max-image-pixels
+        #[command(flatten)]
+        vision: crabinfer_server::config::VisionArgs,
     },
 
     /// Interactive chat REPL
@@ -108,6 +117,10 @@ enum Commands {
         /// Qwen4 models: do not print the reasoning (thinking) text
         #[arg(long)]
         hide_reasoning: bool,
+
+        // 23-13: --mmproj, --max-image-pixels (images: /image PATH in the REPL)
+        #[command(flatten)]
+        vision: crabinfer_server::config::VisionArgs,
     },
 
     /// Run CPU vs Metal benchmarks
@@ -485,6 +498,8 @@ fn main() {
             chat,
             reasoning_effort,
             hide_reasoning,
+            images,
+            vision,
         } => cmd_run::run(
             &model,
             &prompt,
@@ -497,6 +512,8 @@ fn main() {
             chat,
             reasoning_effort.as_deref(),
             hide_reasoning,
+            &images,
+            &vision,
         ),
         Commands::Chat {
             model,
@@ -506,7 +523,8 @@ fn main() {
             cpu,
             reasoning_effort,
             hide_reasoning,
-        } => cmd_chat::run(&model, max_tokens, temperature, context_length, cpu, reasoning_effort.as_deref(), hide_reasoning),
+            vision,
+        } => cmd_chat::run(&model, max_tokens, temperature, context_length, cpu, reasoning_effort.as_deref(), hide_reasoning, &vision),
         Commands::Bench {
             model,
             prompt,
