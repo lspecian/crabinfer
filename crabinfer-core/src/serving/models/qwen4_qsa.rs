@@ -218,8 +218,14 @@ pub(crate) fn append_indexer_keys(
 //   tie). Tie order only matters for exactly equal scores at the k-th place;
 //   the brute-force reference uses the stable (score desc, block asc) rule.
 //
-// Readbacks (selection path only, never on the dense path), per QSA layer
-// per sequence per step:
+// Decode rows on Metal (23-10b) never read back: the top-k ids become a
+// device block mask for the masked paged decode kernel ([`decode_on_device`]).
+// 23-10 measured the host path below at ~12.5 ms per layer call at 4k
+// context (5.4 ms gather + 9.8 ms attention of the gathered copies; the two
+// readbacks were ~0.25 ms), i.e. ~6x slower decode past the bound.
+//
+// Readbacks of the host path (CPU, prefill chunks, `CRABINFER_QWEN4_QSA=host`),
+// per QSA layer per sequence per step:
 // - the sequence's block-table row up to its last selected paged block
 //   (`ceil(ctx / 16) * 4` B: 8 KB at 32k context);
 // - when the sequence has more than `top_k / r` complete blocks, the top-k
@@ -390,6 +396,69 @@ fn attend_selected(q: &Tensor, k: &Tensor, v: &Tensor, rows: &[Vec<usize>], unio
     }
 }
 
+/// Whether a decode row past the bound on Metal takes the all-GPU path
+/// ([`decode_on_device`], the default) or the host-gather path
+/// (`CRABINFER_QWEN4_QSA=host`, for A/B runs). Tests can override it per
+/// thread with [`trace::force_host`].
+#[cfg(feature = "metal")]
+fn device_decode_enabled() -> bool {
+    #[cfg(test)]
+    if trace::host_forced() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRABINFER_QWEN4_QSA").map(|v| v != "host").unwrap_or(true))
+}
+
+/// One decode row (position `context_len - 1`) past the bound, entirely on
+/// the GPU (23-10b): device top-k (`arg_sort_last_dim`, the same op and order
+/// as [`select_blocks`]) -> `scatter` into a per-block f32 mask -> the masked
+/// paged decode kernel (`qsa_paged_attention.metal`), which reads the paged
+/// cache directly and always attends the incomplete tail. No readback, no
+/// gather. Returns `[1, n_heads, head_dim]` in `q`'s dtype.
+#[cfg(feature = "metal")]
+fn decode_on_device(
+    cfg: &QsaConfig,
+    q: &Tensor,
+    scores: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    ctx: &ForwardContext<'_>,
+    seq_index: usize,
+) -> Result<Tensor> {
+    use candle_core::DType;
+
+    use crate::serving::kernels::{metal_dispatch, HeadSize};
+    let kmax = cfg.max_blocks();
+    let (_, nb) = scores.dims2()?;
+    let dev = q.device();
+    let ids = scores.contiguous()?.arg_sort_last_dim(false)?.narrow(1, 0, kmax)?.contiguous()?;
+    let mask = Tensor::zeros((1, nb), DType::F32, dev)?.scatter(&ids, &Tensor::ones((1, kmax), DType::F32, dev)?, 1)?;
+    let (_, nh, hd) = q.dims3()?;
+    let nkv = value_cache.dims()[1];
+    let (act, cache) = (q.dtype(), key_cache.dtype());
+    let qc = q.to_dtype(cache)?.contiguous()?;
+    let out = Tensor::zeros((1, nh, hd), cache, dev)?;
+    let config = metal_dispatch::PagedAttentionConfig {
+        head_size: HeadSize::from_usize(hd).ok_or_else(|| candle_core::Error::Msg(format!("qwen4 QSA: head size {hd}")))?,
+        num_kv_heads: nkv,
+        scale: 1.0 / (hd as f32).sqrt(),
+        max_context_len: ctx.seq_lens[seq_index],
+    };
+    metal_dispatch::qsa_paged_attention(
+        &out,
+        &qc,
+        key_cache,
+        value_cache,
+        &ctx.block_table.narrow(0, seq_index, 1)?,
+        &ctx.context_lens.narrow(0, seq_index, 1)?,
+        &mask,
+        cfg.compress_ratio,
+        &config,
+    )?;
+    out.to_dtype(act)
+}
+
 /// QSA selection + attention for one sequence whose context is past the
 /// dense bound. Pinned signature (23-04); 23-05 fills in the body without a
 /// call-site or signature change.
@@ -447,6 +516,31 @@ pub(crate) fn select_and_attend(
         }
         _ => (None, None),
     };
+    #[cfg(feature = "metal")]
+    if let Some(s) = scores.as_ref() {
+        let seq_len = ctx.seq_lens.get(seq_index).copied().unwrap_or(0);
+        if t == 1
+            && need_scores
+            && device_decode_enabled()
+            && matches!(q.device(), candle_core::Device::Metal(_))
+            && seq_len == state.n_tokens
+            && pos[0] + 1 == seq_len
+            && nb == seq_len / r
+        {
+            let (kc, vc) = ctx
+                .kv_caches
+                .get(kv_index)
+                .ok_or_else(|| candle_core::Error::Msg(format!("qwen4 QSA: no KV cache {kv_index}")))?;
+            let out = decode_on_device(cfg, q, s, kc, vc, ctx, seq_index)?;
+            #[cfg(test)]
+            if tracing {
+                let blocks = select_blocks(cfg, Some(s), pos, nb)?;
+                let rows: Vec<Vec<usize>> = blocks.iter().zip(pos).map(|(b, &p)| row_tokens(b, p, r)).collect();
+                trace::record(&q_idx, &scores, state.pooled.as_ref(), pos, &blocks, &rows)?;
+            }
+            return Ok(out);
+        }
+    }
     let blocks = select_blocks(cfg, scores.as_ref(), pos, nb)?;
     let rows: Vec<Vec<usize>> = blocks.iter().zip(pos).map(|(b, &p)| row_tokens(b, p, r)).collect();
     let mut union: Vec<usize> = rows.iter().flatten().copied().collect();
@@ -491,6 +585,17 @@ pub(crate) mod trace {
 
     thread_local! {
         static TRACE: RefCell<Option<Vec<QsaTrace>>> = const { RefCell::new(None) };
+        static FORCE_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Force the host-gather selection path on this thread (Metal A/B tests).
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
+    pub(crate) fn force_host(on: bool) {
+        FORCE_HOST.with(|f| f.set(on));
+    }
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
+    pub(crate) fn host_forced() -> bool {
+        FORCE_HOST.with(|f| f.get())
     }
 
     pub(crate) fn start() {
@@ -774,6 +879,11 @@ mod tests {
 
     impl Setup {
         fn new(s: &Synth, dev: &Device) -> Self {
+            Self::new_with(s, dev, DType::F32)
+        }
+
+        /// As [`Self::new`] with a `kv_dtype` paged cache (K/V cast on write).
+        fn new_with(s: &Synth, dev: &Device, kv_dtype: DType) -> Self {
             let cfg = qsa_config(dev);
             let w = IndexerWeights {
                 q_proj: Tensor::from_slice(&s.q_proj, (IDX_HEADS * D_IDX, HIDDEN), dev).unwrap(),
@@ -791,10 +901,10 @@ mod tests {
             assert_eq!(state.n_blocks(), s.ctx / RATIO);
 
             let backend = detect_backend(Some(dev));
-            let kv = allocate_kv_caches(1, s.table.len(), KV_HEADS, HEAD_DIM, BLOCK_SIZE, DType::F32, dev).unwrap();
+            let kv = allocate_kv_caches(1, s.table.len(), KV_HEADS, HEAD_DIM, BLOCK_SIZE, kv_dtype, dev).unwrap();
             let slots: Vec<i32> = (0..s.ctx).map(|p| s.table[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32).collect();
-            let k = Tensor::from_slice(&s.k, (s.ctx, KV_HEADS, HEAD_DIM), dev).unwrap();
-            let v = Tensor::from_slice(&s.v, (s.ctx, KV_HEADS, HEAD_DIM), dev).unwrap();
+            let k = Tensor::from_slice(&s.k, (s.ctx, KV_HEADS, HEAD_DIM), dev).unwrap().to_dtype(kv_dtype).unwrap();
+            let v = Tensor::from_slice(&s.v, (s.ctx, KV_HEADS, HEAD_DIM), dev).unwrap().to_dtype(kv_dtype).unwrap();
             let sm = Tensor::from_slice(&slots, s.ctx, dev).unwrap();
             backend.reshape_and_cache(&k, &v, &kv[0].0, &kv[0].1, &sm).unwrap();
             let table = Tensor::from_slice(&s.table, (1, s.table.len()), dev).unwrap();
@@ -806,27 +916,8 @@ mod tests {
         /// Returns (selected blocks per row from the trace, output host).
         fn run(&mut self, ctx_len: usize, rows: usize) -> (Vec<Vec<u32>>, Vec<f32>) {
             let pos: Vec<usize> = (ctx_len - rows..ctx_len).collect();
-            let pos_i: Vec<i64> = pos.iter().map(|&p| p as i64).collect();
-            let positions = Tensor::from_slice(&pos_i, rows, &self.dev).unwrap();
-            let slots = Tensor::zeros(rows, DType::I32, &self.dev).unwrap();
-            let cl = Tensor::from_slice(&[ctx_len as i32], 1, &self.dev).unwrap();
-            let seq_lens = [ctx_len];
-            let qsl = [0, rows];
-            let ctx = ForwardContext {
-                positions: &positions,
-                block_table: &self.table,
-                slot_mapping: &slots,
-                context_lens: &cl,
-                query_start_loc: &qsl,
-                seq_lens: &seq_lens,
-                kv_caches: &self.kv,
-                max_context_len: ctx_len,
-                is_all_decode: rows == 1,
-                backend: self.backend.as_ref(),
-                kv_quant: None,
-                seq_ids: None,
-                token_ids: None,
-            };
+            let parts = ctx_parts(&self.table, &self.kv, self.backend.as_ref(), &self.dev, ctx_len, rows);
+            let ctx = parts.ctx();
             let x = self.x.narrow(0, ctx_len - rows, rows).unwrap();
             let q = self.q.narrow(0, Q_ROWS - rows, rows).unwrap();
             trace::start();
@@ -837,6 +928,21 @@ mod tests {
             (tr.into_iter().next().unwrap().blocks, out)
         }
 
+        /// One untraced decode call (no readback; timing).
+        #[cfg(feature = "metal")]
+        fn call(&mut self, ctx_len: usize) -> Tensor {
+            let pos = [ctx_len - 1];
+            let parts = ctx_parts(&self.table, &self.kv, self.backend.as_ref(), &self.dev, ctx_len, 1);
+            let x = self.x.narrow(0, ctx_len - 1, 1).unwrap();
+            let q = self.q.narrow(0, Q_ROWS - 1, 1).unwrap();
+            select_and_attend(&self.cfg, &self.w, &x, &q, RopePositions::Linear(&pos), &mut self.state, &parts.ctx(), 0, 0).unwrap()
+        }
+
+        #[cfg(feature = "metal")]
+        fn ctx_for(&self, ctx_len: usize, rows: usize) -> CtxParts<'_> {
+            ctx_parts(&self.table, &self.kv, self.backend.as_ref(), &self.dev, ctx_len, rows)
+        }
+
         fn cos_sin_host(&self) -> (Vec<f32>, Vec<f32>) {
             let h = |t: &Tensor| t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
             (h(&self.cfg.cos), h(&self.cfg.sin))
@@ -844,6 +950,54 @@ mod tests {
 
         fn pooled_host(&self) -> Vec<f32> {
             self.state.pooled.as_ref().unwrap().to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+        }
+    }
+
+    /// The owned tensors of a single-sequence [`ForwardContext`].
+    struct CtxParts<'a> {
+        table: &'a Tensor,
+        kv: &'a [(Tensor, Tensor)],
+        backend: &'a dyn KernelBackend,
+        positions: Tensor,
+        slots: Tensor,
+        cl: Tensor,
+        seq_lens: [usize; 1],
+        qsl: [usize; 2],
+        rows: usize,
+    }
+
+    impl CtxParts<'_> {
+        fn ctx(&self) -> ForwardContext<'_> {
+            ForwardContext {
+                positions: &self.positions,
+                block_table: self.table,
+                slot_mapping: &self.slots,
+                context_lens: &self.cl,
+                query_start_loc: &self.qsl,
+                seq_lens: &self.seq_lens,
+                kv_caches: self.kv,
+                max_context_len: self.seq_lens[0],
+                is_all_decode: self.rows == 1,
+                backend: self.backend,
+                kv_quant: None,
+                seq_ids: None,
+                token_ids: None,
+            }
+        }
+    }
+
+    fn ctx_parts<'a>(table: &'a Tensor, kv: &'a [(Tensor, Tensor)], backend: &'a dyn KernelBackend, dev: &Device, ctx_len: usize, rows: usize) -> CtxParts<'a> {
+        let pos_i: Vec<i64> = (ctx_len - rows..ctx_len).map(|p| p as i64).collect();
+        CtxParts {
+            table,
+            kv,
+            backend,
+            positions: Tensor::from_slice(&pos_i, rows, dev).unwrap(),
+            slots: Tensor::zeros(rows, DType::I32, dev).unwrap(),
+            cl: Tensor::from_slice(&[ctx_len as i32], 1, dev).unwrap(),
+            seq_lens: [ctx_len],
+            qsl: [0, rows],
+            rows,
         }
     }
 
@@ -1015,6 +1169,112 @@ mod tests {
             let d = max_abs(&oc, &og);
             assert!(d < 1e-3, "rows={rows}: Metal vs CPU max |d| {d:e}");
             eprintln!("metal_qsa_selection_matches_cpu: rows={rows} max |d| {d:.2e}");
+        }
+    }
+
+    /// Metal: the all-GPU decode path (device top-k -> mask -> masked paged
+    /// kernel) against the host-gather path on the same device and cache,
+    /// for F32 and F16 caches and tails of 0..3 tokens: same selected blocks,
+    /// same output (F16: the kernel also rounds q and the output to f16).
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+    fn metal_qsa_decode_kernel_matches_host() {
+        let Some(metal) = crate::serving::testing::metal_test_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let _g = crate::serving::testing::gpu_test_lock();
+        for (ctx_len, dt, seed) in [(2052, DType::F32, 11), (2053, DType::F16, 12), (2600, DType::F32, 13), (2603, DType::F16, 14), (4074, DType::F32, 15), (4075, DType::F16, 16)] {
+            let s = Synth::new(ctx_len, seed);
+            let mut g = Setup::new_with(&s, &metal, dt);
+            trace::force_host(true);
+            let (bh, oh) = g.run(ctx_len, 1);
+            trace::force_host(false);
+            let (bd, od) = g.run(ctx_len, 1);
+            assert_eq!(bh, bd, "ctx {ctx_len} {dt:?}: device vs host selection");
+            assert_eq!(bd[0].len(), g.cfg.max_blocks());
+            let d = max_abs(&oh, &od);
+            let tol = if dt == DType::F32 { 1e-4 } else { 5e-4 };
+            assert!(d < tol, "ctx {ctx_len} {dt:?}: device vs host max |d| {d:e}");
+            eprintln!("metal_qsa_decode_kernel_matches_host: ctx={ctx_len} {dt:?} max |d| {d:.2e}");
+        }
+        // A whole 512-token kernel partition with no selected block (scores
+        // of blocks 0..128 forced to 0): the masked partition must drop out.
+        let ctx_len = 4074;
+        let s = Synth::new(ctx_len, 17);
+        let g = Setup::new(&s, &metal);
+        let nb = g.state.n_blocks();
+        let mut sc: Vec<f32> = (0..nb).map(|b| 1.0 + ((b * 7919) % 1013) as f32 / 1013.0).collect();
+        sc[..128].iter_mut().for_each(|v| *v = 0.0);
+        let scores = Tensor::from_vec(sc, (1, nb), &metal).unwrap();
+        let p = ctx_len - 1;
+        let blocks = select_blocks(&g.cfg, Some(&scores), &[p], nb).unwrap();
+        assert!(blocks[0].iter().all(|&b| b >= 128));
+        let rows: Vec<Vec<usize>> = blocks.iter().map(|b| row_tokens(b, p, RATIO)).collect();
+        let (k, v) = gather_tokens(&g.kv[0].0, &g.kv[0].1, &g.table, 0, &rows[0]).unwrap();
+        let q = g.q.narrow(0, Q_ROWS - 1, 1).unwrap();
+        let host = attend_selected(&q, &k, &v, &rows, &rows[0]).unwrap();
+        let ctx = g.ctx_for(ctx_len, 1);
+        let dev_out = decode_on_device(&g.cfg, &q, &scores, &g.kv[0].0, &g.kv[0].1, &ctx.ctx(), 0).unwrap();
+        let h = |t: &Tensor| t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let (a, b) = (h(&host), h(&dev_out));
+        assert!(b.iter().all(|v| v.is_finite()), "masked partition produced non-finite output");
+        let d = max_abs(&a, &b);
+        assert!(d < 1e-4, "masked partition: device vs host max |d| {d:e}");
+        eprintln!("metal_qsa_decode_kernel_matches_host: masked partition max |d| {d:.2e}");
+    }
+
+    /// Timing probe (informational): one decode `select_and_attend` call at
+    /// real attention dims on Metal (host-gather path vs the all-GPU path,
+    /// F32 and F16 caches) next to the dense paged decode over the same
+    /// context. Run with `--release ... qsa_probe_decode_timing -- --ignored --nocapture`.
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "metal-gpu timing probe"]
+    fn qsa_probe_decode_timing() {
+        let Some(metal) = crate::serving::testing::metal_test_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let _g = crate::serving::testing::gpu_test_lock();
+        let iters = 30;
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        for dt in [DType::F32, DType::F16] {
+            for ctx_len in [2600, 4074] {
+                let s = Synth::new(ctx_len, 3);
+                let mut g = Setup::new_with(&s, &metal, dt);
+                let mut line = format!("qsa_timing ctx={ctx_len} kv={dt:?}");
+                for host in [true, false] {
+                    trace::force_host(host);
+                    for _ in 0..3 {
+                        g.call(ctx_len);
+                    }
+                    metal.synchronize().unwrap();
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        g.call(ctx_len);
+                    }
+                    metal.synchronize().unwrap();
+                    line += &format!(" {}_ms={:.3}", if host { "host" } else { "device" }, ms(t0) / iters as f64);
+                }
+                trace::force_host(false);
+                // dense paged decode over the same context (what <= 2051 runs)
+                let paged = PagedAttentionLayer::with_rope(HEADS, KV_HEADS, HEAD_DIM, g.cfg.cos.clone(), g.cfg.sin.clone(), RopeStyle::Neox);
+                let p = ctx_len - 1;
+                let kvr = |src: &[f32]| Tensor::from_slice(&src[p * KV_HEADS * HEAD_DIM..], (1, KV_HEADS, HEAD_DIM), &metal).unwrap();
+                let (k1, v1) = (kvr(&s.k), kvr(&s.v));
+                let q = g.q.narrow(0, Q_ROWS - 1, 1).unwrap();
+                let mut c = g.ctx_for(ctx_len, 1);
+                c.slots = Tensor::from_slice(&[s.table[p / BLOCK_SIZE] * BLOCK_SIZE as i32 + (p % BLOCK_SIZE) as i32], 1, &metal).unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = paged.forward_roped(&q, &k1, &v1, &c.ctx(), 0).unwrap();
+                }
+                metal.synchronize().unwrap();
+                line += &format!(" dense_paged_ms={:.3}", ms(t0) / iters as f64);
+                eprintln!("{line}");
+            }
         }
     }
 }

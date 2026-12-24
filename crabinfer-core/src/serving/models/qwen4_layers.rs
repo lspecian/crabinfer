@@ -535,8 +535,21 @@ impl Qwen4Attention {
 
         // Dense (exact while every sequence is within the QSA bound): the
         // paged path writes K/V and attends causally over the whole context.
-        let mut attn = self.paged.forward_roped(&q, &k, &v, ctx, kv_index)?; // [N, nh * hd]
+        // When every sequence is past the bound, select_and_attend replaces
+        // every row, so only the K/V write is needed (23-10b: skips a
+        // discarded full-context attention per layer).
         let dense: Vec<bool> = ctx.seq_lens.iter().map(|&l| qwen4_qsa::dense_ok(l, qsa)).collect();
+        let mut attn = if dense.iter().all(|d| !d) && ctx.kv_quant.is_none() {
+            let (kc, vc) = ctx
+                .kv_caches
+                .get(kv_index)
+                .ok_or_else(|| candle_core::Error::Msg(format!("qwen4 attention: no KV cache {kv_index}")))?;
+            let cd = kc.dtype();
+            ctx.backend.reshape_and_cache(&k.to_dtype(cd)?, &v.to_dtype(cd)?, kc, vc, ctx.slot_mapping)?;
+            Tensor::zeros((0, nh * hd), q.dtype(), q.device())? // never read: every row is replaced
+        } else {
+            self.paged.forward_roped(&q, &k, &v, ctx, kv_index)? // [N, nh * hd]
+        };
         if dense.iter().any(|d| !d) {
             let mut parts = Vec::with_capacity(n_seqs);
             for i in 0..n_seqs {

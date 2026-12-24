@@ -10,7 +10,8 @@
 #     crabinfer_spec_enabled 0.
 #  4. golden/qwen4/chat_off.req.json -> content contains "Paris";
 #     chat_high.req.json -> reasoning_content non-empty, content contains "391".
-#  5. Two different prompts concurrently == the same prompts one at a time. Shared prefix
+#  5. Two different prompts concurrently == the same prompts one at a time (greedy tokens via
+#     logprobs; a first divergence passes only at a near tie, top-2 gap < NEAR_TIE = 0.1). Shared prefix
 #     (Pitfall 4): A then B with a >= 64-token common system prompt; restart; B alone:
 #     same text, and crabinfer_prefix_cache_hits_total stays 0.
 #  6. Decode speed (recorded, no gate): warm streamed chat (thinking off) of GEN_TOKENS
@@ -21,7 +22,8 @@
 #
 # Env: MODEL, PORT (18490), BIN (./target/release/crabinfer), OUT (scratch dir),
 #      MAX_MODEL_LEN (32768), GEN_TOKENS (256), LOAD_MAX (8), LEGACY_MODEL,
-#      LOCK_DIR (/private/tmp/claude-501/qwen4-real.lock; empty = no lock), READY_TIMEOUT (900).
+#      LOCK_DIR (/private/tmp/claude-501/qwen4-real.lock; empty = no lock), READY_TIMEOUT (900),
+#      NEAR_TIE (0.1).
 # Output: key=value lines, last line smoke=PASS|FAIL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -251,46 +253,61 @@ echo "chat_high_content=$(echo "$C" | tr '\n' ' ' | cut -c1-200)"
 echo "chat_high_reasoning_chars=${#RC} finish=$(echo "$R" | jq -r '.choices[0].finish_reason') usage=$(echo "$R" | jq -c '.usage')"
 if [ -n "$RC" ] && echo "$C" | grep -q "391"; then kv chat_high ok; else kv chat_high fail; fail "chat_high: reasoning ${#RC} chars, content: $C"; fi
 
+# Concurrency gate (23-10b, same near-tie rule as 23-07's llama.cpp agreement): per prompt the
+# concurrent greedy tokens must equal the sequential ones, or first diverge at a step where the
+# sequential run's top-2 logprob gap is < NEAR_TIE (0.1 nats). Reason: a multi-row batch runs
+# candle's quantized mm kernel where one row runs mv (different reduction order), which moves
+# logits by ~0.03-0.06 nats and can flip a near tie (23-10). One line per prompt:
+#   concurrent_div_pN=none | step K: sequential 'a' (top-2 gap G, concurrent's rank R), concurrent 'b' -> near_tie|fail
 DIV_PY='
 import json, sys, threading, urllib.request
-base, model, prompts = sys.argv[1], sys.argv[2], sys.argv[3:]
+base, model, near_tie, prompts = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4:]
 def req(p):
-    b = {"model": model, "temperature": 0, "max_tokens": 64, "logprobs": True, "top_logprobs": 2,
+    b = {"model": model, "temperature": 0, "max_tokens": 64, "logprobs": True, "top_logprobs": 5,
          "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": p}]}
     r = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(b).encode(),
                                headers={"content-type": "application/json"})
     return json.load(urllib.request.urlopen(r, timeout=1800))["choices"][0]["logprobs"]["content"]
-seq = [req(p) for p in prompts]
 conc = [None] * len(prompts)
 def go(i): conc[i] = req(prompts[i])
 ts = [threading.Thread(target=go, args=(i,)) for i in range(len(prompts))]
 [t.start() for t in ts]; [t.join() for t in ts]
+seq = [req(p) for p in prompts]
+verdict = "ok"
 for i, (a, b) in enumerate(zip(seq, conc)):
     k = next((k for k, (x, y) in enumerate(zip(a, b)) if x["token"] != y["token"]), None)
-    if k is None:
+    if k is None and len(a) == len(b):
         print(f"concurrent_div_p{i+1}=none")
+        continue
+    if k is None:
+        print(f"concurrent_div_p{i+1}=length {len(a)} vs {len(b)} -> fail")
+        verdict = "fail"
         continue
     t = a[k]["top_logprobs"]
     ta, tb, gap = a[k]["token"], b[k]["token"], t[0]["logprob"] - t[1]["logprob"]
-    print(f"concurrent_div_p{i+1}=step {k}: sequential {ta!r} (top-2 gap {gap:.4f}), concurrent {tb!r}")
+    rank = next((j + 1 for j, c in enumerate(t) if c["token"] == tb), ">5")
+    ok = gap < near_tie
+    tag = "near_tie" if ok else "fail"
+    print(f"concurrent_div_p{i+1}=step {k}: sequential {ta!r} (top-2 gap {gap:.4f}, concurrent rank {rank}), "
+          f"concurrent {tb!r} -> {tag}")
+    if not ok:
+        verdict = "fail"
+    elif verdict == "ok":
+        verdict = "near_tie"
+print(f"concurrent_verdict={verdict}")
 '
 # 5. concurrency --------------------------------------------------------------------------------
+NEAR_TIE="${NEAR_TIE:-0.1}"
 P1="Name three primary colors and explain in a few sentences why they are called primary."
 P2="Write a short paragraph about why the sky looks blue during the day."
-B1=$(chat_body "" "$P1" 64); B2=$(chat_body "" "$P2" 64)
-post_chat "$B1" > "$OUT/conc1.json" & c1=$!
-post_chat "$B2" > "$OUT/conc2.json" & c2=$!
-wait "$c1" || true; wait "$c2" || true
-S1=$(post_chat "$B1" | content_of); S2=$(post_chat "$B2" | content_of)
-K1=$(content_of < "$OUT/conc1.json"); K2=$(content_of < "$OUT/conc2.json")
-if [ -n "$S1" ] && [ "$K1" = "$S1" ] && [ "$K2" = "$S2" ]; then kv concurrent_equal ok
-else
-  kv concurrent_equal fail; fail "concurrent != sequential (see concurrent_div_*)"
-  printf 'concurrent_text_p1=%s\nsequential_text_p1=%s\n' "$(echo "$K1" | tr '\n' ' ')" "$(echo "$S1" | tr '\n' ' ')"
-  # Diagnosis only (the check above is the gate): first divergent step and the
-  # sequential run's top-2 logprob gap there (a near tie points at batch-shape numerics).
-  python3 -I -c "$DIV_PY" "$BASE" "$MODEL_ID" "$P1" "$P2" || true
-fi
+DIV_OUT=$(python3 -I -c "$DIV_PY" "$BASE" "$MODEL_ID" "$NEAR_TIE" "$P1" "$P2") || DIV_OUT="concurrent_verdict=error"
+echo "$DIV_OUT" | grep '^concurrent_div_'
+VERDICT=$(echo "$DIV_OUT" | awk -F= '$1 == "concurrent_verdict" { print $2 }')
+case "$VERDICT" in
+  ok) kv concurrent_equal ok ;;
+  near_tie) kv concurrent_equal "near_tie (first divergence at a top-2 gap < $NEAR_TIE)" ;;
+  *) kv concurrent_equal "fail:${VERDICT:-error}"; fail "concurrent != sequential beyond a near tie (see concurrent_div_*)" ;;
+esac
 
 SYS="You are a careful assistant for a small public library. Answer every question in one or two plain sentences. \
 The library opens at nine in the morning and closes at six in the evening on weekdays, opens at ten on Saturdays, \
