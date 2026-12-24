@@ -387,14 +387,14 @@ fn engine_qwen4_refuses_int8() {
 
 /// One request's result.
 #[derive(Debug, Clone, PartialEq)]
-struct Outcome {
-    ids: Vec<u32>,
-    finish: Option<FinishReason>,
-    error: Option<String>,
+pub(crate) struct Outcome {
+    pub ids: Vec<u32>,
+    pub finish: Option<FinishReason>,
+    pub error: Option<String>,
 }
 
 /// Submit every request at once (text or image) and step until all finished.
-fn drive_mm(fx: &mut Fx, reqs: &[(Vec<u32>, Option<Arc<MultimodalInput>>)], params: &SamplingParams) -> Vec<Outcome> {
+pub(crate) fn drive_mm(fx: &mut Fx, reqs: &[(Vec<u32>, Option<Arc<MultimodalInput>>)], params: &SamplingParams) -> Vec<Outcome> {
     let mut rxs: Vec<_> = reqs
         .iter()
         .map(|(p, mm)| fx.handle.submit_with_multimodal(p.clone(), params.clone(), mm.clone()).unwrap())
@@ -423,11 +423,11 @@ fn drive_mm(fx: &mut Fx, reqs: &[(Vec<u32>, Option<Arc<MultimodalInput>>)], para
     panic!("requests did not finish: {out:?}");
 }
 
-fn mm_one(im: &crate::serving::models::ImageInput) -> Option<Arc<MultimodalInput>> {
+pub(crate) fn mm_one(im: &crate::serving::models::ImageInput) -> Option<Arc<MultimodalInput>> {
     Some(Arc::new(MultimodalInput::new(vec![im.clone()])))
 }
 
-fn ok_ids(o: &[Outcome]) -> Vec<Vec<u32>> {
+pub(crate) fn ok_ids(o: &[Outcome]) -> Vec<Vec<u32>> {
     o.iter()
         .enumerate()
         .map(|(i, o)| {

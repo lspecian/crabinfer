@@ -518,14 +518,14 @@ fn qwen4_mm_dump_fixture() {
 
 /// The dense fixture with `rope.freq_base = 10`: every frequency pair
 /// rotates fast, so 1-D vs 3-D image positions change the greedy tokens.
-fn theta10() -> TinyQwen4Params {
+pub(crate) fn theta10() -> TinyQwen4Params {
     TinyQwen4Params { rope_theta: 10.0, ..TinyQwen4Params::dense_f32() }
 }
 
 /// [`theta10`] with the QSA fixture's 2-block budget: the 87-token image
 /// prompt runs the selection path (indexer queries and pooled keys at 3-D
 /// positions).
-fn qsa_theta10() -> TinyQwen4Params {
+pub(crate) fn qsa_theta10() -> TinyQwen4Params {
     TinyQwen4Params { rope_theta: 10.0, ..TinyQwen4Params::qsa() }
 }
 
@@ -597,7 +597,7 @@ fn qwen4_mm_fixture_matches_llamacpp() {
 /// (`/v1/chat/completions`, `logprobs`, `top_logprobs: 5`, same image and
 /// template; the server reports one entry per complete UTF-8 piece, so the
 /// other steps are merged into these).
-const LLAMACPP_THETA10_GREEDY: [u32; 8] = [260, 0xd0, 0x95, 0xe9, 0xa8, b' ' as u32, 262, 0xd9];
+pub(crate) const LLAMACPP_THETA10_GREEDY: [u32; 8] = [260, 0xd0, 0x95, 0xe9, 0xa8, b' ' as u32, 262, 0xd9];
 #[rustfmt::skip]
 const LLAMACPP_THETA10_TOP5: [(usize, [(u32, f32); 5]); 4] = [
     (0, [(260, -3.998_201_8), (108, -4.199_151), (201, -4.300_012_6), (216, -4.300_375), (2, -4.334_011)]),
@@ -610,7 +610,7 @@ const LLAMACPP_THETA10_TOP5: [(usize, [(u32, f32); 5]); 4] = [
 /// `\n</think>\xd0\xdaN[x\xafa\n\n` and the server's top-5 at steps 0, 3,
 /// 4, 5, 6, 7 (step 7's second entry is a special token without bytes,
 /// left out).
-const LLAMACPP_QSA_THETA10_GREEDY: [u32; 8] = [260, 0xd0, 0xda, b'N' as u32, b'[' as u32, b'x' as u32, 0xaf, b'a' as u32];
+pub(crate) const LLAMACPP_QSA_THETA10_GREEDY: [u32; 8] = [260, 0xd0, 0xda, b'N' as u32, b'[' as u32, b'x' as u32, 0xaf, b'a' as u32];
 #[rustfmt::skip]
 const LLAMACPP_QSA_THETA10_TOP5: [(usize, &[(u32, f32)]); 6] = [
     (0, &[(260, -4.004_248_6), (108, -4.180_138), (201, -4.302_644), (216, -4.318_21), (2, -4.336_854)]),

@@ -1187,6 +1187,45 @@ fn metal_qwen4_fixture_forward_matches_cpu() {
 ///   mixed prefill + decode batches) on Metal give the CPU's solo tokens;
 /// - QuantMix: concurrent on Metal == each request alone on Metal, and a
 ///   recompute preemption on Metal changes nothing.
+/// 23-12: image requests on Metal (vision tower encode on the GPU, the
+/// embedding merge, 3-D M-RoPE in attention and the QSA indexer, decode past
+/// the bound through `decode_on_device`): the fixture image prompt gives
+/// llama-mtmd-cli's greedy tokens on the dense, `theta10` and `qsa_theta10`
+/// fixtures, one-shot and with the image span split across chunks next to a
+/// text request.
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
+fn metal_qwen4_mm_fixture_engine() {
+    use crate::serving::engine_loop::qwen4_tests::{cfg, drive_mm, engine_vision_on, greedy, mm_one, ok_ids, prompt};
+    use crate::serving::models::qwen4_mm_tests::{
+        golden_mm_prompt, qsa_theta10, theta10, LLAMACPP_MM_GREEDY, LLAMACPP_QSA_THETA10_GREEDY, LLAMACPP_THETA10_GREEDY,
+    };
+    use crate::serving::testing::tiny_qwen4_gguf::TinyQwen4Params;
+    let _g = super::gpu_test_lock();
+    let Some(metal) = super::metal_test_device() else { return };
+    let (ids, im) = golden_mm_prompt();
+    let params = greedy(8);
+    for (name, p, want) in [
+        ("dense", TinyQwen4Params::dense_f32(), LLAMACPP_MM_GREEDY),
+        ("theta10", theta10(), LLAMACPP_THETA10_GREEDY),
+        ("qsa_theta10", qsa_theta10(), LLAMACPP_QSA_THETA10_GREEDY),
+    ] {
+        // The masked QSA decode kernel is instantiated for head 16 / 256
+        // only (23-10b; the fixture's head is 64), so the QSA fixture decodes
+        // past its bound on the host-gather path here.
+        crate::serving::models::qwen4_qsa::trace::force_host(name == "qsa_theta10");
+        let mut fx = engine_vision_on(&metal, &p, 4, cfg(64, 256, 4), true);
+        let one = ok_ids(&drive_mm(&mut fx, &[(ids.clone(), mm_one(&im))], &params));
+        let mut fx = engine_vision_on(&metal, &p, 4, cfg(64, 24, 4), true);
+        let both = ok_ids(&drive_mm(&mut fx, &[(prompt(30, 11, 5), None), (ids.clone(), mm_one(&im))], &params));
+        eprintln!("metal_qwen4_mm_fixture_engine {name}: one-shot {:?}, chunked {:?}, llama.cpp {want:?}", one[0], both[1]);
+        assert_eq!(one[0], want, "{name}: Metal one-shot vs llama-mtmd-cli");
+        assert_eq!(both[1], want, "{name}: Metal chunked vs llama-mtmd-cli");
+    }
+    crate::serving::models::qwen4_qsa::trace::force_host(false);
+}
+
 #[cfg(feature = "metal")]
 #[test]
 #[ignore = "metal-gpu: needs a real Apple GPU (run scripts/metal-local.sh)"]
